@@ -17,6 +17,7 @@ class SamplingMeta:
     any_topp_lt1: bool
     has_freq: bool
     has_greedy: bool
+    all_top_k_positive: bool = False
 
 
 _MASK64 = (1 << 64) - 1
@@ -84,6 +85,9 @@ def sample(
             has_freq=bool((frequency_penalty != 0).any())
             if isinstance(frequency_penalty, Tensor)
             else frequency_penalty != 0,
+            all_top_k_positive=bool((top_k > 0).all())
+            if isinstance(top_k, Tensor)
+            else top_k > 0,
         )
     raw_logits = logits
     if not meta.greedy or meta.has_freq:
@@ -117,47 +121,97 @@ def sample(
     if meta.greedy:
         tokens = logits.argmax(dim=-1)
     else:
-        k = min(meta.max_top_k, logits.size(-1))
-        if k > 0:
-            values = torch.topk(logits, k, dim=-1).values
+        vocab = logits.size(-1)
+        k = min(meta.max_top_k, vocab)
+        window = min(vocab, max(2 * k, k + 64))
+        use_compact = (
+            k > 0
+            and meta.all_top_k_positive
+            and filter_value == -float("inf")
+            and window < vocab // 2
+        )
+        if use_compact:
+            # Every row caps candidates at <= k: extract a small sorted window
+            # (with room for ties at the k-th cutoff) so top-p, softmax and
+            # sampling run over [B, window] instead of sorting the full vocab.
+            top_vals, top_idx = torch.topk(
+                logits, window, dim=-1, largest=True, sorted=True
+            )
             if isinstance(top_k, Tensor):
-                ks = top_k.to(logits.device, non_blocking=True).clamp(min=0, max=k)
-                thresholds = values.gather(
-                    -1, (ks - 1).clamp(min=0).long().unsqueeze(-1)
-                )
-                thresholds = torch.where(
-                    ks.unsqueeze(-1) > 0, thresholds, -float("inf")
-                )
+                ks = top_k.to(logits.device, non_blocking=True).clamp(min=1, max=k)
+                thresholds = top_vals.gather(-1, (ks - 1).long().unsqueeze(-1))
             else:
-                thresholds = values[..., -1:]
-            logits[logits < thresholds] = filter_value
-        if meta.any_topp_lt1:
-            ps = (
-                top_p.to(logits.device, non_blocking=True).view(-1, 1)
-                if isinstance(top_p, Tensor)
-                else top_p
-            )
-            sorted_logits, indices = torch.sort(logits, descending=True, dim=-1)
-            remove = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1) > ps
-            remove[..., 1:] = remove[..., :-1].clone()
-            remove[..., 0] = False
-            mask = torch.zeros_like(logits, dtype=torch.bool).scatter_(
-                1, indices, remove
-            )
-            logits[mask] = filter_value
-        probabilities = torch.softmax(logits, dim=-1)
-        if seeds is None:
-            tokens = torch.multinomial(probabilities, num_samples=1).squeeze(-1)
+                thresholds = top_vals[..., k - 1 : k]
+            cand_vals = top_vals.masked_fill(top_vals < thresholds, filter_value)
+            if meta.any_topp_lt1:
+                ps = (
+                    top_p.to(logits.device, non_blocking=True).view(-1, 1)
+                    if isinstance(top_p, Tensor)
+                    else top_p
+                )
+                remove = torch.cumsum(torch.softmax(cand_vals, dim=-1), dim=-1) > ps
+                remove[..., 1:] = remove[..., :-1].clone()
+                remove[..., 0] = False
+                cand_vals = cand_vals.masked_fill(remove, filter_value)
+            probabilities = torch.softmax(cand_vals, dim=-1)
+            if seeds is None:
+                picked = torch.multinomial(probabilities, num_samples=1)
+                tokens = top_idx.gather(-1, picked).squeeze(-1)
+            else:
+                if len(seeds) != logits.shape[0]:
+                    raise ValueError("sampling seeds must match the batch size")
+                # Sort candidate indices ascending to match full-vocab CDF order.
+                order = top_idx.argsort(dim=-1)
+                ordered_idx = top_idx.gather(-1, order)
+                ordered_probs = probabilities.gather(-1, order)
+                uniforms = _seed_uniforms(seeds).to(logits.device, non_blocking=True)
+                cdf = ordered_probs.double().cumsum(dim=-1)
+                target = (uniforms * cdf[:, -1]).unsqueeze(-1)
+                picked = torch.searchsorted(cdf, target, right=True).clamp_(
+                    max=window - 1
+                )
+                tokens = ordered_idx.gather(-1, picked).squeeze(-1)
         else:
-            if len(seeds) != logits.shape[0]:
-                raise ValueError("sampling seeds must match the batch size")
-            # One stateless uniform per row and a batched inverse-CDF draw, instead
-            # of a Generator plus multinomial launch per row on every decode step.
-            uniforms = _seed_uniforms(seeds).to(logits.device, non_blocking=True)
-            cdf = probabilities.double().cumsum(dim=-1)
-            target = (uniforms * cdf[:, -1]).unsqueeze(-1)
-            tokens = torch.searchsorted(cdf, target, right=True).squeeze(-1)
-            tokens = tokens.clamp_(max=probabilities.size(-1) - 1)
+            if k > 0:
+                values = torch.topk(logits, k, dim=-1).values
+                if isinstance(top_k, Tensor):
+                    ks = top_k.to(logits.device, non_blocking=True).clamp(min=0, max=k)
+                    thresholds = values.gather(
+                        -1, (ks - 1).clamp(min=0).long().unsqueeze(-1)
+                    )
+                    thresholds = torch.where(
+                        ks.unsqueeze(-1) > 0, thresholds, -float("inf")
+                    )
+                else:
+                    thresholds = values[..., -1:]
+                logits[logits < thresholds] = filter_value
+            if meta.any_topp_lt1:
+                ps = (
+                    top_p.to(logits.device, non_blocking=True).view(-1, 1)
+                    if isinstance(top_p, Tensor)
+                    else top_p
+                )
+                sorted_logits, indices = torch.sort(logits, descending=True, dim=-1)
+                remove = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1) > ps
+                remove[..., 1:] = remove[..., :-1].clone()
+                remove[..., 0] = False
+                mask = torch.zeros_like(logits, dtype=torch.bool).scatter_(
+                    1, indices, remove
+                )
+                logits[mask] = filter_value
+            probabilities = torch.softmax(logits, dim=-1)
+            if seeds is None:
+                tokens = torch.multinomial(probabilities, num_samples=1).squeeze(-1)
+            else:
+                if len(seeds) != logits.shape[0]:
+                    raise ValueError("sampling seeds must match the batch size")
+                # One stateless uniform per row and a batched inverse-CDF draw, instead
+                # of a Generator plus multinomial launch per row on every decode step.
+                uniforms = _seed_uniforms(seeds).to(logits.device, non_blocking=True)
+                cdf = probabilities.double().cumsum(dim=-1)
+                target = (uniforms * cdf[:, -1]).unsqueeze(-1)
+                tokens = torch.searchsorted(cdf, target, right=True).squeeze(-1)
+                tokens = tokens.clamp_(max=probabilities.size(-1) - 1)
         if greedy_rows is not None:
             tokens = torch.where(greedy_rows.squeeze(-1), greedy_tokens, tokens)
     if return_logprobs:

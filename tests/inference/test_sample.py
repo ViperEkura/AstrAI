@@ -181,3 +181,89 @@ def test_zero_temperature_row_reports_raw_score_in_a_mixed_batch():
 def test_return_logprobs_requires_bool():
     with pytest.raises(TypeError, match="return_logprobs must be a bool"):
         sample(torch.zeros(1, 3), return_logprobs="temperature")
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)]
+)
+def test_compact_topk_topp_matches_full_vocab_seeded_and_ties(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    torch.manual_seed(77)
+    vocab = 512
+    logits = torch.randn(4, vocab, device=device, dtype=torch.bfloat16)
+    # Introduce explicit ties at the top-k cutoff on row 0.
+    top_vals = torch.topk(logits[0].float(), 5).values
+    logits[0, 100:104] = top_vals[-1].to(logits.dtype)
+    temps = torch.tensor([0.8, 0.0, 1.0, 0.7], device=device)
+    top_ks = torch.tensor([5, 10, 20, 1], device=device, dtype=torch.int32)
+    top_ps = torch.tensor([0.95, 0.9, 1.0, 0.0], device=device)
+    seeds = [101, 202, 303, 404]
+
+    # Full-vocab reference via explicit all_top_k_positive=False.
+    full_meta = SamplingMeta(False, True, 20, True, False, True, False)
+    ref_tokens, ref_lp = sample(
+        logits.clone(),
+        temperature=temps,
+        top_k=top_ks,
+        top_p=top_ps,
+        return_logprobs=True,
+        meta=full_meta,
+        seeds=seeds,
+    )
+
+    with patch("torch.sort", side_effect=AssertionError("full-vocab sort")):
+        compact_tokens, compact_lp = sample(
+            logits.clone(),
+            temperature=temps,
+            top_k=top_ks,
+            top_p=top_ps,
+            return_logprobs=True,
+            seeds=seeds,
+        )
+
+    assert torch.equal(compact_tokens, ref_tokens)
+    torch.testing.assert_close(compact_lp, ref_lp, atol=1e-5, rtol=1e-5)
+
+
+def test_compact_topk_preserves_batch_order_and_single_row_invariance():
+    torch.manual_seed(91)
+    logits = torch.randn(4, 512, dtype=torch.bfloat16)
+    seeds = [11, 22, 33, 44]
+    tokens, lps = sample(
+        logits.clone(),
+        temperature=0.8,
+        top_k=16,
+        top_p=0.9,
+        return_logprobs=True,
+        seeds=seeds,
+    )
+    order = [2, 0, 3, 1]
+    reordered, reordered_lps = sample(
+        logits[order].clone(),
+        temperature=0.8,
+        top_k=16,
+        top_p=0.9,
+        return_logprobs=True,
+        seeds=[seeds[i] for i in order],
+    )
+    assert torch.equal(reordered, tokens[order])
+    torch.testing.assert_close(reordered_lps, lps[order])
+    single = sample(
+        logits[3:4].clone(), temperature=0.8, top_k=16, top_p=0.9, seeds=[44]
+    )
+    assert single.item() == tokens[3].item()
+
+
+def test_compact_topk_respects_custom_filter_value_fallback():
+    logits = torch.randn(2, 512)
+    # Non -inf filter_value must fall back to full-vocab masking.
+    tokens = sample(
+        logits.clone(),
+        temperature=1.0,
+        top_k=8,
+        top_p=0.9,
+        filter_value=-10.0,
+        seeds=[1, 2],
+    )
+    assert tokens.shape == (2,)

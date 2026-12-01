@@ -1,7 +1,7 @@
 """Torch reference attention backend."""
 
 import math
-from typing import Optional
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -155,6 +155,9 @@ def forward_varlen(q, k, v, qs, ks, is_causal, scale):
     return torch.cat(result)
 
 
+_MAX_BATCHED_PAGED_BYTES = 128 * 1024 * 1024
+
+
 def _storage_byte_range(tensor: Tensor):
     """Compare addresses: distinct storage wrappers may share external memory."""
     storage = tensor.untyped_storage()
@@ -162,7 +165,39 @@ def _storage_byte_range(tensor: Tensor):
     return start, start + storage.nbytes()
 
 
-def _try_batched_decode(q, kc, vc, k, v, page_rows, length) -> Optional[Tensor]:
+def _has_cache_alias(q: Tensor, k: Tensor, v: Tensor, kc: Tensor, vc: Tensor) -> bool:
+    """Return True if any input aliases a cache or the two caches overlap."""
+    spans = [_storage_byte_range(t) for t in (q, k, v)]
+    for cache in (kc, vc):
+        begin, end = _storage_byte_range(cache)
+        if any(begin < hi and lo < end for lo, hi in spans):
+            return True
+        spans.append((begin, end))
+    return False
+
+
+def _active_and_write_pages(
+    page_rows: Tensor, lengths: List[int], page_size: int, equal_len: bool
+) -> Tuple[Tensor, Tensor]:
+    if equal_len:
+        return page_rows.reshape(-1), page_rows[:, -1]
+    row_blocks = torch.tensor(
+        [(n + page_size) // page_size for n in lengths], dtype=torch.int64
+    )
+    active_mask = torch.arange(page_rows.size(1), dtype=torch.int64).unsqueeze(
+        0
+    ) < row_blocks.unsqueeze(1)
+    return page_rows[active_mask], page_rows[torch.arange(len(lengths)), row_blocks - 1]
+
+
+def _validate_active_pages(active_vals: Tensor, num_pages: int) -> None:
+    if int(active_vals.min()) < 0 or int(active_vals.max()) >= num_pages:
+        raise ValueError("page index outside cache")
+
+
+def _try_batched_decode(
+    q, kc, vc, k, v, page_rows, length, *, check_alias: bool = True
+) -> Optional[Tensor]:
     """Append and attend through cache views for disjoint, evenly spaced rows.
 
     The caller supplies equal-length single-token requests and live page rows
@@ -190,12 +225,8 @@ def _try_batched_decode(q, kc, vc, k, v, page_rows, length) -> Optional[Tensor]:
 
     # Batched appends must not change inputs or another cache before it is read.
     # Keep request-ordered execution for Q/K/V-cache and K-cache/V-cache aliases.
-    spans = [_storage_byte_range(t) for t in (q, k, v)]
-    for cache in (kc, vc):
-        begin, end = _storage_byte_range(cache)
-        if any(begin < hi and lo < end for lo, hi in spans):
-            return None
-        spans.append((begin, end))
+    if check_alias and _has_cache_alias(q, k, v, kc, vc):
+        return None
 
     page_size = kc.size(1)
     first_token = first_page * page_size
@@ -213,6 +244,117 @@ def _try_batched_decode(q, kc, vc, k, v, page_rows, length) -> Optional[Tensor]:
     keys[:, -1].copy_(k)
     values[:, -1].copy_(v)
     return forward(q[:, None], keys, values)
+
+
+def _try_batched_paged_decode(
+    q,
+    kc,
+    vc,
+    k,
+    v,
+    past,
+    pages,
+    lengths,
+    page_rows,
+    *,
+    active_vals: Optional[Tensor] = None,
+    write_pages: Optional[Tensor] = None,
+    check_alias: bool = True,
+) -> Optional[Tensor]:
+    """Batch CUDA decode over arbitrary paged or mixed-length histories.
+
+    Validates every active page index before mutating either cache. Falls back
+    to request-ordered execution when a writable page is referenced elsewhere,
+    when inputs alias cache storage, or when gathered scratch would exceed
+    memory or padding limits.
+    """
+    batch = len(lengths)
+    page_size = kc.size(1)
+    max_len = max(lengths) + 1
+    max_blocks = page_rows.size(1)
+    equal_len = lengths.count(lengths[0]) == batch
+
+    if active_vals is None or write_pages is None:
+        active_vals, write_pages = _active_and_write_pages(
+            page_rows, lengths, page_size, equal_len
+        )
+        _validate_active_pages(active_vals, kc.size(0))
+
+    total_live = sum(lengths) + batch
+    # Single-block gathers slice directly to max_len; multi-block gathers retain
+    # the full [B, max_blocks, page_size, ...] allocation behind the view.
+    gather_tokens = (
+        0 if max_len == 1 else max_len if max_blocks == 1 else max_blocks * page_size
+    )
+    gather_bytes = (
+        2 * batch * gather_tokens * kc.size(2) * kc.size(3) * kc.element_size()
+    )
+    if gather_bytes > _MAX_BATCHED_PAGED_BYTES or (
+        not equal_len and batch * max_len > 4 * total_live + 512
+    ):
+        return None
+
+    write_list = write_pages.tolist()
+    # Every row's write page must be unique and absent from all other live rows;
+    # read-only prefix pages shared by earlier positions remain eligible.
+    if batch > 1 and (
+        len(set(write_list)) != batch
+        or int(torch.isin(active_vals, write_pages).sum()) != batch
+    ):
+        return None
+
+    if check_alias and _has_cache_alias(q, k, v, kc, vc):
+        return None
+
+    write_slots = torch.tensor(
+        [page * page_size + (n % page_size) for page, n in zip(write_list, lengths)],
+        device=q.device,
+        dtype=torch.long,
+    )
+    kc.view(-1, *kc.shape[2:]).index_copy_(0, write_slots, k)
+    vc.view(-1, *vc.shape[2:]).index_copy_(0, write_slots, v)
+
+    n_rep = q.size(1) // kc.size(2)
+    grouped_q = q.reshape(batch, kc.size(2), n_rep, q.size(-1))
+    if max_len == 1:
+        out = F.scaled_dot_product_attention(
+            grouped_q, k[:, None].transpose(1, 2), v[:, None].transpose(1, 2)
+        )
+        return out.reshape_as(q).contiguous()
+
+    if max_blocks == 1:
+        first_pages = pages[:, 0].long()
+        gathered_k = kc[first_pages, :max_len]
+        gathered_v = vc[first_pages, :max_len]
+    else:
+        active_pages = pages[:, :max_blocks].long()
+        if not equal_len:
+            # Inactive tail entries may hold invalid sentinels; clamp in-bounds
+            # before gathering since tail slots are zeroed and masked below.
+            active_pages = active_pages.clamp_(0, kc.size(0) - 1)
+        gathered_k = kc[active_pages].flatten(1, 2)[:, :max_len]
+        gathered_v = vc[active_pages].flatten(1, 2)[:, :max_len]
+
+    if equal_len:
+        out = F.scaled_dot_product_attention(
+            grouped_q, gathered_k.transpose(1, 2), gathered_v.transpose(1, 2)
+        )
+    else:
+        valid = torch.arange(max_len, device=q.device).unsqueeze(
+            0
+        ) <= past.long().unsqueeze(1)
+        # Zero padded tail slots in-place so uninitialized cache storage cannot
+        # introduce NaNs into SDPA.
+        invalid = ~valid[:, :, None, None]
+        gathered_k.masked_fill_(invalid, 0)
+        gathered_v.masked_fill_(invalid, 0)
+        out = F.scaled_dot_product_attention(
+            grouped_q,
+            gathered_k.transpose(1, 2),
+            gathered_v.transpose(1, 2),
+            attn_mask=valid[:, None, None, :],
+        )
+    return out.reshape_as(q).contiguous()
 
 
 def forward_cache(
@@ -286,7 +428,7 @@ def forward_cache(
         or not 0 < mask.size(-2) <= (q.size(0) if qs is not None else 1)
     ):
         raise ValueError("invalid request-local paged mask")
-    page_rows = None
+    pages_validated = False
     can_try_batched_decode = (
         qs is None
         and mask is None
@@ -294,26 +436,58 @@ def forward_cache(
         and not torch.is_grad_enabled()
         and q.device.type in ("cpu", "cuda")
         and q.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-        and lengths[0] > 0
-        and lengths.count(lengths[0]) == len(lengths)
     )
     if can_try_batched_decode:
-        length = lengths[0] + 1
-        if length > pages.size(1) * size:
+        if any(n < 0 or n + 1 > pages.size(1) * size for n in lengths):
             raise ValueError("request exceeds cache capacity")
-        page_rows = pages[:, : (length + size - 1) // size].cpu()
-        out = _try_batched_decode(q, kc, vc, k, v, page_rows, length)
-        if out is not None:
-            return out.reshape(original)
+        batch = len(lengths)
+        max_len = max(lengths) + 1
+        max_blocks = (max_len + size - 1) // size
+        equal_len = lengths.count(lengths[0]) == batch
+        try_strided = equal_len and lengths[0] > 0
+        try_paged = q.device.type == "cuda" and (batch > 1 or max_len > 1)
+        if (try_strided or try_paged) and not _has_cache_alias(q, k, v, kc, vc):
+            page_rows = pages[:, :max_blocks].cpu()
+            out = (
+                _try_batched_decode(
+                    q, kc, vc, k, v, page_rows, max_len, check_alias=False
+                )
+                if try_strided
+                else None
+            )
+            if out is None and try_paged:
+                active_vals, write_pages = _active_and_write_pages(
+                    page_rows, lengths, size, equal_len
+                )
+                _validate_active_pages(active_vals, kc.size(0))
+                pages_validated = True
+                out = _try_batched_paged_decode(
+                    q,
+                    kc,
+                    vc,
+                    k,
+                    v,
+                    past,
+                    pages,
+                    lengths,
+                    page_rows,
+                    active_vals=active_vals,
+                    write_pages=write_pages,
+                    check_alias=False,
+                )
+            if out is not None:
+                return out.reshape(original)
 
     slots = []
     for i, n in enumerate(lengths):
         length = n + offsets[i + 1] - offsets[i]
-        if n < 0 or length > pages.size(1) * size:
+        if not pages_validated and (n < 0 or length > pages.size(1) * size):
             raise ValueError("request exceeds cache capacity")
-        active = pages[i, : (length + size - 1) // size]
-        row = page_rows[i] if page_rows is not None else active
-        if any(page < 0 or page >= kc.size(0) for page in row.tolist()):
+        blocks = (length + size - 1) // size
+        active = pages[i, :blocks]
+        if not pages_validated and any(
+            page < 0 or page >= kc.size(0) for page in active.tolist()
+        ):
             raise ValueError("page index outside cache")
         pos = torch.arange(length, device=q.device)
         slots.append(active[pos // size].long() * size + pos % size)

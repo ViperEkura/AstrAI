@@ -2,6 +2,7 @@ import pytest
 import torch
 
 from astrai.extension import attention, op_backend
+from astrai.extension.backend.attention import torch as torch_attention
 from astrai.extension.runtime.loader import get_module, is_available
 
 
@@ -117,6 +118,375 @@ def test_torch_decode_with_spaced_cache_rows(device, regular):
     )
     torch.testing.assert_close(kc, expected_k, atol=0, rtol=0)
     torch.testing.assert_close(vc, expected_v, atol=0, rtol=0)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("regular", [False, True])
+@pytest.mark.parametrize("page_size", [1, 16])
+@pytest.mark.parametrize("mixed", [False, True])
+@torch.inference_mode()
+def test_torch_paged_decode_batches_shuffled_and_mixed_histories(
+    monkeypatch, page_size, mixed, regular
+):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    torch.manual_seed(43)
+    device, dtype = "cuda", torch.bfloat16
+    lengths = [5, 19, 32, 0] if mixed else [20, 20, 20, 20]
+    batch = len(lengths)
+    max_blocks = (max(lengths) + page_size) // page_size
+    cols = max_blocks + 2
+    num_pages = batch * cols + 4
+    kc = torch.full(
+        (num_pages, page_size, 2, 32), float("nan"), device=device, dtype=dtype
+    )
+    vc = torch.full_like(kc, float("nan"))
+    # Share page 0 as a read-only prefix between rows 1 and 2; shuffle all remaining pages.
+    free = iter(torch.randperm(num_pages - 1).add(1).tolist())
+    rows = []
+    for i, n in enumerate(lengths):
+        need = (n + page_size) // page_size
+        row = []
+        for j in range(need):
+            if page_size == 16 and i in (1, 2) and j == 0:
+                row.append(0)
+            else:
+                row.append(next(free))
+        # Include both negative and positive out-of-range sentinels in inactive tail columns.
+        tail = [-1, num_pages + 5] * ((cols - need + 1) // 2)
+        row.extend(tail[: cols - need])
+        rows.append(row)
+    pages = torch.tensor(rows, device=device, dtype=torch.int32)
+    flat_k, flat_v = kc.flatten(0, 1), vc.flatten(0, 1)
+    # Initialize shared prefix page 0 once, then every row's live history slots.
+    if page_size == 16:
+        kc[0].copy_(torch.randn(page_size, 2, 32, device=device, dtype=dtype))
+        vc[0].copy_(torch.randn(page_size, 2, 32, device=device, dtype=dtype))
+    for i, n in enumerate(lengths):
+        for pos in range(n):
+            b_idx = pos // page_size
+            if page_size == 16 and i in (1, 2) and b_idx == 0:
+                continue
+            slot = int(pages[i, b_idx]) * page_size + (pos % page_size)
+            flat_k[slot].copy_(torch.randn(2, 32, device=device, dtype=dtype))
+            flat_v[slot].copy_(torch.randn(2, 32, device=device, dtype=dtype))
+
+    q, k, v = [torch.randn(batch, h, 32, device=device, dtype=dtype) for h in (6, 2, 2)]
+    qin, kin, vin = tuple(t.unsqueeze(1) for t in (q, k, v)) if regular else (q, k, v)
+    past = torch.tensor(lengths, device=device, dtype=torch.int32)
+    expected_k, expected_v = kc.clone(), vc.clone()
+    ref_out = []
+    # Force the ordered reference loop so reference and batched paths stay independent.
+    with monkeypatch.context() as mp, op_backend(attention="torch"):
+        mp.setattr(torch_attention, "_MAX_BATCHED_PAGED_BYTES", -1)
+        for i in range(batch):
+            ref_out.append(
+                attention(
+                    qin[i : i + 1],
+                    kin[i : i + 1],
+                    vin[i : i + 1],
+                    k_cache=expected_k,
+                    v_cache=expected_v,
+                    cache_seqlens=past[i : i + 1],
+                    page_table=pages[i : i + 1],
+                    is_causal=True,
+                )
+            )
+    paged_hits = []
+    orig_paged = torch_attention._try_batched_paged_decode
+
+    def spy_paged(*args, **kwargs):
+        res = orig_paged(*args, **kwargs)
+        paged_hits.append(res is not None)
+        return res
+
+    monkeypatch.setattr(torch_attention, "_try_batched_paged_decode", spy_paged)
+    with op_backend(attention="torch"):
+        actual = attention(
+            qin,
+            kin,
+            vin,
+            k_cache=kc,
+            v_cache=vc,
+            cache_seqlens=past,
+            page_table=pages,
+            is_causal=True,
+        )
+    assert paged_hits == [True]
+    assert actual.shape == qin.shape
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(
+        actual.float(), torch.cat(ref_out).float(), rtol=0.025, atol=0.025
+    )
+    assert torch.equal(kc.view(torch.int16), expected_k.view(torch.int16))
+    assert torch.equal(vc.view(torch.int16), expected_v.view(torch.int16))
+
+
+@pytest.mark.cuda
+@torch.inference_mode()
+def test_torch_paged_decode_batches_empty_histories(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    torch.manual_seed(7)
+    kc = torch.full((4, 16, 2, 32), float("nan"), device="cuda", dtype=torch.bfloat16)
+    vc = torch.full_like(kc, float("nan"))
+    q, k, v = [
+        torch.randn(3, h, 32, device="cuda", dtype=torch.bfloat16) for h in (6, 2, 2)
+    ]
+    past = torch.zeros(3, device="cuda", dtype=torch.int32)
+    pages = torch.tensor([[2], [0], [3]], device="cuda", dtype=torch.int32)
+    expected_k, expected_v = kc.clone(), vc.clone()
+    with op_backend(attention="torch"):
+        ref = torch.cat(
+            [
+                attention(
+                    q[i : i + 1],
+                    k[i : i + 1],
+                    v[i : i + 1],
+                    k_cache=expected_k,
+                    v_cache=expected_v,
+                    cache_seqlens=past[i : i + 1],
+                    page_table=pages[i : i + 1],
+                    is_causal=True,
+                )
+                for i in range(3)
+            ]
+        )
+        paged_hits = []
+        orig_paged = torch_attention._try_batched_paged_decode
+
+        def spy_paged(*args, **kwargs):
+            res = orig_paged(*args, **kwargs)
+            paged_hits.append(res is not None)
+            return res
+
+        monkeypatch.setattr(torch_attention, "_try_batched_paged_decode", spy_paged)
+        actual = attention(
+            q,
+            k,
+            v,
+            k_cache=kc,
+            v_cache=vc,
+            cache_seqlens=past,
+            page_table=pages,
+            is_causal=True,
+        )
+    assert paged_hits == [True]
+    torch.testing.assert_close(actual.float(), ref.float(), rtol=0.015, atol=0.015)
+    assert torch.equal(kc.view(torch.int16), expected_k.view(torch.int16))
+    assert torch.equal(vc.view(torch.int16), expected_v.view(torch.int16))
+
+
+@pytest.mark.cuda
+@torch.inference_mode()
+def test_torch_paged_decode_preserves_order_on_shared_write_page():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    # Case 1: row 1 overwrites row 0's history at slot 0.
+    kc = torch.zeros(3, 1, 1, 1, device="cuda", dtype=torch.bfloat16)
+    vc = torch.tensor([2.0, 0.0, 6.0], device="cuda", dtype=torch.bfloat16).view_as(kc)
+    q = k = torch.zeros(2, 1, 1, device="cuda", dtype=torch.bfloat16)
+    v = torch.tensor([4.0, 10.0], device="cuda", dtype=torch.bfloat16).view_as(q)
+    with op_backend(attention="torch"):
+        out = attention(
+            q,
+            k,
+            v,
+            k_cache=kc,
+            v_cache=vc,
+            cache_seqlens=torch.tensor([1, 1], device="cuda", dtype=torch.int32),
+            page_table=torch.tensor([[0, 1], [2, 0]], device="cuda", dtype=torch.int32),
+        )
+    torch.testing.assert_close(
+        out.flatten().float(), torch.tensor([3.0, 8.0], device="cuda")
+    )
+    torch.testing.assert_close(
+        vc.flatten().float(), torch.tensor([10.0, 4.0, 6.0], device="cuda")
+    )
+
+    # Case 2: both rows append into the same physical page at consecutive slots.
+    kc2 = torch.zeros(1, 2, 1, 1, device="cuda", dtype=torch.bfloat16)
+    vc2 = torch.zeros_like(kc2)
+    q2 = k2 = torch.zeros(2, 1, 1, device="cuda", dtype=torch.bfloat16)
+    v2 = torch.tensor([4.0, 10.0], device="cuda", dtype=torch.bfloat16).view_as(q2)
+    with op_backend(attention="torch"):
+        out2 = attention(
+            q2,
+            k2,
+            v2,
+            k_cache=kc2,
+            v_cache=vc2,
+            cache_seqlens=torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+            page_table=torch.tensor([[0], [0]], device="cuda", dtype=torch.int32),
+        )
+    torch.testing.assert_close(
+        out2.flatten().float(), torch.tensor([4.0, 7.0], device="cuda")
+    )
+    torch.testing.assert_close(
+        vc2.flatten().float(), torch.tensor([4.0, 10.0], device="cuda")
+    )
+
+    # Case 3: row 0 reads page 0 while row 1 appends to page 0 at another slot.
+    kc3 = torch.zeros(2, 2, 1, 1, device="cuda", dtype=torch.bfloat16)
+    vc3 = torch.tensor(
+        [[2.0, 0.0], [0.0, 0.0]], device="cuda", dtype=torch.bfloat16
+    ).view_as(kc3)
+    q3 = k3 = torch.zeros(2, 1, 1, device="cuda", dtype=torch.bfloat16)
+    v3 = torch.tensor([4.0, 10.0], device="cuda", dtype=torch.bfloat16).view_as(q3)
+    with op_backend(attention="torch"):
+        out3 = attention(
+            q3,
+            k3,
+            v3,
+            k_cache=kc3,
+            v_cache=vc3,
+            cache_seqlens=torch.tensor([2, 1], device="cuda", dtype=torch.int32),
+            page_table=torch.tensor(
+                [[0, 1], [0, -1]], device="cuda", dtype=torch.int32
+            ),
+        )
+    torch.testing.assert_close(
+        out3.flatten().float(), torch.tensor([2.0, 6.0], device="cuda")
+    )
+    torch.testing.assert_close(
+        vc3.flatten().float(), torch.tensor([2.0, 10.0, 4.0, 0.0], device="cuda")
+    )
+
+
+@torch.inference_mode()
+def test_torch_paged_decode_budgets_whole_page_gather_before_write(monkeypatch):
+    # Single-block gather only slices max_len (768 B) and fits in 1024 B.
+    kc1 = torch.zeros(2, 16, 1, 16)
+    vc1 = torch.zeros_like(kc1)
+    q1 = torch.ones(2, 2, 16)
+    k1 = v1 = torch.ones(2, 1, 16)
+    past1 = torch.tensor([1, 2], dtype=torch.int32)
+    pages1 = torch.tensor([[1], [0]], dtype=torch.int32)
+    monkeypatch.setattr(torch_attention, "_MAX_BATCHED_PAGED_BYTES", 1024)
+    assert (
+        torch_attention._try_batched_paged_decode(
+            q1, kc1, vc1, k1, v1, past1, pages1, [1, 2], pages1
+        )
+        is not None
+    )
+
+    # Multi-block gather retains complete pages: 1536 B live vs 2048 B gathered.
+    kc2 = torch.zeros(4, 4, 1, 16)
+    vc2 = torch.zeros_like(kc2)
+    q2 = torch.ones(2, 2, 16)
+    k2 = v2 = torch.ones(2, 1, 16)
+    past2 = torch.tensor([4, 5], dtype=torch.int32)
+    pages2 = torch.tensor([[1, 3], [0, 2]], dtype=torch.int32)
+    monkeypatch.setattr(torch_attention, "_MAX_BATCHED_PAGED_BYTES", 1792)
+    assert (
+        torch_attention._try_batched_paged_decode(
+            q2, kc2, vc2, k2, v2, past2, pages2, [4, 5], pages2
+        )
+        is None
+    )
+    assert not kc2.any() and not vc2.any()
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("reason", ["budget", "padding", "alias"])
+@torch.inference_mode()
+def test_torch_paged_decode_cuda_fallbacks_preserve_results(monkeypatch, reason):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    torch.manual_seed(19)
+    device, dtype = "cuda", torch.bfloat16
+    if reason == "padding":
+        # max_len=600, total_live=602, batch*max_len=1200 < 4*602+512? Use batch=8.
+        lengths = [600] + [0] * 7
+        page_size = 16
+    else:
+        lengths = [4, 5]
+        page_size = 4
+    batch = len(lengths)
+    max_blocks = (max(lengths) + page_size) // page_size
+    num_pages = batch * max_blocks + 2
+    kc = torch.randn(num_pages, page_size, 1, 16, device=device, dtype=dtype)
+    vc = kc if reason == "alias" else torch.randn_like(kc)
+    perm = torch.randperm(num_pages, device=device, dtype=torch.int32)
+    pages = perm[: batch * max_blocks].reshape(batch, max_blocks).contiguous()
+    past = torch.tensor(lengths, device=device, dtype=torch.int32)
+    q = torch.randn(batch, 2, 16, device=device, dtype=dtype)
+    k = torch.randn(batch, 1, 16, device=device, dtype=dtype)
+    v = torch.randn(batch, 1, 16, device=device, dtype=dtype)
+    ek = kc.clone()
+    ev = ek if reason == "alias" else vc.clone()
+
+    with op_backend(attention="torch"):
+        if reason == "budget":
+            monkeypatch.setattr(torch_attention, "_MAX_BATCHED_PAGED_BYTES", 896)
+        ref = torch.cat(
+            [
+                attention(
+                    q[i : i + 1],
+                    k[i : i + 1],
+                    v[i : i + 1],
+                    k_cache=ek,
+                    v_cache=ev,
+                    cache_seqlens=past[i : i + 1],
+                    page_table=pages[i : i + 1],
+                    is_causal=True,
+                )
+                for i in range(batch)
+            ]
+        )
+        paged_hits = []
+        orig_paged = torch_attention._try_batched_paged_decode
+
+        def spy_paged(*args, **kwargs):
+            res = orig_paged(*args, **kwargs)
+            paged_hits.append(res is not None)
+            return res
+
+        monkeypatch.setattr(torch_attention, "_try_batched_paged_decode", spy_paged)
+        actual = attention(
+            q,
+            k,
+            v,
+            k_cache=kc,
+            v_cache=vc,
+            cache_seqlens=past,
+            page_table=pages,
+            is_causal=True,
+        )
+    if reason == "alias":
+        assert paged_hits == []
+    else:
+        assert paged_hits == [False]
+    torch.testing.assert_close(actual.float(), ref.float(), rtol=0.02, atol=0.02)
+    torch.testing.assert_close(kc, ek, rtol=0, atol=0)
+    torch.testing.assert_close(vc, ev, rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+@torch.inference_mode()
+def test_torch_paged_decode_rejects_invalid_active_page_before_write():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    kc, vc = [
+        torch.zeros(4, 2, 1, 4, device="cuda", dtype=torch.bfloat16) for _ in range(2)
+    ]
+    q = torch.ones(2, 1, 4, device="cuda", dtype=torch.bfloat16)
+    with (
+        op_backend(attention="torch"),
+        pytest.raises(ValueError, match="page index outside cache"),
+    ):
+        attention(
+            q,
+            q,
+            q,
+            k_cache=kc,
+            v_cache=vc,
+            cache_seqlens=torch.tensor([1, 2], device="cuda", dtype=torch.int32),
+            page_table=torch.tensor(
+                [[0, -1], [1, 4]], device="cuda", dtype=torch.int32
+            ),
+        )
+    assert not kc.any() and not vc.any()
 
 
 @torch.inference_mode()

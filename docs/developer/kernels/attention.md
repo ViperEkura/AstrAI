@@ -45,7 +45,14 @@ causality exposes the entire live history, so this needs neither repeated K/V
 heads nor a causal mask. Square calls retain their causal flag for context parallelism.
 In inference, equal-length decode requests with disjoint, evenly spaced runs
 of consecutive physical pages can append and attend in one batch using cache
-views. Other layouts retain request-ordered appends and reads.
+views. On CUDA, decode batches with arbitrary physical page mappings or mixed
+history lengths can also append and gather active pages into one batched SDPA
+call when every request's write page is isolated, inputs do not alias cache
+storage, and the temporary K/V gathers fit the memory budget. The budget
+counts live slices when every request fits in one page, and whole active pages
+(including tails) when requests span multiple pages.
+Batches exceeding the budget or the live-token padding limit retain
+request-ordered appends and reads.
 
 GQA and MLA share the model-side scaled_dot_product_attention function, which binds the
 current layer's K/V views, query offsets and workspace before calling attention.

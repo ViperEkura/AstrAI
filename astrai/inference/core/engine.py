@@ -20,7 +20,11 @@ from astrai.inference.core.cache import BlockPool
 from astrai.inference.core.request import Request, RequestStatus
 from astrai.inference.core.scheduler import Scheduler
 from astrai.inference.core.versioning import PolicyVersionGuard
-from astrai.inference.worker.model_runner import GPUModelRunner, select_inference_ops
+from astrai.inference.worker.model_runner import (
+    GPUModelRunner,
+    refresh_fused_projections,
+    select_inference_ops,
+)
 from astrai.model.automodel import AutoModel
 from astrai.tokenize.tokenizer import AutoTokenizer
 
@@ -199,6 +203,7 @@ class EngineCore:
     def update_weights(self, policy_version: int) -> int:
         with self.lock:
             version = self._policy_guard.update_weights(policy_version)
+            refresh_fused_projections(self.model_runner.model)
             self.scheduler.set_policy_version(version)
             return version
 
@@ -207,6 +212,7 @@ class EngineCore:
     ) -> T:
         with self.lock:
             result = self._policy_guard.apply_weight_update(policy_version, update)
+            refresh_fused_projections(self.model_runner.model)
             self.scheduler.set_policy_version(self.policy_version)
             return result
 

@@ -36,13 +36,13 @@ def _parse_kv_windows(value: Optional[str]) -> List[int]:
     return windows
 
 
-# Default 1B GQA preset matching the project checkpoint architecture.
+# Default 2B GQA preset matching the AstrAI 2B checkpoint architecture.
 _DEFAULT_CONFIG = {
-    "vocab_size": 100000,
-    "hidden_size": 1536,
+    "vocab_size": 131072,
+    "hidden_size": 2048,
     "num_hidden_layers": 24,
-    "intermediate_size": 6912,
-    "num_attention_heads": 24,
+    "intermediate_size": 8192,
+    "num_attention_heads": 16,
     "num_key_value_heads": 4,
     "max_position_embeddings": 32768,
     "rms_norm_eps": 1e-05,

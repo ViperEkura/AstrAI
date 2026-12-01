@@ -16,7 +16,9 @@ from astrai.extension.kernel import (
 )
 from astrai.extension.kernel.gemm import (
     facts,
+    gemm,
     probe,
+    quant_gemm,
     set_log,
     set_planner,
     set_staging,
@@ -34,9 +36,6 @@ from astrai.extension.policy.gemm import plan as plan
 from astrai.extension.policy.gemm.plan import PLANNER_MODES
 from astrai.extension.policy.quantization import (
     autocast as autocast,
-)
-from astrai.extension.policy.quantization import (
-    fp8_slots as fp8_slots,
 )
 from astrai.extension.policy.quantization.autocast import (
     FP8Recipe,
@@ -85,6 +84,8 @@ __all__ = [
     "fp8_load_state_dict",
     "fp8_reset",
     "fp8_state_dict",
+    "gemm",
+    "quant_gemm",
     "quantize",
     "quantize_mxfp8",
     "quantize_scaled",

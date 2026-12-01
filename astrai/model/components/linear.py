@@ -6,6 +6,8 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from astrai.extension.kernel.cross_entropy import is_available, linear_cross_entropy
+from astrai.extension.policy.quantization.autocast import active_fp8_config
+from astrai.extension.policy.quantization.state import FP8LinearState, fp8_linear
 from astrai.model.components.initialization import should_initialize
 
 
@@ -17,6 +19,7 @@ class Linear(nn.Module):
         self.weight = nn.Parameter(torch.empty((out_dim, in_dim)))
         self.bias = nn.Parameter(torch.zeros(out_dim)) if bias else None
         self.init_std = init_std
+        self._fp8_state = FP8LinearState()
         # A module must never hand out the bytes torch.empty left behind;
         # models built through AutoRegressiveLM re-init via apply(), but
         # standalone components have no such pass.
@@ -32,6 +35,16 @@ class Linear(nn.Module):
             nn.init.uniform_(self.bias, -bound, bound)
 
     def forward(self, x: Tensor) -> Tensor:
+        cfg = active_fp8_config()
+        if cfg is not None and cfg.enabled:
+            return fp8_linear(
+                x,
+                self.weight,
+                self.bias,
+                state=self._fp8_state,
+                recipe=cfg.recipe,
+                fp8_format=cfg.fp8_format,
+            )
         return F.linear(x, self.weight, self.bias)
 
 

@@ -111,6 +111,52 @@ class GQA(nn.Module):
         if self.use_gated_attention:
             self.gate = Linear(dim, n_heads * self.head_dim)
 
+        self._fused_qkv_weight: Optional[Tensor] = None
+        self._fused_qkv_versions: Optional[tuple] = None
+
+    @staticmethod
+    def _weight_versions(*weights: Tensor) -> Optional[tuple]:
+        if any(w.is_inference() for w in weights):
+            return None
+        return tuple(w._version for w in weights)
+
+    def fuse_inference_projections(self) -> bool:
+        if (
+            self.q_proj.bias is not None
+            or self.k_proj.bias is not None
+            or self.v_proj.bias is not None
+        ):
+            return False
+        q_w, k_w, v_w = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
+        with torch.inference_mode(False), torch.no_grad():
+            self._fused_qkv_weight = torch.cat((q_w, k_w, v_w), dim=0).contiguous()
+        self._fused_qkv_versions = self._weight_versions(q_w, k_w, v_w)
+        return True
+
+    def refresh_fused_projections(self) -> None:
+        if self._fused_qkv_weight is None:
+            return
+        q_w, k_w, v_w = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
+        total_out = q_w.size(0) + k_w.size(0) + v_w.size(0)
+        with torch.inference_mode(False), torch.no_grad():
+            if (
+                self._fused_qkv_weight.shape == (total_out, q_w.size(1))
+                and self._fused_qkv_weight.device == q_w.device
+                and self._fused_qkv_weight.dtype == q_w.dtype
+            ):
+                q_end = q_w.size(0)
+                k_end = q_end + k_w.size(0)
+                self._fused_qkv_weight[:q_end].copy_(q_w)
+                self._fused_qkv_weight[q_end:k_end].copy_(k_w)
+                self._fused_qkv_weight[k_end:].copy_(v_w)
+            else:
+                self._fused_qkv_weight = torch.cat((q_w, k_w, v_w), dim=0).contiguous()
+        self._fused_qkv_versions = self._weight_versions(q_w, k_w, v_w)
+
+    def unfuse_inference_projections(self) -> None:
+        self._fused_qkv_weight = None
+        self._fused_qkv_versions = None
+
     def _split_heads(self, x: Tensor, n_heads) -> Tensor:
         return x.reshape(*x.shape[:-1], n_heads, self.head_dim)
 
@@ -122,9 +168,25 @@ class GQA(nn.Module):
         kv_cache: Optional[KVCache] = None,
         is_causal: bool = False,
     ) -> Tensor:
-        q = self._split_heads(self.q_proj(x), self.n_heads)
-        k = self._split_heads(self.k_proj(x), self.n_kv_heads)
-        v = self._split_heads(self.v_proj(x), self.n_kv_heads)
+        if not torch.is_grad_enabled() and self._fused_qkv_weight is not None:
+            q_w, k_w, v_w = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
+            if self._fused_qkv_versions is not None and self._fused_qkv_versions != (
+                q_w._version,
+                k_w._version,
+                v_w._version,
+            ):
+                self.refresh_fused_projections()
+            qkv = F.linear(x, self._fused_qkv_weight)
+            q_dim = self.n_heads * self.head_dim
+            kv_dim = self.n_kv_heads * self.head_dim
+            q, k, v = qkv.split((q_dim, kv_dim, kv_dim), dim=-1)
+            q = self._split_heads(q, self.n_heads)
+            k = self._split_heads(k, self.n_kv_heads)
+            v = self._split_heads(v, self.n_kv_heads)
+        else:
+            q = self._split_heads(self.q_proj(x), self.n_heads)
+            k = self._split_heads(self.k_proj(x), self.n_kv_heads)
+            v = self._split_heads(self.v_proj(x), self.n_kv_heads)
 
         # Match the HuggingFace convention (Qwen2/Gemma): normalize Q/K before RoPE.
         # RMSNorm's per-channel gain does not commute with the rotation, so the order changes numerics.

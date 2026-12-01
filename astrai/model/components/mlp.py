@@ -2,6 +2,7 @@ from typing import Optional, Tuple, TypedDict
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
 from astrai.extension.backend.swiglu import swiglu
@@ -36,9 +37,61 @@ class MLP(nn.Module):
         self.up = Linear(dim, dim_ffn)
         self.gate = Linear(dim, dim_ffn)
         self.down = Linear(dim_ffn, dim, init_std=down_init_std)
+        self._fused_up_gate_weight: Optional[Tensor] = None
+        self._fused_up_gate_versions: Optional[tuple] = None
+
+    @staticmethod
+    def _weight_versions(*weights: Tensor) -> Optional[tuple]:
+        if any(w.is_inference() for w in weights):
+            return None
+        return tuple(w._version for w in weights)
+
+    def fuse_inference_projections(self) -> bool:
+        if self.up.bias is not None or self.gate.bias is not None:
+            return False
+        up_w, gate_w = self.up.weight, self.gate.weight
+        with torch.inference_mode(False), torch.no_grad():
+            self._fused_up_gate_weight = torch.cat((up_w, gate_w), dim=0).contiguous()
+        self._fused_up_gate_versions = self._weight_versions(up_w, gate_w)
+        return True
+
+    def refresh_fused_projections(self) -> None:
+        if self._fused_up_gate_weight is None:
+            return
+        up_w, gate_w = self.up.weight, self.gate.weight
+        total_out = up_w.size(0) + gate_w.size(0)
+        with torch.inference_mode(False), torch.no_grad():
+            if (
+                self._fused_up_gate_weight.shape == (total_out, up_w.size(1))
+                and self._fused_up_gate_weight.device == up_w.device
+                and self._fused_up_gate_weight.dtype == up_w.dtype
+            ):
+                mid = up_w.size(0)
+                self._fused_up_gate_weight[:mid].copy_(up_w)
+                self._fused_up_gate_weight[mid:].copy_(gate_w)
+            else:
+                self._fused_up_gate_weight = torch.cat(
+                    (up_w, gate_w), dim=0
+                ).contiguous()
+        self._fused_up_gate_versions = self._weight_versions(up_w, gate_w)
+
+    def unfuse_inference_projections(self) -> None:
+        self._fused_up_gate_weight = None
+        self._fused_up_gate_versions = None
 
     def forward(self, x: Tensor) -> FFNOutput:
-        gated = swiglu(self.up(x), self.gate(x))
+        if not torch.is_grad_enabled() and self._fused_up_gate_weight is not None:
+            up_w, gate_w = self.up.weight, self.gate.weight
+            if (
+                self._fused_up_gate_versions is not None
+                and self._fused_up_gate_versions != (up_w._version, gate_w._version)
+            ):
+                self.refresh_fused_projections()
+            up_gate = F.linear(x, self._fused_up_gate_weight)
+            up, gate = up_gate.chunk(2, dim=-1)
+            gated = swiglu(up, gate)
+        else:
+            gated = swiglu(self.up(x), self.gate(x))
         out = self.down(gated)
         return {"hidden_states": out, "aux_loss": None, "router_stats": None}
 

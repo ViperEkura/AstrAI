@@ -18,7 +18,7 @@ struct OutputEpilogue {
                 continue;
             T* out = static_cast<T*>(p.o_ptr) + tile.query.row[r].offset;
             const float sum = tile.accum.rows[r].l;
-            const float inv = sum > 1e-20f ? 1.0f / sum : 0.0f;
+            const float inv = sum > 1e-20f ? p.v_scale / sum : 0.0f;
 #pragma unroll
             for (int i = 0; i < Traits::DN8; ++i) {
                 const int d = (i * Traits::FragmentLayout::kN + column);
@@ -97,7 +97,7 @@ __global__ void split_kv_combine(const AttentionParams p) {
             merge_softmax(total, part, alpha, beta, scale_log2);
             acc = merge_output(acc, op[s * D + d], alpha, beta);
         }
-        const float inv = total.l > 1e-20f ? 1.0f / total.l : 0.0f;
+        const float inv = total.l > 1e-20f ? p.v_scale / total.l : 0.0f;
         const int o_off = out_offset + d;
         static_cast<T*>(p.o_ptr)[o_off] = ElemTrait<T>::from_float(acc * inv);
         return;
@@ -106,7 +106,7 @@ __global__ void split_kv_combine(const AttentionParams p) {
     const int active_splits = KVPartition::from(p, length).count;
 
     if (active_splits == 1) {
-        const float inv = mlp[1] > 1e-20f ? 1.0f / mlp[1] : 0.0f;
+        const float inv = mlp[1] > 1e-20f ? p.v_scale / mlp[1] : 0.0f;
         static_cast<T*>(p.o_ptr)[out_offset + d] = ElemTrait<T>::from_float(op[d] * inv);
         return;
     }
@@ -125,7 +125,7 @@ __global__ void split_kv_combine(const AttentionParams p) {
             softmax_step(st, mi, li, corr, e, scale_log2);
             acc = fmaf(acc, corr, op[s * D + d] * e);
         }
-        const float inv = st.l > 1e-20f ? 1.0f / st.l : 0.0f;
+        const float inv = st.l > 1e-20f ? p.v_scale / st.l : 0.0f;
         const int o_off = out_offset + d;
         static_cast<T*>(p.o_ptr)[o_off] = ElemTrait<T>::from_float(acc * inv);
         return;
@@ -155,7 +155,7 @@ __global__ void split_kv_combine(const AttentionParams p) {
 #pragma unroll
     for (int offset = 16; offset; offset /= 2)
         sum_l += __shfl_xor_sync(0xffffffff, sum_l, offset);
-    const float inv_sum = sum_l > 1e-20f ? 1.0f / sum_l : 0.0f;
+    const float inv_sum = sum_l > 1e-20f ? p.v_scale / sum_l : 0.0f;
     float acc = 0.0f;
 #pragma unroll
     for (int i = 0; i < groups; ++i) {

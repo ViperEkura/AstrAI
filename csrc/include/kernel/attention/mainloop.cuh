@@ -100,14 +100,23 @@ struct PrefillMainloop {
                 const int kv0 = ti * Traits::BC;
                 if (!IsCausal || kv0 < warp_end) {
                     typename Traits::ScoreFragment scores;
-                    Mma::scores(query, bK, lane, scores);
+                    if constexpr (KV::kFp8Cache)
+                        Mma::scores_fp8(query, reinterpret_cast<const uint8_t*>(bK), lane, scores);
+                    else
+                        if constexpr (KV::kFp8Cache)
+                Mma::scores_fp8(query, reinterpret_cast<const uint8_t*>(bK), lane, scores);
+            else
+                Mma::scores(query, bK, lane, scores);
                     if (HasMask || ti >= full_tiles)
                         mask.apply(scores, kv0);
                     // Fixed segments reproduce the decode reduction order for replay.
                     constexpr auto reduction =
                         FixedSplits ? SumReduction::PerTile : SumReduction::Deferred;
                     accum.template update_softmax<reduction>(scores, scale_log2);
-                    Mma::values(scores, bV, lane, accum.output);
+                    if constexpr (KV::kFp8Cache)
+                        Mma::values_fp8(scores, reinterpret_cast<const uint8_t*>(bV), lane, accum.output);
+                    else
+                        Mma::values(scores, bV, lane, accum.output);
                 }
             }
         };
@@ -226,11 +235,17 @@ struct DecodeMainloop {
             int kv0 = tile_index(it) * Traits::BC;
 
             typename Traits::ScoreFragment scores;
-            Mma::scores(query, bK, lane, scores);
+            if constexpr (KV::kFp8Cache)
+                Mma::scores_fp8(query, reinterpret_cast<const uint8_t*>(bK), lane, scores);
+            else
+                Mma::scores(query, bK, lane, scores);
             if (HasMask || seq_len - kv0 < Traits::BC)
                 mask.apply(scores, kv0);
             tile.accum.update_softmax(scores, scale_log2, row_count);
-            Mma::values(scores, bV, lane, tile.accum.output);
+            if constexpr (KV::kFp8Cache)
+                Mma::values_fp8(scores, reinterpret_cast<const uint8_t*>(bV), lane, tile.accum.output);
+            else
+                Mma::values(scores, bV, lane, tile.accum.output);
         };
 
         if (ntiles >= STAGES) {

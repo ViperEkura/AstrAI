@@ -50,6 +50,17 @@ struct GemmParams {
     int b_scale_n = 0;
 
     /*
+     * Optional MXFP8 per-32-element UE8M0 block scales (SM120+ hardware MMA).
+     * Stored row-major [M, K/32] and [N, K/32]; null disables block scaling.
+     */
+    const uint8_t* a_mx_scale = nullptr;
+    const uint8_t* b_mx_scale = nullptr;
+    int a_mx_scale_ld = 0;
+    int b_mx_scale_ld = 0;
+    int64_t a_mx_batch_stride = 0;
+    int64_t b_mx_batch_stride = 0;
+
+    /*
      * Matrix geometry and strides, measured in elements.
      * batch selects the BMM count; grid.z advances by the batch strides.
      * A zero input batch stride broadcasts that operand across the batch.
@@ -70,6 +81,10 @@ struct GemmParams {
      * Zero: plain N-fastest raster.
      */
     int raster = 8;
+
+    /* Split-K: grid.z = batch * split_k; partials accumulate in FP32 split_k_buf. */
+    int split_k = 1;
+    float* split_k_buf = nullptr;
 };
 
 } // namespace gemm

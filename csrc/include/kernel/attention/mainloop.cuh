@@ -77,7 +77,7 @@ struct PrefillMainloop {
 
         // Load tile via predicated cp.async and KV policy
         auto load_tile = [&](int ti, int buf) {
-            KVTileLoader<Traits>::load(storage.k, storage.v, ti, buf, seq_len,
+            KVTileLoader<Traits, KV::kFp8Cache>::load(storage.k, storage.v, ti, buf, seq_len,
                                        [&](int kc, int d, bool valid) {
                                            int token = KV::resolve_token(p, kctx, kc, valid);
                                            return KV::kv_addr_from_token(p, kctx, token, d);
@@ -208,13 +208,13 @@ struct DecodeMainloop {
             return 0;
         };
         auto load_tile = [&](int ti, int buf, int tokens) {
-            KVTileLoader<Traits>::load(sK, sV, ti, buf, seq_len, [&](int kc, int d, bool valid) {
+            KVTileLoader<Traits, KV::kFp8Cache>::load(sK, sV, ti, buf, seq_len, [&](int kc, int d, bool valid) {
                 int token = valid ? kc : -1;
                 if constexpr (KV::kPaged)
                     token = __shfl_sync(0xffffffff, tokens, kc % Traits::BC);
                 return KV::template decode_addr<Traits::VEC>(p, kctx, batch, kv_head, seq_len, kc,
                                                              d, token, pass == 0);
-            });
+            }, p.v_scale);
         };
 
         // Wait for the oldest copy group while newer loads overlap compute.

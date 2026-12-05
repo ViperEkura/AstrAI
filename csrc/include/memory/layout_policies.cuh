@@ -3,6 +3,7 @@
 #include <api/native/attention.h>
 #include <cfloat>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <datatype/element.cuh>
 #include <memory/pipeline.cuh>
 #include <utils/define.cuh>
@@ -27,8 +28,12 @@ struct SharedTileLayout {
     }
 };
 
-template <typename Traits>
+template <typename Traits, bool kFp8Cache = false>
 struct KVTileLoader {
+    static DEVICE_FORCEINLINE typename Traits::Elem fp8_to_elem(uint8_t b, float scale) {
+        __half h = __nv_cvt_fp8_to_halfraw(b, __NV_E4M3);
+        return ElemTrait<typename Traits::Elem>::from_float(__half2float(h) * scale);
+    }
     // Keep the uncommon scalar path out of the unrolled asynchronous loader.
     static __device__ __noinline__ void load_unaligned(typename Traits::Elem* dst_k,
                                                        typename Traits::Elem* dst_v,
@@ -49,7 +54,8 @@ struct KVTileLoader {
          int ti,
          int buf, // tile index, ring slot
          int seq_len,
-         const AddrFn& addr) {
+         const AddrFn& addr,
+         float v_scale = 1.0f) {
         int kv0 = ti * Traits::BC;
         typename Traits::Elem* dK = sK + buf * Traits::BC * Traits::LD;
         typename Traits::Elem* dV = sV + buf * Traits::BC * Traits::LD;
@@ -61,7 +67,29 @@ struct KVTileLoader {
             bool valid = kc < seq_len;
             auto a = addr(kc, d, valid);
             int off = r * Traits::LD + Traits::SharedLayout::column(d, r);
-            if (a.vector_aligned) {
+            if constexpr (kFp8Cache) {
+                typename Traits::Elem kv_k[Traits::VEC];
+                typename Traits::Elem kv_v[Traits::VEC];
+                if (a.valid) {
+                    const uint2 pk = *reinterpret_cast<const uint2*>(a.k);
+                    const uint2 pv = *reinterpret_cast<const uint2*>(a.v);
+                    const uint8_t* bk = reinterpret_cast<const uint8_t*>(&pk);
+                    const uint8_t* bv = reinterpret_cast<const uint8_t*>(&pv);
+#pragma unroll
+                    for (int j = 0; j < Traits::VEC; ++j) {
+                        kv_k[j] = fp8_to_elem(bk[j], 1.0f);
+                        kv_v[j] = fp8_to_elem(bv[j], v_scale);
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < Traits::VEC; ++j) {
+                        kv_k[j] = ElemTrait<typename Traits::Elem>::from_float(0.0f);
+                        kv_v[j] = ElemTrait<typename Traits::Elem>::from_float(0.0f);
+                    }
+                }
+                *reinterpret_cast<uint4*>(&dK[off]) = *reinterpret_cast<const uint4*>(kv_k);
+                *reinterpret_cast<uint4*>(&dV[off]) = *reinterpret_cast<const uint4*>(kv_v);
+            } else if (a.vector_aligned) {
                 astrai::cp_async<16>(&dK[off], a.k, a.valid);
                 astrai::cp_async<16>(&dV[off], a.v, a.valid);
             } else {
@@ -177,6 +205,7 @@ template <typename T>
 struct ContigKV {
     using Elem = T;
     static constexpr bool kPaged = false;
+    static constexpr bool kFp8Cache = false;
     struct Context {
         int kv_base;
     };
@@ -254,6 +283,7 @@ template <typename T, bool AlignedNewKV = true>
 struct PagedKV {
     using Elem = T;
     static constexpr bool kPaged = true;
+    static constexpr bool kFp8Cache = false;
     struct Context {
         const int* pages;
         int64_t pool_stride;
@@ -390,6 +420,46 @@ struct PagedKV {
                 store_new_kv<VEC>(p, c, token, d, src);
             return src;
         }
+        return kv_addr_from_token(p, c, token, d);
+    }
+};
+
+// Paged K/V backed by an E4M3 FP8 flat pool; Q/O stay in T (bf16/fp16).
+template <typename T>
+struct PagedKVFp8 : PagedKV<T, true> {
+    using Base = PagedKV<T, true>;
+    using Elem = T;
+    using typename Base::Context;
+    static constexpr bool kPaged = true;
+    static constexpr bool kFp8Cache = true;
+
+    static DEVICE_FORCEINLINE const __nv_fp8_e4m3* kptr_fp8(const AttentionParams& p) {
+        return static_cast<const __nv_fp8_e4m3*>(p.k_ptr);
+    }
+    static DEVICE_FORCEINLINE const __nv_fp8_e4m3* vptr_fp8(const AttentionParams& p) {
+        return static_cast<const __nv_fp8_e4m3*>(p.v_ptr);
+    }
+    static DEVICE_FORCEINLINE KVAddr kv_addr_from_token(const AttentionParams& p,
+                                                        const Context& c,
+                                                        int slot,
+                                                        int d) {
+        const bool valid = slot >= 0;
+        const int safe_slot = valid ? slot : 0;
+        const int64_t gmem_off = (int64_t)safe_slot * c.pool_stride + c.head_off + d;
+        const __nv_fp8_e4m3* __restrict__ k = kptr_fp8(p);
+        const __nv_fp8_e4m3* __restrict__ v = vptr_fp8(p);
+        return {&k[gmem_off], &v[gmem_off], valid, true};
+    }
+    template <int VEC>
+    static DEVICE_FORCEINLINE KVAddr decode_addr(const AttentionParams& p,
+                                                 const Context& c,
+                                                 int,
+                                                 int,
+                                                 int,
+                                                 int,
+                                                 int d,
+                                                 int token,
+                                                 bool) {
         return kv_addr_from_token(p, c, token, d);
     }
 };

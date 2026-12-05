@@ -230,6 +230,64 @@ template <typename Policy> struct GemmCollectiveEpilogue {
         }
     }
 
+    /* Direct FP32 partial store for Split-K (scales applied, bias deferred to reduce). */
+    DEVICE_FORCEINLINE void write_split_k(AccTensor& acc, float* dst) const {
+        const int local_col0 = warp_n * Traits::kWarpN + thread_in_group * 2;
+        const int64_t col0 = block_n * kBlockN;
+        const int64_t row0 = block_m * kBlockM;
+        if (!t_out) {
+#pragma unroll
+            for (int nt = 0; nt < kNt; ++nt) {
+                const int64_t gcol = col0 + local_col0 + nt * 8;
+                const float c0 = col_factor(gcol, n), c1 = col_factor(gcol + 1, n);
+#pragma unroll
+                for (int mt = 0; mt < kMt; ++mt) {
+                    const int64_t grow = row0 + warp_m * Traits::kWarpM + group + mt * 16;
+                    const float r0 = row_factor(grow, m), r8 = row_factor(grow + 8, m);
+                    const auto& cell = *acc(mt, nt);
+                    if (grow < m) {
+                        if (gcol < n)
+                            dst[grow * n + gcol] = (float)cell[0] * output_scale * r0 * c0;
+                        if (gcol + 1 < n)
+                            dst[grow * n + gcol + 1] = (float)cell[1] * output_scale * r0 * c1;
+                    }
+                    if (grow + 8 < m) {
+                        if (gcol < n)
+                            dst[(grow + 8) * n + gcol] = (float)cell[2] * output_scale * r8 * c0;
+                        if (gcol + 1 < n)
+                            dst[(grow + 8) * n + gcol + 1] =
+                                (float)cell[3] * output_scale * r8 * c1;
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int nt = 0; nt < kNt; ++nt) {
+                const int64_t drow = col0 + local_col0 + nt * 8;
+                const float r0 = row_factor(drow, n), r1 = row_factor(drow + 1, n);
+#pragma unroll
+                for (int mt = 0; mt < kMt; ++mt) {
+                    const int64_t dcol = row0 + warp_m * Traits::kWarpM + group + mt * 16;
+                    const float c0 = col_factor(dcol, m), c8 = col_factor(dcol + 8, m);
+                    const auto& cell = *acc(mt, nt);
+                    if (dcol < m) {
+                        if (drow < n)
+                            dst[drow * m + dcol] = (float)cell[0] * output_scale * r0 * c0;
+                        if (drow + 1 < n)
+                            dst[(drow + 1) * m + dcol] = (float)cell[1] * output_scale * r1 * c0;
+                    }
+                    if (dcol + 8 < m) {
+                        if (drow < n)
+                            dst[drow * m + dcol + 8] = (float)cell[2] * output_scale * r0 * c8;
+                        if (drow + 1 < n)
+                            dst[(drow + 1) * m + dcol + 8] =
+                                (float)cell[3] * output_scale * r1 * c8;
+                    }
+                }
+            }
+        }
+    }
+
     DEVICE_FORCEINLINE void run(AccTensor& acc, OutT* out) {
         stage(acc);
         __syncthreads();

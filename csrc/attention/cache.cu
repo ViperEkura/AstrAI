@@ -68,7 +68,9 @@ torch::Tensor attention_with_kvcache(torch::Tensor q,
                                      int64_t split,
                                      c10::optional<torch::Tensor> op,
                                      c10::optional<torch::Tensor> ml,
-                                     c10::optional<torch::Tensor> output) {
+                                     c10::optional<torch::Tensor> output,
+                                     double k_scale,
+                                     double v_scale) {
     const at::cuda::OptionalCUDAGuard guard(device_of(q));
     TORCH_CHECK(!at::GradMode::is_enabled() ||
                     !(q.requires_grad() || k.requires_grad() || v.requires_grad() ||
@@ -90,7 +92,15 @@ torch::Tensor attention_with_kvcache(torch::Tensor q,
     }
     match_kv_layout(k, v);
     check_qkv_dtype(q, k, v);
-    check_qkv_dtype(q, kc, vc);
+    const bool fp8_cache =
+        kc.scalar_type() == at::kFloat8_e4m3fn && vc.scalar_type() == at::kFloat8_e4m3fn;
+    if (fp8_cache) {
+        TORCH_CHECK(kc.device() == q.device() && vc.device() == q.device(),
+                    "FP8 KV cache must be on Q's device");
+        TORCH_CHECK(k_scale > 0.0 && v_scale > 0.0, "FP8 KV cache scales must be positive");
+    } else {
+        check_qkv_dtype(q, kc, vc);
+    }
     TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && k.sizes() == v.sizes() && k.size(0) == q.size(0),
                 "invalid appended THD tensors");
     TORCH_CHECK(kc.dim() == 4 && kc.is_contiguous() && vc.is_contiguous() &&
@@ -166,10 +176,21 @@ torch::Tensor attention_with_kvcache(torch::Tensor q,
     auto allocate = [&](bool direct_output) {
         return resolve_split_buffers(op, ml, p, direct_output, q);
     };
-    if (q.scalar_type() == at::kBFloat16)
+    if (fp8_cache) {
+        p.k_scale = static_cast<float>(k_scale);
+        p.v_scale = static_cast<float>(v_scale);
+        p.k_inv_scale = static_cast<float>(1.0 / k_scale);
+        p.v_inv_scale = static_cast<float>(1.0 / v_scale);
+        p.scale *= p.k_scale;
+        if (q.scalar_type() == at::kBFloat16)
+            launch_attention_with_kvcache_fp8<bf16>(p, stream, allocate);
+        else
+            launch_attention_with_kvcache_fp8<fp16>(p, stream, allocate);
+    } else if (q.scalar_type() == at::kBFloat16) {
         launch_attention_with_kvcache<bf16>(p, stream, allocate);
-    else
+    } else {
         launch_attention_with_kvcache<fp16>(p, stream, allocate);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return shape.size() == 4 ? out.view(shape) : out;
 }

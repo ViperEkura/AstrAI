@@ -96,12 +96,12 @@ inline void launch_attention_split_q(AttentionParams& p, cudaStream_t stream) {
 template <typename KVSource, typename Allocate>
 inline void launch_attention_split_kv(AttentionParams& p, cudaStream_t stream, Allocate& allocate) {
     bool aligned = true;
-    if constexpr (KVSource::kPaged)
+    if constexpr (KVSource::kPaged && !KVSource::kFp8Cache)
         aligned = KVSource::new_kv_aligned(p);
     with_head_dim(p.head_dim, [&](auto dim) {
         constexpr int D = decltype(dim)::value;
         ASTRAI_ATTN_BOOL_SWITCH(aligned, Aligned, {
-            using KV = std::conditional_t<KVSource::kPaged,
+            using KV = std::conditional_t<KVSource::kPaged && !KVSource::kFp8Cache,
                                           PagedKV<typename KVSource::Elem, Aligned>, KVSource>;
             ASTRAI_ATTN_BOOL_SWITCH(p.mask != nullptr, Mask, {
                 using Traits = KernelTraits<D, 16, 1, 2, typename KV::Elem>;
@@ -201,6 +201,19 @@ launch_attention_with_kvcache(AttentionParams& p, cudaStream_t stream, Allocate 
     if (p.kv_split_size || int64_t(p.batch) * p.q_len * p.q_head > INT_MAX)
         return launch_attention_split_q<DenseQSchedule, PagedKV<T>>(p, stream);
     launch_multiquery_kv<T>(p, stream, allocate);
+}
+
+template <typename T, typename Allocate>
+inline void
+launch_attention_with_kvcache_fp8(AttentionParams& p, cudaStream_t stream, Allocate allocate) {
+    const dim3 append_grid(p.q_len, p.cu_seqlens_q ? 1 : p.batch);
+    append_kv_fp8<T><<<append_grid, 128, 0, stream>>>(p);
+    ASTRAI_LAUNCH_CHECK();
+    if (!p.cu_seqlens_q && p.q_len == 1)
+        return launch_attention_split_kv<PagedKVFp8<T>>(p, stream, allocate);
+    if (p.cu_seqlens_q)
+        return launch_attention_split_q<VarlenQSchedule, PagedKVFp8<T>>(p, stream);
+    return launch_attention_split_q<DenseQSchedule, PagedKVFp8<T>>(p, stream);
 }
 
 } // namespace astrai::attention

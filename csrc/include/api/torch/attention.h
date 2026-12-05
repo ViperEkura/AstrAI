@@ -34,6 +34,6 @@ torch::Tensor attention_with_kvcache(torch::Tensor q,
                                      int64_t kv_split_size,
                                      c10::optional<torch::Tensor> o_part,
                                      c10::optional<torch::Tensor> ml_part,
-                                     c10::optional<torch::Tensor> output);
+                                     c10::optional<torch::Tensor> output, double k_scale = 1.0, double v_scale = 1.0);
 
 } // namespace astrai::attention

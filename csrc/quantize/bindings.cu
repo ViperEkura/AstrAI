@@ -36,6 +36,10 @@ py::tuple quantize_scaled(const Tensor& x,
         x, inv_scale, ring_state, hist_len, hist_idx, dtype, tdtype, margin, max,
         next_scale.value_or(Tensor()), next_inv_scale.value_or(Tensor())));
 }
+py::tuple quantize_mxfp8(const Tensor& x, at::ScalarType dtype) {
+    auto out = astrai::quant::quantize_mxfp8(x, dtype);
+    return py::make_tuple(std::move(out.first), std::move(out.second));
+}
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -49,4 +53,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("quant_max") = py::none(), py::arg("next_scale") = py::none(),
           py::arg("next_inv_scale") = py::none(),
           "Quantize and publish the next scale; returns (out, out_t, amax)");
+    m.def("quantize_mxfp8", &quantize_mxfp8, py::arg("x"), py::kw_only(),
+          py::arg("dtype") = at::kFloat8_e4m3fn,
+          "OCP MXFP8 per-32-block quantization; returns (q, uint8_ue8m0_scales)");
 }

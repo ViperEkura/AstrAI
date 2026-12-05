@@ -14,5 +14,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("page_table"), py::arg("cu_seqlens_q") = py::none(), py::arg("mask") = py::none(),
           py::arg("is_causal") = false, py::arg("kv_split_size") = 0,
           py::arg("o_part") = py::none(), py::arg("ml_part") = py::none(),
-          py::arg("output") = py::none());
+          py::arg("output") = py::none(), py::arg("k_scale") = 1.0, py::arg("v_scale") = 1.0);
 }

@@ -77,6 +77,10 @@ struct AttentionParams {
     int num_splits = 0;
     float waves_per_split = 0.0f;
     float scale;
+    float k_scale = 1.0f;
+    float v_scale = 1.0f;
+    float k_inv_scale = 1.0f;
+    float v_inv_scale = 1.0f;
     bool is_causal = false;
 };
 

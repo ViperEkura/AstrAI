@@ -75,3 +75,16 @@ def quantize_scaled(
 
 
 __all__ = ["quantize", "quantize_scaled"]
+
+
+def quantize_mxfp8(
+    x: torch.Tensor,
+    *,
+    dtype: torch.dtype = torch.float8_e4m3fn,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """OCP MXFP8 per-32-element block quantization along the last dim.
+
+    Returns ``(q, scales)`` where ``q`` is FP8 with ``x.shape`` and ``scales``
+    is a contiguous ``uint8`` UE8M0 tensor of shape ``(*x.shape[:-1], K // 32)``.
+    """
+    return get_module("quantize").quantize_mxfp8(x, dtype=dtype)

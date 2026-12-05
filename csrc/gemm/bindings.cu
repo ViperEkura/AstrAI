@@ -17,7 +17,6 @@
 #include <string>
 #include <vector>
 
-#include "fp8/linear.h"
 #include <api/torch/gemm.h>
 #include <utils/device.cuh>
 
@@ -229,12 +228,6 @@ py::dict config_state_binding() { return config_dict(config_state()); }
 } // namespace astrai
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    /*
-     * The fp8 training linear (forward + backward) lives in this module:
-     * its composition launches through the GEMM dispatch below, whose
-     * plan table / planner state must stay single-source.
-     */
-    astrai::fp8::bind_fp8(m);
     m.def("quant_gemm", &astrai::gemm::quant_gemm, py::arg("a"), py::arg("b"),
           py::arg("a_scale") = py::none(), py::arg("b_scale") = py::none(),
           py::arg("trans_a") = false, py::arg("trans_b") = true, py::arg("bias") = py::none(),

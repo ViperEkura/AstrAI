@@ -54,6 +54,40 @@ def test_fp8_autocast_context():
         f8mod.fp8_reset()
 
 
+def _debug_meta(w, *_args):
+    from astrai.extension.policy.quantization.state import state_for_weight
+
+    st = state_for_weight(w)
+
+    def _ring_dict(r):
+        if r is None or r.buf is None:
+            return {"initialized": False}
+        return {
+            "initialized": True,
+            "scale": r.scale_view().detach().clone(),
+            "scale_recip": r.inv_scale_view().detach().clone(),
+            "idx": r.hist_idx,
+            "hist": r.buf[: r.history_len].detach().clone(),
+        }
+
+    return {
+        "x": _ring_dict(st.x_ring),
+        "w": _ring_dict(st.w_ring),
+        "g": _ring_dict(st.g_ring),
+        "cast_version": st.w_cache.version,
+    }
+
+
+def _c_fp8_linear(
+    x, w, bias, update_rings, _bias_grad, dynamic, history_len, margin, fa, fb
+):
+    """Positional adapter mirroring the removed C++ fp8_linear signature."""
+    recipe = FP8Recipe(history_len=history_len, margin=margin, dynamic=dynamic)
+    return f8mod.fp8_linear(
+        x, w, bias, recipe=recipe, fp8_format=(fa, fb), train=update_rings
+    )
+
+
 def _gemm():
     """The gemm kernel module — the composed fp8 linear + its debug hooks."""
     return get_module("gemm")
@@ -237,8 +271,7 @@ def test_delayed_scaling_forward_uses_snapshot_scale():
     amax across steps does not leak the next-step scale into the output."""
     torch.manual_seed(11)
     dev = torch.device("cuda")
-    gemm = _gemm()
-    gemm.fp8_reset()
+    f8mod.fp8_reset()
     try:
         m, n, k = 32, 16, 64
         x1 = torch.randn(m, k, device=dev, dtype=torch.bfloat16) * 0.5
@@ -251,8 +284,8 @@ def test_delayed_scaling_forward_uses_snapshot_scale():
         # history_len=1, symmetric E4M3 pair, update_rings=True (the training
         # bookkeeping without autograd — the old pure-function mode).
         kw = (True, False, False, 1, 0, torch.float8_e4m3fn, torch.float8_e4m3fn)
-        gemm.fp8_linear(x1, w, bias, *kw)  # step 1: seeds the rings
-        out2 = gemm.fp8_linear(x2, w, bias, *kw)  # amax changes
+        _c_fp8_linear(x1, w, bias, *kw)  # step 1: seeds the rings
+        out2 = _c_fp8_linear(x2, w, bias, *kw)  # amax changes
         torch.cuda.synchronize()
 
         # The delayed scale for step 2 is amax(x1)/448 (history_len=1); the
@@ -264,7 +297,7 @@ def test_delayed_scaling_forward_uses_snapshot_scale():
         expected = (qx @ qw.t() * sx * sw + bias).to(torch.bfloat16)
         torch.testing.assert_close(out2, expected, atol=0.125, rtol=0.01)
     finally:
-        gemm.fp8_reset()
+        f8mod.fp8_reset()
 
 
 @pytest.mark.cuda
@@ -278,10 +311,9 @@ def test_fp8_linear_forward_and_backward():
     weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
     bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
 
-    gemm = _gemm()
-    gemm.fp8_reset()
+    f8mod.fp8_reset()
     try:
-        out = gemm.fp8_linear(
+        out = _c_fp8_linear(
             x,
             weight,
             bias,
@@ -336,7 +368,7 @@ def test_fp8_linear_forward_and_backward():
             br.grad, g.sum(0).to(torch.bfloat16), atol=0.5, rtol=0.05
         )
     finally:
-        gemm.fp8_reset()
+        f8mod.fp8_reset()
 
 
 @pytest.mark.cuda
@@ -353,15 +385,14 @@ def test_fp8_linear_backward_outside_autocast():
     bias = torch.randn(96, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     xr, wr, br = (t.detach().clone().requires_grad_() for t in (x, weight, bias))
 
-    gemm = _gemm()
-    gemm.fp8_reset()
+    f8mod.fp8_reset()
     try:
         with fp8_autocast(enabled=True):
             out = F.linear(x, weight, bias)
         assert out.grad_fn is not None  # an fp8 node owns the backward
         out.float().pow(2).sum().backward()  # outside the autocast region
     finally:
-        gemm.fp8_reset()
+        f8mod.fp8_reset()
 
     ref = F.linear(xr, wr, br)
     ref.float().pow(2).sum().backward()
@@ -421,8 +452,7 @@ def test_recipe_scale_from_history(margin, hist_scale):
     published scale must equal the closed form on a known amax."""
     torch.manual_seed(3)
     dev = torch.device("cuda")
-    gemm = _gemm()
-    gemm.fp8_reset()
+    f8mod.fp8_reset()
     try:
         hist = [1.0, 2.0, 0.5]
         # A ring prefilled with a known window (via the snapshot path), then a
@@ -430,7 +460,7 @@ def test_recipe_scale_from_history(margin, hist_scale):
         n, k = 8, 64
         w = torch.randn(n, k, device=dev, dtype=torch.bfloat16) * 0.1
         x = torch.randn(4, k, device=dev, dtype=torch.bfloat16) * 0.1
-        gemm.fp8_linear(
+        _c_fp8_linear(
             x,
             w,
             None,
@@ -442,15 +472,13 @@ def test_recipe_scale_from_history(margin, hist_scale):
             torch.float8_e4m3fn,
             torch.float8_e4m3fn,
         )
-        sd = gemm.fp8_state_dict()
-        entry = sd["entries"][0]
-        entry["w"]["state"][:3] = torch.tensor(hist, device=dev)
-        gemm.fp8_reset()
-        gemm.fp8_load_state_dict(sd)
+        from astrai.extension.policy.quantization.state import state_for_weight
+
+        state_for_weight(w).w_ring.buf[:3] = torch.tensor(hist, device=dev)
         # An update-rings forward folds from the restored window: the last
         # block republishes scale = max(hist)/448/2**margin in-kernel (the
         # current x's amax lands at hist[idx] but stays below the window max).
-        gemm.fp8_linear(
+        _c_fp8_linear(
             x,
             w,
             None,
@@ -462,11 +490,11 @@ def test_recipe_scale_from_history(margin, hist_scale):
             torch.float8_e4m3fn,
             torch.float8_e4m3fn,
         )
-        scale = gemm.fp8_debug_meta(w, 3, margin)["w"]["scale"]
+        scale = _debug_meta(w, 3, margin)["w"]["scale"]
         expected = 2.0 / 448.0 * hist_scale
         torch.testing.assert_close(scale, torch.full_like(scale, expected))
     finally:
-        gemm.fp8_reset()
+        f8mod.fp8_reset()
 
 
 @pytest.mark.cuda
@@ -696,7 +724,7 @@ def _linear():
 def test_nested_disabled_region_redispatches_bf16():
     """A disabled inner region restores bf16 and the outer FP8 route resumes."""
     x, w = _linear()
-    _gemm().fp8_reset()
+    f8mod.fp8_reset()
     reference = F.linear(x, w)
     try:
         with fp8_autocast(enabled=True):
@@ -708,7 +736,7 @@ def test_nested_disabled_region_redispatches_bf16():
             assert torch.equal(out_again, out_fp8)
             assert not torch.equal(out_fp8, reference)
     finally:
-        _gemm().fp8_reset()
+        f8mod.fp8_reset()
 
 
 @pytest.mark.cuda
@@ -716,7 +744,7 @@ def test_nested_disabled_region_redispatches_bf16():
 def test_global_switch_routes_without_region():
     """The global switch selects FP8; disabling it restores bf16 outputs."""
     x, w = _linear()
-    _gemm().fp8_reset()
+    f8mod.fp8_reset()
     reference = F.linear(x, w)
     try:
         fp8_linear_enable(True)
@@ -726,7 +754,7 @@ def test_global_switch_routes_without_region():
         assert torch.equal(F.linear(x, w), reference)
     finally:
         fp8_linear_enable(False)
-        _gemm().fp8_reset()
+        f8mod.fp8_reset()
 
 
 @pytest.mark.cuda
@@ -741,8 +769,7 @@ def test_ring_publishes_reciprocal_bitwise(fmt, margin):
     (``__frcp_rn`` and ATen's 1/x are both correctly rounded)."""
     torch.manual_seed(17)
     dev = torch.device("cuda")
-    gemm = _gemm()
-    gemm.fp8_reset()
+    f8mod.fp8_reset()
     recipe = FP8Recipe(history_len=2, margin=margin)
     n, k = 16, 64
     w = torch.randn(n, k, device=dev, dtype=torch.bfloat16) * 0.3
@@ -755,7 +782,7 @@ def test_ring_publishes_reciprocal_bitwise(fmt, margin):
                 # different scales, so a stale recipient slot cannot hide.
                 x = torch.randn(8 + step, k, device=dev, dtype=torch.bfloat16) * mag
                 F.linear(x, w, bias).float().pow(2).sum().backward()
-                meta = gemm.fp8_debug_meta(w, recipe.history_len, recipe.margin)
+                meta = _debug_meta(w, recipe.history_len, recipe.margin)
                 for name in ("x", "w", "g"):
                     ring = meta[name]
                     assert ring["initialized"]
@@ -764,7 +791,7 @@ def test_ring_publishes_reciprocal_bitwise(fmt, margin):
                         torch.reciprocal(ring["scale"]).flatten(),
                     ), f"step {step} ring {name}: published reciprocal drifted"
     finally:
-        gemm.fp8_reset()
+        f8mod.fp8_reset()
 
 
 @pytest.mark.cuda
@@ -777,34 +804,27 @@ def test_weight_cast_cache_reuses_and_invalidates():
     bit-identical outputs."""
     torch.manual_seed(23)
     dev = torch.device("cuda")
-    gemm = _gemm()
-    gemm.fp8_reset()
-    gemm.fp8_set_act_cache(False)
+    f8mod.fp8_reset()
     x = torch.randn(8, 64, device=dev, dtype=torch.bfloat16)
-    w = torch.randn(32, 64, device=dev, dtype=torch.bfloat16)
+    w = torch.randn(32, 64, device=dev, dtype=torch.bfloat16, requires_grad=True)
     bias = torch.zeros(32, device=dev, dtype=torch.bfloat16)
     try:
 
         def run():
-            return gemm.fp8_linear(
+            return f8mod.fp8_linear(
                 x,
                 w,
                 bias,
-                True,
-                False,
-                False,
-                16,
-                0,
-                torch.float8_e4m3fn,
-                torch.float8_e5m2,
+                recipe=FP8Recipe(),
+                fp8_format=(torch.float8_e4m3fn, torch.float8_e5m2),
             )
 
         o1 = run()
-        first = gemm.fp8_debug_meta(w)
+        first = _debug_meta(w)
         first_idx = first["w"]["idx"]
         first_hist = first["w"]["hist"].clone()
         o2 = run()
-        reused = gemm.fp8_debug_meta(w)
+        reused = _debug_meta(w)
         assert reused["w"]["idx"] == first_idx
         assert torch.equal(reused["w"]["hist"], first_hist)
         assert torch.equal(o1, o2)
@@ -813,23 +833,22 @@ def test_weight_cast_cache_reuses_and_invalidates():
             w.add_(0.01)  # the optimizer-step shape: in-place => version bump
         o3 = run()
         assert not torch.equal(o2, o3)
-        updated = gemm.fp8_debug_meta(w)
+        updated = _debug_meta(w)
         assert updated["w"]["idx"] == (first_idx + 1) % 16
         assert updated["cast_version"] == w._version
 
         # The ring's history also folds on a miss only: a hit leaves both the
         # window and the write index untouched.
-        meta = gemm.fp8_debug_meta(w)
+        meta = _debug_meta(w)
         idx, hist = meta["w"]["idx"], meta["w"]["hist"].clone()
         run()
-        meta = gemm.fp8_debug_meta(w)
+        meta = _debug_meta(w)
         assert meta["w"]["idx"] == idx and torch.equal(meta["w"]["hist"], hist)
         assert meta["cast_version"] == w._version
 
         fp8_load_state_dict(fp8_state_dict())
-        restored_idx = gemm.fp8_debug_meta(w)["w"]["idx"]
+        restored_idx = _debug_meta(w)["w"]["idx"]
         run()
-        assert gemm.fp8_debug_meta(w)["w"]["idx"] == (restored_idx + 1) % 16
+        assert _debug_meta(w)["w"]["idx"] == (restored_idx + 1) % 16
     finally:
-        gemm.fp8_reset()
-        gemm.fp8_set_act_cache(True)
+        f8mod.fp8_reset()

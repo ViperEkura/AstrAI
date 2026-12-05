@@ -152,3 +152,5 @@ __all__ = [
     "capabilities",
     "tile_vocabulary",
 ]
+
+gemm = quant_gemm

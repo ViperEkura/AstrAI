@@ -64,8 +64,7 @@ set(KERNEL_TARGETS
         gated_deltanet/gated_deltanet_bwd.cu gated_deltanet/bindings.cu"
     "quantize|MODULE|quantize/bindings.cu $<TARGET_OBJECTS:quantize_entry>"
     "gemm|MODULE|gemm/entry.cu gemm/bindings.cu gemm/plan/planner.cpp
-        gemm/plan/table.cpp gemm/plan/builtin.cpp
-        gemm/fp8/linear.cu gemm/fp8/runtime.cu $<TARGET_OBJECTS:quantize_entry>")
+        gemm/plan/table.cpp gemm/plan/builtin.cpp")
 
 foreach(entry IN LISTS KERNEL_TARGETS)
     string(REPLACE "|" ";" parts "${entry}")

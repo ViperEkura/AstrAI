@@ -1,41 +1,32 @@
 """Thread-local FP8 routing and checkpoint state access."""
 
-import functools
-import threading
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, Optional, Tuple, Union
 
 import torch
-from torch.library import Library
+import torch.nn.functional as F
 
-from astrai.extension.policy.quantization.fp8_slots import (
-    Fp8Slot,
-    SlotTable,
-    assign_slots,
-    clear_slots,
-    fp8_slot_of,
-    refresh_slots,
-    sync_slots,
+from astrai.extension.policy.quantization.state import (
+    _ORIG_F_LINEAR,
+    FP8LinearState,
+    fp8_linear,
+    live_states,
 )
-from astrai.extension.runtime.loader import get_module, is_available
 
 __all__ = [
+    "FP8LinearState",
     "FP8Recipe",
-    "Fp8Slot",
-    "SlotTable",
-    "assign_slots",
-    "clear_slots",
+    "active_fp8_config",
     "fp8_autocast",
     "fp8_format_pair",
+    "fp8_linear",
     "fp8_linear_enable",
     "fp8_linear_enabled",
     "fp8_load_state_dict",
     "fp8_reset",
-    "fp8_slot_of",
     "fp8_state_dict",
-    "refresh_slots",
-    "sync_slots",
 ]
 
 
@@ -62,150 +53,117 @@ class _ActiveConfig:
     fp8_format: Tuple[torch.dtype, torch.dtype]
 
 
-# Backward reads state captured during forward, not the current context.
-_active_config: ContextVar[Optional[_ActiveConfig]] = ContextVar(
-    "astrai_fp8_active_config", default=None
+_ACTIVE_CTX: ContextVar[Optional[_ActiveConfig]] = ContextVar(
+    "astrai_fp8_active_cfg", default=None
+)
+_active_config = _ACTIVE_CTX
+_GLOBAL_ENABLED: bool = False
+_GLOBAL_CFG: _ActiveConfig = _ActiveConfig(
+    enabled=False,
+    recipe=FP8Recipe(),
+    fp8_format=fp8_format_pair("hybrid"),
 )
 
-# Defaults used outside an explicit FP8 region.
-_default_enabled = False
-_default_recipe = FP8Recipe()
-_default_format = (torch.float8_e4m3fn, torch.float8_e5m2)
 
-
-def fp8_state_dict() -> Dict:
-    """Export delayed-scaling state; return empty state without the extension."""
-    if not is_available("gemm"):
-        return {"version": 1, "entries": []}
-    return get_module("gemm").fp8_state_dict()
-
-
-def fp8_load_state_dict(sd: Dict) -> None:
-    """Restore scaling history; unmatched entries initialize on next use."""
-    if not sd.get("entries"):
-        return
-    get_module("gemm").fp8_load_state_dict(sd)
-
-
-def fp8_reset() -> None:
-    """Drop the C++-side registry (tests / reconfiguration)."""
-    if is_available("gemm"):
-        get_module("gemm").fp8_reset()
-
-
-def _active() -> Optional[_ActiveConfig]:
-    """An active region overrides the global default, including enabled=False."""
-    cfg = _active_config.get()
-    if cfg is not None:
-        return cfg if cfg.enabled else None
-    if _default_enabled:
-        return _ActiveConfig(True, _default_recipe, _default_format)
-    return None
-
-
-class fp8_autocast:
-    """Nestable FP8 context and decorator. Backward uses state saved by forward."""
-
-    def __init__(
-        self,
-        enabled: bool = True,
-        update_interval: int = 16,
-        recipe: Optional[FP8Recipe] = None,
-        fp8_format: Union[str, torch.dtype] = "hybrid",
-        margin: int = 0,
-    ):
-        if recipe is None:
-            recipe = FP8Recipe(history_len=update_interval, margin=margin)
-        self._config = _ActiveConfig(bool(enabled), recipe, fp8_format_pair(fp8_format))
-        self._tokens: List[Token] = []
-
-    def __enter__(self) -> "fp8_autocast":
-        if self._config.enabled:
-            _install_linear_override()
-            # Refresh identities after parameter replacement to retain scaling history.
-            refresh_slots()
-        self._tokens.append(_active_config.set(self._config))
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
-        token = self._tokens.pop()
-        _active_config.reset(token)
-        if self._config.enabled and is_available("gemm"):
-            get_module("gemm").fp8_clear_act_cache()
-        return False
-
-    def __call__(self, func):
-        @functools.wraps(func)
-        def decorate(*args, **kwargs):
-            with self:
-                return func(*args, **kwargs)
-
-        return decorate
-
-
-def fp8_linear_enable(enabled: bool = True) -> None:
-    """Set the global default; active regions override it locally."""
-    global _default_enabled
-    if enabled:
-        _install_linear_override()
-    _default_enabled = bool(enabled)
+def active_fp8_config() -> Optional[_ActiveConfig]:
+    """Return the active FP8 config for the current thread/context."""
+    ctx = _ACTIVE_CTX.get()
+    if ctx is not None:
+        return ctx if ctx.enabled else None
+    return _GLOBAL_CFG if _GLOBAL_ENABLED else None
 
 
 def fp8_linear_enabled() -> bool:
-    """Whether FP8 dispatch is active in this context."""
-    return _active() is not None
+    """Return True if FP8 linear execution is active in this context."""
+    return active_fp8_config() is not None
 
 
-def _fp8_supported(x: torch.Tensor, w: torch.Tensor) -> bool:
-    """K must match; kernels handle unaligned M/N dimensions."""
-    return x.dim() >= 2 and w.dim() == 2 and x.size(-1) == w.size(1)
-
-
-def _linear_cuda_impl(x: torch.Tensor, w: torch.Tensor, bias=None):
-    cfg = _active()
-    if (
-        cfg is not None
-        and x.dtype is torch.bfloat16
-        and w.dtype is torch.bfloat16
-        and _fp8_supported(x, w)
-    ):
-        # Read grad mode before entering the C++ autograd node.
-        # No-grad forwards must not advance delayed-scaling history.
-        recipe = cfg.recipe
-        return get_module("gemm").fp8_linear(
-            x,
-            w,
-            bias,
-            torch.is_grad_enabled(),  # update_rings
-            bool(bias is not None and bias.requires_grad),
-            recipe.dynamic,
-            recipe.history_len,
-            recipe.margin,
-            cfg.fp8_format[0],
-            cfg.fp8_format[1],
-            fp8_slot_of(w),
-        )
-    return torch.ops.aten.linear.default.redispatch(
-        torch._C.DispatchKeySet(torch._C.DispatchKey.CompositeImplicitAutograd),
-        x,
-        w,
-        bias,
+def fp8_linear_enable(
+    enabled: bool = True,
+    *,
+    recipe: Optional[FP8Recipe] = None,
+    fp8_format: Union[str, torch.dtype] = "hybrid",
+) -> None:
+    """Globally enable or disable FP8 linear execution."""
+    global _GLOBAL_ENABLED, _GLOBAL_CFG
+    _GLOBAL_ENABLED = bool(enabled)
+    _GLOBAL_CFG = _ActiveConfig(
+        enabled=bool(enabled),
+        recipe=recipe if recipe is not None else FP8Recipe(),
+        fp8_format=fp8_format_pair(fp8_format),
     )
 
 
-_linear_libs: Optional[List[Library]] = None
-_install_lock = threading.Lock()
+@contextmanager
+def fp8_autocast(
+    enabled: bool = True,
+    fp8_format: Union[str, torch.dtype] = "hybrid",
+    recipe: Optional[FP8Recipe] = None,
+    update_interval: Optional[int] = None,
+):
+    """Context manager enabling FP8 linear execution for the current thread/task."""
+    if recipe is None:
+        recipe = FP8Recipe(
+            history_len=update_interval if update_interval is not None else 16
+        )
+    cfg = _ActiveConfig(
+        enabled=bool(enabled),
+        recipe=recipe,
+        fp8_format=fp8_format_pair(fp8_format),
+    )
+    tok: Token = _ACTIVE_CTX.set(cfg)
+    try:
+        yield
+    finally:
+        _ACTIVE_CTX.reset(tok)
 
 
-def _install_linear_override() -> None:
-    """Install on first activation, not import; retain Library handles to keep registrations alive."""
-    global _linear_libs
-    if _linear_libs is None:
-        with _install_lock:
-            if _linear_libs is None:
-                lib = Library("aten", "IMPL", "CUDA")
-                lib.impl("linear", _linear_cuda_impl)
-                # Let the C++ node own backward after the FP8 context exits.
-                lib_autograd = Library("aten", "IMPL", "AutogradCUDA")
-                lib_autograd.impl("linear", _linear_cuda_impl)
-                _linear_libs = [lib, lib_autograd]
+def fp8_reset() -> None:
+    """Reset all live FP8 module states."""
+    for st in live_states():
+        st.reset()
+
+
+def fp8_state_dict() -> Dict:
+    """Serialize all initialized FP8 scaling rings."""
+    entries: Dict[str, Dict] = {}
+    for i, st in enumerate(live_states()):
+        sd = st.state_dict()
+        if sd is not None:
+            key = st.name if st.name is not None else f"_{i}"
+            entries[key] = sd
+    return {"version": 2, "entries": entries}
+
+
+def fp8_load_state_dict(sd: Dict) -> None:
+    """Restore FP8 scaling rings from a checkpoint state dict."""
+    entries = sd.get("entries", {}) if sd else {}
+    if not entries:
+        return
+    states = live_states()
+    by_name = {
+        (st.name if st.name is not None else f"_{i}"): st for i, st in enumerate(states)
+    }
+    for key, val in entries.items():
+        if key in by_name:
+            by_name[key].load_state_dict(val)
+
+
+def _fp8_f_linear_wrapper(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    cfg = active_fp8_config()
+    if cfg is not None and cfg.enabled:
+        return fp8_linear(
+            input,
+            weight,
+            bias,
+            recipe=cfg.recipe,
+            fp8_format=cfg.fp8_format,
+        )
+    return _ORIG_F_LINEAR(input, weight, bias)
+
+
+F.linear = _fp8_f_linear_wrapper

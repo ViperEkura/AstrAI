@@ -37,5 +37,11 @@ QuantizeOutputs quantize_scaled(const torch::Tensor& x,
                                 double quant_max,
                                 const torch::Tensor& next_scale,
                                 const torch::Tensor& next_inv_scale);
+/* OCP MXFP8 per-32-element block quantization along the last dim (K % 32 == 0).
+ * Returns (q, scales) where q has x's shape in FP8 and scales is uint8 UE8M0
+ * with shape (*x.shape[:-1], K / 32).
+ */
+std::pair<torch::Tensor, torch::Tensor> quantize_mxfp8(const torch::Tensor& x,
+                                                       at::ScalarType dtype);
 } // namespace quant
 } // namespace astrai

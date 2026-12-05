@@ -30,16 +30,23 @@ __global__ void __launch_bounds__(Policy::kCtaThreads, Policy::kMinCtas) gemm_ke
     using ElemA = typename Mainloop::ElemA;
     using ElemB = typename Mainloop::ElemB;
     using OutT = typename Policy::OutT;
+    const int batch_id = (p.split_k > 1) ? ((int)blockIdx.z / p.split_k) : (int)blockIdx.z;
+    const int split_id = (p.split_k > 1) ? ((int)blockIdx.z % p.split_k) : 0;
     const ElemA* a =
-        reinterpret_cast<const ElemA*>(p.a_ptr) + (int64_t)blockIdx.z * p.a_batch_stride;
+        reinterpret_cast<const ElemA*>(p.a_ptr) + (int64_t)batch_id * p.a_batch_stride;
     const ElemB* b =
-        reinterpret_cast<const ElemB*>(p.b_ptr) + (int64_t)blockIdx.z * p.b_batch_stride;
-    auto* out = reinterpret_cast<OutT*>(p.out_ptr) + (int64_t)blockIdx.z * p.out_batch_stride;
+        reinterpret_cast<const ElemB*>(p.b_ptr) + (int64_t)batch_id * p.b_batch_stride;
+    auto* out = reinterpret_cast<OutT*>(p.out_ptr) + (int64_t)batch_id * p.out_batch_stride;
 
     static_assert(Mainloop::kOutputReclaimsRings,
                   "output tile must fit the reclaimed operand smem");
     const int2 blk = GemmTileScheduler::tile(blockIdx, gridDim, p.raster);
-    Mainloop mainloop(gemm_smem, a, b, p.m, p.n, p.k, p.a_ld, p.b_ld, threadIdx.x, blk);
+    const uint8_t* a_mx =
+        p.a_mx_scale ? p.a_mx_scale + (int64_t)batch_id * p.a_mx_batch_stride : nullptr;
+    const uint8_t* b_mx =
+        p.b_mx_scale ? p.b_mx_scale + (int64_t)batch_id * p.b_mx_batch_stride : nullptr;
+    Mainloop mainloop(gemm_smem, a, b, p.m, p.n, p.k, p.a_ld, p.b_ld, threadIdx.x, blk, a_mx, b_mx,
+                      p.a_mx_scale_ld, p.b_mx_scale_ld, split_id, p.split_k);
     typename Mainloop::AccTensor acc = {}; // C cells on the (mt, nt) grid
     mainloop.prologue();
     mainloop.accumulate(acc);
@@ -51,7 +58,12 @@ __global__ void __launch_bounds__(Policy::kCtaThreads, Policy::kMinCtas) gemm_ke
      * peers' still-in-flight staging writes. One barrier closes both.
      */
     astrai::PipelineSync<Mainloop::kStages>{}.drain();
-    Epilogue(gemm_smem, p, blk.x, blk.y, threadIdx.x).run(acc, out);
+    if (p.split_k > 1) {
+        Epilogue(gemm_smem, p, blk.x, blk.y, threadIdx.x)
+            .write_split_k(acc, p.split_k_buf + (int64_t)blockIdx.z * p.m * p.n);
+    } else {
+        Epilogue(gemm_smem, p, blk.x, blk.y, threadIdx.x).run(acc, out);
+    }
 }
 
 /*
@@ -80,8 +92,10 @@ __global__ void __launch_bounds__(Policy::kCtaThreads, Policy::kMinCtas)
      */
     char* smem = gemm_smem + ((-reinterpret_cast<uintptr_t>(gemm_smem)) & 1023u);
 
+    const int batch_id = (p.split_k > 1) ? ((int)blockIdx.z / p.split_k) : (int)blockIdx.z;
+    const int split_id = (p.split_k > 1) ? ((int)blockIdx.z % p.split_k) : 0;
     using OutT = typename Policy::OutT;
-    auto* out = reinterpret_cast<OutT*>(p.out_ptr) + (int64_t)blockIdx.z * p.out_batch_stride;
+    auto* out = reinterpret_cast<OutT*>(p.out_ptr) + (int64_t)batch_id * p.out_batch_stride;
 
     static_assert(Mainloop::kOutputReclaimsRings,
                   "output tile must fit the reclaimed operand smem");
@@ -92,7 +106,7 @@ __global__ void __launch_bounds__(Policy::kCtaThreads, Policy::kMinCtas)
     tma.bars = reinterpret_cast<uint64_t*>(smem + Mainloop::A::kBytes +
                                            Mainloop::B::kBytes);
     tma.depth = Mainloop::A::kDepth;
-    tma.z = blockIdx.z;
+    tma.z = batch_id;
     if (threadIdx.x == 0) {
         for (int s = 0; s < Mainloop::A::kDepth; ++s) {
             astrai::mbarrier_init(tma.full(s), 1); // producer expect_tx
@@ -102,9 +116,13 @@ __global__ void __launch_bounds__(Policy::kCtaThreads, Policy::kMinCtas)
     __syncthreads();
 
     const int2 blk = GemmTileScheduler::tile(blockIdx, gridDim, p.raster);
+    const uint8_t* a_mx =
+        p.a_mx_scale ? p.a_mx_scale + (int64_t)batch_id * p.a_mx_batch_stride : nullptr;
+    const uint8_t* b_mx =
+        p.b_mx_scale ? p.b_mx_scale + (int64_t)batch_id * p.b_mx_batch_stride : nullptr;
     Mainloop mainloop(smem, static_cast<const typename Mainloop::ElemA*>(p.a_ptr),
                       static_cast<const typename Mainloop::ElemB*>(p.b_ptr), p.m, p.n, p.k, p.a_ld,
-                      p.b_ld, threadIdx.x, blk);
+                      p.b_ld, threadIdx.x, blk, a_mx, b_mx, p.a_mx_scale_ld, p.b_mx_scale_ld, split_id, p.split_k);
     typename Mainloop::AccTensor acc = {};
     mainloop.prologue(tma);
     mainloop.accumulate(acc, tma);
@@ -113,7 +131,12 @@ __global__ void __launch_bounds__(Policy::kCtaThreads, Policy::kMinCtas)
      * rings for the epilogue's reclaim.
      */
     __syncthreads();
-    Epilogue(smem, p, blk.x, blk.y, threadIdx.x).run(acc, out);
+    if (p.split_k > 1) {
+        Epilogue(smem, p, blk.x, blk.y, threadIdx.x)
+            .write_split_k(acc, p.split_k_buf + (int64_t)blockIdx.z * p.m * p.n);
+    } else {
+        Epilogue(smem, p, blk.x, blk.y, threadIdx.x).run(acc, out);
+    }
 }
 
 } // namespace gemm

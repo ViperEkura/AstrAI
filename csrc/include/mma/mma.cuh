@@ -73,10 +73,28 @@ template <typename T> struct MxMmaOp : MmaOpImpl<T> {
 
     template <int Arch = kMmaDeviceArch>
     static DEVICE_FORCEINLINE void
+    fma(CFrag& d, const AFrag& a, const BFrag& b, const CFrag& c, unsigned sfa, unsigned sfb) {
+        fma<Arch>(d.storage, a.storage, b.storage, c.storage, sfa, sfb);
+    }
+
+    template <int Arch = kMmaDeviceArch>
+    static DEVICE_FORCEINLINE void
     fma(float d[4], const unsigned a[4], const unsigned b[2], const float c[4]) {
         static_assert(Arch == 0 || mma::kSm120BlockScaled,
                       "block-scaled MMA requires an SM120 architecture or family target");
         mma::BlockScaledMma<T>::fma(d, a, b, c);
+    }
+
+    template <int Arch = kMmaDeviceArch>
+    static DEVICE_FORCEINLINE void fma(float d[4],
+                                       const unsigned a[4],
+                                       const unsigned b[2],
+                                       const float c[4],
+                                       unsigned sfa,
+                                       unsigned sfb) {
+        static_assert(Arch == 0 || mma::kSm120BlockScaled,
+                      "block-scaled MMA requires an SM120 architecture or family target");
+        mma::BlockScaledMma<T>::fma(d, a, b, c, sfa, sfb);
     }
 };
 

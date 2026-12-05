@@ -1,3 +1,4 @@
+#include <kernel/quantize/mxfp8.cuh>
 /* Torch validation, allocation and dtype dispatch, shared by both modules. */
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/EmptyTensor.h>
@@ -201,6 +202,56 @@ QuantizeOutputs quantize_scaled(const torch::Tensor& x,
     const auto input = prepare_outputs(x, dtype, tdtype, p, outs);
     launch(input, p, dtype, tdtype);
     return outs;
+}
+std::pair<torch::Tensor, torch::Tensor> quantize_mxfp8(const torch::Tensor& x,
+                                                       at::ScalarType dtype) {
+    TORCH_CHECK(x.is_cuda(), "quantize_mxfp8: input must be a CUDA tensor");
+    TORCH_CHECK(x.dim() >= 1, "quantize_mxfp8: input must have at least 1 dimension");
+    const int64_t k = x.size(-1);
+    TORCH_CHECK(k > 0 && (k % 32) == 0, "quantize_mxfp8: last dim K must be a positive multiple of 32 (got ",
+                k, ")");
+    TORCH_CHECK(dtype == at::kFloat8_e4m3fn || dtype == at::kFloat8_e5m2,
+                "quantize_mxfp8: dtype must be float8_e4m3fn or float8_e5m2");
+    const torch::Tensor xc = x.contiguous();
+    const int64_t num_blocks = xc.numel() / 32;
+    auto scale_sizes = xc.sizes().vec();
+    scale_sizes.back() = k / 32;
+    torch::Tensor q = torch::empty(xc.sizes(), xc.options().dtype(dtype));
+    torch::Tensor scales = torch::empty(scale_sizes, xc.options().dtype(at::kByte));
+
+    const c10::cuda::CUDAGuard guard(xc.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    constexpr int kThreads = 256;
+    const int64_t blocks = (num_blocks * 8 + kThreads - 1) / kThreads;
+
+    auto dispatch_out = [&](auto* x_ptr) {
+        using InT = std::remove_const_t<std::remove_pointer_t<decltype(x_ptr)>>;
+        if (dtype == at::kFloat8_e4m3fn) {
+            mxfp8_quantize_kernel<InT, __nv_fp8_e4m3><<<blocks, kThreads, 0, stream>>>(
+                x_ptr, reinterpret_cast<__nv_fp8_e4m3*>(q.data_ptr()),
+                scales.data_ptr<uint8_t>(), num_blocks);
+        } else {
+            mxfp8_quantize_kernel<InT, __nv_fp8_e5m2><<<blocks, kThreads, 0, stream>>>(
+                x_ptr, reinterpret_cast<__nv_fp8_e5m2*>(q.data_ptr()),
+                scales.data_ptr<uint8_t>(), num_blocks);
+        }
+    };
+
+    switch (xc.scalar_type()) {
+    case at::kBFloat16:
+        dispatch_out(reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()));
+        break;
+    case at::kHalf:
+        dispatch_out(reinterpret_cast<const __half*>(xc.data_ptr()));
+        break;
+    case at::kFloat:
+        dispatch_out(xc.data_ptr<float>());
+        break;
+    default:
+        TORCH_CHECK(false, "quantize_mxfp8: unsupported input dtype ", xc.scalar_type());
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {std::move(q), std::move(scales)};
 }
 } // namespace quant
 } // namespace astrai

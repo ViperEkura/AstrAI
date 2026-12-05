@@ -61,6 +61,8 @@ def attention_with_kvcache(
         None,
     ),
     kv_split_size: int = 0,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
 ) -> Tensor:
     return get_module("attention").attention_with_kvcache(
         q,
@@ -75,4 +77,6 @@ def attention_with_kvcache(
         is_causal,
         kv_split_size,
         *workspace,
+        k_scale,
+        v_scale,
     )

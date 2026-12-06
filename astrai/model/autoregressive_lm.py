@@ -59,6 +59,7 @@ class AutoRegressiveLM(AutoModel):
         position_ids: Optional[Tensor] = None,
         *,
         logits_positions: Optional[Tensor] = None,
+        cu_seqlens: Optional[Tensor] = None,
         skip_lm_head: bool = False,
         return_lm_head_weight: bool = False,
     ) -> Dict[str, Tensor]:
@@ -76,6 +77,7 @@ class AutoRegressiveLM(AutoModel):
             kv_cache=kv_cache,
             position_ids=position_ids,
             logits_positions=logits_positions,
+            cu_seqlens=cu_seqlens,
         )
         # skip_lm_head returns post-norm hidden states only, with logits
         # set to None: no-grad consumers compute per-token log-probs from

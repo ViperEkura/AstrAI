@@ -9,13 +9,44 @@ import torch
 
 from astrai.config import ComponentSpec
 from astrai.dataset import GlobalBatchSampler, RDSampler
+from astrai.parallel.topology import ParallelTopology
 from astrai.serialization import Checkpoint
 from astrai.trainer.callbacks import TrainCallback
 from astrai.trainer.context import TrainContext, TrainContextBuilder
+from astrai.trainer.context.resume import PreloadedState, ResumeLoader
 from astrai.trainer.trainer import Trainer
 from tests.support.rollout_cases import ConstantRewardModel
 from tests.support.trainer import create_train_config, make_resume_metadata
-from tests.trainer.test_elastic_resume import _TokenDataset, take_contract
+
+
+class _TokenDataset(torch.utils.data.Dataset):
+    def __init__(self, length=9, max_length=8, vocab_size=100):
+        self.length = length
+        self.max_length = max_length
+        self.vocab_size = vocab_size
+
+    def __len__(self):
+        return self.length
+
+    def __getitem__(self, index):
+        tokens = (torch.arange(self.max_length) + index) % self.vocab_size
+        return {
+            "input_ids": tokens,
+            "target_ids": (tokens + 1) % self.vocab_size,
+        }
+
+
+def take_contract(config, checkpoint):
+    state = PreloadedState()
+    loader = ResumeLoader(
+        config,
+        "unused",
+        True,
+        ParallelTopology(config.dp_size),
+        lambda _: None,
+    )
+    loader._take_cursor(state, checkpoint, {"optimizer": False, "scheduler": False})
+    return state
 
 
 def make_resume_config(path, **overrides):

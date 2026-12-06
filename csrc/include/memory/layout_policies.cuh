@@ -68,27 +68,11 @@ struct KVTileLoader {
             auto a = addr(kc, d, valid);
             int off = r * Traits::LD + Traits::SharedLayout::column(d, r);
             if constexpr (kFp8Cache) {
-                typename Traits::Elem kv_k[Traits::VEC];
-                typename Traits::Elem kv_v[Traits::VEC];
-                if (a.valid) {
-                    const uint2 pk = *reinterpret_cast<const uint2*>(a.k);
-                    const uint2 pv = *reinterpret_cast<const uint2*>(a.v);
-                    const uint8_t* bk = reinterpret_cast<const uint8_t*>(&pk);
-                    const uint8_t* bv = reinterpret_cast<const uint8_t*>(&pv);
-#pragma unroll
-                    for (int j = 0; j < Traits::VEC; ++j) {
-                        kv_k[j] = fp8_to_elem(bk[j], 1.0f);
-                        kv_v[j] = fp8_to_elem(bv[j], v_scale);
-                    }
-                } else {
-#pragma unroll
-                    for (int j = 0; j < Traits::VEC; ++j) {
-                        kv_k[j] = ElemTrait<typename Traits::Elem>::from_float(0.0f);
-                        kv_v[j] = ElemTrait<typename Traits::Elem>::from_float(0.0f);
-                    }
-                }
-                *reinterpret_cast<uint4*>(&dK[off]) = *reinterpret_cast<const uint4*>(kv_k);
-                *reinterpret_cast<uint4*>(&dV[off]) = *reinterpret_cast<const uint4*>(kv_v);
+                uint8_t* fK = reinterpret_cast<uint8_t*>(dK);
+                uint8_t* fV = reinterpret_cast<uint8_t*>(dV);
+                const int foff = r * Traits::LD + d;
+                astrai::cp_async<8>(&fK[foff], a.k, a.valid);
+                astrai::cp_async<8>(&fV[foff], a.v, a.valid);
             } else if (a.vector_aligned) {
                 astrai::cp_async<16>(&dK[off], a.k, a.valid);
                 astrai::cp_async<16>(&dV[off], a.v, a.valid);

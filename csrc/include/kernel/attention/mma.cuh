@@ -130,6 +130,72 @@ struct AttentionMma {
             }
         }
     }
+
+    static DEVICE_FORCEINLINE unsigned cvt_e4m3x2(uint16_t raw) {
+        unsigned h2;
+        asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(raw));
+        if constexpr (std::is_same_v<T, __half>) {
+            return h2;
+        } else {
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+            const __nv_bfloat162 bf = __float22bfloat162_rn(f);
+            return *reinterpret_cast<const unsigned*>(&bf);
+        }
+    }
+
+    static DEVICE_FORCEINLINE void
+    scores_fp8(const QueryFragment& query, const uint8_t* keys, int lane, ScoreFragment& scores) {
+        __syncwarp();
+        const int group = lane >> 2;
+        const int tid_g = lane & 3;
+#pragma unroll
+        for (int n = 0; n < Traits::NC8; ++n) {
+#pragma unroll
+            for (int c = 0; c < Atom::kCRegs; ++c)
+                scores[n][c] = 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < Traits::KD; ++k) {
+#pragma unroll
+            for (int n = 0; n < Traits::NC8; ++n) {
+                const uint8_t* row_ptr = keys + (n * 8 + group) * Traits::LD + k * 16 + tid_g * 2;
+                unsigned b[2];
+                b[0] = cvt_e4m3x2(*reinterpret_cast<const uint16_t*>(row_ptr));
+                b[1] = cvt_e4m3x2(*reinterpret_cast<const uint16_t*>(row_ptr + 8));
+                Atom::fma(scores[n], query[k], b, scores[n]);
+            }
+        }
+    }
+
+    static DEVICE_FORCEINLINE void values_fp8(const ScoreFragment& weights,
+                                              const uint8_t* __restrict__ sV,
+                                              int lane,
+                                              OutputFragment& Oacc) {
+        const int group = lane >> 2;
+        const int tid_g = lane & 3;
+#pragma unroll
+        for (int kt2 = 0; kt2 < Traits::KT2; ++kt2) {
+            unsigned Pa[Atom::kARegs];
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const auto& p = weights[2 * kt2 + n];
+                Pa[2 * n] = ElemTrait<T>::pack2(p[0], p[1]);
+                Pa[2 * n + 1] = ElemTrait<T>::pack2(p[2], p[3]);
+            }
+            const int r0 = kt2 * 16 + tid_g * 2;
+#pragma unroll
+            for (int n = 0; n < Traits::DN8; ++n) {
+                const int col = n * 8 + group;
+                const uint16_t v0 = static_cast<uint16_t>(sV[r0 * Traits::LD + col]) |
+                                    (static_cast<uint16_t>(sV[(r0 + 1) * Traits::LD + col]) << 8);
+                const uint16_t v1 = static_cast<uint16_t>(sV[(r0 + 8) * Traits::LD + col]) |
+                                    (static_cast<uint16_t>(sV[(r0 + 9) * Traits::LD + col]) << 8);
+                unsigned b[2] = {cvt_e4m3x2(v0), cvt_e4m3x2(v1)};
+                Atom::fma(Oacc[n], Pa, b, Oacc[n]);
+            }
+        }
+        __syncwarp();
+    }
 };
 
 } // namespace attention

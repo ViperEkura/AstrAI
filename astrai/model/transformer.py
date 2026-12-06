@@ -89,7 +89,10 @@ class TransformerModel(nn.Module):
         position_ids: Optional[Tensor] = None,
         *,
         logits_positions: Optional[Tensor] = None,
+        cu_seqlens: Optional[Tensor] = None,
     ) -> Dict[str, Tensor]:
+        if cu_seqlens is not None and input_mask is not None:
+            raise ValueError("cu_seqlens cannot be combined with input_mask")
         x = self.embed_tokens(input_ids)
         rotary_by_type = {
             kind: embedding(x, position_ids)
@@ -107,6 +110,7 @@ class TransformerModel(nn.Module):
                 mask.tensor,
                 kv_cache,
                 mask.is_causal,
+                cu_seqlens=cu_seqlens,
             )
             x = layer_output["hidden_states"]
             stats = layer_output.get("router_stats")

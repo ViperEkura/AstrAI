@@ -6,6 +6,7 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 from torch import Tensor
+from torch.nn.attention.varlen import varlen_attn
 
 from astrai.extension.backend.attention.common import _cache_view, repeat_kv
 
@@ -109,8 +110,6 @@ def forward(
 
 
 def forward_varlen(q, k, v, qs, ks, is_causal, scale):
-    if torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
-        raise RuntimeError("varlen attention supports forward only")
     if q.ndim != 3 or k.ndim != 3 or k.shape != v.shape:
         raise ValueError("expected matching THD Q/K/V layouts")
     if ks is None and q.size(0) != k.size(0):
@@ -127,7 +126,8 @@ def forward_varlen(q, k, v, qs, ks, is_causal, scale):
             raise ValueError("expected contiguous int32 segment offsets on Q's device")
     if qs.numel() != ks.numel():
         raise ValueError("Q and KV segment counts must match")
-    qoffs, koffs = qs.tolist(), ks.tolist()
+    qoffs = qs.tolist()
+    koffs = qoffs if ks is qs else ks.tolist()
     for offsets, tokens in ((qoffs, q.size(0)), (koffs, k.size(0))):
         if (
             offsets[0] != 0
@@ -135,6 +135,29 @@ def forward_varlen(q, k, v, qs, ks, is_causal, scale):
             or any(a > b for a, b in zip(offsets, offsets[1:]))
         ):
             raise ValueError("invalid segment offsets")
+    q_lens = [b - a for a, b in zip(qoffs, qoffs[1:])]
+    k_lens = q_lens if ks is qs else [b - a for a, b in zip(koffs, koffs[1:])]
+    if (
+        q.is_cuda
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and 0 < q.size(-1) <= 256
+        and q.size(-1) % 8 == 0
+        and all(n > 0 for n in q_lens)
+        and all(n > 0 for n in k_lens)
+        and (not is_causal or all(ql <= kl for ql, kl in zip(q_lens, k_lens)))
+    ):
+        return varlen_attn(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            qs,
+            ks,
+            max(q_lens),
+            max(k_lens),
+            scale=scale,
+            window_size=(-1, 0) if is_causal else (-1, -1),
+            enable_gqa=q.size(1) != k.size(1),
+        )
     result = []
     for i in range(len(qoffs) - 1):
         qr = q[qoffs[i] : qoffs[i + 1]]

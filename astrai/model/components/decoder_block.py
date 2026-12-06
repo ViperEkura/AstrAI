@@ -65,6 +65,7 @@ class DecoderBlock(nn.Module):
         attention_mask: Optional[Tensor] = None,
         kv_cache: Optional[KVCache] = None,
         is_causal: bool = False,
+        cu_seqlens: Optional[Tensor] = None,
     ) -> DecoderOutput:
         attn_output = self.attention(
             self.input_norm(x),
@@ -72,6 +73,7 @@ class DecoderBlock(nn.Module):
             attention_mask,
             kv_cache,
             is_causal,
+            cu_seqlens=cu_seqlens,
         )
         x = attn_output + x
         normalized = self.post_attention_norm(x)

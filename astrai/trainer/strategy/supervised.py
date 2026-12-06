@@ -23,6 +23,7 @@ from astrai.trainer.strategy.factory import StrategyFactory
 from astrai.trainer.strategy.ops import (
     ForwardResult,
     _is_packed,
+    make_cu_seqlens,
     make_doc_boundary_mask,
 )
 
@@ -204,24 +205,38 @@ class SFTStrategy(_CEStrategy):
             [1, 1, 1, 1],
         )
 
+    def _supports_varlen(self) -> bool:
+        unwrapped = self.model
+        while hasattr(unwrapped, "_orig_mod") or hasattr(unwrapped, "module"):
+            unwrapped = getattr(unwrapped, "_orig_mod", None) or unwrapped.module
+        inner = getattr(unwrapped, "model", unwrapped)
+        layer_types = getattr(inner, "layer_types", None)
+        return layer_types is not None and "gdn" not in layer_types
+
     def forward_tokens(self, batch: Dict[str, Tensor]) -> ForwardResult:
         position_ids = batch["position_ids"]
         # Unpacked positions make the doc-boundary mask plain causality, so
         # pass None and take the is_causal fast path — the only form ring
         # attention accepts.  shard_spec has rejected packed documents
         # before a sharded forward gets here.
-        input_mask = (
-            make_doc_boundary_mask(position_ids) if _is_packed(position_ids) else None
-        )
+        input_mask = None
+        cu_seqlens = None
+        if _is_packed(position_ids):
+            if self._supports_varlen():
+                cu_seqlens = make_cu_seqlens(position_ids)
+            else:
+                input_mask = make_doc_boundary_mask(position_ids)
         targets = batch["target_ids"]
         if self.loss_backend == "cuda_linear_ce":
             targets = targets.masked_fill(~batch["loss_mask"], -100)
-        return self._forward_ce(
-            targets,
-            input_ids=batch["input_ids"],
-            position_ids=position_ids,
-            input_mask=input_mask,
-        )
+        model_kwargs = {
+            "input_ids": batch["input_ids"],
+            "position_ids": position_ids,
+            "input_mask": input_mask,
+        }
+        if cu_seqlens is not None:
+            model_kwargs["cu_seqlens"] = cu_seqlens
+        return self._forward_ce(targets, **model_kwargs)
 
     def reduce_loss(
         self, forward: ForwardResult, batch: Dict[str, Tensor]

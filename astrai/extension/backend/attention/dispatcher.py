@@ -107,7 +107,7 @@ def attention(
 
     Without a cache, BSHD selects dense attention and THD requires prefix sums.
     Cache inputs are BSHD, packed THD with offsets, or one THD row per request.
-    Cache attention uses the default scale; varlen currently supports forward only.
+    Cache attention uses the default scale.
     The inference runner owns graph scratch in ``workspace``.
     """
     # Only reject ambiguous routing options here; each implementation checks tensors.

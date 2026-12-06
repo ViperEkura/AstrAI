@@ -27,9 +27,20 @@ def scaled_dot_product_attention(
     layer_id: int,
     mask: Optional[Tensor],
     is_causal: bool,
+    cu_seqlens: Optional[Tensor] = None,
 ) -> Tensor:
     """Bind the model layer's cache metadata to the tensor-only attention call."""
     if kv_cache is None:
+        if cu_seqlens is not None:
+            shape = q.shape
+            out = attention(
+                q.reshape(-1, shape[-2], shape[-1]),
+                k.reshape(-1, k.size(-2), k.size(-1)),
+                v.reshape(-1, v.size(-2), v.size(-1)),
+                cu_seqlens_q=cu_seqlens,
+                is_causal=is_causal,
+            )
+            return out.view(shape)
         return attention(q, k, v, mask=mask, is_causal=is_causal)
     shape = q.shape
     k_cache, v_cache = kv_cache.layer(layer_id)
@@ -121,6 +132,7 @@ class GQA(nn.Module):
         attn_mask: Tensor = None,
         kv_cache: Optional[KVCache] = None,
         is_causal: bool = False,
+        cu_seqlens: Optional[Tensor] = None,
     ) -> Tensor:
         q = self._split_heads(self.q_proj(x), self.n_heads)
         k = self._split_heads(self.k_proj(x), self.n_kv_heads)
@@ -148,6 +160,7 @@ class GQA(nn.Module):
             layer_id=self.layer_id,
             mask=attn_mask,
             is_causal=is_causal,
+            cu_seqlens=cu_seqlens,
         )
         sdqa_out = sdqa_out.reshape(*x.shape[:-1], self.n_heads * self.head_dim)
 
@@ -214,6 +227,7 @@ class MLA(nn.Module):
         attn_mask: Tensor = None,
         kv_cache: Optional[KVCache] = None,
         is_causal: bool = False,
+        cu_seqlens: Optional[Tensor] = None,
     ) -> Tensor:
         q = self.q_proj(x)
         q = q.reshape(*x.shape[:-1], self.n_heads, self.head_dim)
@@ -250,6 +264,7 @@ class MLA(nn.Module):
             layer_id=self.layer_id,
             mask=attn_mask,
             is_causal=is_causal,
+            cu_seqlens=cu_seqlens,
         )
         attn_out = attn_out.reshape(*x.shape[:-1], self.n_heads * self.head_dim)
 
@@ -456,7 +471,12 @@ class GDN(nn.Module):
         attn_mask: Optional[Tensor] = None,
         kv_cache: Optional[KVCache] = None,
         is_causal: bool = True,
+        cu_seqlens: Optional[Tensor] = None,
     ) -> Tensor:
+        if cu_seqlens is not None:
+            raise NotImplementedError(
+                "Gated DeltaNet does not support cu_seqlens packed attention"
+            )
         if kv_cache is not None:
             raise NotImplementedError(
                 "Gated DeltaNet inference state is not wired into the paged cache; call "

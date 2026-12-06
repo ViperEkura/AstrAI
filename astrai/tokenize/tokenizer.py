@@ -276,6 +276,7 @@ class AutoTokenizer:
         add_generation_prompt: bool = True,
         return_assistant_tokens_mask: bool = False,
         enable_thinking: Optional[bool] = None,
+        strip_history_thinking: bool = False,
         **kwargs,
     ) -> Union[str, List[int], List[str], List[List[int]], Dict[str, Any]]:
         """Apply the chat template and optionally tokenize.
@@ -298,6 +299,8 @@ class AutoTokenizer:
             return_assistant_tokens_mask: Return input_ids and assistant_masks
                 from template generation blocks, using full-text token offsets.
             enable_thinking: Optional per-request thinking mode. Omit to use the template default.
+            strip_history_thinking: Drop reasoning_content and <think> blocks from
+                assistant turns before the last user turn.
             **kwargs: Additional template variables.
 
         Returns:
@@ -313,6 +316,8 @@ class AutoTokenizer:
             if not isinstance(enable_thinking, bool):
                 raise ValueError("enable_thinking must be a boolean")
             kwargs["enable_thinking"] = enable_thinking
+        if not isinstance(strip_history_thinking, bool):
+            raise ValueError("strip_history_thinking must be a boolean")
 
         is_batch = bool(messages) and isinstance(messages[0], list)
         if return_assistant_tokens_mask:
@@ -330,10 +335,16 @@ class AutoTokenizer:
         for conversation in conversations:
             if return_assistant_tokens_mask:
                 text, spans = self._chat_template.render_with_spans(
-                    conversation, **kwargs
+                    conversation,
+                    strip_history_thinking=strip_history_thinking,
+                    **kwargs,
                 )
             else:
-                text = self._chat_template.render(conversation, **kwargs)
+                text = self._chat_template.render(
+                    conversation,
+                    strip_history_thinking=strip_history_thinking,
+                    **kwargs,
+                )
             if not return_assistant_tokens_mask:
                 rendered.append(text)
                 continue

@@ -10,6 +10,8 @@ orchestrates both modes as a façade.
 from abc import ABC, abstractmethod
 from typing import Dict, List, Optional, Tuple
 
+from astrai.tokenize.chat_template import strip_history_thinking_messages
+
 
 def _extract_domain(item: Dict, domain_key: Optional[str]) -> str:
     if not domain_key:
@@ -41,9 +43,20 @@ class SectionRenderer:
                 messages = item.get(field)
                 if not isinstance(messages, list) or not messages:
                     continue
+                if config.input.strip_history_thinking:
+                    messages = strip_history_thinking_messages(messages)
+                enable_thinking = item.get("enable_thinking")
+                if enable_thinking is None:
+                    enable_thinking = config.input.enable_thinking
+                template_kwargs = {}
+                if enable_thinking is not None:
+                    template_kwargs["enable_thinking"] = enable_thinking
                 for msg in messages:
                     rendered = tokenizer.apply_chat_template(
-                        [msg], tokenize=False, add_generation_prompt=False
+                        [msg],
+                        tokenize=False,
+                        add_generation_prompt=False,
+                        **template_kwargs,
                     )
                     plan.append(
                         (
@@ -306,13 +319,20 @@ class SingleOutputMaskBuilder(BaseMaskBuilder):
             messages = item.get(field)
             if not isinstance(messages, list) or not messages:
                 raise ValueError("Chat SFT requires a non-empty messages list")
-            rendered = tokenizer.apply_chat_template(
-                messages,
-                tools=item.get("tools") or [],
-                tokenize=True,
-                add_generation_prompt=False,
-                return_assistant_tokens_mask=True,
-            )
+            enable_thinking = item.get("enable_thinking")
+            if enable_thinking is None:
+                enable_thinking = config.input.enable_thinking
+            template_kwargs = {
+                "tools": item.get("tools") or [],
+                "tokenize": True,
+                "add_generation_prompt": False,
+                "return_assistant_tokens_mask": True,
+            }
+            if enable_thinking is not None:
+                template_kwargs["enable_thinking"] = enable_thinking
+            if config.input.strip_history_thinking:
+                template_kwargs["strip_history_thinking"] = True
+            rendered = tokenizer.apply_chat_template(messages, **template_kwargs)
             ids, mask = rendered["input_ids"], rendered["assistant_masks"]
             if not any(mask):
                 raise ValueError(

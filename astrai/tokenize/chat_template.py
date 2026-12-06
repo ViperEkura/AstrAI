@@ -1,4 +1,5 @@
 import json
+import re
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime
@@ -118,6 +119,29 @@ def normalize_tool_messages(messages):
     return result
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
+
+
+def strip_history_thinking_messages(messages: List[MessageType]) -> List[MessageType]:
+    """Drop reasoning_content and <think> blocks from assistant turns before the last user turn."""
+    result = deepcopy(messages)
+    last_user_idx = -1
+    for idx, msg in enumerate(result):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            last_user_idx = idx
+    if last_user_idx <= 0:
+        return result
+    for idx in range(last_user_idx):
+        msg = result[idx]
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        msg.pop("reasoning_content", None)
+        content = msg.get("content")
+        if isinstance(content, str) and "<think>" in content:
+            msg["content"] = _THINK_BLOCK_RE.sub("", content)
+    return result
+
+
 class ChatTemplate:
     """A chat template with Jinja2 rendering support.
 
@@ -199,10 +223,20 @@ class ChatTemplate:
             special_tokens=special_tokens,
         )
 
+    @staticmethod
+    def _prepare_messages(
+        messages: List[MessageType], *, strip_history_thinking: bool = False
+    ) -> List[MessageType]:
+        prepared = normalize_tool_messages(messages)
+        if strip_history_thinking:
+            prepared = strip_history_thinking_messages(prepared)
+        return prepared
+
     def render(
         self,
         messages: List[MessageType],
         system_prompt: Optional[str] = None,
+        strip_history_thinking: bool = False,
         **extra_variables: Any,
     ) -> str:
         """Render the template with given messages and variables.
@@ -210,6 +244,8 @@ class ChatTemplate:
         Args:
             messages: List of message dicts with 'role' and 'content'.
             system_prompt: Optional system prompt string.
+            strip_history_thinking: Drop reasoning_content and <think> blocks
+                from assistant turns before the last user turn.
             **extra_variables: Additional variables to pass to the template.
                 These override default_variables and special_tokens.
 
@@ -218,16 +254,22 @@ class ChatTemplate:
         """
         # Merge default variables, special tokens, and extra variables
         variables = {**self.default_variables, **self.special_tokens, **extra_variables}
-        variables["messages"] = normalize_tool_messages(messages)
+        variables["messages"] = self._prepare_messages(
+            messages, strip_history_thinking=strip_history_thinking
+        )
         if system_prompt is not None:
             variables["system_prompt"] = system_prompt
 
         return self._compiled.render(**variables)
 
-    def render_with_spans(self, messages, **extra_variables):
+    def render_with_spans(
+        self, messages, *, strip_history_thinking: bool = False, **extra_variables
+    ):
         """Render once and track template-declared generation regions."""
         variables = {**self.default_variables, **self.special_tokens, **extra_variables}
-        variables["messages"] = normalize_tool_messages(messages)
+        variables["messages"] = self._prepare_messages(
+            messages, strip_history_thinking=strip_history_thinking
+        )
         tracker = {"position": 0, "spans": [], "inside": False}
         token = _generation_tracker.set(tracker)
         parts = []

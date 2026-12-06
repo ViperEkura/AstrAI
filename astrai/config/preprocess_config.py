@@ -36,6 +36,8 @@ class InputConfig(BaseConfig):
 
     Args:
         chat_template_mask (bool): Render full conversations and supervise template generation blocks instead of role masks. Defaults to False.
+        enable_thinking (Optional[bool]): Default thinking mode passed to chat templates; per-record ``enable_thinking`` overrides it. Defaults to None.
+        strip_history_thinking (bool): Drop ``reasoning_content`` and ``<think>`` blocks from assistant turns before the last user turn. Defaults to False.
         sections (Optional[List[Dict]]): Section list for single-output mode. Defaults to None.
         sources (Optional[Dict[str, Dict]]): Source map for multi-output mode, DPO/GRPO. Defaults to None.
     """
@@ -43,6 +45,8 @@ class InputConfig(BaseConfig):
     sections: Optional[List[Dict]] = None
     sources: Optional[Dict[str, Dict]] = None
     chat_template_mask: bool = False
+    enable_thinking: Optional[bool] = None
+    strip_history_thinking: bool = False
 
     def __post_init__(self):
         if self.chat_template_mask and (

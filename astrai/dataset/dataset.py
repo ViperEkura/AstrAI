@@ -75,18 +75,22 @@ def dpo_tokenize(
     record: Dict,
     tokenizer,
     max_len: int = 2048,
+    *,
+    enable_thinking: Optional[bool] = None,
+    strip_history_thinking: bool = False,
 ) -> Optional[Dict]:
     """Tokenize one DPO record into chosen/rejected + masks.
 
     Applies the tokenizer's chat template so token sequences match the
     SFT checkpoint's format.  Prompt is rendered with
-    ``add_generation_prompt=True``; chosen/rejected are appended as a
-    single assistant turn.
+    ``add_generation_prompt=True``; chosen/rejected are appended as
+    assistant message(s), preserving ``reasoning_content`` and ``tool_calls``.
 
     Accepts:
 
     - Flat:   ``{"prompt": str, "chosen": str, "rejected": str}``
     - Conv:   ``{"prompt": [{role, content}, ...], "chosen": [...], ...}``
+    - Dict:   ``{"prompt": ..., "chosen": {content, reasoning_content, ...}, ...}``
     - Legacy: ``{"input": str, "chosen": str, "rejected": str}``
 
     No packing, no ``position_ids`` — DPO sequences are independent.
@@ -98,23 +102,32 @@ def dpo_tokenize(
         return None
 
     prompt_messages = _to_messages(prompt)
-    chosen_text = _extract_text(chosen)
-    rejected_text = _extract_text(rejected)
-    if chosen_text is None or rejected_text is None:
+    chosen_tail = _to_assistant_messages(chosen)
+    rejected_tail = _to_assistant_messages(rejected)
+    if chosen_tail is None or rejected_tail is None:
         return None
-    chosen_messages = prompt_messages + [{"role": "assistant", "content": chosen_text}]
-    rejected_messages = prompt_messages + [
-        {"role": "assistant", "content": rejected_text}
-    ]
+    chosen_messages = prompt_messages + chosen_tail
+    rejected_messages = prompt_messages + rejected_tail
+
+    effective_thinking = record.get("enable_thinking")
+    if effective_thinking is None:
+        effective_thinking = enable_thinking
+    template_kwargs = {}
+    if record.get("tools"):
+        template_kwargs["tools"] = record["tools"]
+    if effective_thinking is not None:
+        template_kwargs["enable_thinking"] = effective_thinking
+    if strip_history_thinking:
+        template_kwargs["strip_history_thinking"] = True
 
     prompt_ids = tokenizer.apply_chat_template(
-        prompt_messages, tokenize=True, add_generation_prompt=True
+        prompt_messages, tokenize=True, add_generation_prompt=True, **template_kwargs
     )
     ch_ids = tokenizer.apply_chat_template(
-        chosen_messages, tokenize=True, add_generation_prompt=False
+        chosen_messages, tokenize=True, add_generation_prompt=False, **template_kwargs
     )
     re_ids = tokenizer.apply_chat_template(
-        rejected_messages, tokenize=True, add_generation_prompt=False
+        rejected_messages, tokenize=True, add_generation_prompt=False, **template_kwargs
     )
 
     full_ch = ch_ids[:max_len]
@@ -143,14 +156,17 @@ def _to_messages(value) -> List:
     return [{"role": "user", "content": str(value)}]
 
 
-def _extract_text(value) -> Optional[str]:
-    """Accept str or conversation list; return plain text."""
+def _to_assistant_messages(value) -> Optional[List[Dict]]:
+    """Accept str, message dict, or message list; preserve reasoning/tool fields."""
     if value is None:
         return None
     if isinstance(value, str):
-        return value
+        return [{"role": "assistant", "content": value}]
+    if isinstance(value, dict):
+        return [{"role": "assistant", **value}]
     if isinstance(value, list):
-        return "".join(m.get("content", "") for m in value if isinstance(m, dict))
+        msgs = [{"role": "assistant", **m} for m in value if isinstance(m, dict)]
+        return msgs if msgs else None
     return None
 
 

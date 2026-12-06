@@ -71,6 +71,7 @@ Requires Python 3.12+ and PyTorch 2.13.0. The demo requires CUDA.
 git clone https://github.com/ViperEkura/AstrAI.git
 cd AstrAI
 pip install -e .
+# or pip install --no-build-isolation -e . to build optional CUDA kernels (otherwise uses PyTorch backend)
 python scripts/demo/download.py
 python scripts/demo/stream_chat.py
 ```

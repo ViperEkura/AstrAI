@@ -65,6 +65,7 @@ Attention 等算子提供可选择的 Torch 和加速后端；模块边界与扩
 git clone https://github.com/ViperEkura/AstrAI.git
 cd AstrAI
 pip install -e .
+# 或 pip install --no-build-isolation -e . 编译可选 CUDA 内核（否则走 PyTorch 原生后端）
 python scripts/demo/download.py
 python scripts/demo/stream_chat.py
 ```

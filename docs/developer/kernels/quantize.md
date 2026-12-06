@@ -235,3 +235,13 @@ requests and the fixed three-element result. History updates use
 `quantize_scaled` with integer-exponent margin and `quant_max`. There are no
 compatibility wrappers or separate int8 exports. The Python adapter does
 not forward native scratch constants through module `__getattr__`.
+
+## OCP MXFP8 Block Quantization (`quantize_mxfp8`)
+
+`quantize_mxfp8(x, *, dtype=torch.float8_e4m3fn) -> (q, scales)`
+(`csrc/include/kernel/quantize/mxfp8.cuh`) quantizes the last dimension `K`
+(`K % 32 == 0`) in 32-element blocks using 8-thread warp butterfly reductions
+and bit-level ceiling UE8M0 scales. It returns `(q, scales)` where `q` has
+`x.shape` in `float8_e4m3fn` or `float8_e5m2` and `scales` is a contiguous
+`uint8` UE8M0 tensor of shape `(*x.shape[:-1], K // 32)` consumed directly by
+SM120 block-scaled `quant_gemm`.

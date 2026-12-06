@@ -211,13 +211,12 @@ Python layer (two levels): `astrai/extension/kernel/quantize.py` and
 module). `astrai/extension/policy/quantization/autocast.py` owns the FP8
 strategy: recipes, history / dynamic scaling and `fp8_autocast`. The same quantize
 adapter executes FP8 and int8 casts with caller-provided multipliers.
-The composed fp8 linear —
-quantize, ring fold/advance, the weight-cast cache and all three GEMMs — lives in C++
-(`csrc/gemm/fp8/linear.cu`, compiled into the `gemm` module
-where the GEMM dispatch state lives) behind a single Python->C++ crossing;
-the strategy layer routes `aten::linear` to it on CUDA. The aten override
-installs lazily on the first fp8 activation (autocast enter or the global
-enable), so importing the module is dispatcher-neutral.
+FP8 linear is composed in Python (`astrai/extension/policy/quantization/state.py`)
+on top of stateless C++ primitives (`quantize` / `quantize_scaled` and `gemm` /
+`quant_gemm`). Each `Linear` module owns its `FP8LinearState` (`ScaleRing` +
+version-checked `WeightCast`), and `_FP8LinearFn` executes forward and backward
+GEMMs directly. No-grad / recompute passes read current scales without advancing
+history rings, and unaligned shapes are padded to 16-element alignment.
 
 The shared quantization interfaces and scale-publication math are described
 in [quantize.md](quantize.md). Their execution layer depends only on
@@ -612,8 +611,8 @@ extent for operand bytes. The fitted loop term is zero for byte pairs and
 the warp MMA instruction count. TMA residency includes ring padding and barriers.
 
 **Python API.** `plan.py` owns configuration and probe; `autotune.py` owns
-measurements, cache rows and persistence. FP8 slots and autocast routing are
-owned separately by `fp8_slots.py` and `autocast.py`.
+measurements, cache rows and persistence. FP8 Module-owned state and autocast routing are
+owned separately by `state.py` and `autocast.py`.
 
 ```python
 from astrai.extension import plan
@@ -654,3 +653,17 @@ producer is an elected thread of the math CTA, not a dedicated warp),
 NVRTC JIT, and MoE gather/grouped GEMM. Supported beyond the base design:
 strided-batch operands with broadcast, fp32 output, and the transposed
 output orientation (out_layout Dual) produced from one read.
+
+## SM120 Native MXFP8 and Split-K GEMM
+
+- **OCP MXFP8 block scaling (`sm_120a`)**: passing contiguous `uint8` UE8M0
+  block-scale tensors (`[M, K/32]` and `[N, K/32]`, produced by
+  `quantize_mxfp8`) as `a_scale` / `b_scale` to `quant_gemm` automatically
+  dispatches to `Sm120Mma` (`mma.sync.aligned.kind::mxf8f6f4.block_scale`).
+  Scales are preloaded per K-tile in `GemmCollectiveMainloop` under a
+  compile-time `kMxScale` specialization so per-tensor FP8 incurs zero overhead.
+- **Automatic Split-K**: for small-M decode and high-K shapes (`K >= 1024`,
+  `batch * M * N <= 1024^2`, and 2D tiles under-subscribing SMs), `gemm/entry.cu`
+  partitions K-tiles across `grid.z = batch * split_k`, writes FP32 partials via
+  `GemmCollectiveEpilogue::write_split_k`, and reduces them with fused bias in
+  `split_k_reduce_kernel`.

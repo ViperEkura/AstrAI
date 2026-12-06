@@ -343,3 +343,16 @@ with the UT solve's backward, and the chunk-local cumsum — are not written yet
 and the reference `chunk_gated_delta_rule` remains the only complete trainable
 path. Autograd through the reference is the ground truth for checking a complete
 backward kernel; a separate backward wrapper is unnecessary.
+
+## FP8 (E4M3) Paged KV Cache
+
+`attention_with_kvcache` accepts `float8_e4m3fn` `k_cache` and `v_cache` along
+with optional scalar `k_scale` and `v_scale` (default `1.0`), halving KV cache
+memory while keeping `q`, `k_new`, `v_new`, and output in BF16/FP16:
+
+- `append_kv_fp8` quantizes incoming `k_new` / `v_new` into the paged E4M3 pool.
+- `PagedKVFp8` stages FP8 KV tiles asynchronously into shared memory via
+  `cp.async<8>`, preserving double-buffered overlap with MMA.
+- `AttentionMma::scores_fp8` and `values_fp8` dequantize E4M3 pairs in
+  registers using PTX `cvt.rn.f16x2.e4m3x2`; `k_scale` folds into `p.scale` and
+  `v_scale` folds into the epilogue normalization (`p.v_scale / l`).

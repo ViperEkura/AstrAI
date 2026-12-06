@@ -13,13 +13,13 @@ maps to one family of translation units under `csrc/` (headers live in the `csrc
 |--------|------|-------------|
 | `attention` | `attention/attention.cu` | Dense attention |
 | `attention_varlen` | `attention/varlen.cu` | Forward attention over contiguous packed segments |
-| `attention_with_kvcache` | `attention/cache.cu` | Append K/V and attend over physical pages |
+| `attention_with_kvcache` | `attention/cache.cu` | Append K/V and attend over BF16/FP16 or E4M3 FP8 physical pages |
 | `newton_schulz` | `newton_schulz/{bindings,entry,kernels}.cu` | Generic BF16 SYRK/SYMM with measured tile dispatch |
 | `rotary_emb` | `rotary_emb.cu` | Fused rotary forward and input gradient |
 | `swiglu` | `swiglu.cu` | Fused SwiGLU forward and both input gradients |
 | `cross_entropy` | `cross_entropy.cu` | Fused cross-entropy and chunked linear cross-entropy |
-| `quantize` | `quantize/bindings.cu` + `quantize/entry.cu` | Shared FP8/int8 quantization kernels (sm_80+) |
-| `gemm` | `gemm/entry.cu` + `gemm/instantiations/*.cu` | Tensor-core GEMM: BF16/INT8 and mixed pairs on sm_80+, native FP8 on sm_89+ |
+| `quantize` | `quantize/bindings.cu` + `quantize/entry.cu` | Shared FP8/int8 and OCP MXFP8 (`quantize_mxfp8`) quantization kernels (sm_80+) |
+| `gemm` | `gemm/entry.cu` + `gemm/instantiations/*.cu` | Tensor-core GEMM: BF16/INT8/FP8, SM120 MXFP8 block scales, and automatic Split-K |
 
 Additionally, optimized `.cuh` variants with tensor-core MMA (Matrix Multiply-Accumulate) exist:
 
@@ -34,23 +34,13 @@ Additionally, optimized `.cuh` variants with tensor-core MMA (Matrix Multiply-Ac
 |---|---|---|---|
 | SYRK / SYMM | [symmetric.md](symmetric.md) | `csrc/newton_schulz/` | `astrai/extension/backend/newton_schulz.py`; adapter `astrai/extension/kernel/newton_schulz.py` |
 | Muon Newton-Schulz | [muon_ns.md](muon_ns.md) | SYRK/SYMM or Torch | `astrai/extension/backend/newton_schulz.py` |
-| Quantize (FP8 / int8) | [quantize.md](quantize.md) | `csrc/quantize/` (bindings + entry; headers: `csrc/include/`) | `astrai/extension/kernel/quantize.py`; FP8 strategy `astrai/extension/policy/quantization/autocast.py` (`fp8_autocast`, aten::linear override) |
+| Quantize (FP8 / int8) | [quantize.md](quantize.md) | `csrc/quantize/` (bindings + entry; headers: `csrc/include/`) | `astrai/extension/kernel/quantize.py`; FP8 strategy `astrai/extension/policy/quantization/autocast.py` (`fp8_autocast`, Module-owned `state.py`) |
 | GEMM / Linear (bf16 · fp8 · w8a16 · w8a8) | [gemm.md](gemm.md) | `csrc/gemm/` (headers: `csrc/include/`) | adapter `astrai/extension/kernel/gemm.py` |
 | Attention (decode / paged / split-Q prefill, MMA variants) | [attention.md](attention.md) | `csrc/attention/` (module `attention`; headers: `csrc/include/`) | `astrai/extension/kernel/attention.py`; dispatch `astrai/extension/backend/attention/dispatcher.py` |
 | Gated DeltaNet (chunked fwd prep / bwd output stage) | [attention.md](attention.md) (§GDN) | `csrc/gated_deltanet/` (headers: `csrc/include/`) | `astrai/extension/kernel/gdn.py` |
 | Rotary embedding | [rotary.md](rotary.md) | `csrc/rotary_emb.cu` | `astrai/extension/kernel/rotary.py`; dispatch `astrai/extension/backend/rotary.py` |
 | SwiGLU | [swiglu.md](swiglu.md) | `csrc/swiglu.cu` | `astrai/extension/kernel/swiglu.py`; dispatch `astrai/extension/backend/swiglu.py` |
 | Cross-entropy | [cross_entropy.md](cross_entropy.md) | `csrc/cross_entropy.cu` | `astrai/extension/kernel/cross_entropy.py`; `astrai/trainer/strategy/supervised.py` |
-
-One entry the table does not spell out: `gemm/` also carries the **fp8
-training** linear — `gemm/fp8/linear.cu` (the composed forward *and* backward in
-one C++ `autograd::Function`) with scale rings in `gemm/fp8/ring.h`,
-cast caches in `gemm/fp8/cache.h`, and registry definitions in
-`gemm/fp8/state.h`. `gemm/fp8/runtime.cu` owns the single process state,
-checkpoint interface, and Python registration. Its Python entry is the strategy
-layer `astrai/extension/policy/quantization/autocast.py` (`fp8_autocast`, recipe/format policy),
-and it ships inside the `gemm` module so the dispatch state — plan table,
-planner mode, staging switches — has exactly one owner.
 
 Conventions: every operator doc leads with its **math contract** — if the
 contract and the kernel disagree, one of them is a bug, fixed in the same
@@ -173,9 +163,9 @@ astrai/extension/
 │   ├── gemm/               # Plan configuration and runtime autotuning
 │   │   ├── plan.py
 │   │   └── autotune.py
-│   └── quantization/       # FP8 region policy and stable module slots
+│   └── quantization/       # FP8 region policy and Module-owned state
 │       ├── autocast.py
-│       └── fp8_slots.py
+│       └── state.py
 └── _C_*                    # Compiled .so or .pyd modules
 ```
 

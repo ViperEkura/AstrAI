@@ -2,7 +2,6 @@
 
 import logging
 import math
-import os
 import threading
 import time
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import torch
 
+from astrai import envs
 from astrai.extension.runtime.loader import get_module
 
 logger = logging.getLogger(__name__)
@@ -138,12 +138,10 @@ class GemmAutotuner:
         self._vocab: Optional[Sequence[Sequence[int]]] = None
         self._tuned = 0
         self._max_shapes = int(
-            os.environ.get(ENV_MAX_SHAPES, DEFAULT_MAX_SHAPES)
-            if max_shapes is None
-            else max_shapes
+            envs.ASTRAI_GEMM_TUNE_MAX_SHAPES if max_shapes is None else max_shapes
         )
         self._trigger = int(
-            os.environ.get(ENV_TRIGGER, DEFAULT_TRIGGER) if trigger is None else trigger
+            envs.ASTRAI_GEMM_TUNE_TRIGGER if trigger is None else trigger
         )
         self._cache_dir = cache_dir
         self._cache_path: Optional[Path] = None
@@ -194,10 +192,7 @@ class GemmAutotuner:
             except Exception:  # noqa: BLE001 — skip unsupported pairs
                 continue
             self._perf_of[(dt_a, dt_b)] = int(info["perf_class"])
-        cache_dir = Path(
-            self._cache_dir
-            or os.environ.get(ENV_CACHE_DIR, "~/.astrai/cache/gemm_plans")
-        ).expanduser()
+        cache_dir = Path(self._cache_dir or envs.ASTRAI_GEMM_TUNE_DIR).expanduser()
         self._cache_path = cache_dir / f"{device_signature(self._facts)}.rows"
         self._rows = self._load_rows(self._cache_path)
         self._install()

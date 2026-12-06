@@ -4,6 +4,8 @@ import signal
 import threading
 from contextlib import contextmanager
 
+from astrai import envs
+
 logger = logging.getLogger(__name__)
 
 _early_stop = threading.Event()
@@ -58,7 +60,7 @@ def _early_handler(signum: int, frame):
     _early_stop.set()
     if _active_context is not None:
         _active_context.request_stop()
-    if os.environ.get("ASTRAI_RANK_CHILD"):
+    if envs.ASTRAI_RANK_CHILD:
         _notify_parent(signum)
 
 

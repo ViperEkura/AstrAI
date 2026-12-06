@@ -1,5 +1,4 @@
 import logging
-import os
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -8,6 +7,7 @@ from typing import TYPE_CHECKING, Any, List, Optional
 import torch
 from torch import Tensor
 
+from astrai import envs
 from astrai.config.inference_config import InferenceConfig
 from astrai.extension.backend.attention import cuda as attention_cuda
 from astrai.extension.runtime.context import OpSelection, snapshot_op_selection
@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 def select_inference_ops(config, device, dtype: torch.dtype) -> OpSelection:
     """Resolve engine attention and configure BLAS before graph capture."""
     selection = snapshot_op_selection()
-    if os.environ.get("ASTRAI_BATCH_INVARIANT") != "1":
+    if not envs.ASTRAI_BATCH_INVARIANT:
         return selection
 
     if torch.device(device).type != "cuda" or dtype != torch.bfloat16:

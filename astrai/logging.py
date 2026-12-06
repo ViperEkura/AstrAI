@@ -1,6 +1,6 @@
 import logging
-import os
 
+from astrai import envs
 from astrai.parallel.setup import get_rank, get_world_size
 
 
@@ -24,7 +24,7 @@ def setup_logging(level: str = "INFO"):
     logger = logging.getLogger("astrai")
     if logger.handlers:
         return
-    level_name = os.environ.get("ASTR_LOG_LEVEL", level).upper()
+    level_name = envs.ASTRAI_LOG_LEVEL or level.upper()
     logger.setLevel(getattr(logging, level_name, logging.INFO))
     handler = logging.StreamHandler()
     handler.addFilter(_DistributedContextFilter())

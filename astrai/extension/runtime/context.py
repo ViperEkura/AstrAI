@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, Dict, Optional, Tuple
+
+from astrai import envs
 
 logger = logging.getLogger(__name__)
 _OPERATIONS = frozenset(("attention", "rotary", "swiglu", "syrk", "symm"))
@@ -23,7 +24,7 @@ def _seed_process() -> Dict[str, str]:
     with _process_lock:
         if _process_choices is None:
             choices = {}
-            for item in os.environ.get("ASTR_OPS", "").split(","):
+            for item in envs.ASTRAI_OPS.split(","):
                 item = item.strip()
                 if not item:
                     continue

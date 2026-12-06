@@ -4,7 +4,6 @@ The runtime autotuner lives in autotune.py; kernel/gemm.py exposes the raw
 binding shapes used by benchmark tools.
 """
 
-import os
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -33,7 +32,9 @@ def note_launch(a, b, a_scale, b_scale, trans_a, trans_b, bias) -> None:
     global _autotuner_resolved
     if not _autotuner_resolved:
         _autotuner_resolved = True
-        if os.environ.get("ASTR_GEMM_AUTOTUNE", "") == "1":  # deprecated seed
+        from astrai import envs
+
+        if envs.ASTRAI_GEMM_AUTOTUNE:  # deprecated seed
             enable()
     if _autotuner is not None:
         _autotuner.note(a, b, a_scale, b_scale, trans_a, trans_b, bias)

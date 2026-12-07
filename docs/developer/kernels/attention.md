@@ -250,6 +250,13 @@ run inference:
 | `recurrent_gated_delta_rule` | `O(T)`, one step per token | agreement reference |
 | `recurrent_gated_delta_rule_step` | single token | `GDN.decode_step` |
 
+The chunked operator itself is an extension operator
+(`astrai/extension/backend/gdn.py`, family `gdn`): `chunk_gated_delta_rule` only
+forwards to `gdn_chunk`, so a call is served by the CUDA preparation kernel or by
+the float32 reference depending on the selection and the tensors. The two
+recurrent entries stay in the model layer, because they are the definition the
+chunked path is checked against rather than implementations to choose between.
+
 Chunk size defaults to 64 (the kernel convention) and any positive value must
 give the same result; the operator is checked against the per-token path at 16,
 32, 64 and 128. Causality comes from the lower-triangular decay mask, so the
@@ -272,15 +279,19 @@ Interface contract:
 recurrent matrix) and are validated to reproduce the training forward token for
 token. `GDN.forward` still rejects a KV cache: the paged cache stores
 token-indexed K/V, not a recurrent matrix, and wiring a state pool is not done.
-Packed-document boundaries are not interpreted either — `prefill` refuses a
-padding mask rather than folding pad rows into the state.
+Packed documents are supported through `cu_seqlens`, which gathers the segments
+into a padded batch and runs one chunked pass, so a segment's state never sees
+the token before it.
 
 Numerical agreement: the chunked and per-token paths agree to ~1e-6 absolute in
 float32 on these shapes, and their input gradients agree to ~1e-4.
 
-This PyTorch reference path supports right-padding masks in training, rejects
-non-right padding, and does not yet have a paged state pool or ReplaySSM-style
-decode bandwidth reduction.
+The intra-chunk UT transform is one batched `torch.linalg.solve_triangular` call
+rather than a per-row forward substitution, so the sequential depth lives inside
+cuBLAS instead of the autograd graph. This PyTorch reference path supports
+right-padding masks in training, rejects non-right padding, and does not yet have
+a paged state pool or ReplaySSM-style decode bandwidth reduction.
+
 
 ## Gated DeltaNet CUDA kernels
 
@@ -288,6 +299,14 @@ decode bandwidth reduction.
 is `gated_deltanet` and exposes `gated_deltanet_fwd` and `gated_deltanet_bwd`; the
 Python wrappers live in `astrai/extension/kernel/gdn.py`, where `gdn_fwd` mirrors the
 entry point it calls.
+
+The operator that selects between them is
+`astrai/extension/backend/gdn.py`: `gdn_chunk` dispatches to `_torch_chunked` or
+`_cuda_chunked` under the usual `gdn` family, and both run the shared
+`chunk_from_prepared` body. The kernel path therefore changes only how the
+inputs arrive (prepared and head-major instead of raw), never the arithmetic —
+which is also why its body can be tested by replaying the preparation in torch.
+
 
 ### `gated_deltanet_fwd`: preparation
 

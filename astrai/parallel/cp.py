@@ -33,14 +33,13 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 from torch.distributed.tensor.experimental import context_parallel
+from torch.distributed.tensor.experimental._context_parallel._attention import (
+    _cp_options,
+)
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from astrai.extension.runtime.context import snapshot_op_selection
 from astrai.parallel.topology import ParallelTopology
-
-from torch.distributed.tensor.experimental._context_parallel._attention import (
-    _cp_options,
-)
 
 logger = logging.getLogger(__name__)
 

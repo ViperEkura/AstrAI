@@ -65,7 +65,7 @@ for module boundaries and extension points.
 
 ## Run
 
-Requires Python 3.12+ and PyTorch 2.13.0. The demo requires CUDA.
+Requires Python 3.12+ and PyTorch 2.15.0 (CUDA 13.4 build). The demo requires CUDA.
 
 ```bash
 git clone https://github.com/ViperEkura/AstrAI.git

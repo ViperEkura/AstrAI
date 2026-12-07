@@ -223,10 +223,28 @@ registry. The spec records device, dtype, phase, backward need, and
 operator-specific capability facts for one forward call.
 
 Attention dispatches directly to module functions in `backend/attention/`.
-Rotary and SwiGLU use their own dispatchers; SYRK/SYMM keep shape planning in
-`policy.newton_schulz`. Exact compiled operations remain in `kernel/`. An
-explicit argument or `op_backend(...)` context is strict when unsupported.
-`ASTR_OPS` and `set_op(...)` are soft process defaults.
+Rotary, SwiGLU, MLA and Gated DeltaNet each use their own dispatcher;
+SYRK/SYMM keep shape planning in `policy.newton_schulz`. Exact compiled
+operations remain in `kernel/`. An explicit argument or `op_backend(...)`
+context is strict when unsupported. `ASTR_OPS` and `set_op(...)` are soft
+process defaults.
+
+The families are named `attention`, `gdn`, `mla`, `rotary`, `swiglu`, `syrk` and
+`symm`. A family name missing from `runtime/context.py`'s `_OPERATIONS` cannot
+be selected at all — the context call raises and the env entry is dropped — so
+adding a dispatcher means adding its name there too.
+`tests/extension/test_families.py` pins that.
+
+The Muon update is the one operator with no family of its own: `torch.optim` now
+ships Muon, so `ShardedMuon` subclasses `torch.optim.Muon` and runs torch's own
+single-tensor step. The in-tree part is only the Newton-Schulz kernels behind
+`use_ns_kernels`, which replace the orthogonalization inside that step.
+
+`mla` is the one family with no compiled implementation: the absorbed-decode
+kernel it was prototyped with measured 0.4x-1.2x of torch's scaled dot product
+attention on an RTX 5060 Ti, so it was dropped and the reference is the only
+implementation. `MLADispatcher.select` is where a faster kernel would be added;
+until then asking for anything but `torch` fails loudly.
 
 ```python
 from astrai.extension import attention, op_backend
@@ -248,7 +266,7 @@ When extending this package:
 | Add a pybind call for a compiled kernel | `astrai/extension/kernel/` |
 | Add argument translation required by the compiled ABI | `astrai/extension/kernel/` |
 | Add an implementation to an operator | Extend that operator's `select` and capability check in `backend/` |
-| Add a new operator | Add an `OpSpec` and `OpDispatcher` subclass plus its public entry point |
+| Add a new operator | Add an `OpSpec` and `OpDispatcher` subclass plus its public entry point, and register its family name in `runtime/context.py` |
 | Add an attention implementation | Add functions under `backend/attention/` and update `AttentionDispatcher.select` |
 | Add attention KV cache behavior | `astrai/extension/backend/attention/` |
 | Expose a supported user-facing symbol | `astrai/extension/__init__.py` |

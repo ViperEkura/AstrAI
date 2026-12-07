@@ -136,7 +136,7 @@ Constraints (enforced with explicit errors at launch):
 - `--dp_mode` must be `ddp` or `fsdp` (unsynchronized cp peers would hold gradients of different slices).
 - Requires a flash/cuDNN SDPA kernel — train in bf16. The mem-efficient kernel's logsumexp layout breaks the ring's partial-attention merge, so `CPState.shard` restricts SDPA to flash/cuDNN and rejects others.
 - MoE is not supported yet (the load-balance aux loss would be computed per sequence slice).
-- Head-tail causal load balancing is disabled (`_cp_options.enable_load_balance = False`): with contiguous chunks, later ranks do more cross-chunk attention work, but the math is exact. The balanced path produced incorrect losses on torch 2.11 and is revisited when upstream fixes land.
+- Head-tail causal load balancing is disabled (`_cp_options.enable_load_balance = False`): with contiguous chunks, later ranks do more cross-chunk attention work, but the math is exact. The balanced path produced incorrect losses when it was evaluated and is revisited when upstream fixes land.
 
 ## Tensor Parallelism
 

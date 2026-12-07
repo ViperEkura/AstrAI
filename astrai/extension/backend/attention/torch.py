@@ -6,7 +6,6 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 from torch import Tensor
-
 from torch.nn.attention.varlen import varlen_attn as _varlen_attn
 
 from astrai.extension.backend.attention.common import _cache_view, repeat_kv

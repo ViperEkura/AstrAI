@@ -28,7 +28,6 @@ from astrai.model.components.multimodal import (
 from astrai.model.components.rope import RotaryEmbedding
 from astrai.serialization.hf_adapter import _half_to_interleaved, convert_hf_weights
 
-
 # -- rotary ---------------------------------------------------------------
 
 

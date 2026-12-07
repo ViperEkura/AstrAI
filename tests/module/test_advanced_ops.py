@@ -166,6 +166,35 @@ def test_mla_prefill_returns_the_latent_it_caches():
     assert latent.shape == (1, 3, 1, attn.kv_lora_rank + attn.qk_rope_head_dim)
 
 
+def test_mla_absorbed_decode_honours_sliding_window_and_rejects_qk_norm():
+    attn = _tiny_mla(sliding_window=2)
+    x = torch.randn(1, 5, 16)
+    rotary = RotaryEmbedding(attn.qk_rope_head_dim, 32)
+    materialized = attn(x, rotary(x, torch.arange(5)[None]), is_causal=True)
+    decoded = _decode_all(attn, x)
+    assert torch.allclose(decoded, materialized, atol=1e-4)
+
+    qkn = _tiny_mla(use_qk_norm=True)
+    with pytest.raises(NotImplementedError, match="use_qk_norm"):
+        qkn.decode_step(x[:, :1], rotary(x[:, :1], torch.tensor([[0]])))
+
+
+def test_mla_absorption_cache_invalidates_on_same_version_assign():
+    attn = _tiny_mla()
+    x = torch.randn(1, 1, 16)
+    rotary = RotaryEmbedding(attn.qk_rope_head_dim, 32)
+    # Load two distinct zero-version tensors via assign=True consecutively.
+    sd1 = {k: torch.ones_like(v) * 0.1 for k, v in attn.state_dict().items()}
+    attn.load_state_dict(sd1, assign=True)
+    out1, _ = attn.decode_step(x, rotary(x, torch.tensor([[0]])))
+    sd2 = dict(attn.state_dict())
+    sd2["o_proj.weight"] = torch.zeros_like(sd2["o_proj.weight"])
+    attn.load_state_dict(sd2, assign=True)
+    out2, _ = attn.decode_step(x, rotary(x, torch.tensor([[0]])))
+    assert out1.abs().max().item() > 0
+    assert out2.abs().max().item() == 0.0
+
+
 # -- MLA checkpoint conversion --------------------------------------------
 
 
@@ -383,6 +412,106 @@ def test_causal_window_is_plain_causality():
     )
 
 
+def test_window_unbounded_right_and_non_causal_masks():
+    """-1 means unbounded (never -1 offset), and non-causal + mask stays non-causal."""
+    from astrai.extension import attention, mla_attention, op_backend
+
+    torch.manual_seed(39)
+    q, k, v = (torch.randn(1, 5, 2, 8) for _ in range(3))
+
+    # (2, -1) with is_causal=True must equal (2, 0).
+    torch.testing.assert_close(
+        torch_backend.forward(q, k, v, is_causal=True, window=(2, -1)),
+        torch_backend.forward(q, k, v, is_causal=True, window=(2, 0)),
+    )
+    # (-1, -1) with is_causal=True must equal plain causality.
+    torch.testing.assert_close(
+        torch_backend.forward(q, k, v, is_causal=True, window=(-1, -1)),
+        torch_backend.forward(q, k, v, is_causal=True),
+    )
+    # (2, -1) with is_causal=False sees all future tokens and up to 2 past tokens.
+    vis = torch_backend.window_visibility(5, 5, (2, -1), False, torch.device("cpu"))
+    idx = torch.arange(5)
+    assert torch.equal(vis, idx[None, :] >= idx[:, None] - 2)
+
+    # Non-causal MLA with an all-True mask must remain non-causal.
+    all_true = torch.ones(1, 1, 5, 5, dtype=torch.bool)
+    torch.testing.assert_close(
+        mla_attention(q, k, v, is_causal=False, mask=all_true),
+        mla_attention(q, k, v, is_causal=False),
+    )
+
+    # Non-causal forward_cache with an all-True mask must remain non-causal.
+    kc = torch.zeros(2, 4, 2, 8)
+    vc = torch.zeros(2, 4, 2, 8)
+    past = torch.zeros(1, dtype=torch.int32)
+    pages = torch.tensor([[0, 1]], dtype=torch.int32)
+    torch.testing.assert_close(
+        torch_backend.forward_cache(
+            q, kc.clone(), vc.clone(), k, v, past, pages, None, all_true, False
+        ),
+        torch_backend.forward_cache(
+            q, kc.clone(), vc.clone(), k, v, past, pages, None, None, False
+        ),
+    )
+
+    # is_causal=False with window=(-1, 0) must still apply causal visibility,
+    # even under auto/CUDA dispatch.
+    if torch.cuda.is_available():
+        qc, kc_d, vc_d = (
+            torch.randn(1, 5, 2, 64, device="cuda", dtype=torch.bfloat16)
+            for _ in range(3)
+        )
+        out_auto = attention(qc, kc_d, vc_d, is_causal=False, window=(-1, 0))
+        with op_backend(attention="torch"):
+            out_ref = attention(qc, kc_d, vc_d, is_causal=False, window=(-1, 0))
+        torch.testing.assert_close(out_auto, out_ref, rtol=1e-2, atol=1e-2)
+
+
+def test_yarn_scaling_matches_hf_pair_ramp_and_mscale():
+    """YaRN ramp operates on pair indices 0..dim/2-1 and honours mscale/mscale_all_dim."""
+    import math
+
+    from astrai.model.components.rope import _inv_freq, _yarn_correction_range
+
+    dim, base, factor, max_pos = 64, 10000.0, 4.0, 4096
+    rope = RotaryEmbedding(
+        dim,
+        max_pos,
+        base=base,
+        rope_scaling={
+            "type": "yarn",
+            "factor": factor,
+            "original_max_position_embeddings": max_pos,
+            "mscale": 0.707,
+            "mscale_all_dim": 0.707,
+        },
+    )
+    # Equal mscale and mscale_all_dim cancel to an attention_scaling of 1.0.
+    assert rope._attention_scaling == pytest.approx(1.0)
+    low, high = _yarn_correction_range(dim, base, max_pos, 32.0, 1.0)
+    assert high <= dim // 2 - 1
+    ramp = torch.clamp(
+        (torch.arange(dim // 2, dtype=torch.float64) - low) / (high - low), 0.0, 1.0
+    )
+    inv_base = _inv_freq(dim, base, None)
+    expected_inv = inv_base * (1.0 - ramp) + (inv_base / factor) * ramp
+    angles = torch.outer(torch.arange(4, dtype=torch.float64), expected_inv).float()
+    expected = torch.stack((angles.cos(), angles.sin()), dim=-1)
+    torch.testing.assert_close(rope.freqs_cis[:4], expected, rtol=1e-5, atol=1e-5)
+
+    # Single mscale scales the table by 0.1 * mscale * log(factor) + 1.0.
+    scaled = RotaryEmbedding(
+        dim,
+        max_pos,
+        base=base,
+        rope_scaling={"type": "yarn", "factor": factor, "mscale": 0.5},
+    )
+    assert scaled._attention_scaling == pytest.approx(
+        0.1 * 0.5 * math.log(factor) + 1.0
+    )
+
+
 # -- vision ---------------------------------------------------------------
 
 
@@ -395,11 +524,17 @@ def test_patch_embed_then_spatial_merge_lands_on_language_tokens():
     assert tokens.shape == (8, 8)
     with pytest.raises(ValueError, match="one 14x14 patch"):
         embed(torch.randn(2, 3, 1, 28, 28))
+    with pytest.raises(ValueError, match="at most 2 frames"):
+        embed(torch.randn(2, 3, 4, 14, 14))
 
     merge = SpatialMerge(merge_size=2)
     merged = merge(tokens, torch.tensor([[1, 2, 2], [1, 2, 2]]))
     assert merged.shape == (2, 32)
     assert torch.allclose(merged[0], tokens[:4].reshape(-1))
+
+    empty = merge(torch.empty(0, 8), torch.empty(0, 3, dtype=torch.long))
+    assert empty.shape == (0, 32)
+    assert Projector(vision_dim=32, decoder_dim=16)(empty).shape == (0, 16)
 
 
 def test_vision_rotary_covers_both_axes():

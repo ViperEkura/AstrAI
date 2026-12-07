@@ -347,19 +347,33 @@ def _cuda_capable(
 ) -> bool:
     """Whether the preparation kernel accepts this call.
 
-    The wrapper is forward-only (it returns plain prepared tensors, with no
-    autograd node), written for bf16 inputs in the layer's projection layout,
-    and its gate scan window has to be a power of two in ``[32, 1024]``.
+    Mirrors every ``TORCH_CHECK`` in ``csrc/gated_deltanet/gated_deltanet_fwd.cu``:
+    forward-only, bf16 Q/K/V of matching shape with ``D == 128`` and exact
+    ``[B, H, D, T]`` memory strides, fp32 contiguous gates, ``chunk == 64``,
+    and ``seq_len`` a positive multiple of 64.
     """
+    seq = spec.seq_len
     return (
         spec.device.type == "cuda"
-        and spec.dtype == torch.bfloat16
+        and query.device == key.device == value.device == g.device == beta.device
+        and query.dtype == key.dtype == value.dtype == torch.bfloat16
+        and g.dtype == torch.float32
+        and beta.dtype == torch.float32
         and not spec.needs_backward
-        and 32 <= spec.chunk_size <= 1024
-        and spec.chunk_size & (spec.chunk_size - 1) == 0
-        and spec.head_dim in (64, 128, 256)
+        and spec.chunk_size == 64
+        and spec.head_dim == 128
         and query.dim() == 4
-        and all(t.stride(1) == 1 for t in (query, key, value))
+        and query.shape == key.shape == value.shape
+        and g.shape == beta.shape == query.shape[:3]
+        and query.size(0) > 0
+        and seq > 0
+        and query.size(2) > 0
+        and seq % 64 == 0
+        and query.numel() <= 2**31 - 1
+        and all(
+            t.stride(1) == 1 and t.stride(3) == seq and t.stride(2) == seq * 128
+            for t in (query, key, value)
+        )
         and g.is_contiguous()
         and beta.is_contiguous()
         and is_available("gated_deltanet")

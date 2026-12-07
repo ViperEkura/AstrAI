@@ -88,5 +88,5 @@ def forward_cache(
             causal=causal,
         )[:, 0].reshape(original)
     return reference.forward_cache(
-        q, kc, vc, k, v, past, pages, qs, mask, causal, workspace, window
+        q, kc, vc, k, v, past, pages, qs, mask, causal, workspace, window, dense=forward
     )

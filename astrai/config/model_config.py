@@ -91,12 +91,7 @@ class MLAConfig:
 
 @dataclass(config=ConfigDict(extra="forbid"))
 class VisionConfig:
-    """Vision tower shapes for multimodal checkpoints.
-
-    ``mrope_section`` belongs to the text decoder (it decides how the three
-    position axes share the rotary dimensions) but is declared here because both
-    halves of a multimodal model must agree on it.
-    """
+    """Vision tower shapes for multimodal checkpoints."""
 
     patch_size: int = 14
     temporal_patch_size: int = 2
@@ -141,6 +136,28 @@ class VisionConfig:
             raise ValueError("vision.hidden_size must divide by vision.num_heads")
         if (self.hidden_size // self.num_heads) % 4:
             raise ValueError("vision head dim must be a multiple of four for RoPE")
+        if self.window_size is not None and self.window_size < 1:
+            raise ValueError(
+                f"vision.window_size must be positive, got {self.window_size!r}"
+            )
+        for field_name, indices in (
+            ("fullatt_layers", self.fullatt_layers),
+            ("deepstack_layers", self.deepstack_layers),
+        ):
+            if indices is None:
+                continue
+            if any(
+                not isinstance(idx, int) or idx < 0 or idx >= self.num_hidden_layers
+                for idx in indices
+            ):
+                raise ValueError(
+                    f"vision.{field_name} indices must be in "
+                    f"[0, {self.num_hidden_layers}), got {indices!r}"
+                )
+        if self.deepstack_layers is not None and len(set(self.deepstack_layers)) != len(
+            self.deepstack_layers
+        ):
+            raise ValueError("vision.deepstack_layers must not contain duplicates")
         return self
 
 
@@ -439,7 +456,10 @@ class AutoRegressiveLMConfig(BaseModelConfig):
                     else None
                 )
             )
-            if rotary is not None and sum(self.mrope_section) > rotary // 2:
+            rotary_dims = [
+                dim for dim in (rotary, attention.mla.qk_rope_head_dim) if dim
+            ]
+            if any(sum(self.mrope_section) > dim // 2 for dim in rotary_dims):
                 raise ValueError(
                     "mrope_section widths must sum to at most half the rotary dim"
                 )

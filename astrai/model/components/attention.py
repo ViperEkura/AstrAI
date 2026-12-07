@@ -337,6 +337,8 @@ class MLA(nn.Module):
         weight = self.kv_b_proj.weight
         out_weight = self.o_proj.weight
         return (
+            weight.data_ptr(),
+            out_weight.data_ptr(),
             weight._version,
             out_weight._version,
             weight.device,
@@ -460,6 +462,10 @@ class MLA(nn.Module):
         """
         if x.ndim != 3 or x.shape[1] != 1:
             raise ValueError("MLA decode_step expects exactly one token per sequence")
+        if self.use_qk_norm:
+            raise NotImplementedError(
+                "MLA absorbed decode_step does not support use_qk_norm"
+            )
         w_uk, w_uv, folded = self._absorption()
         q = self._query(x)
         q_nope, q_rope = torch.split(
@@ -485,12 +491,13 @@ class MLA(nn.Module):
                     f"this layer's {latent.size(-1)}"
                 )
             latent = torch.cat((past_latent.to(latent.dtype), latent), dim=1)
-        # A single query sees the whole history, so causality is not applied.
+        # A single query sees the history up to the configured sliding window.
         out = latent_attention(
             q_absorbed,
             latent,
             kv_lora_rank=self.kv_lora_rank,
             scale=self.head_dim**-0.5,
+            window=self.window,
             mask=attn_mask,
         )
         flat = out.reshape(x.shape[0], 1, -1)

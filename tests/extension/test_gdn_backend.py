@@ -183,3 +183,30 @@ def test_prepared_body_returns_the_same_state_on_a_partial_last_chunk():
         g_scanned=True,
     )
     torch.testing.assert_close(state, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_capable_falls_back_cleanly_for_unsupported_kernel_shapes():
+    """Shapes rejected by gated_deltanet_fwd.cu must fall back to torch, not crash."""
+
+    def proj_layout(batch, seq, heads, dim):
+        return torch.randn(
+            batch, heads, dim, seq, device="cuda", dtype=torch.bfloat16
+        ).permute(0, 3, 1, 2)
+
+    cases = [
+        dict(seq=64, k_dim=64, v_dim=64, chunk=64, g_dtype=torch.float32),
+        dict(seq=64, k_dim=128, v_dim=128, chunk=32, g_dtype=torch.float32),
+        dict(seq=70, k_dim=128, v_dim=128, chunk=64, g_dtype=torch.float32),
+        dict(seq=64, k_dim=128, v_dim=64, chunk=64, g_dtype=torch.float32),
+        dict(seq=64, k_dim=128, v_dim=128, chunk=64, g_dtype=torch.bfloat16),
+    ]
+    with torch.no_grad():
+        for case in cases:
+            q = proj_layout(1, case["seq"], 2, case["k_dim"])
+            k = proj_layout(1, case["seq"], 2, case["k_dim"])
+            v = proj_layout(1, case["seq"], 2, case["v_dim"])
+            g = -torch.rand(1, case["seq"], 2, device="cuda", dtype=case["g_dtype"])
+            beta = torch.rand(1, case["seq"], 2, device="cuda", dtype=case["g_dtype"])
+            out, _ = gdn_chunk(q, k, v, g, beta, chunk_size=case["chunk"])
+            assert out.shape == (1, case["seq"], 2, case["v_dim"])

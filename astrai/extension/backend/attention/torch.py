@@ -45,12 +45,17 @@ def window_visibility(
     matching FlashAttention's ``window_size`` convention: query ``i`` sees keys
     ``i - left .. i + right``.
     """
-    left, right = (-1, 0) if window is None else window
+    if window is None:
+        left, right = (-1, 0) if is_causal else (-1, -1)
+    else:
+        left, right = window
     if is_causal:
-        right = min(right, 0)
+        right = 0 if right < 0 else min(right, 0)
     q_pos = torch.arange(q_len, device=device) + kv_len - q_len
     k_pos = torch.arange(kv_len, device=device)
-    allowed = k_pos[None, :] <= q_pos[:, None] + right
+    allowed = torch.ones((q_len, kv_len), dtype=torch.bool, device=device)
+    if right >= 0:
+        allowed = allowed & (k_pos[None, :] <= q_pos[:, None] + right)
     if left >= 0:
         allowed = allowed & (k_pos[None, :] >= q_pos[:, None] - left)
     return allowed
@@ -59,13 +64,16 @@ def window_visibility(
 def _window_is_causal_only(
     q_len: int, kv_len: int, window: Optional[Tuple[int, int]], is_causal: bool
 ) -> bool:
-    """Whether a window already means plain causality, so no mask is needed."""
-    if not is_causal:
-        return window is None
-    if window is None or tuple(window) == (-1, 0):
+    """Whether a window adds no restriction beyond ``is_causal``."""
+    if window is None:
         return True
     left, right = window
-    return (left < 0 or left >= kv_len) and right >= kv_len
+    limit = max(kv_len - 1, 0)
+    left_unbounded = left < 0 or left >= limit
+    if is_causal:
+        return left_unbounded
+    right_unbounded = right < 0 or right >= limit
+    return left_unbounded and right_unbounded
 
 
 def _combine_mask(allowed: Tensor, mask: Optional[Tensor]) -> Tensor:
@@ -583,9 +591,9 @@ def forward_cache(
             )[None, None]
             local = _packed_mask(item, allowed, end - start)
             row_causal = False
-        # A window needs the reference entry: the optional accelerated dense
-        # call cannot take the band mask built above.
-        impl = forward if window is not None else dense
+        # Any materialized mask (explicit or sliding window) needs the
+        # reference entry: the optional accelerated dense call cannot take it.
+        impl = forward if local is not None else dense
         output.append(
             impl(
                 q[None, start:end],

@@ -72,13 +72,31 @@ def _inv_freq(dim: int, base: float, device: Optional[torch.device]) -> Tensor:
     )
 
 
-def _yarn_mscale(scale: float, all_dim: Optional[float]) -> float:
+def _yarn_mscale(scale: float, mscale: float = 1.0) -> float:
     """YaRN magnitude scale; 1.0 leaves logits untouched."""
     if scale <= 1.0:
         return 1.0
-    if all_dim:
-        return 0.1 * all_dim * math.log(scale) + 1.0
-    return 0.1 * math.log(scale) + 1.0
+    return 0.1 * mscale * math.log(scale) + 1.0
+
+
+def _yarn_attention_scaling(
+    factor: float,
+    attention_factor: Optional[float],
+    mscale: Optional[float],
+    mscale_all_dim: Optional[float],
+) -> float:
+    """Resolve YaRN's cos/sin attention factor, matching HuggingFace's rules."""
+    if attention_factor is not None:
+        return float(attention_factor)
+    if mscale is not None and mscale_all_dim is not None:
+        return _yarn_mscale(factor, float(mscale)) / _yarn_mscale(
+            factor, float(mscale_all_dim)
+        )
+    if mscale is not None:
+        return _yarn_mscale(factor, float(mscale))
+    if mscale_all_dim is not None:
+        return _yarn_mscale(factor, float(mscale_all_dim))
+    return _yarn_mscale(factor)
 
 
 def _yarn_correction_dim(
@@ -94,7 +112,7 @@ def _yarn_correction_range(
 ) -> Tuple[float, float]:
     low = math.floor(_yarn_correction_dim(beta_fast, dim, base, max_position))
     high = math.ceil(_yarn_correction_dim(beta_slow, dim, base, max_position))
-    return max(0, low), min(dim - 1, high)
+    return max(0, low), min(dim // 2 - 1, high)
 
 
 def _yarn_inv_freq(
@@ -110,21 +128,20 @@ def _yarn_inv_freq(
 
     Dimensions whose wavelength is far shorter than the training window keep the
     unscaled frequency (they never wrapped); the rest are stretched by ``factor``.
-    The ramp in between is a linear blend so neighbouring dimensions stay close.
+    The ramp in between is a linear blend over the ``dim / 2`` frequency pairs.
     """
     low, high = _yarn_correction_range(dim, base, max_position, beta_fast, beta_slow)
     if low == high:
         high = low + 0.001
     ramp = torch.clamp(
-        (torch.arange(0, dim, 2, dtype=torch.float64, device=device) - low)
+        (torch.arange(0, dim // 2, dtype=torch.float64, device=device) - low)
         / (high - low),
         0.0,
         1.0,
     )
     keep = 1.0 - ramp
-    return (_inv_freq(dim, base, device) * keep) + (
-        _inv_freq(dim, base, device) / factor * (1.0 - keep)
-    )
+    base_inv = _inv_freq(dim, base, device)
+    return (base_inv * keep) + (base_inv / factor * (1.0 - keep))
 
 
 class RotaryEmbedding(nn.Module):
@@ -226,8 +243,11 @@ class RotaryEmbedding(nn.Module):
             resolved["original_max_position"] = (
                 int(original) if original is not None else None
             )
-            resolved["attention_scaling"] = _yarn_mscale(
-                float(factor), scaling.get("mscale_all_dim")
+            resolved["attention_scaling"] = _yarn_attention_scaling(
+                float(factor),
+                scaling.get("attention_factor"),
+                scaling.get("mscale"),
+                scaling.get("mscale_all_dim"),
             )
         return scaling_type, resolved
 

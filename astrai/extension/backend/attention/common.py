@@ -65,9 +65,14 @@ class AttentionSpec(OpSpec):
         return "attention"
 
 
-def is_causal_window(window: Optional[Tuple[int, int]]) -> bool:
-    """Whether a window is exactly causality, so a causal kernel already covers it."""
-    return window is None or tuple(window) == (-1, 0)
+def is_causal_window(window: Optional[Tuple[int, int]], is_causal: bool = True) -> bool:
+    """Whether a window adds no restriction beyond ``is_causal``."""
+    if window is None:
+        return True
+    left, right = window
+    if is_causal:
+        return left < 0
+    return left < 0 and right < 0
 
 
 def _cache_view(q, k, v, qs):

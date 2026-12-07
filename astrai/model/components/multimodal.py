@@ -116,10 +116,10 @@ class PatchEmbed(nn.Module):
                 [pixel_values, pixel_values[:, :, -1:].repeat(1, 1, repeat, 1, 1)],
                 dim=2,
             )
-        elif frames % self.temporal_patch_size:
+        elif frames != self.temporal_patch_size:
             raise ValueError(
-                f"frame count {frames} must be a multiple of the temporal patch "
-                f"size {self.temporal_patch_size}"
+                f"each row must carry at most {self.temporal_patch_size} frames "
+                f"(one temporal patch), got {frames}"
             )
         return self.proj(pixel_values).flatten(1)
 
@@ -361,7 +361,7 @@ class SpatialMerge(nn.Module):
         if cursor != x.size(0):
             raise ValueError(f"grid_thw covers {cursor} tokens but {x.size(0)} arrived")
         if not merged:
-            return x.new_zeros(0, 0)
+            return x.new_zeros(0, self.merge_size * self.merge_size * channels)
         return torch.cat(merged, dim=0)
 
 

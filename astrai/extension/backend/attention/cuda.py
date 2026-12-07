@@ -18,7 +18,7 @@ def supports(spec):
         and spec.dtype in (torch.bfloat16, torch.float16)
         and spec.head_dim in HEAD_DIMS
         and (spec.scale is None or spec.scale > 0)
-        and is_causal_window(spec.window)
+        and is_causal_window(spec.window, spec.is_causal)
         and (
             spec.mask_kind == "none"
             or (spec.mask_kind == str(torch.bool) and spec.mask_last_stride == 1)
@@ -27,8 +27,8 @@ def supports(spec):
     )
 
 
-def _reject_window(window):
-    if not is_causal_window(window):
+def _reject_window(window, is_causal=True):
+    if not is_causal_window(window, is_causal):
         raise ValueError(
             "the native attention kernel has no sliding-window path; select the "
             "flash or torch implementation for windowed attention"
@@ -36,7 +36,7 @@ def _reject_window(window):
 
 
 def forward(q, k, v, mask=None, is_causal=False, *, scale=None, window=None):
-    _reject_window(window)
+    _reject_window(window, is_causal)
     return kernel.attention(q, k, v, mask, is_causal, scale=scale)
 
 
@@ -67,7 +67,7 @@ class _ConsistentPrefill(torch.autograd.Function):
 
 
 def forward_consistent(q, k, v, mask=None, is_causal=False, *, scale=None, window=None):
-    _reject_window(window)
+    _reject_window(window, is_causal)
     if torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
         return _ConsistentPrefill.apply(q, k, v, mask, is_causal, scale)
     return kernel.attention(
@@ -93,7 +93,7 @@ def forward_cache(
     workspace=(None, None, None),
     window=None,
 ):
-    _reject_window(window)
+    _reject_window(window, causal)
     return kernel.attention_with_kvcache(
         q, kc, vc, k, v, past, pages, qs, mask, causal, workspace=workspace
     )
@@ -113,7 +113,7 @@ def forward_cache_consistent(
     workspace=(None, None, None),
     window=None,
 ):
-    _reject_window(window)
+    _reject_window(window, causal)
     return kernel.attention_with_kvcache(
         q,
         kc,

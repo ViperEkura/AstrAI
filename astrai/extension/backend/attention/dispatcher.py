@@ -55,7 +55,7 @@ class AttentionDispatcher(OpDispatcher[AttentionSpec]):
                 spec.mode != "varlen"
                 and (spec.mode == "dense" or not spec.needs_backward)
                 and spec.dtype == torch.bfloat16
-                and is_causal_window(spec.window)
+                and is_causal_window(spec.window, spec.is_causal)
                 and cuda.supports(spec)
             ):
                 return (

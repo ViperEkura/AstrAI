@@ -152,7 +152,8 @@ bool launch_policy_tma(const GemmParams& p, cudaStream_t stream, int smem_max = 
      */
     auto launch_rank = [&](auto rank3a, auto rank3b) {
         launch_with_smem<gemm_kernel_tma<Policy, decltype(rank3a)::value, decltype(rank3b)::value>>(
-            Policy::kSmemBytes, grid, dim3(Traits::kCtaThreads), stream, p, ma, mb);
+            Policy::kSmemBytes, grid, dim3(Traits::kCtaThreads), stream, p, TmaMapParam{ma},
+            TmaMapParam{mb});
     };
     with_tma_ranks(p.batch > 1 && p.a_batch_stride > 0, p.batch > 1 && p.b_batch_stride > 0,
                    launch_rank);

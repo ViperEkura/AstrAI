@@ -189,6 +189,20 @@ tma_spec(const void* ptr, int64_t rows, int64_t k, int64_t ld, int batch, int64_
     return s;
 }
 
+/*
+ * Kernel-parameter carrier for one descriptor. cp.async.bulk.tensor reads the
+ * map out of const/param space and requires it 64B aligned, but CUtensorMap is
+ * only 8B aligned: passed as a bare parameter it lands wherever the preceding
+ * arguments left the param buffer (GemmParams is not a multiple of 64), and
+ * every copy fails with cudaErrorMisalignedAddress. The alignas is what makes
+ * the compiler place the parameter on a 64B boundary.
+ */
+struct alignas(64) TmaMapParam {
+    CUtensorMap map;
+};
+static_assert(alignof(TmaMapParam) == 64, "the TMA descriptor parameter must be 64B aligned");
+static_assert(sizeof(TmaMapParam) % 64 == 0, "keep a second descriptor parameter aligned too");
+
 using TmaEncodeFn = CUresult (*)(CUtensorMap*,
                                  CUtensorMapDataType,
                                  cuuint32_t,

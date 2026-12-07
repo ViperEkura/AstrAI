@@ -12,6 +12,8 @@ function(astrai_platform_compile_options target)
     target_compile_options(${target} PRIVATE
         "$<$<COMPILE_LANGUAGE:CXX>:/O2>"
         "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/O2>"
+        # CCCL (CUDA >= 13) rejects the traditional MSVC preprocessor outright.
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>"
         "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/permissive->")
 endfunction()
 

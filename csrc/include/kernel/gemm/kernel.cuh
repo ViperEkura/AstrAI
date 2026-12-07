@@ -78,8 +78,8 @@ __global__ void __launch_bounds__(Policy::kCtaThreads, Policy::kMinCtas) gemm_ke
 template <typename Policy, bool kRank3A, bool kRank3B>
 __global__ void __launch_bounds__(Policy::kCtaThreads, Policy::kMinCtas)
     gemm_kernel_tma(GemmParams p,
-                    const __grid_constant__ CUtensorMap tma_a,
-                    const __grid_constant__ CUtensorMap tma_b) {
+                    const __grid_constant__ TmaMapParam tma_a,
+                    const __grid_constant__ TmaMapParam tma_b) {
     using Traits = typename Policy::Traits;
     using Mainloop = GemmCollectiveMainloop<Policy>;
     using Epilogue = GemmCollectiveEpilogue<Policy>;
@@ -101,8 +101,8 @@ __global__ void __launch_bounds__(Policy::kCtaThreads, Policy::kMinCtas)
                   "output tile must fit the reclaimed operand smem");
 
     GemmTmaContext<kRank3A, kRank3B> tma;
-    tma.map_a = &tma_a;
-    tma.map_b = &tma_b;
+    tma.map_a = &tma_a.map;
+    tma.map_b = &tma_b.map;
     tma.bars = reinterpret_cast<uint64_t*>(smem + Mainloop::A::kBytes +
                                            Mainloop::B::kBytes);
     tma.depth = Mainloop::A::kDepth;

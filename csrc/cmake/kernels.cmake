@@ -17,7 +17,7 @@
 # ASTRAI_FULL_SPEED deliberately drops the pool: the caller has said the machine
 # is theirs to saturate.
 set(ASTRAI_COMPILE_POOL "")
-if(NOT ASTRAI_FULL_SPEED AND CMAKE_GENERATOR MATCHES "Ninja|Makefiles")
+if(NOT ASTRAI_FULL_SPEED AND CMAKE_GENERATOR MATCHES "Ninja")
     set_property(GLOBAL PROPERTY JOB_POOLS astrai_cuda=${ASTRAI_JOBS})
     set(ASTRAI_COMPILE_POOL astrai_cuda)
 endif()
@@ -29,20 +29,19 @@ function(astrai_cuda_device_options target)
     if(ASTRAI_PTXAS_VERBOSE)
         set(_ptxas "--ptxas-options=-O3,-v")
     endif()
-    set(_threads "")
-    if(ASTRAI_PTXAS_THREADS GREATER 0)
-        set(_threads "--threads=${ASTRAI_PTXAS_THREADS}")
-    endif()
     target_compile_options(${target} PRIVATE
         "$<$<COMPILE_LANGUAGE:CUDA>:-O3>"
         "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
         "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>"
         "$<$<COMPILE_LANGUAGE:CUDA>:--extra-device-vectorization>"
         "$<$<COMPILE_LANGUAGE:CUDA>:${_ptxas}>"
-        "$<$<COMPILE_LANGUAGE:CUDA>:${_threads}>"
         # --compress-all belongs to the fatbin tool, so it rides -Xfatbin.
         "$<$<COMPILE_LANGUAGE:CUDA>:-Xfatbin>"
         "$<$<COMPILE_LANGUAGE:CUDA>:--compress-all>")
+    if(ASTRAI_PTXAS_THREADS GREATER 0)
+        target_compile_options(${target} PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--threads=${ASTRAI_PTXAS_THREADS}>")
+    endif()
     if(ASTRAI_COMPILE_POOL)
         set_target_properties(${target} PROPERTIES
             JOB_POOL_COMPILE "${ASTRAI_COMPILE_POOL}")
@@ -50,11 +49,15 @@ function(astrai_cuda_device_options target)
     astrai_platform_compile_options(${target})
 endfunction()
 
-function(astrai_kernel_object name)
+function(_astrai_setup_object name arches)
     add_library(${name} OBJECT ${ARGN})
     astrai_link_torch(${name})
     astrai_cuda_device_options(${name})
-    astrai_target_arches(${name} ${ASTRAI_CUDA_ARCH_LIST})
+    astrai_target_arches(${name} ${arches})
+endfunction()
+
+function(astrai_kernel_object name)
+    _astrai_setup_object(${name} "${ASTRAI_CUDA_ARCH_LIST}" ${ARGN})
 endfunction()
 
 function(astrai_kernel_module name)
@@ -75,8 +78,7 @@ endfunction()
 # One GEMM schedule compiled for a subset of the targets, linked into `gemm` as
 # objects so the entry point stays a single module.
 function(astrai_gemm_objects name schedule arches sources)
-    astrai_kernel_object(${name} ${sources})
-    astrai_target_arches(${name} ${arches})
+    _astrai_setup_object(${name} "${arches}" ${sources})
     target_compile_definitions(${name} PRIVATE ASTRAI_GEMM_SCHEDULE=${schedule})
     target_sources(gemm PRIVATE $<TARGET_OBJECTS:${name}>)
 endfunction()

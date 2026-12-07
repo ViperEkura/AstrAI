@@ -15,7 +15,6 @@ set(CMAKE_CUDA_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# ---------------------------------------------------------------------------
 # Parallelism.
 #
 # A CUDA translation unit is a heavy process: nvcc plus its own ptxas workers,
@@ -32,7 +31,6 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # ASTRAI_FULL_SPEED=ON (or BUILD_FULL_SPEED=1) turns that around: one process per
 # core, one ptxas thread each, no job pool and no reservation. Use it on a build
 # server or when nobody needs the desktop, not on a laptop someone is typing on.
-# ---------------------------------------------------------------------------
 include(ProcessorCount)
 ProcessorCount(_astrai_cpus)
 
@@ -109,6 +107,7 @@ foreach(_candidate BUILD_PARALLEL CMAKE_BUILD_PARALLEL_LEVEL)
     if(DEFINED ENV{${_candidate}} AND NOT "$ENV{${_candidate}}" STREQUAL "")
         if("$ENV{${_candidate}}" MATCHES "^[0-9]+$" AND NOT "$ENV{${_candidate}}" EQUAL 0)
             set(_astrai_parallel "$ENV{${_candidate}}")
+            break()
         else()
             message(WARNING
                 "Ignoring ${_candidate}='$ENV{${_candidate}}': expected a positive integer")

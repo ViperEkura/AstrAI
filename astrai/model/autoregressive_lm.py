@@ -167,8 +167,6 @@ class AutoRegressiveLM(AutoModel):
 
         return output
 
-    # -- multimodal front end ---------------------------------------------
-
     def _image_mask(
         self, input_ids: Optional[Tensor], image_mask: Optional[Tensor]
     ) -> Tensor:

@@ -28,8 +28,6 @@ from astrai.model.components.multimodal import (
 from astrai.model.components.rope import RotaryEmbedding
 from astrai.serialization.hf_adapter import _half_to_interleaved, convert_hf_weights
 
-# -- rotary ---------------------------------------------------------------
-
 
 def test_unknown_rope_scaling_type_raises():
     with pytest.raises(ValueError, match="unsupported rope_scaling type"):
@@ -83,9 +81,6 @@ def test_mrope_requires_a_section_and_three_axes():
     rope = RotaryEmbedding(8, 32, mrope_section=[1, 1, 2])
     with pytest.raises(ValueError, match="three axes"):
         rope(torch.zeros(1, 2, 2), torch.zeros(2, 1, 2, dtype=torch.long))
-
-
-# -- MLA ------------------------------------------------------------------
 
 
 def _tiny_mla(**overrides) -> MLA:
@@ -195,9 +190,6 @@ def test_mla_absorption_cache_invalidates_on_same_version_assign():
     assert out2.abs().max().item() == 0.0
 
 
-# -- MLA checkpoint conversion --------------------------------------------
-
-
 def _mla_hf_config(**overrides):
     kwargs = dict(
         attn_type="mla",
@@ -301,9 +293,6 @@ def test_mla_conversion_maps_the_low_rank_query_path():
     assert torch.equal(query[:, nope:], reference[:, nope:][:, perm])
 
 
-# -- Gated DeltaNet -------------------------------------------------------
-
-
 def _gdn_inputs(batch=1, seq=7, heads=2, key_dim=3, value_dim=2):
     torch.manual_seed(23)
     q = torch.randn(batch, seq, heads, key_dim)
@@ -383,9 +372,6 @@ def test_gdn_decode_continues_the_packed_prefill_state():
     step = layer.decode_step(x[:, 4:5], state)
     full, _ = layer.prefill(x[:, :5])
     assert torch.allclose(step[0][:, 0], full[:, 4], atol=1e-5)
-
-
-# -- sliding window -------------------------------------------------------
 
 
 def test_window_matches_an_explicit_band_mask():
@@ -512,9 +498,6 @@ def test_yarn_scaling_matches_hf_pair_ramp_and_mscale():
     )
 
 
-# -- vision ---------------------------------------------------------------
-
-
 def test_patch_embed_then_spatial_merge_lands_on_language_tokens():
     torch.manual_seed(41)
     embed = PatchEmbed(hidden_size=8, patch_size=14, temporal_patch_size=2)
@@ -561,9 +544,6 @@ def test_scatter_places_visual_rows_in_placeholder_order():
     assert torch.count_nonzero(out) == 6
     with pytest.raises(ValueError, match="placeholder"):
         scatter_visual_embeddings(embeddings, mask, visual[:1])
-
-
-# -- multimodal decoder ---------------------------------------------------
 
 
 def _tiny_multimodal_config(**overrides):

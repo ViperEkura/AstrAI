@@ -204,8 +204,6 @@ class RotaryEmbedding(nn.Module):
         self._attention_scaling = self._scaling.get("attention_scaling", 1.0)
         self._set_rotary_buffer(self.max_len)
 
-    # -- table management -------------------------------------------------
-
     @staticmethod
     def _resolve_scaling(scaling: Optional[Dict]) -> Tuple[Optional[str], Dict]:
         """Validate the scaling block once, so forward never re-checks it."""
@@ -315,8 +313,6 @@ class RotaryEmbedding(nn.Module):
         if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
             return
         self._ensure(int(positions.max()) + 1)
-
-    # -- lookup -----------------------------------------------------------
 
     def _positions(self, x: Tensor, position_ids: Optional[Tensor]) -> Tensor:
         if position_ids is None:

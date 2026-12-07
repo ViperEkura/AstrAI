@@ -39,8 +39,6 @@ else()
 endif()
 include(kernels)
 
-# -- operator families ------------------------------------------------------
-
 astrai_kernel_module(attention
     attention/attention.cu
     attention/varlen.cu
@@ -72,8 +70,6 @@ astrai_kernel_module(quantize
     quantize/bindings.cu
     $<TARGET_OBJECTS:quantize_entry>)
 
-# -- GEMM -------------------------------------------------------------------
-#
 # One source set per schedule, each compiled only for the targets that can run
 # it, then linked into the single `gemm` module as objects.
 

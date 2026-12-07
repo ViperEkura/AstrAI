@@ -306,8 +306,6 @@ class MLA(nn.Module):
             self.gate = Linear(dim, n_heads * self.v_head_dim, bias=False)
         self._absorbed = None
 
-    # -- projections ------------------------------------------------------
-
     def _query(self, x: Tensor) -> Tensor:
         """Per-head query of width ``qk_nope + qk_rope``, low-rank when configured."""
         if self.q_proj is not None:
@@ -363,8 +361,6 @@ class MLA(nn.Module):
 
     def _gated(self, out: Tensor, x: Tensor) -> Tensor:
         return out * F.sigmoid(self.gate(x)) if self.use_gated_attention else out
-
-    # -- training and prefill ---------------------------------------------
 
     def forward(
         self,
@@ -440,8 +436,6 @@ class MLA(nn.Module):
         c_kv, k_rope = self._compress(x)
         latent = torch.cat((c_kv, self._rotate_shared_key(k_rope, rotary_emb)), dim=-1)
         return out, latent.unsqueeze(-2)
-
-    # -- decode ------------------------------------------------------------
 
     def decode_step(
         self,

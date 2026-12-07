@@ -33,6 +33,19 @@ def _should_build():
         return False
 
 
+def _cached_jobs(build_dir: Path) -> str | None:
+    """Read the resolved ``ASTRAI_JOBS`` value written by CMake configure."""
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.is_file():
+        return None
+    for line in cache.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if line.startswith("ASTRAI_JOBS:"):
+            value = line.partition("=")[2].strip()
+            if value.isdigit() and int(value) > 0:
+                return value
+    return None
+
+
 def _build_parallel() -> str:
     """The one parallel level this build uses.
 
@@ -111,11 +124,6 @@ class _CMakeBuildExt(_build_ext):
         if cmake is None:
             raise RuntimeError("cmake not found on PATH; install it to build kernels")
 
-        # One number decides the whole build's parallelism: the job count for
-        # ninja and, through it, the ptxas threads per compile that CMake
-        # derives. Handing it over in the environment keeps `cmake --build` and
-        # the configure step from computing two different answers.
-        parallel = _build_parallel()
         cfg = [
             cmake,
             "-S",
@@ -164,12 +172,18 @@ class _CMakeBuildExt(_build_ext):
             cfg.append(f"-DASTRAI_CUDA_ARCH={arch}")
         # CUDACXX: a cold-cache configure cannot find nvcc when it is off
         # PATH — and caches the failure.
+        # Leave CMAKE_BUILD_PARALLEL_LEVEL unset during configure so
+        # options.cmake applies its memory-bounded formula, then reuse the
+        # resolved ASTRAI_JOBS for `cmake --build`.
         env = dict(os.environ)
-        env["CMAKE_BUILD_PARALLEL_LEVEL"] = parallel
         if (nvcc := _find_nvcc()) and not env.get("CUDACXX"):
             env["CUDACXX"] = nvcc
         subprocess.run(cfg, check=True, env=env)
-        subprocess.run([cmake, "--build", str(build_dir)], check=True, env=env)
+        build_env = dict(env)
+        build_env["CMAKE_BUILD_PARALLEL_LEVEL"] = (
+            _cached_jobs(build_dir) or _build_parallel()
+        )
+        subprocess.run([cmake, "--build", str(build_dir)], check=True, env=build_env)
 
         # After compilation finishes, verify mandatory CUDA kernels to confirm build succeeded.
         # CMake may report partial‑target success even if some architecture‑specific kernels are skipped.

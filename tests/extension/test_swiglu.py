@@ -98,3 +98,27 @@ def test_unaligned_contiguous_view_uses_scalar_kernel():
     torch.testing.assert_close(output.float(), reference, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(grad_up.float(), ref_grad_up, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(grad_gate.float(), ref_grad_gate, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.cuda
+@torch.inference_mode()
+@pytest.mark.parametrize(
+    "dtype,atol,rtol",
+    [
+        (torch.bfloat16, 2e-2, 2e-2),
+        (torch.float16, 3e-3, 3e-3),
+        (torch.float32, 2e-5, 2e-5),
+    ],
+)
+def test_row_strided_chunk_uses_cuda_forward(dtype, atol, rtol):
+    if not torch.cuda.is_available() or not is_available("swiglu"):
+        pytest.skip("native CUDA swiglu required")
+    torch.manual_seed(17)
+    packed = torch.randn(8, 256, device="cuda", dtype=dtype)
+    up, gate = packed.chunk(2, dim=-1)
+    assert not up.is_contiguous() and not gate.is_contiguous()
+    with op_backend(swiglu="cuda"):
+        out = swiglu(up, gate)
+    ref = (up.float() * torch.nn.functional.silu(gate.float())).to(dtype)
+    assert out.is_contiguous()
+    torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)

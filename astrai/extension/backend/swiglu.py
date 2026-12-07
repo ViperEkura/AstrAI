@@ -32,6 +32,21 @@ class SwiGLUSpec(OpSpec):
         return "swiglu"
 
 
+def _is_row_strided_pair(up: Tensor, gate: Tensor) -> bool:
+    if up.ndim < 2 or up.stride(-1) != 1 or gate.stride(-1) != 1:
+        return False
+    row_stride = up.stride(-2)
+    if row_stride < up.size(-1) or gate.stride(-2) != row_stride:
+        return False
+    expected = row_stride
+    for d in range(up.ndim - 2, -1, -1):
+        sz = up.size(d)
+        if sz > 1 and (up.stride(d) != expected or gate.stride(d) != expected):
+            return False
+        expected *= sz
+    return True
+
+
 def _cuda_supports(spec: SwiGLUSpec, up: Tensor, gate: Tensor) -> bool:
     return (
         spec.device.type == "cuda"
@@ -39,7 +54,10 @@ def _cuda_supports(spec: SwiGLUSpec, up: Tensor, gate: Tensor) -> bool:
         and up.shape == gate.shape
         and up.device == gate.device
         and up.dtype == gate.dtype
-        and spec.layout == "contiguous"
+        and (
+            spec.layout == "contiguous"
+            or (spec.layout == "row_strided" and not spec.needs_backward)
+        )
         and is_available("swiglu")
     )
 
@@ -50,6 +68,12 @@ class SwiGLUDispatcher(OpDispatcher[SwiGLUSpec]):
         return "swiglu"
 
     def build_spec(self, up: Tensor, gate: Tensor) -> SwiGLUSpec:
+        if up.is_contiguous() and gate.is_contiguous():
+            layout = "contiguous"
+        elif _is_row_strided_pair(up, gate):
+            layout = "row_strided"
+        else:
+            layout = "strided"
         return SwiGLUSpec(
             device=up.device,
             dtype=up.dtype,
@@ -57,9 +81,7 @@ class SwiGLUDispatcher(OpDispatcher[SwiGLUSpec]):
             needs_backward=torch.is_grad_enabled()
             and bool(up.requires_grad or gate.requires_grad),
             hidden_dim=up.shape[-1],
-            layout="contiguous"
-            if up.is_contiguous() and gate.is_contiguous()
-            else "strided",
+            layout=layout,
         )
 
     def select(

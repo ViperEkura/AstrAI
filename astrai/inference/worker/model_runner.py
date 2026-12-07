@@ -56,6 +56,24 @@ def select_inference_ops(config, device, dtype: torch.dtype) -> OpSelection:
     return selection.with_choices({"attention": "cuda_consistent"})
 
 
+def fuse_inference_projections(model: torch.nn.Module) -> int:
+    """Fuse QKV and Gate/Up linear weights for inference without altering state_dict."""
+    fused = 0
+    for module in model.modules():
+        fuse_fn = getattr(module, "fuse_inference_projections", None)
+        if callable(fuse_fn) and fuse_fn():
+            fused += 1
+    return fused
+
+
+def refresh_fused_projections(model: torch.nn.Module) -> None:
+    """Refresh fused inference weight buffers in-place after weight updates."""
+    for module in model.modules():
+        refresh_fn = getattr(module, "refresh_fused_projections", None)
+        if callable(refresh_fn):
+            refresh_fn()
+
+
 def _attention_supports_graph(head_dim: int, dtype: torch.dtype) -> bool:
     choice = snapshot_op_selection().choice("attention")[0] or "auto"
     return (
@@ -222,6 +240,9 @@ class GPUModelRunner:
             device=self.device,
             dtype=self.dtype,
         )
+
+        if graph_device:
+            fuse_inference_projections(self.model)
 
         self._graph_ctx = CUDAGraphRunner()
         self._graph_ctx.set_enabled(enable_cuda_graph and self._graph_supported)

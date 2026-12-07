@@ -435,10 +435,12 @@ the boxes; OOB coordinates zero-fill, which absorbs the k tail and edge
 tiles the cp.async zfill iterators predicated per chunk. Three TMA-specific
 invariants: the swizzle applies to the ABSOLUTE shared address, so the ring
 base rounds up to 1024B (budgeted in `Policy::kSmemBytes` together with the
-barrier array); the descriptor rides a 64B-aligned parameter (`TmaMapParam` —
-`CUtensorMap` itself is only 8B aligned, so a bare parameter behind
-`GemmParams` lands off the boundary `cp.async.bulk.tensor` requires and every
-issue fails with `cudaErrorMisalignedAddress`); and the pipeline is the CUTLASS `PipelineTmaAsync`
+barrier array); `CUtensorMap` must keep its 128B alignment in param space
+(`cuda.h` applies `alignas(128)` when `__cplusplus >= 201103L`, which requires
+`/Zc:__cplusplus` on MSVC and is pinned by `static_assert(alignof(CUtensorMap) == 128)` in `tma.cuh`,
+otherwise the descriptor falls back to 8B alignment behind `GemmParams` and
+every `cp.async.bulk.tensor` fails with `cudaErrorMisalignedAddress`); and the
+pipeline is the CUTLASS `PipelineTmaAsync`
 handshake — `full[slot]` (count 1, expect_tx) for arrival, `empty[slot]`
 (count = CTA threads, every consumer arrives after its last fragment read)
 for release — which replaces the per-k-tile `__syncthreads`: warps skew

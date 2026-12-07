@@ -11,9 +11,14 @@ set(TORCH_LIBS
 function(astrai_platform_compile_options target)
     target_compile_options(${target} PRIVATE
         "$<$<COMPILE_LANGUAGE:CXX>:/O2>"
+        # MSVC leaves __cplusplus at 199711L without /Zc:__cplusplus, which
+        # drops CUtensorMap's alignas(128) in cuda.h down to 8B and causes
+        # cudaErrorMisalignedAddress on cp.async.bulk.tensor.
+        "$<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>"
         "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/O2>"
         # CCCL (CUDA >= 13) rejects the traditional MSVC preprocessor outright.
         "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:__cplusplus>"
         "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/permissive->")
 endfunction()
 

@@ -2,11 +2,11 @@
 
 ``gemm/launcher/gemm_launch.cuh`` falls back to the cp.async policy whenever a
 descriptor cannot be encoded, so the TMA arm can be dead on a whole box without
-any caller noticing. That is exactly what happened: the descriptor rode a bare
-``CUtensorMap`` kernel parameter, which is only 8B aligned, so it landed behind
-``GemmParams`` off the 64B boundary ``cp.async.bulk.tensor`` requires and every
-TMA issue died with ``cudaErrorMisalignedAddress`` — while nothing compared the
-two stagings. Pinning the equivalence keeps that arm honest.
+any caller noticing. On MSVC without ``/Zc:__cplusplus``, ``cuda.h`` drops
+``CUtensorMap``'s ``alignas(128)`` to 8B alignment, so a parameter behind
+``GemmParams`` landed off the 64B boundary ``cp.async.bulk.tensor`` requires and
+every TMA issue died with ``cudaErrorMisalignedAddress``. Pinning staging
+equivalence keeps that arm honest.
 """
 
 import pytest

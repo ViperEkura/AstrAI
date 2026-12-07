@@ -38,12 +38,9 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from astrai.extension.runtime.context import snapshot_op_selection
 from astrai.parallel.topology import ParallelTopology
 
-try:  # private torch module — torch may move or rename it between versions
-    from torch.distributed.tensor.experimental._context_parallel._attention import (
-        _cp_options,
-    )
-except ImportError:  # pragma: no cover - load balancing then stays default
-    _cp_options = None
+from torch.distributed.tensor.experimental._context_parallel._attention import (
+    _cp_options,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -135,15 +132,14 @@ class CPState:
     def _disable_load_balance() -> None:
         """Fall back to contiguous (unbalanced) sequence sharding.
 
-        torch 2.11's head-tail load balancer is broken in our setup: the
+        torch's head-tail load balancer is broken in our setup: the
         partial-attention merge mixes with the mem-efficient kernel's
         max(q,kv)-shaped LSE, and even on flash kernels the balanced path
         produced a halved loss in the cp=2 equivalence check.  Contiguous
         chunks plus the ring's causal SKIP logic are exact — later ranks
         just do more cross-chunk attention work.
         """
-        if _cp_options is not None:
-            _cp_options.enable_load_balance = False
+        _cp_options.enable_load_balance = False
 
     @property
     def size(self) -> int:
@@ -170,9 +166,10 @@ class CPState:
 
         # The ring's partial-attention merge assumes logsumexp carries one
         # entry per *query* row.  The mem-efficient kernel returns LSE sized
-        # max(q_len, kv_len) instead (verified on torch 2.11), which breaks
-        # the merge with a shape error; math would silently skip the ring.
-        # Restrict to the flash/cuDNN kernels, whose LSE is q_len-shaped.
+        # max(q_len, kv_len) instead (measured on the pinned torch), which
+        # breaks the merge with a shape error; math would silently skip the
+        # ring.  Restrict to the flash/cuDNN kernels, whose LSE is
+        # q_len-shaped.
         #
         # Buffers are not restored on exit: autograd saves input/target ids
         # (embedding and cross-entropy backward need them), and the restore

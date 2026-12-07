@@ -83,14 +83,20 @@ def _single_tensor_muon_reuse_buffers(
             for _, grad, buf in chunk:
                 buf.lerp_(grad, 1 - momentum)
                 updates.append(grad.lerp(buf, momentum) if nesterov else buf)
-            packed = torch.stack(updates) if len(chunk) > 1 else updates[0]
+            if len(chunk) > 1:
+                packed = torch.stack(updates)
+            elif not nesterov and updates[0].dtype == torch.bfloat16:
+                # ``newton_schulz`` normalizes a bf16 matrix in place. Without a
+                # Nesterov blend the update *is* the momentum buffer, so it gets
+                # a copy: torch's step leaves the raw momentum in the state.
+                packed = updates[0].clone()
+            else:
+                packed = updates[0]
             output = newton_schulz(
                 packed, ns_coefficients, ns_steps, eps, backend=backend
             )
-            for index, (param, _, buf) in enumerate(chunk):
+            for index, (param, _, _) in enumerate(chunk):
                 update = output[index] if len(chunk) > 1 else output
-                if len(chunk) > 1 and not nesterov and buf.dtype == torch.bfloat16:
-                    buf.copy_(packed[index])
                 adjusted_lr = _adjust_lr(lr, adjust_lr_fn, param.shape)
                 param.mul_(1 - lr * weight_decay)
                 param.add_(update, alpha=-adjusted_lr)
@@ -124,6 +130,12 @@ def step_sharded_muon(
             updates.append(grad.lerp(buf, momentum) if nesterov else buf)
         packed = torch.stack(updates) if len(updates) > 1 else updates[0]
         full = packed.full_tensor()
+        if not nesterov and full.dtype == torch.bfloat16:
+            # ``newton_schulz`` normalizes a bf16 matrix in place, and a gather
+            # over a one-rank mesh can hand back the shard itself. Without a
+            # Nesterov blend the update *is* the momentum buffer, so it gets a
+            # copy: torch's step leaves the raw momentum in the state.
+            full = full.clone()
         coefficients = group["ns_coefficients"]
         steps = group["ns_steps"]
         eps = group["eps"]
@@ -138,17 +150,6 @@ def step_sharded_muon(
                     for item in full.unbind(0)
                 ]
             )
-        # Gathering and packing break the non-Nesterov momentum alias. Restore
-        # the normalized full input to every original shard before the next step.
-        if not nesterov and full.dtype == torch.bfloat16:
-            normalized = distribute_tensor(
-                full, packed.device_mesh, packed.placements, src_data_rank=None
-            )
-            buffers = (
-                torch.unbind(normalized, dim=0) if len(updates) > 1 else (normalized,)
-            )
-            for (_, _, buf), normalized_buf in zip(chunk, buffers):
-                buf.copy_(normalized_buf)
         sharded = distribute_tensor(
             ortho, packed.device_mesh, packed.placements, src_data_rank=None
         )

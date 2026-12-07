@@ -8,7 +8,6 @@ from torch import Tensor, optim
 from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 from torch.optim._muon import (
     _adjust_lr,
-    _single_tensor_muon,
     _zeropower_via_newtonschulz,
 )
 
@@ -45,6 +44,47 @@ def _batched_sharded_matrices(
     for bucket in buckets.values():
         for start in range(0, len(bucket), batch_size):
             yield bucket[start : start + batch_size]
+
+
+def _single_tensor_muon_preserving_momentum(
+    params: List[Tensor],
+    grads: List[Tensor],
+    bufs: List[Tensor],
+    *,
+    lr: float,
+    weight_decay: float,
+    momentum: float,
+    nesterov: bool,
+    ns_coefficients: Tuple[float, float, float],
+    ns_steps: int,
+    eps: float,
+    adjust_lr_fn: Optional[str],
+    has_complex: bool,
+) -> None:
+    """Single-tensor Muon step that never mutates a bf16 momentum buffer in place.
+
+    PyTorch 2.13's ``_zeropower_via_newtonschulz`` normalizes a bf16 input in
+    place (``grad.bfloat16().div_(...)``). Without Nesterov the update *is* the
+    momentum buffer, so cloning before orthogonalization preserves the raw EMA
+    momentum across PyTorch 2.13 and newer releases alike.
+    """
+    if has_complex:
+        raise ValueError("Complex parameters are not supported")
+    lr = lr.item() if isinstance(lr, Tensor) else lr
+    for param, grad, buf in zip(params, grads, bufs):
+        if grad.ndim != 2:
+            raise ValueError("Param gradient must be a 2D matrix")
+        buf.lerp_(grad, 1 - momentum)
+        if nesterov:
+            update = grad.lerp(buf, momentum)
+        elif buf.dtype == torch.bfloat16:
+            update = buf.clone()
+        else:
+            update = buf
+        update = _zeropower_via_newtonschulz(update, ns_coefficients, ns_steps, eps)
+        adjusted_lr = _adjust_lr(lr, adjust_lr_fn, param.shape)
+        param.mul_(1 - lr * weight_decay)
+        param.add_(update, alpha=-adjusted_lr)
 
 
 def _single_tensor_muon_reuse_buffers(
@@ -230,7 +270,7 @@ class ShardedMuon(optim.Muon):
                         ns_batch_size=self.ns_batch_size,
                     )
                 else:
-                    _single_tensor_muon(
+                    _single_tensor_muon_preserving_momentum(
                         pp,
                         gg,
                         bb,

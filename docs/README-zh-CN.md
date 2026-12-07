@@ -59,7 +59,7 @@ Attention 等算子提供可选择的 Torch 和加速后端；模块边界与扩
 
 ## 运行
 
-需要 Python 3.12+ 和 PyTorch 2.15.0（CUDA 13.4 版本）；演示脚本需要 CUDA。
+需要 Python 3.12+ 和 PyTorch 2.13.0；演示脚本需要 CUDA。
 
 ```bash
 git clone https://github.com/ViperEkura/AstrAI.git

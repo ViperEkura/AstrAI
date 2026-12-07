@@ -9,10 +9,35 @@ import torch.multiprocessing as mp
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Replicate, Shard, distribute_tensor
+from torch.optim._muon import _adjust_lr, _zeropower_via_newtonschulz
 
 from astrai.optimization.optimizer.muon import sharded_update as module
 from astrai.optimization.optimizer.muon.sharded_update import ShardedMuon
 from tests.support.capabilities import requires_nccl
+
+
+def _reference_muon_step(params, state, **options):
+    """Exact Muon step without PyTorch 2.13's BF16 non-Nesterov momentum alias."""
+    lr = options["lr"]
+    weight_decay = options["weight_decay"]
+    momentum = options["momentum"]
+    nesterov = options["nesterov"]
+    ns_coefficients = (3.4445, -4.775, 2.0315)
+    ns_steps = options["ns_steps"]
+    eps = 1e-7
+    adjust_lr_fn = options["adjust_lr_fn"]
+    with torch.no_grad():
+        for param in params:
+            grad = param.grad
+            buf = state.setdefault(param, {}).setdefault(
+                "momentum_buffer", torch.zeros_like(grad)
+            )
+            buf.lerp_(grad, 1 - momentum)
+            update = grad.lerp(buf, momentum) if nesterov else buf.clone()
+            ortho = _zeropower_via_newtonschulz(update, ns_coefficients, ns_steps, eps)
+            adjusted_lr = _adjust_lr(lr, adjust_lr_fn, param.shape)
+            param.mul_(1 - lr * weight_decay)
+            param.add_(ortho, alpha=-adjusted_lr)
 
 
 def _worker(rank, world, rendezvous, output, batched=False):
@@ -66,7 +91,13 @@ def _worker(rank, world, rendezvous, output, batched=False):
                             ns_steps=5,
                             adjust_lr_fn="match_rms_adamw",
                         )
-                        wanted = torch.optim.Muon(expected, **options)
+                        use_torch_oracle = dtype != torch.bfloat16 or nesterov
+                        wanted = (
+                            torch.optim.Muon(expected, **options)
+                            if use_torch_oracle
+                            else None
+                        )
+                        ref_state = {}
                         got = ShardedMuon(
                             actual,
                             reuse_ns_buffers=mode == "buffers",
@@ -90,7 +121,12 @@ def _worker(rank, world, rendezvous, output, batched=False):
                                 shard.grad = distribute_tensor(
                                     gradient.clone(), mesh, [placement]
                                 )
-                            wanted.step()
+                            if wanted is not None:
+                                wanted.step()
+                                expected_state = wanted.state
+                            else:
+                                _reference_muon_step(expected, ref_state, **options)
+                                expected_state = ref_state
                             got.step()
                             for full, shard in zip(expected, actual):
                                 torch.testing.assert_close(
@@ -101,7 +137,7 @@ def _worker(rank, world, rendezvous, output, batched=False):
                                 )
                                 torch.testing.assert_close(
                                     got.state[shard]["momentum_buffer"].full_tensor(),
-                                    wanted.state[full]["momentum_buffer"],
+                                    expected_state[full]["momentum_buffer"],
                                     rtol=0,
                                     atol=0,
                                 )
@@ -119,7 +155,11 @@ def _worker(rank, world, rendezvous, output, batched=False):
                                     torch.load(path, weights_only=False)
                                 )
                                 got = resumed
-                            wanted.zero_grad()
+                            if wanted is not None:
+                                wanted.zero_grad()
+                            else:
+                                for full in expected:
+                                    full.grad = None
                             got.zero_grad()
                         allowed_shapes = set(shapes)
                         if batched:

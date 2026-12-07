@@ -55,7 +55,9 @@ from astrai.extension.backend.gdn import (
     _from_heads,
     _normalize_and_scale,
     _to_heads_fp32,
+    delta_rule_step,
     gdn_chunk,
+    gdn_step,
     l2norm,
 )
 
@@ -220,36 +222,11 @@ def recurrent_gated_delta_rule_step(
         ``(output [B, H, V] in the input dtype, new_state [B, H, K, V] fp32)``.
 
     The state shape does not depend on how many steps have been taken, so decode
-    memory is constant in the history length.
+    memory is constant in the history length. The call is served by the fused
+    CUDA step kernel when it can be, and by the float32 reference otherwise;
+    both run :func:`delta_rule_step`, so only how the inputs arrive differs.
     """
-    dtype = query.dtype
-    query, key = _normalize_and_scale(query.float(), key.float())
-    output, new_state = _delta_rule_update(
-        query, key, value.float(), g.float(), beta.float(), state
-    )
-    return output.to(dtype), new_state
-
-
-def _delta_rule_update(
-    query: Tensor,
-    key: Tensor,
-    value: Tensor,
-    g: Tensor,
-    beta: Tensor,
-    state: Tensor,
-) -> Tuple[Tensor, Tensor]:
-    """One step shared by both recurrent operators.
-
-    All arguments are float32 and ``query``/``key`` are already normalized and
-    scaled; the caller owns that work so the full-sequence path does it once
-    instead of once per token. einsum keeps the ``[B, H, K, V]`` products out of
-    memory, which matters because this runs once per token.
-    """
-    decayed = state * g.exp().unsqueeze(-1).unsqueeze(-1)
-    prediction = torch.einsum("bhkv,bhk->bhv", decayed, key)
-    delta = (value - prediction) * beta.unsqueeze(-1)
-    new_state = decayed + torch.einsum("bhk,bhv->bhkv", key, delta)
-    return torch.einsum("bhkv,bhk->bhv", new_state, query), new_state
+    return gdn_step(query, key, value, g, beta, state)
 
 
 def recurrent_gated_delta_rule(
@@ -288,7 +265,7 @@ def recurrent_gated_delta_rule(
     )
     outputs = []
     for index in range(query.shape[2]):
-        output, state = _delta_rule_update(
+        output, state = delta_rule_step(
             query[:, :, index],
             key[:, :, index],
             value[:, :, index],

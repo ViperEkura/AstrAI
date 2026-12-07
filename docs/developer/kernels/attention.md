@@ -250,12 +250,13 @@ run inference:
 | `recurrent_gated_delta_rule` | `O(T)`, one step per token | agreement reference |
 | `recurrent_gated_delta_rule_step` | single token | `GDN.decode_step` |
 
-The chunked operator itself is an extension operator
+The chunked operator and the decode step are both extension operators
 (`astrai/extension/backend/gdn.py`, family `gdn`): `chunk_gated_delta_rule` only
-forwards to `gdn_chunk`, so a call is served by the CUDA preparation kernel or by
-the float32 reference depending on the selection and the tensors. The two
-recurrent entries stay in the model layer, because they are the definition the
-chunked path is checked against rather than implementations to choose between.
+forwards to `gdn_chunk`, and `recurrent_gated_delta_rule_step` only forwards to
+`gdn_step`, so either call is served by the CUDA kernels or by the float32
+reference depending on the selection and the tensors. The full-sequence
+recurrent entry stays in the model layer, because it is the definition both are
+checked against rather than an implementation to choose between.
 
 Chunk size defaults to 64 (the kernel convention) and any positive value must
 give the same result; the operator is checked against the per-token path at 16,
@@ -340,6 +341,40 @@ Two traps this kernel produced, both worth keeping:
 
 It requires head dim 128, fp32 gates, the projection layout and a sequence length
 that is a multiple of the chunk; anything else is rejected rather than guessed at.
+
+### `gated_deltanet_step`: the decode step
+
+One token per call, so this is the operator a generator hits once per emitted
+token. Done with torch it is four passes — two L2 norms, the decayed state, the
+prediction, the write-back and the read-out — and the update materializes two
+`[B, H, K, V]` temporaries that exist only to be read once. The kernel does one
+launch, reads the state once and writes the new one once.
+
+The state columns are independent: the decay, the prediction and the write all
+act on one column, so a tile of columns is a whole problem. One block owns 32
+columns, one lane each, so a row of the state is one coalesced transaction, and
+the rows are staged a block at a time to keep the shared footprint at a few KB.
+The two L2 norms reduce across the warp once per block, not once per column.
+
+Measured on an RTX 5060 Ti against `recurrent_gated_delta_rule_step`, which is
+the same arithmetic in torch:
+
+| shape `[B, H, K, V]` | torch | kernel | ratio |
+| --- | --- | --- | --- |
+| `[1, 16, 128, 128]` bf16 | 288 us | 16.4 us | 17.6x |
+| `[1, 32, 128, 128]` bf16 | 323 us | 12.7 us | 25.5x |
+| `[8, 16, 128, 128]` bf16 | 314 us | 25.5 us | 12.3x |
+| `[64, 16, 128, 128]` bf16 | 1618 us | 430 us | 3.8x |
+
+At decode batch sizes the win is launch count: twelve torch launches become one,
+and the wall clock is dispatch-bound rather than bandwidth-bound. At a batch of
+64 the kernel is bandwidth-bound and the win is the removed temporaries — the
+state itself is 64 MB there, and torch moves several multiples of it.
+
+It is forward-only and returns plain tensors, so the dispatcher keeps the torch
+reference for anything that needs a gradient. Key dim is capped at 128 and
+`q`/`k`/`v` must be contiguous; `state` is fp32 and is never written in place,
+because a decode loop feeds the returned state straight back in.
 
 ### `gated_deltanet_bwd`: the output stage's backward
 

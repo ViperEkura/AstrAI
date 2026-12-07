@@ -61,7 +61,8 @@ set(KERNEL_TARGETS
     "newton_schulz|MODULE|newton_schulz/entry.cu newton_schulz/kernels.cu
         newton_schulz/bindings.cu"
     "gated_deltanet|MODULE|gated_deltanet/gated_deltanet_fwd.cu
-        gated_deltanet/gated_deltanet_bwd.cu gated_deltanet/bindings.cu"
+        gated_deltanet/gated_deltanet_step.cu gated_deltanet/gated_deltanet_bwd.cu
+        gated_deltanet/bindings.cu"
     "quantize|MODULE|quantize/bindings.cu $<TARGET_OBJECTS:quantize_entry>"
     "gemm|MODULE|gemm/entry.cu gemm/bindings.cu gemm/plan/planner.cpp
         gemm/plan/table.cpp gemm/plan/builtin.cpp")

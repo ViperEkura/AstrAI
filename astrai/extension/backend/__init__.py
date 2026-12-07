@@ -8,8 +8,11 @@ from astrai.extension.backend.attention import (
 from astrai.extension.backend.gdn import (
     GDNDispatcher,
     GDNSpec,
+    GDNStepDispatcher,
+    GDNStepSpec,
     chunk_from_prepared,
     gdn_chunk,
+    gdn_step,
 )
 from astrai.extension.backend.mla import (
     MLADispatcher,
@@ -31,8 +34,11 @@ __all__ = [
     "attention",
     "GDNDispatcher",
     "GDNSpec",
+    "GDNStepDispatcher",
+    "GDNStepSpec",
     "chunk_from_prepared",
     "gdn_chunk",
+    "gdn_step",
     "MLADispatcher",
     "MLASpec",
     "mla_attention",

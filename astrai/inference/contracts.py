@@ -5,7 +5,7 @@ An identity includes an incarnation so a late result cannot hit a reused id.
 """
 
 from dataclasses import dataclass
-from typing import FrozenSet, List, Literal, Optional, Tuple, Union
+from typing import FrozenSet, List, Literal, NamedTuple, Optional, Tuple, Union
 
 
 @dataclass(frozen=True)
@@ -18,32 +18,16 @@ class GenerationResult:
     error_reason: Optional[str] = None
 
 
-@dataclass(frozen=True, eq=False)
-class RequestIdentity:
+class RequestIdentity(NamedTuple):
     """Stable per-incarnation request address.
 
-    ``eq=False`` opts out of the dataclass-generated field-by-field
-    comparison: identities are dict keys in every scheduler hot map
-    (``_planned`` / ``_pending_order`` / ``_ready``) and in the commit-side
-    duplicate check, so hashing and equality drop to tuple speed instead of
-    a generated ``__eq__`` call per lookup.
+    Inheriting from ``NamedTuple`` delegates ``__hash__`` and ``__eq__`` to
+    CPython's C-level tuple implementation, avoiding per-lookup Python
+    overhead across scheduler hot maps.
     """
 
     request_id: str
     incarnation: str
-
-    def __hash__(self):
-        return hash((self.request_id, self.incarnation))
-
-    def __eq__(self, other):
-        if self is other:
-            return True
-        if not isinstance(other, RequestIdentity):
-            return NotImplemented
-        return (self.request_id, self.incarnation) == (
-            other.request_id,
-            other.incarnation,
-        )
 
 
 @dataclass(frozen=True)

@@ -40,8 +40,47 @@ def _seed_uniforms(seeds: List[Optional[int]]) -> Tensor:
     return uniforms
 
 
-@torch.inference_mode()
 def sample(
+    logits: Tensor,
+    temperature: Union[float, Tensor] = 1.0,
+    top_k: Union[int, Tensor] = 0,
+    top_p: Union[float, Tensor] = 1.0,
+    frequency_penalty: Union[float, Tensor] = 0.0,
+    frequency_counts: Optional[Tensor] = None,
+    filter_value: float = -float("inf"),
+    return_logprobs: bool = False,
+    meta: Optional[SamplingMeta] = None,
+    seeds: Optional[List[Optional[int]]] = None,
+):
+    if not torch.is_inference_mode_enabled():
+        with torch.inference_mode():
+            return _sample_impl(
+                logits,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                frequency_penalty=frequency_penalty,
+                frequency_counts=frequency_counts,
+                filter_value=filter_value,
+                return_logprobs=return_logprobs,
+                meta=meta,
+                seeds=seeds,
+            )
+    return _sample_impl(
+        logits,
+        temperature=temperature,
+        top_k=top_k,
+        top_p=top_p,
+        frequency_penalty=frequency_penalty,
+        frequency_counts=frequency_counts,
+        filter_value=filter_value,
+        return_logprobs=return_logprobs,
+        meta=meta,
+        seeds=seeds,
+    )
+
+
+def _sample_impl(
     logits: Tensor,
     temperature: Union[float, Tensor] = 1.0,
     top_k: Union[int, Tensor] = 0,

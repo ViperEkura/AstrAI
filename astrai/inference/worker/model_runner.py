@@ -1,6 +1,6 @@
 import logging
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, List, Optional
 
@@ -477,12 +477,6 @@ class GPUModelRunner:
             and not self._pending.committed
             and self._pending.snapshot.identities == task_sig
         )
-        if cache_valid and cached.last_tokens is not None:
-            with torch.inference_mode():
-                input_ids = ws.fill_input_ids_from_device(cached.last_tokens)
-        else:
-            input_ids = ws.fill_input_ids([t.input_token_id for t in requests])
-
         info = (
             cached.sampling_info
             if cache_valid
@@ -494,10 +488,6 @@ class GPUModelRunner:
             # in flight the histories are one step behind the device relay,
             # so the penalty would be computed against the wrong prefix.
             return None
-        kv_cache = ws.bind(self.pool, requests)
-        self._decode_cache = DecodeSteadyState(task_sig, info)
-
-        # ---- forward (graph replay or live run + capture) ----
 
         use_graph = (
             self._graph_ctx.enabled
@@ -505,29 +495,45 @@ class GPUModelRunner:
             and _attention_supports_graph(self._workspace.head_dim, self.dtype)
         )
         key = (b,)
-        with (
-            torch.inference_mode(),
-            timed(f"execute_decode forward b={b}", logger),
-        ):
-            if use_graph:
-                outputs = self._graph_ctx.forward(
-                    self.model,
-                    key=key,
-                    input_ids=input_ids,
-                    kv_cache=kv_cache,
-                    position_ids=kv_cache.cache_seqlens,
-                )
-            else:
-                outputs = self.model(
-                    input_ids,
-                    kv_cache=kv_cache,
-                    position_ids=kv_cache.cache_seqlens,
-                )
-            logits = outputs["logits"]
-
-        pending = self._submit_sample(
-            logits, requests, return_logprobs, info=info, plan=plan
+        inf_ctx = (
+            nullcontext()
+            if torch.is_inference_mode_enabled()
+            else torch.inference_mode()
         )
+        timer_ctx = (
+            timed(f"execute_decode forward b={b}", logger)
+            if logger.isEnabledFor(logging.DEBUG)
+            else nullcontext()
+        )
+        with inf_ctx:
+            if cache_valid and cached.last_tokens is not None:
+                input_ids = ws.fill_input_ids_from_device(cached.last_tokens)
+            else:
+                input_ids = ws.fill_input_ids([t.input_token_id for t in requests])
+            kv_cache = ws.bind(self.pool, requests)
+            self._decode_cache = DecodeSteadyState(task_sig, info)
+
+            # ---- forward (graph replay or live run + capture) ----
+            with timer_ctx:
+                if use_graph:
+                    outputs = self._graph_ctx.forward(
+                        self.model,
+                        key=key,
+                        input_ids=input_ids,
+                        kv_cache=kv_cache,
+                        position_ids=kv_cache.cache_seqlens,
+                    )
+                else:
+                    outputs = self.model(
+                        input_ids,
+                        kv_cache=kv_cache,
+                        position_ids=kv_cache.cache_seqlens,
+                    )
+                logits = outputs["logits"]
+
+            pending = self._submit_sample(
+                logits, requests, return_logprobs, info=info, plan=plan
+            )
         self._result_ring.post(pending)
         self._decode_cache.last_tokens = pending.tokens
         self._pending = pending

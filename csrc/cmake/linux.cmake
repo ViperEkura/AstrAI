@@ -1,12 +1,8 @@
-set(ASTRAI_EXTENSION_SUFFIX ".so")
-set(TORCH_LIBS
-    "${TORCH_LIB_DIR}/libtorch_python.so"
-    "${TORCH_LIB_DIR}/libtorch_cuda.so"
-    "${TORCH_LIB_DIR}/libc10_cuda.so"
-    "${TORCH_LIB_DIR}/libtorch_cpu.so"
-    "${TORCH_LIB_DIR}/libtorch.so"
-    "${TORCH_LIB_DIR}/libc10.so"
-    CUDA::cudart)
+# GCC/Clang as the host compiler.
+#
+# nvcc's -O covers the device pass only, so the host pass keeps its own flags.
+# The extensions link against torch's shared objects from the wheel, so they need
+# an rpath that survives relocation.
 
 function(astrai_platform_compile_options target)
     target_compile_options(${target} PRIVATE

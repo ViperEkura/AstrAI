@@ -244,4 +244,4 @@ not forward native scratch constants through module `__getattr__`.
 and bit-level ceiling UE8M0 scales. It returns `(q, scales)` where `q` has
 `x.shape` in `float8_e4m3fn` or `float8_e5m2` and `scales` is a contiguous
 `uint8` UE8M0 tensor of shape `(*x.shape[:-1], K // 32)` consumed directly by
-SM120 block-scaled `quant_gemm`.
+SM120 block-scaled `gemm`.

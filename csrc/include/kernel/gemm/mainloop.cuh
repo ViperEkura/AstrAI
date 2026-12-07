@@ -111,20 +111,26 @@ template <typename Policy> struct GemmCollectiveMainloop {
         : ring_a(astrai::make_ring<ElemA, typename A::SharedLayout, A::kDepth>(smem)),
           ring_b(astrai::make_ring<ElemB, typename B::SharedLayout, B::kDepth>(smem + A::kBytes)),
           a(a), b(b), a_mx(a_mx), b_mx(b_mx), m(m), n(n), k(k), a_ld(a_ld), b_ld(b_ld),
-          a_mx_ld(a_mx_ld), b_mx_ld(b_mx_ld), tid(tid), block_m(block.x),
-          block_n(block.y), warp_m((tid >> 5) / Traits::kWarpsN),
-          warp_n((tid >> 5) % Traits::kWarpsN), a_row0(warp_m * Traits::kWarpM),
-          b_row0(warp_n * Traits::kWarpN),
+          a_mx_ld(a_mx_ld), b_mx_ld(b_mx_ld), tid(tid), block_m(block.x), block_n(block.y),
+          warp_m((tid >> 5) / Traits::kWarpsN), warp_n((tid >> 5) % Traits::kWarpsN),
+          a_row0(warp_m * Traits::kWarpM), b_row0(warp_n * Traits::kWarpN),
           tile_begin(split_k > 1
-                         ? (int64_t)split_id * ((((k + kTile - 1) / kTile) + split_k - 1) / split_k)
+                         ? ((int64_t)split_id *
+                            ((((k + (kTile > 64 ? kTile : 64) - 1) / (kTile > 64 ? kTile : 64)) +
+                              split_k - 1) /
+                             split_k) *
+                            ((kTile > 64 ? kTile : 64) / kTile))
                          : 0),
-          tile_count(split_k > 1
-                         ? max((int64_t)0,
-                               min((k + kTile - 1) / kTile,
-                                   (int64_t)(split_id + 1) *
-                                       ((((k + kTile - 1) / kTile) + split_k - 1) / split_k)) -
-                                   tile_begin)
-                         : (k + kTile - 1) / kTile),
+          tile_count(split_k > 1 ? max((int64_t)0,
+                                       min((k + kTile - 1) / kTile,
+                                           (int64_t)(split_id + 1) *
+                                               ((((k + (kTile > 64 ? kTile : 64) - 1) /
+                                                  (kTile > 64 ? kTile : 64)) +
+                                                 split_k - 1) /
+                                                split_k) *
+                                               ((kTile > 64 ? kTile : 64) / kTile)) -
+                                           tile_begin)
+                                 : (k + kTile - 1) / kTile),
           use_interior_copy(split_k == 1 && !A::kRegisterLoad && !B::kRegisterLoad &&
                             ((int64_t)block.x * kBlockM + kBlockM <= m) &&
                             ((int64_t)block.y * kBlockN + kBlockN <= n) && A::aligned(a, a_ld) &&
@@ -189,7 +195,11 @@ template <typename Policy> struct GemmCollectiveMainloop {
     }
 
     /* Overlap loads with MMA; TMA uses full/empty barriers. */
-    template <bool kInterior, bool kTma = false, bool kRank3A = false, bool kRank3B = false, bool kMxScale = false>
+    template <bool kInterior,
+              bool kTma = false,
+              bool kRank3A = false,
+              bool kRank3B = false,
+              bool kMxScale = false>
     DEVICE_FORCEINLINE void run_loop(AccTensor& acc,
                                      const GemmTmaContext<kRank3A, kRank3B>& tma = {}) const {
         const astrai::PipelineSync<kStages> pipe;
@@ -275,8 +285,9 @@ template <typename Policy> struct GemmCollectiveMainloop {
                     const uint8_t* a_row_ptr = (row < m) ? (a_mx + row * a_mx_ld + kblk0) : nullptr;
 #pragma unroll
                     for (int s = 0; s < kSegs; ++s)
-                        sfa_tile[mt][s] =
-                            (a_row_ptr && (kblk0 + s) < a_mx_ld) ? static_cast<unsigned>(a_row_ptr[s]) : 127u;
+                        sfa_tile[mt][s] = (a_row_ptr && (kblk0 + s) < a_mx_ld)
+                                              ? static_cast<unsigned>(a_row_ptr[s])
+                                              : 127u;
                 }
 #pragma unroll
                 for (int nt = 0; nt < kNt; ++nt) {
@@ -284,8 +295,9 @@ template <typename Policy> struct GemmCollectiveMainloop {
                     const uint8_t* b_col_ptr = (col < n) ? (b_mx + col * b_mx_ld + kblk0) : nullptr;
 #pragma unroll
                     for (int s = 0; s < kSegs; ++s)
-                        sfb_tile[nt][s] =
-                            (b_col_ptr && (kblk0 + s) < b_mx_ld) ? static_cast<unsigned>(b_col_ptr[s]) : 127u;
+                        sfb_tile[nt][s] = (b_col_ptr && (kblk0 + s) < b_mx_ld)
+                                              ? static_cast<unsigned>(b_col_ptr[s])
+                                              : 127u;
                 }
             }
 
@@ -338,8 +350,8 @@ template <typename Policy> struct GemmCollectiveMainloop {
                                            b_frag4[bcur][nt >> 1].cell(nt & 1), *acc(mt, nt),
                                            sfa_tile[mt][k_seg], sfb_tile[nt][k_seg]);
                             else
-                                MmaOp::fma(*acc(mt, nt), a_frag[mt], b_frag[bcur][nt],
-                                           *acc(mt, nt), sfa_tile[mt][k_seg], sfb_tile[nt][k_seg]);
+                                MmaOp::fma(*acc(mt, nt), a_frag[mt], b_frag[bcur][nt], *acc(mt, nt),
+                                           sfa_tile[mt][k_seg], sfb_tile[nt][k_seg]);
                         } else if constexpr (kPairB) {
                             MmaOp::fma(*acc(mt, nt), a_frag[mt],
                                        b_frag4[bcur][nt >> 1].cell(nt & 1), *acc(mt, nt));
@@ -371,10 +383,12 @@ template <typename Policy> struct GemmCollectiveMainloop {
                                (tile_begin + tile_index + kStages) * kTile);
                     if constexpr (A::kRegisterLoad)
                         sync_a.commit(astrai::stage_of(ring_a, tile_index + kStages), a, m, k, a_ld,
-                                      tid, (tile_begin + tile_index + kStages) * kTile, block_m * kBlockM);
+                                      tid, (tile_begin + tile_index + kStages) * kTile,
+                                      block_m * kBlockM);
                     if constexpr (B::kRegisterLoad)
                         sync_b.commit(astrai::stage_of(ring_b, tile_index + kStages), b, n, k, b_ld,
-                                      tid, (tile_begin + tile_index + kStages) * kTile, block_n * kBlockN);
+                                      tid, (tile_begin + tile_index + kStages) * kTile,
+                                      block_n * kBlockN);
                 }
             }
             /*

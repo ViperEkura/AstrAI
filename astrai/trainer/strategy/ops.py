@@ -18,6 +18,7 @@ from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from astrai.extension.kernel.attention import ROLLOUT_KV_SPLIT_SIZE
 from astrai.extension.runtime.context import snapshot_op_selection
+from astrai.model.components.linear import consistent_linear
 from astrai.model.components.mlp import RouterStats
 
 
@@ -91,11 +92,12 @@ def _chunked_token_logprobs(
     flat_targets = targets.reshape(n * s)
     vocab, dtype_bytes = weight.shape[0], weight.element_size()
     rows_per_chunk = max(1, _CHUNK_LOGIT_BYTES // (vocab * dtype_bytes))
-    weight_t = weight.t()
     out = torch.empty(n * s, dtype=torch.float32, device=hidden_states.device)
     for start in range(0, n * s, rows_per_chunk):
         end = min(start + rows_per_chunk, n * s)
-        logits = _policy_logits(flat_hidden[start:end] @ weight_t, temperature)
+        logits = _policy_logits(
+            consistent_linear(flat_hidden[start:end], weight), temperature
+        )
         picked = logits.gather(-1, flat_targets[start:end].unsqueeze(-1)).squeeze(-1)
         out[start:end] = picked - torch.logsumexp(logits, dim=-1)
     return out.view(n, s)
@@ -122,8 +124,13 @@ def _chunked_token_logprobs_grad(
     vocab, dtype_bytes = weight.shape[0], weight.element_size()
     rows_per_chunk = max(1, _CHUNK_LOGIT_BYTES // (vocab * dtype_bytes))
 
+    use_consistent = snapshot_op_selection().choice("attention")[0] == "cuda_consistent"
+
     def chunk_logprobs(chunk_hidden: Tensor, chunk_targets: Tensor) -> Tensor:
-        logits = _policy_logits(chunk_hidden @ weight.t(), temperature)
+        logits = _policy_logits(
+            consistent_linear(chunk_hidden, weight, consistent=use_consistent),
+            temperature,
+        )
         picked = logits.gather(-1, chunk_targets.unsqueeze(-1)).squeeze(-1)
         return picked - torch.logsumexp(logits, dim=-1)
 

@@ -1,7 +1,7 @@
 """FP8 primitives: kernel-level (CUDA) and policy-level (CPU-verifiable) tests.
 
 The kernel-level tests exercise the two stateless primitives (``quantize`` for
-bf16/fp16/fp32 -> FP8, ``quant_gemm`` for the pre-quantized GEMM with transposed
+bf16/fp16/fp32 -> FP8, ``gemm`` for the pre-quantized GEMM with transposed
 operands); the policy-level tests (recipes, autocast context, per-tensor
 meta) run without a GPU. The primitives themselves are CUDA-only
 (attention-style direct wrappers — no torch.library dispatch layer).

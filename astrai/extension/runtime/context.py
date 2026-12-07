@@ -34,6 +34,8 @@ def _seed_process() -> Dict[str, str]:
                     choices[operation] = name.strip()
                 else:
                     logger.warning("ASTR_OPS: ignoring invalid entry %r", item)
+            if envs.ASTRAI_BATCH_INVARIANT and "attention" not in choices:
+                choices["attention"] = "cuda_consistent"
             _process_choices = choices
         return dict(_process_choices)
 

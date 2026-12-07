@@ -213,7 +213,7 @@ class GemmAutotuner:
         trans_b: bool,
         bias: Optional[torch.Tensor],
     ) -> None:
-        """Called from the quant_gemm wrapper; never raises onto the call."""
+        """Called from the gemm wrapper; never raises onto the call."""
         try:
             self._note(a, b, a_scale, b_scale, trans_a, trans_b, bias)
         except Exception:  # noqa: BLE001 — an optional tuner must not break a launch
@@ -418,7 +418,7 @@ class GemmAutotuner:
         mod = self._gemm()
 
         def run() -> None:
-            mod.quant_gemm(a, b, a_scale, b_scale, trans_a, trans_b, bias)
+            mod.gemm(a, b, bias, a_scale, b_scale, trans_a, trans_b)
 
         times: List[List[float]] = [[] for _ in candidates]
         for row in candidates:
@@ -560,7 +560,7 @@ def enable(
     trigger: Optional[int] = None,
     cache_dir: Optional[str] = None,
 ) -> bool:
-    """Install the autotune hook into the quant_gemm wrapper (the program
+    """Install the autotune hook into the gemm wrapper (the program
     ASTR_GEMM_AUTOTUNE=1 would install on first call). The keyword
     arguments default to the ASTR_GEMM_TUNE_* env seeds."""
     tuner = GemmAutotuner(max_shapes, trigger, cache_dir)

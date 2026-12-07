@@ -32,7 +32,7 @@ import torch
 import torch.nn.functional as F
 
 from astrai.extension import is_available, quantize
-from astrai.extension.kernel.gemm import probe, quant_gemm, set_planner
+from astrai.extension.kernel.gemm import gemm, probe, set_planner
 from astrai.performance import measure_operations
 
 # GEMM shapes as (N, K) weight mats; M comes from --m-values.
@@ -125,7 +125,7 @@ def make_combo_op(
     b_scale: Optional[torch.Tensor],
 ) -> Callable[[], torch.Tensor]:
     """Bind one combo cell into a zero-arg op (lambdas in loops bind late)."""
-    return lambda: quant_gemm(a, b, a_scale=a_scale, b_scale=b_scale)
+    return lambda: gemm(a, b, a_scale=a_scale, b_scale=b_scale)
 
 
 def dequantize(t: torch.Tensor, scale: Optional[torch.Tensor]) -> torch.Tensor:
@@ -341,7 +341,7 @@ def build_cell(a_bf, b_bf, ta, tb, kind, ref):
         a, b, a_scale = a8, b8, (sa * sb).reshape(1)
     a_op = a.t().contiguous() if ta else a
     b_op = b if tb else b.t().contiguous()
-    op = lambda: quant_gemm(a_op, b_op, a_scale=a_scale, trans_a=ta, trans_b=tb)
+    op = lambda: gemm(a_op, b_op, a_scale=a_scale, trans_a=ta, trans_b=tb)
     return op, ref
 
 
@@ -403,9 +403,7 @@ def layout_command(m, shapes, warmup, iterations, trials, planner_ab):
 
                     def op(a_op=a_op, b_op=b_op, sc=sc, ta=ta, tb=tb, mode=mode):
                         set_planner(mode)
-                        return quant_gemm(
-                            a_op, b_op, a_scale=sc, trans_a=ta, trans_b=tb
-                        )
+                        return gemm(a_op, b_op, a_scale=sc, trans_a=ta, trans_b=tb)
 
                     cells[(lname, kind, mode)] = op
         print(

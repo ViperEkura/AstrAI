@@ -27,7 +27,7 @@ def set_autotuner(tuner: object) -> None:
 
 
 def note_launch(a, b, a_scale, b_scale, trans_a, trans_b, bias) -> None:
-    """Record one quant_gemm launch for the installed tuner (the adapter's
+    """Record one gemm launch for the installed tuner (the adapter's
     per-launch hook)."""
     global _autotuner_resolved
     if not _autotuner_resolved:

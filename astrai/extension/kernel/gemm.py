@@ -1,7 +1,7 @@
 """GEMM-kernel interface adapter (the only module touching the pybind).
 
 One adapter per compiled module: this file covers the ``gemm`` module's
-``quant_gemm`` binding — stateless, called directly — plus the flat
+``gemm`` binding — stateless, called directly — plus the flat
 ``set_*`` / ``state`` / ``probe`` / ``facts`` / ``tile_vocabulary`` views over
 the planner's bindings in their raw wire shapes (the ``csrc/bench`` tools
 parse those keys, so those spellings are contract). The plan's records, the
@@ -30,23 +30,29 @@ from astrai.extension.policy.gemm.plan import PLANNER_MODES, Rows, note_launch
 from astrai.extension.runtime.loader import get_module
 
 
-def quant_gemm(
+def gemm(
     a: torch.Tensor,
     b: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
     a_scale: Optional[torch.Tensor] = None,
     b_scale: Optional[torch.Tensor] = None,
     trans_a: bool = False,
     trans_b: bool = True,
-    bias: Optional[torch.Tensor] = None,
+    split_k: int = 0,
 ) -> torch.Tensor:
-    """Quantized GEMM: ``(a @ b) * a_scale * b_scale (+ bias)``.
+    """GEMM: ``(a @ b) * a_scale * b_scale (+ bias)``.
 
     The operand dtypes pick the kernel (see the module docstring for the
     pairing table); int8 operands require their dequant scale, fp8
     operands take one optionally, bf16 takes none. The result is bf16.
+    ``split_k=0`` selects adaptive split-K, ``split_k=-1`` selects a
+    batch-invariant split-K determined solely by ``(N, K)``, and
+    ``split_k > 0`` forces an explicit split count.
     """
     note_launch(a, b, a_scale, b_scale, trans_a, trans_b, bias)
-    return get_module("gemm").quant_gemm(a, b, a_scale, b_scale, trans_a, trans_b, bias)
+    return get_module("gemm").gemm(
+        a, b, bias, a_scale, b_scale, trans_a, trans_b, split_k
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -140,7 +146,7 @@ def tile_vocabulary() -> List:
 # ---------------------------------------------------------------------------
 
 __all__ = [
-    "quant_gemm",
+    "gemm",
     "PLANNER_MODES",
     "set_table",
     "set_planner",
@@ -152,5 +158,3 @@ __all__ = [
     "capabilities",
     "tile_vocabulary",
 ]
-
-gemm = quant_gemm

@@ -1,4 +1,4 @@
-from typing import NamedTuple, Optional
+from typing import NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -10,10 +10,18 @@ from astrai.factory import BaseFactory
 from astrai.model.components.conv import Conv1d
 from astrai.model.components.gdn_ops import (
     chunk_gated_delta_rule,
+    chunk_gated_delta_rule_varlen,
     recurrent_gated_delta_rule_step,
 )
 from astrai.model.components.initialization import should_initialize
 from astrai.model.components.linear import Linear
+from astrai.model.components.mla_ops import (
+    absorb_query,
+    fold_output_projection,
+    latent_attention,
+    mla_attention,
+    split_kv_b_projection,
+)
 from astrai.model.components.norm import RMSNorm
 from astrai.model.kv_cache import DecodeKVCache, KVCache
 
@@ -28,6 +36,7 @@ def scaled_dot_product_attention(
     mask: Optional[Tensor],
     is_causal: bool,
     cu_seqlens: Optional[Tensor] = None,
+    window: Optional[Tuple[int, int]] = None,
 ) -> Tensor:
     """Bind the model layer's cache metadata to the tensor-only attention call."""
     if kv_cache is None:
@@ -39,9 +48,13 @@ def scaled_dot_product_attention(
                 v.reshape(-1, v.size(-2), v.size(-1)),
                 cu_seqlens_q=cu_seqlens,
                 is_causal=is_causal,
+                # Forwarded, not dropped: the packed operator has no windowed
+                # path yet and raises, which beats silently attending globally
+                # in a model that was configured with a sliding window.
+                window=window,
             )
             return out.view(shape)
-        return attention(q, k, v, mask=mask, is_causal=is_causal)
+        return attention(q, k, v, mask=mask, is_causal=is_causal, window=window)
     shape = q.shape
     k_cache, v_cache = kv_cache.layer(layer_id)
     cu_seqlens_q, workspace = None, (None, None, None)
@@ -68,6 +81,7 @@ def scaled_dot_product_attention(
         mask=mask,
         is_causal=is_causal,
         workspace=workspace,
+        window=window,
     )
     return out.view(shape) if out.ndim != len(shape) else out
 
@@ -90,6 +104,7 @@ class GQA(nn.Module):
         n_layers: int = 1,
         head_dim: Optional[int] = None,
         rotary_dim: Optional[int] = None,
+        sliding_window: Optional[int] = None,
         **kwargs,
     ):
         super().__init__()
@@ -107,6 +122,13 @@ class GQA(nn.Module):
         self.n_rep = n_heads // n_kv_heads
         self.use_qk_norm = use_qk_norm
         self.use_gated_attention = use_gated_attention
+        # A window counts the tokens a query may see, itself included; the
+        # operator wants the (left, right) distance form.
+        self.window = (
+            None
+            if not sliding_window or sliding_window <= 0
+            else (sliding_window - 1, 0)
+        )
 
         self.q_proj = Linear(dim, n_heads * self.head_dim)
         self.k_proj = Linear(dim, n_kv_heads * self.head_dim)
@@ -161,6 +183,7 @@ class GQA(nn.Module):
             mask=attn_mask,
             is_causal=is_causal,
             cu_seqlens=cu_seqlens,
+            window=self.window,
         )
         sdqa_out = sdqa_out.reshape(*x.shape[:-1], self.n_heads * self.head_dim)
 
@@ -173,52 +196,173 @@ class GQA(nn.Module):
 
 @AttnFactory.register("mla")
 class MLA(nn.Module):
+    """Multi-head Latent Attention with an optional low-rank query path.
+
+    ``kv_b_proj`` is only ever used through :meth:`forward`, which rebuilds
+    per-head keys and values for a dense pass. Inference uses the absorbed form
+    instead: :meth:`prefill` and :meth:`decode_step` carry ``[c_kv | k_rope]`` as
+    the cache and fold ``W_UK`` into the query and ``W_UV`` into ``o_proj``.
+    Both forms are exact — the fold is an algebraic identity, not an
+    approximation — and the latent cache is what makes decode cost
+    ``kv_lora_rank + qk_rope_head_dim`` per token per layer instead of
+    ``heads * (qk_nope + v)``. On DeepSeek-V3 shapes that is 1.1 KiB against
+    80 KiB per token per layer.
+
+    ``v_head_dim`` defaults to ``qk_nope + qk_rope`` so an architecture whose
+    value width equals its key width needs no extra setting; DeepSeek-V2/V3 set
+    it explicitly (a 128-wide value against a 192-wide key), and the two widths
+    never have to agree because this path does not use the generic attention
+    kernel.
+
+    ``use_qk_norm`` normalizes Q and K per head after RoPE. Checkpoints that
+    share one rotary key across heads (DeepSeek-V2/V3) do not use it, because the
+    shared key has no per-head statistics to normalize; the flag is for the
+    variants that rotate per head.
+    """
+
     def __init__(
         self,
         dim: int,
         n_heads: int,
-        n_kv_heads: int,
+        n_kv_heads: Optional[int],
         kv_lora_rank: int,
         qk_nope_head_dim: int,
         qk_rope_head_dim: int,
-        norm_eps: float,
-        use_qk_norm: bool,
-        use_gated_attention: bool,
-        layer_id: int,
+        norm_eps: float = 1e-6,
+        use_qk_norm: bool = False,
+        use_gated_attention: bool = False,
+        layer_id: int = 0,
         n_layers: int = 1,
+        v_head_dim: Optional[int] = None,
+        q_lora_rank: Optional[int] = None,
+        sliding_window: Optional[int] = None,
+        **_,
     ):
         super().__init__()
+        for name, value in (
+            ("n_heads", n_heads),
+            ("kv_lora_rank", kv_lora_rank),
+            ("qk_nope_head_dim", qk_nope_head_dim),
+            ("qk_rope_head_dim", qk_rope_head_dim),
+        ):
+            if not isinstance(value, int) or value < 1:
+                raise ValueError(f"MLA requires a positive {name}, got {value!r}")
+        if qk_rope_head_dim % 2:
+            raise ValueError("qk_rope_head_dim must be even for RoPE")
         self.dim = dim
         self.n_heads = n_heads
-        self.n_kv_heads = n_kv_heads
+        self.n_kv_heads = n_kv_heads or n_heads
+        if n_heads % self.n_kv_heads:
+            raise ValueError("MLA query heads must divide by KV heads")
         self.kv_lora_rank = kv_lora_rank
         self.qk_nope_head_dim = qk_nope_head_dim
         self.qk_rope_head_dim = qk_rope_head_dim
         self.head_dim = qk_nope_head_dim + qk_rope_head_dim
+        self.v_head_dim = v_head_dim or self.head_dim
+        if self.v_head_dim < 1:
+            raise ValueError("MLA v_head_dim must be positive")
+        self.q_lora_rank = q_lora_rank
         self.layer_id = layer_id
-        self.n_rep = n_heads // n_kv_heads
+        self.n_rep = n_heads // self.n_kv_heads
         self.use_qk_norm = use_qk_norm
         self.use_gated_attention = use_gated_attention
+        self.window = (
+            None
+            if not sliding_window or sliding_window <= 0
+            else (sliding_window - 1, 0)
+        )
 
-        self.q_proj = Linear(dim, n_heads * self.head_dim, bias=False)
+        if q_lora_rank:
+            self.q_a_proj = Linear(dim, q_lora_rank, bias=False)
+            self.q_a_norm = RMSNorm(q_lora_rank, norm_eps)
+            self.q_b_proj = Linear(q_lora_rank, n_heads * self.head_dim, bias=False)
+            self.q_proj = None
+        else:
+            self.q_a_proj = None
+            self.q_a_norm = None
+            self.q_b_proj = None
+            self.q_proj = Linear(dim, n_heads * self.head_dim, bias=False)
+
+        # One low-rank vector plus one shared rotary key per token, which is the
+        # whole point: the rotary part must bypass the low-rank bottleneck.
+        self.kv_a_proj = Linear(dim, kv_lora_rank + qk_rope_head_dim, bias=False)
+        self.kv_norm = RMSNorm(kv_lora_rank, norm_eps)
+        self.kv_b_proj = Linear(
+            kv_lora_rank,
+            n_heads * (qk_nope_head_dim + self.v_head_dim),
+            bias=False,
+        )
+        self.o_proj = Linear(
+            n_heads * self.v_head_dim,
+            dim,
+            bias=False,
+            init_std=0.02 / (2 * n_layers) ** 0.5,
+        )
 
         if self.use_qk_norm:
             self.q_norm = RMSNorm(self.head_dim, norm_eps)
             self.k_norm = RMSNorm(self.head_dim, norm_eps)
-        self.kv_a_proj = Linear(dim, kv_lora_rank, bias=False)
-        self.kv_norm = RMSNorm(kv_lora_rank, norm_eps)
+        if self.use_gated_attention:
+            self.gate = Linear(dim, n_heads * self.v_head_dim, bias=False)
+        self._absorbed = None
 
-        self.kv_b_proj = Linear(
-            kv_lora_rank,
-            n_kv_heads * (2 * self.head_dim),
+    # -- projections ------------------------------------------------------
+
+    def _query(self, x: Tensor) -> Tensor:
+        """Per-head query of width ``qk_nope + qk_rope``, low-rank when configured."""
+        if self.q_proj is not None:
+            projected = self.q_proj(x)
+        else:
+            projected = self.q_b_proj(self.q_a_norm(self.q_a_proj(x)))
+        return projected.reshape(*x.shape[:-1], self.n_heads, self.head_dim)
+
+    def _compress(self, x: Tensor) -> Tuple[Tensor, Tensor]:
+        """Normalized latent ``c_kv`` and the shared rotary key, both per token."""
+        compressed = self.kv_a_proj(x)
+        c_kv = compressed[..., : self.kv_lora_rank]
+        k_rope = compressed[..., self.kv_lora_rank :]
+        return self.kv_norm(c_kv), k_rope
+
+    @staticmethod
+    def _rotate_shared_key(k_rope: Tensor, rotary_emb: Tensor) -> Tensor:
+        """Rotate the one rotary key of each token.
+
+        It carries no head axis of its own, so a temporary one keeps the shared
+        rotation operator's ``[batch, seq, heads, dim]`` broadcast intact. The
+        rotation happens once per token, never once per head.
+        """
+        return apply_rotary_emb(k_rope.unsqueeze(-2), rotary_emb).squeeze(-2)
+
+    def _absorption_key(self):
+        weight = self.kv_b_proj.weight
+        out_weight = self.o_proj.weight
+        return (
+            weight._version,
+            out_weight._version,
+            weight.device,
+            weight.dtype,
         )
 
-        self.o_proj = Linear(
-            dim, dim, bias=False, init_std=0.02 / (2 * n_layers) ** 0.5
-        )
+    def _absorption(self):
+        """Absorbed weights, rebuilt whenever the parameters move."""
+        key = self._absorption_key()
+        if self._absorbed is None or self._absorbed[0] != key:
+            w_uk, w_uv = split_kv_b_projection(
+                self.kv_b_proj.weight.detach(),
+                self.n_heads,
+                self.qk_nope_head_dim,
+                self.v_head_dim,
+            )
+            folded = fold_output_projection(
+                self.o_proj.weight.detach(), w_uv, self.v_head_dim
+            )
+            self._absorbed = (key, w_uk, w_uv, folded)
+        return self._absorbed[1:]
 
-        if use_gated_attention:
-            self.gate = Linear(dim, dim, bias=False)
+    def _gated(self, out: Tensor, x: Tensor) -> Tensor:
+        return out * F.sigmoid(self.gate(x)) if self.use_gated_attention else out
+
+    # -- training and prefill ---------------------------------------------
 
     def forward(
         self,
@@ -229,50 +373,131 @@ class MLA(nn.Module):
         is_causal: bool = False,
         cu_seqlens: Optional[Tensor] = None,
     ) -> Tensor:
-        q = self.q_proj(x)
-        q = q.reshape(*x.shape[:-1], self.n_heads, self.head_dim)
-
-        kv_compressed = self.kv_a_proj(x)
-        kv_compressed = self.kv_norm(kv_compressed)
-
-        kv = self.kv_b_proj(kv_compressed)
-        kv = kv.reshape(*x.shape[:-1], self.n_kv_heads, -1)
-
-        k_nope, k_rope, v = torch.split(
-            kv, [self.qk_nope_head_dim, self.qk_rope_head_dim, self.head_dim], dim=-1
+        if kv_cache is not None and self.v_head_dim != self.head_dim:
+            raise NotImplementedError(
+                "the paged cache stores one width for K and V, but this layer has "
+                f"v_head_dim={self.v_head_dim} against head_dim={self.head_dim}; "
+                "call prefill()/decode_step() for the absorbed latent path"
+            )
+        q = self._query(x)
+        q_nope, q_rope = torch.split(
+            q, (self.qk_nope_head_dim, self.qk_rope_head_dim), dim=-1
         )
-
-        q_nope, q_rope = (
-            q[..., : self.qk_nope_head_dim],
-            q[..., self.qk_nope_head_dim :],
-        )
+        c_kv, k_rope = self._compress(x)
         q_rope = apply_rotary_emb(q_rope, rotary_emb)
-        k_rope = apply_rotary_emb(k_rope, rotary_emb)
-
-        q = torch.cat([q_nope, q_rope], dim=-1)
-        k = torch.cat([k_nope, k_rope], dim=-1)
-
-        if self.use_qk_norm:
-            q = self.q_norm(q)
-            k = self.k_norm(k)
-
-        attn_out = scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            kv_cache=kv_cache,
-            layer_id=self.layer_id,
-            mask=attn_mask,
-            is_causal=is_causal,
-            cu_seqlens=cu_seqlens,
+        # The rotary key is shared by every head, so it rotates once and expands
+        # afterwards: the rotation is per token, not per head.
+        k_rope = self._rotate_shared_key(k_rope, rotary_emb)[..., None, :]
+        expanded = self.kv_b_proj(c_kv).reshape(
+            *x.shape[:-1],
+            self.n_heads,
+            self.qk_nope_head_dim + self.v_head_dim,
         )
-        attn_out = attn_out.reshape(*x.shape[:-1], self.n_heads * self.head_dim)
+        k_nope, v = torch.split(
+            expanded, (self.qk_nope_head_dim, self.v_head_dim), dim=-1
+        )
+        k = torch.cat(
+            (k_nope, k_rope.expand(*k_nope.shape[:-1], self.qk_rope_head_dim)), dim=-1
+        )
+        q = torch.cat((q_nope, q_rope), dim=-1)
+        if self.use_qk_norm:
+            q, k = self.q_norm(q), self.k_norm(k)
+        if kv_cache is not None:
+            # Degenerate MLA (value width == key width) can use the token-indexed
+            # cache and therefore the paged kernels.
+            out = scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                kv_cache=kv_cache,
+                layer_id=self.layer_id,
+                mask=attn_mask,
+                is_causal=is_causal,
+                cu_seqlens=cu_seqlens,
+                window=self.window,
+            )
+        else:
+            out = mla_attention(
+                q,
+                k,
+                v,
+                is_causal=is_causal,
+                scale=self.head_dim**-0.5,
+                window=self.window,
+                mask=attn_mask,
+                cu_seqlens=None if cu_seqlens is None else cu_seqlens.tolist(),
+            )
+        out = out.reshape(*x.shape[:-1], self.n_heads * self.v_head_dim)
+        return self.o_proj(self._gated(out, x))
 
+    def prefill(self, x: Tensor, rotary_emb: Tensor, attn_mask: Tensor = None):
+        """Prompt pass. Returns ``(output, latent [batch, seq, 1, lora + rope])``."""
+        if x.ndim != 3:
+            raise ValueError("MLA prefill expects [batch, seq, hidden]")
+        out = self.forward(x, rotary_emb, attn_mask, is_causal=True)
+        c_kv, k_rope = self._compress(x)
+        latent = torch.cat((c_kv, self._rotate_shared_key(k_rope, rotary_emb)), dim=-1)
+        return out, latent.unsqueeze(-2)
+
+    # -- decode ------------------------------------------------------------
+
+    def decode_step(
+        self,
+        x: Tensor,
+        rotary_emb: Tensor,
+        past_latent: Optional[Tensor] = None,
+        attn_mask: Optional[Tensor] = None,
+    ):
+        """One token per sequence against a latent history.
+
+        Args:
+            x: ``[batch, 1, hidden]``.
+            past_latent: ``[batch, past, 1, kv_lora_rank + qk_rope_head_dim]``, or
+                ``None`` to start from this token alone.
+
+        Returns:
+            ``(output [batch, 1, hidden], latent [batch, past + 1, 1, width])``.
+        """
+        if x.ndim != 3 or x.shape[1] != 1:
+            raise ValueError("MLA decode_step expects exactly one token per sequence")
+        w_uk, w_uv, folded = self._absorption()
+        q = self._query(x)
+        q_nope, q_rope = torch.split(
+            q, (self.qk_nope_head_dim, self.qk_rope_head_dim), dim=-1
+        )
+        c_kv, k_rope = self._compress(x)
+        q_absorbed = torch.cat(
+            (absorb_query(q_nope, w_uk), apply_rotary_emb(q_rope, rotary_emb)),
+            dim=-1,
+        )
+        latent = torch.cat((c_kv, self._rotate_shared_key(k_rope, rotary_emb)), dim=-1)
+        latent = latent.unsqueeze(-2)
+        if past_latent is not None:
+            if past_latent.size(-1) != latent.size(-1):
+                raise ValueError(
+                    f"latent history width {past_latent.size(-1)} does not match "
+                    f"this layer's {latent.size(-1)}"
+                )
+            latent = torch.cat((past_latent.to(latent.dtype), latent), dim=1)
+        # A single query sees the whole history, so causality is not applied.
+        out = latent_attention(
+            q_absorbed,
+            latent,
+            kv_lora_rank=self.kv_lora_rank,
+            scale=self.head_dim**-0.5,
+            mask=attn_mask,
+        )
+        flat = out.reshape(x.shape[0], 1, -1)
         if self.use_gated_attention:
-            attn_out = attn_out * F.sigmoid(self.gate(x))
-
-        out = self.o_proj(attn_out)
-        return out
+            # The gate scales value-space channels, so it must run before the
+            # output projection: un-absorb this token's values instead of folding.
+            values = torch.einsum("bshk,hvk->bshv", out.float(), w_uv.float()).to(
+                out.dtype
+            )
+            out = self.o_proj(self._gated(values.reshape(x.shape[0], 1, -1), x))
+        else:
+            out = F.linear(flat, folded)
+        return out, latent
 
 
 class GDNState(NamedTuple):
@@ -409,17 +634,44 @@ class GDN(nn.Module):
         )
         return torch.cat((context, mixed), dim=1)
 
-    def _project_qkv(self, x: Tensor, previous: Optional[Tensor] = None):
+    def _project_qkv(
+        self,
+        x: Tensor,
+        previous: Optional[Tensor] = None,
+        mixed: Optional[Tensor] = None,
+    ):
         """Causal depthwise convolution over the mixed q/k/v, then the split.
 
         The convolution sees the three projections as one tensor, so it runs as
         a single depthwise pass rather than one per projection. Only the mixed
         tensor is convolved; q/k/v are already separate by the time the delta
-        rule runs.
+        rule runs. ``mixed`` lets a caller that also needs the unconvolved
+        projections (to carry the decode window) share one set of GEMMs.
         """
-        context = self._conv_input(self._mix_qkv(x), previous)
+        mixed = self._mix_qkv(x) if mixed is None else mixed
+        context = self._conv_input(mixed, previous)
         convolved = F.silu(self.conv(context.transpose(1, 2))).transpose(1, 2)
         return self._split_qkv(convolved, x.shape[0], x.shape[1])
+
+    def _convolve_packed(self, mixed: Tensor, offsets) -> Tensor:
+        """Convolve packed documents one at a time, then restore the packing.
+
+        A single pass over the packed axis would let each document's first
+        ``conv_kernel_size - 1`` tokens see the previous document's tail, which
+        is the one place a document boundary is not already handled by the
+        recurrence. Each segment is prefixed with zeros instead, exactly as a
+        document starting at position zero would be.
+        """
+        pieces = [
+            F.silu(
+                self.conv(self._conv_input(mixed[:, start:end], None).transpose(1, 2))
+            ).transpose(1, 2)
+            for start, end in zip(offsets, offsets[1:])
+            if end > start
+        ]
+        if not pieces:
+            return mixed[:, :0]
+        return torch.cat(pieces, dim=1)
 
     def _gates(self, x: Tensor):
         """Log-space decay ``g`` and write gate ``beta``, per value head, fp32."""
@@ -473,10 +725,6 @@ class GDN(nn.Module):
         is_causal: bool = True,
         cu_seqlens: Optional[Tensor] = None,
     ) -> Tensor:
-        if cu_seqlens is not None:
-            raise NotImplementedError(
-                "Gated DeltaNet does not support cu_seqlens packed attention"
-            )
         if kv_cache is not None:
             raise NotImplementedError(
                 "Gated DeltaNet inference state is not wired into the paged cache; call "
@@ -486,6 +734,21 @@ class GDN(nn.Module):
             raise ValueError(
                 "Gated DeltaNet expects training inputs with shape [batch, seq, hidden]"
             )
+        if cu_seqlens is not None:
+            # Packed documents reset the recurrence at their boundaries, which
+            # the dense state carry cannot express; the operator gathers the
+            # segments into a padded batch instead. The convolution resets with
+            # them, so no window reaches across a boundary.
+            if attn_mask is not None:
+                raise ValueError("cu_seqlens cannot be combined with a padding mask")
+            offsets = cu_seqlens.tolist()
+            mixed = self._mix_qkv(x)
+            q, k, v = self._split_qkv(
+                self._convolve_packed(mixed, offsets), x.shape[0], x.shape[1]
+            )
+            log_decay, beta = self._gates(x)
+            core, _ = chunk_gated_delta_rule_varlen(q, k, v, log_decay, beta, offsets)
+            return self._finalize(core, self.z_proj(x))
         valid = self._padding_mask(x, attn_mask)
         q, k, v = self._project_qkv(x)
         log_decay, beta = self._gates(x)
@@ -524,17 +787,26 @@ class GDN(nn.Module):
             ),
         )
 
-    def prefill(self, x: Tensor, state: Optional[GDNState] = None):
+    def prefill(self, x: Tensor, state: Optional[GDNState] = None, cu_seqlens=None):
         """Chunked evaluation of a prompt. Returns ``(output, GDNState)``.
 
         Padding is rejected rather than ignored: pad rows would be folded into
-        the returned state. Pack documents and reset state at their boundaries
-        instead (boundaries are not interpreted by these operators yet).
+        the returned state. Packed documents pass ``cu_seqlens`` instead, which
+        makes every segment start from a zero state and returns one state row
+        per document (flattened ``document x batch`` order, so document ``d`` of
+        batch row ``b`` is at ``b * documents + d``).
         """
         if x.ndim != 3:
             raise ValueError("Gated DeltaNet prefill expects [batch, seq, hidden]")
+        if cu_seqlens is not None:
+            if state is not None:
+                raise ValueError(
+                    "packed prefill starts every document from a zero state"
+                )
+            return self._prefill_packed(x, cu_seqlens)
         previous_conv = None if state is None else state.conv
-        q, k, v = self._project_qkv(x, previous_conv)
+        mixed = self._mix_qkv(x)
+        q, k, v = self._project_qkv(x, previous_conv, mixed)
         log_decay, beta = self._gates(x)
         core, recurrent = chunk_gated_delta_rule(
             q,
@@ -546,10 +818,40 @@ class GDN(nn.Module):
             output_final_state=True,
         )
         return self._finalize(core, self.z_proj(x)), GDNState(
-            conv=self._next_conv_window(
-                self._mix_qkv(x), None if state is None else state.conv
-            ),
+            conv=self._next_conv_window(mixed, previous_conv),
             recurrent=recurrent,
+        )
+
+    def _prefill_packed(self, x: Tensor, cu_seqlens):
+        """Packed prompt: independent recurrences, one state row per document."""
+        offsets = [int(offset) for offset in cu_seqlens]
+        if len(offsets) < 2:
+            raise ValueError("cu_seqlens must carry at least one segment")
+        mixed = self._mix_qkv(x)
+        q, k, v = self._split_qkv(
+            self._convolve_packed(mixed, offsets), x.shape[0], x.shape[1]
+        )
+        log_decay, beta = self._gates(x)
+        core, recurrent = chunk_gated_delta_rule_varlen(
+            q,
+            k,
+            v,
+            log_decay,
+            beta,
+            offsets,
+            output_final_state=True,
+        )
+        windows = torch.stack(
+            [
+                self._next_conv_window(mixed[:, start:end], None)
+                for start, end in zip(offsets, offsets[1:])
+            ],
+            dim=1,
+        )
+        return self._finalize(core, self.z_proj(x)), GDNState(
+            # [B, documents, ...] flattened in the same order as the states.
+            conv=windows.flatten(0, 1).contiguous(),
+            recurrent=recurrent.flatten(0, 1).contiguous(),
         )
 
     def decode_step(self, x: Tensor, state: Optional[GDNState] = None):

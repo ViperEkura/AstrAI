@@ -1,0 +1,486 @@
+"""Numerical contracts for the MLA, GDN, RoPE and vision operators.
+
+Each test states one property the operator layer has to keep, not one
+implementation detail: absorption must be algebraically exact, a packed batch
+must equal the same documents run alone, a window must equal an explicit band
+mask, and an unknown RoPE scaling must fail instead of silently rotating
+unscaled.
+"""
+
+import pytest
+import torch
+
+from astrai.config.model_config import AutoRegressiveLMConfig
+from astrai.extension.backend.attention import torch as torch_backend
+from astrai.model.components.attention import GDN, MLA
+from astrai.model.components.gdn_ops import (
+    chunk_gated_delta_rule,
+    chunk_gated_delta_rule_varlen,
+    recurrent_gated_delta_rule,
+)
+from astrai.model.components.multimodal import (
+    PatchEmbed,
+    Projector,
+    SpatialMerge,
+    VisionRotaryEmbedding,
+    scatter_visual_embeddings,
+)
+from astrai.model.components.rope import RotaryEmbedding
+from astrai.serialization.hf_adapter import _half_to_interleaved, convert_hf_weights
+
+
+# -- rotary ---------------------------------------------------------------
+
+
+def test_unknown_rope_scaling_type_raises():
+    with pytest.raises(ValueError, match="unsupported rope_scaling type"):
+        RotaryEmbedding(8, 16, rope_scaling={"type": "mystery", "factor": 2.0})
+
+
+def test_rope_scaling_requires_an_explicit_type():
+    with pytest.raises(ValueError, match="explicit 'type'"):
+        RotaryEmbedding(8, 16, rope_scaling={"factor": 2.0})
+
+
+def test_linear_scaling_halves_the_frequency():
+    plain = RotaryEmbedding(8, 16, base=1000.0)
+    linear = RotaryEmbedding(
+        8, 16, base=1000.0, rope_scaling={"type": "linear", "factor": 2.0}
+    )
+    positions = torch.arange(16)
+    probe = positions.new_zeros(1, 16)
+    # `linear` divides every frequency by the factor, so position p through the
+    # scaled table is the same angle as position p / 2 through the plain one.
+    assert torch.allclose(
+        plain(probe, positions[None])[:, 1],
+        linear(probe, positions[None])[:, 2],
+        atol=1e-5,
+    )
+
+
+def test_table_grows_past_max_len():
+    rope = RotaryEmbedding(8, 4)
+    table = rope(torch.zeros(1, 9, 2), torch.arange(9)[None])
+    assert table.shape == (1, 9, 4, 2)
+    assert torch.isfinite(table).all()
+
+
+def test_mrope_text_positions_match_one_dimensional_table():
+    dim = 8
+    rope = RotaryEmbedding(dim, 32, mrope_section=[1, 1, 2])
+    positions = torch.arange(6)
+    plain = rope(torch.zeros(1, 6, 2), positions[None])
+    # A text token repeats its position on every axis.
+    stacked = positions[None, None].expand(3, 1, 6)
+    multimodal = rope(torch.zeros(1, 6, 2), stacked)
+    assert multimodal.shape == plain.shape
+    assert torch.allclose(multimodal, plain, atol=1e-6)
+
+
+def test_mrope_requires_a_section_and_three_axes():
+    rope = RotaryEmbedding(8, 32)
+    with pytest.raises(ValueError, match="mrope_section"):
+        rope(torch.zeros(1, 2, 2), torch.zeros(3, 1, 2, dtype=torch.long))
+    rope = RotaryEmbedding(8, 32, mrope_section=[1, 1, 2])
+    with pytest.raises(ValueError, match="three axes"):
+        rope(torch.zeros(1, 2, 2), torch.zeros(2, 1, 2, dtype=torch.long))
+
+
+# -- MLA ------------------------------------------------------------------
+
+
+def _tiny_mla(**overrides) -> MLA:
+    torch.manual_seed(17)
+    kwargs = dict(
+        dim=16,
+        n_heads=2,
+        n_kv_heads=2,
+        kv_lora_rank=4,
+        qk_nope_head_dim=2,
+        qk_rope_head_dim=2,
+        v_head_dim=3,
+        norm_eps=1e-6,
+        layer_id=0,
+        n_layers=1,
+    )
+    kwargs.update(overrides)
+    return MLA(**kwargs).eval()
+
+
+def _decode_all(attn: MLA, x: torch.Tensor) -> torch.Tensor:
+    """Run the absorbed decode path once per token and collect its outputs."""
+    rotary = RotaryEmbedding(attn.qk_rope_head_dim, 32)
+    state = None
+    outputs = []
+    for index in range(x.size(1)):
+        step = x[:, index : index + 1]
+        cos_sin = rotary(step, torch.tensor([[index]]))
+        out, state = attn.decode_step(step, cos_sin, state)
+        outputs.append(out)
+    return torch.cat(outputs, dim=1)
+
+
+def test_mla_absorbed_decode_reproduces_the_materialized_prefix():
+    """Absorption folds W_UK into Q and W_UV into o_proj; the result must match."""
+    attn = _tiny_mla()
+    x = torch.randn(1, 5, 16)
+    rotary = RotaryEmbedding(attn.qk_rope_head_dim, 32)
+    materialized = attn(x, rotary(x, torch.arange(5)[None]), is_causal=True)
+    decoded = _decode_all(attn, x)
+    assert torch.allclose(decoded, materialized, atol=1e-4)
+
+
+def test_mla_absorbed_decode_matches_with_a_query_gate():
+    """The gate scales value channels, so gated layers un-absorb instead."""
+    attn = _tiny_mla(use_gated_attention=True)
+    x = torch.randn(1, 4, 16)
+    rotary = RotaryEmbedding(attn.qk_rope_head_dim, 32)
+    materialized = attn(x, rotary(x, torch.arange(4)[None]), is_causal=True)
+    decoded = _decode_all(attn, x)
+    assert torch.allclose(decoded, materialized, atol=1e-4)
+
+
+def test_mla_low_rank_query_path_emits_a_full_width_query():
+    """q_lora_rank only changes the parameterization, not the output width."""
+    low_rank = _tiny_mla(q_lora_rank=6)
+    x = torch.randn(1, 3, 16)
+    rotary = RotaryEmbedding(low_rank.qk_rope_head_dim, 32)
+    cos_sin = rotary(x, torch.arange(3)[None])
+    assert low_rank.q_proj is None
+    assert low_rank(x, cos_sin, is_causal=True).shape == (1, 3, 16)
+
+
+def test_mla_rejects_a_value_width_the_paged_cache_cannot_hold():
+    attn = _tiny_mla()  # v_head_dim=3 against head_dim=4
+    x = torch.randn(1, 2, 16)
+    rotary = RotaryEmbedding(attn.qk_rope_head_dim, 32)
+    with pytest.raises(NotImplementedError, match="one width for K and V"):
+        attn(x, rotary(x, torch.arange(2)[None]), kv_cache=object())
+
+
+def test_mla_prefill_returns_the_latent_it_caches():
+    attn = _tiny_mla()
+    x = torch.randn(1, 3, 16)
+    rotary = RotaryEmbedding(attn.qk_rope_head_dim, 32)
+    out, latent = attn.prefill(x, rotary(x, torch.arange(3)[None]))
+    assert out.shape == (1, 3, 16)
+    assert latent.shape == (1, 3, 1, attn.kv_lora_rank + attn.qk_rope_head_dim)
+
+
+# -- MLA checkpoint conversion --------------------------------------------
+
+
+def _mla_hf_config(**overrides):
+    kwargs = dict(
+        attn_type="mla",
+        hidden_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        qk_nope_head_dim=4,
+        qk_rope_head_dim=4,
+        kv_lora_rank=6,
+        mla_v_head_dim=4,
+        num_hidden_layers=1,
+    )
+    kwargs.update(overrides)
+    return AutoRegressiveLMConfig(**kwargs)
+
+
+def test_mla_conversion_renames_and_permutes_only_the_rope_rows():
+    torch.manual_seed(53)
+    config = _mla_hf_config()
+    nope, rope, lora, heads, dim = 4, 4, 6, 2, 16
+    hf = {
+        "model.layers.0.self_attn.kv_a_proj_with_mqa.weight": torch.randn(
+            lora + rope, dim
+        ),
+        "model.layers.0.self_attn.kv_a_layernorm.weight": torch.randn(lora),
+        "model.layers.0.self_attn.kv_b_proj.weight": torch.randn(
+            heads * (nope + 4), lora
+        ),
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(
+            heads * (nope + rope), dim
+        ),
+        "model.layers.0.self_attn.o_proj.weight": torch.randn(dim, heads * 4),
+    }
+    source = {key: value.clone() for key, value in hf.items()}
+    converted = convert_hf_weights(hf, config, None, strict=True)
+    perm = _half_to_interleaved(rope)
+
+    latent = converted["model.layers.0.attention.kv_a_proj.weight"]
+    original = source["model.layers.0.self_attn.kv_a_proj_with_mqa.weight"]
+    # The latent half is untouched; the shared rotary rows become interleaved.
+    assert torch.equal(latent[:lora], original[:lora])
+    assert torch.equal(latent[lora:], original[lora:][perm])
+    assert torch.equal(
+        converted["model.layers.0.attention.kv_norm.weight"],
+        source["model.layers.0.self_attn.kv_a_layernorm.weight"],
+    )
+
+    query = converted["model.layers.0.attention.q_proj.weight"].reshape(
+        heads, nope + rope, dim
+    )
+    reference = source["model.layers.0.self_attn.q_proj.weight"].reshape(
+        heads, nope + rope, dim
+    )
+    assert torch.equal(query[:, :nope], reference[:, :nope])
+    assert torch.equal(query[:, nope:], reference[:, nope:][:, perm])
+
+    # kv_b_proj keeps its per-head [key | value] grouping and o_proj its layout.
+    assert torch.equal(
+        converted["model.layers.0.attention.kv_b_proj.weight"],
+        source["model.layers.0.self_attn.kv_b_proj.weight"],
+    )
+    assert torch.equal(
+        converted["model.layers.0.attention.o_proj.weight"],
+        source["model.layers.0.self_attn.o_proj.weight"],
+    )
+
+
+def test_mla_conversion_rejects_a_kv_b_proj_of_the_wrong_width():
+    config = _mla_hf_config()
+    hf = {"model.layers.0.self_attn.kv_b_proj.weight": torch.randn(9, 6)}
+    with pytest.raises(ValueError, match="keys \\| 4 values"):
+        convert_hf_weights(hf, config, None)
+
+
+def test_mla_conversion_maps_the_low_rank_query_path():
+    torch.manual_seed(59)
+    config = _mla_hf_config(mla_q_lora_rank=5)
+    nope, rope, dim = 4, 4, 16
+    hf = {
+        "model.layers.0.self_attn.q_a_proj.weight": torch.randn(5, dim),
+        "model.layers.0.self_attn.q_a_layernorm.weight": torch.randn(5),
+        "model.layers.0.self_attn.q_b_proj.weight": torch.randn(2 * (nope + rope), 5),
+    }
+    source = {key: value.clone() for key, value in hf.items()}
+    converted = convert_hf_weights(hf, config, None, strict=True)
+    assert torch.equal(
+        converted["model.layers.0.attention.q_a_proj.weight"],
+        source["model.layers.0.self_attn.q_a_proj.weight"],
+    )
+    assert torch.equal(
+        converted["model.layers.0.attention.q_a_norm.weight"],
+        source["model.layers.0.self_attn.q_a_layernorm.weight"],
+    )
+    perm = _half_to_interleaved(rope)
+    query = converted["model.layers.0.attention.q_b_proj.weight"].reshape(
+        2, nope + rope, 5
+    )
+    reference = source["model.layers.0.self_attn.q_b_proj.weight"].reshape(
+        2, nope + rope, 5
+    )
+    assert torch.equal(query[:, nope:], reference[:, nope:][:, perm])
+
+
+# -- Gated DeltaNet -------------------------------------------------------
+
+
+def _gdn_inputs(batch=1, seq=7, heads=2, key_dim=3, value_dim=2):
+    torch.manual_seed(23)
+    q = torch.randn(batch, seq, heads, key_dim)
+    k = torch.randn(batch, seq, heads, key_dim)
+    v = torch.randn(batch, seq, heads, value_dim)
+    g = -torch.rand(batch, seq, heads)
+    beta = torch.rand(batch, seq, heads)
+    return q, k, v, g, beta
+
+
+def test_chunked_rule_matches_the_per_token_definition():
+    inputs = _gdn_inputs()
+    chunked, _ = chunk_gated_delta_rule(*inputs)
+    stepwise, _ = recurrent_gated_delta_rule(*inputs)
+    assert torch.allclose(chunked, stepwise, atol=1e-5)
+
+
+def test_packed_documents_match_running_them_alone():
+    inputs = _gdn_inputs()
+    boundaries = [0, 3, 7]
+    packed, _ = chunk_gated_delta_rule_varlen(*inputs, boundaries)
+    pieces = [
+        chunk_gated_delta_rule(*(tensor[:, start:end] for tensor in inputs))[0]
+        for start, end in zip(boundaries, boundaries[1:])
+    ]
+    assert torch.allclose(packed, torch.cat(pieces, dim=1), atol=1e-5)
+
+
+def test_packed_documents_reject_inconsistent_offsets():
+    inputs = _gdn_inputs()
+    with pytest.raises(ValueError, match="start at zero"):
+        chunk_gated_delta_rule_varlen(*inputs, [1, 7])
+
+
+def test_gdn_packed_documents_do_not_leak_across_boundaries():
+    """A document's first tokens must not see the previous document, conv included."""
+    torch.manual_seed(71)
+    layer = GDN(dim=16, n_heads=2, gdn_num_key_heads=2, gdn_conv_kernel_size=4)
+    layer.eval()
+    x = torch.randn(1, 9, 16)
+    boundaries = [0, 4, 9]
+    packed = layer(x, cu_seqlens=torch.tensor(boundaries))
+    pieces = [layer(x[:, start:end]) for start, end in zip(boundaries, boundaries[1:])]
+    assert torch.allclose(packed, torch.cat(pieces, dim=1), atol=1e-6)
+
+
+def test_gdn_packed_prefill_returns_one_state_per_document():
+    torch.manual_seed(73)
+    layer = GDN(dim=16, n_heads=2, gdn_num_key_heads=2, gdn_conv_kernel_size=4)
+    layer.eval()
+    x = torch.randn(1, 9, 16)
+    boundaries = [0, 4, 9]
+    packed_out, packed_state = layer.prefill(x, cu_seqlens=torch.tensor(boundaries))
+    outputs, states = [], []
+    for start, end in zip(boundaries, boundaries[1:]):
+        out, state = layer.prefill(x[:, start:end])
+        outputs.append(out)
+        states.append(state)
+    assert torch.allclose(packed_out, torch.cat(outputs, dim=1), atol=1e-6)
+    # Documents are flattened in order, so a 1-row batch slices cleanly.
+    assert packed_state.recurrent.shape[0] == len(states)
+    assert packed_state.conv.shape[0] == len(states)
+    for index, state in enumerate(states):
+        assert torch.allclose(
+            packed_state.recurrent[index], state.recurrent[0], atol=1e-6
+        )
+        assert torch.allclose(packed_state.conv[index], state.conv[0], atol=1e-6)
+
+
+def test_gdn_decode_continues_the_packed_prefill_state():
+    """A document decoded from its own state row must match the full-sequence run."""
+    torch.manual_seed(79)
+    layer = GDN(dim=16, n_heads=2, gdn_num_key_heads=2, gdn_conv_kernel_size=4)
+    layer.eval()
+    x = torch.randn(1, 8, 16)
+    _, state = layer.prefill(x[:, :4], cu_seqlens=None)
+    step = layer.decode_step(x[:, 4:5], state)
+    full, _ = layer.prefill(x[:, :5])
+    assert torch.allclose(step[0][:, 0], full[:, 4], atol=1e-5)
+
+
+# -- sliding window -------------------------------------------------------
+
+
+def test_window_matches_an_explicit_band_mask():
+    torch.manual_seed(31)
+    batch, seq, heads, dim = 1, 5, 2, 4
+    q, k, v = (torch.randn(batch, seq, heads, dim) for _ in range(3))
+    out = torch_backend.forward(q, k, v, is_causal=True, window=(2, 0))
+
+    scores = torch.einsum("bqhd,bkhd->bhqk", q, k) * dim**-0.5
+    index = torch.arange(seq)
+    band = (index[None, :] <= index[:, None]) & (index[None, :] >= index[:, None] - 2)
+    weights = scores.masked_fill(~band, float("-inf")).softmax(-1)
+    expected = torch.einsum("bhqk,bkhd->bqhd", weights, v)
+    assert torch.allclose(out, expected, atol=1e-5)
+
+
+def test_causal_window_is_plain_causality():
+    torch.manual_seed(37)
+    q, k, v = (torch.randn(1, 5, 2, 4) for _ in range(3))
+    assert torch.allclose(
+        torch_backend.forward(q, k, v, is_causal=True, window=(-1, 0)),
+        torch_backend.forward(q, k, v, is_causal=True),
+        atol=1e-6,
+    )
+
+
+# -- vision ---------------------------------------------------------------
+
+
+def test_patch_embed_then_spatial_merge_lands_on_language_tokens():
+    torch.manual_seed(41)
+    embed = PatchEmbed(hidden_size=8, patch_size=14, temporal_patch_size=2)
+    # Two 2x2 images, unfolded: one row per patch, two repeated frames each.
+    pixels = torch.randn(8, 3, 2, 14, 14)
+    tokens = embed(pixels)
+    assert tokens.shape == (8, 8)
+    with pytest.raises(ValueError, match="one 14x14 patch"):
+        embed(torch.randn(2, 3, 1, 28, 28))
+
+    merge = SpatialMerge(merge_size=2)
+    merged = merge(tokens, torch.tensor([[1, 2, 2], [1, 2, 2]]))
+    assert merged.shape == (2, 32)
+    assert torch.allclose(merged[0], tokens[:4].reshape(-1))
+
+
+def test_vision_rotary_covers_both_axes():
+    rotary = VisionRotaryEmbedding(head_dim=8)
+    table = rotary(torch.tensor([[1, 2, 3]]))
+    assert table.shape == (6, 4, 2)
+    # The first token sits at (0, 0): every angle is zero, so cos/sin is (1, 0).
+    assert torch.allclose(table[0, :, 0], torch.ones(4))
+    assert torch.allclose(table[0, :, 1], torch.zeros(4))
+
+
+def test_projector_maps_vision_width_to_decoder_width():
+    projector = Projector(vision_dim=8, decoder_dim=16)
+    assert projector(torch.randn(5, 8)).shape == (5, 16)
+
+
+def test_scatter_places_visual_rows_in_placeholder_order():
+    embeddings = torch.zeros(1, 4, 3)
+    mask = torch.tensor([[False, True, False, True]])
+    visual = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    out = scatter_visual_embeddings(embeddings, mask, visual)
+    assert torch.allclose(out[0, 1], visual[0])
+    assert torch.allclose(out[0, 3], visual[1])
+    assert torch.count_nonzero(out) == 6
+    with pytest.raises(ValueError, match="placeholder"):
+        scatter_visual_embeddings(embeddings, mask, visual[:1])
+
+
+# -- multimodal decoder ---------------------------------------------------
+
+
+def _tiny_multimodal_config(**overrides):
+    """A decoder small enough to run on CPU, with a vision block attached."""
+    kwargs = dict(
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=64,
+        max_position_embeddings=64,
+        mrope_section=[1, 1, 2],
+        image_token_id=63,
+        vision={
+            "patch_size": 2,
+            "temporal_patch_size": 1,
+            "hidden_size": 16,
+            "num_hidden_layers": 2,
+            "num_heads": 4,
+            "intermediate_size": 32,
+            "spatial_merge_size": 2,
+            "deepstack_layers": [0],
+        },
+    )
+    kwargs.update(overrides)
+    return AutoRegressiveLMConfig(**kwargs)
+
+
+def test_multimodal_forward_reaches_the_decoder_through_the_placeholders():
+    """The pixels must reach the token stream, and only where causality allows."""
+    from astrai.model.autoregressive_lm import AutoRegressiveLM
+
+    torch.manual_seed(101)
+    model = AutoRegressiveLM(_tiny_multimodal_config()).eval()
+    # One 4x4-patch image, merged by 2 into 4 language tokens.
+    grid = torch.tensor([[1, 4, 4]])
+    input_ids = torch.tensor([[5, 63, 63, 63, 63, 7, 8]])
+    logits = []
+    for seed in (7, 8):
+        pixels = torch.randn(
+            16, 3, 1, 2, 2, generator=torch.Generator().manual_seed(seed)
+        )
+        with torch.no_grad():
+            logits.append(
+                model(input_ids=input_ids, pixel_values=pixels, grid_thw=grid)
+            )
+
+    assert logits[0]["logits"].shape == (1, 7, 64)
+    first, second = (item["logits"] for item in logits)
+    # The leading text token is causal and sits before the image, so the pixels
+    # cannot reach it; the placeholder positions must move with them.
+    assert torch.equal(first[0, 0], second[0, 0])
+    assert not torch.allclose(first[0, 1:5], second[0, 1:5])

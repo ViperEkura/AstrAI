@@ -13,7 +13,7 @@ from typing import Any, Dict, Optional, Tuple
 from astrai import envs
 
 logger = logging.getLogger(__name__)
-_OPERATIONS = frozenset(("attention", "rotary", "swiglu", "syrk", "symm"))
+_OPERATIONS = frozenset(("attention", "gdn", "mla", "rotary", "swiglu", "syrk", "symm"))
 _process_lock = threading.Lock()
 _process_choices: Optional[Dict[str, str]] = None
 _selection_revision = 0

@@ -10,6 +10,7 @@ from astrai.factory import BaseFactory
 
 ATTENTION_TYPES = frozenset({"gqa", "mla", "gdn"})
 FFN_TYPES = frozenset({"mlp", "moe"})
+VISION_ACTIVATIONS = frozenset({"gelu", "quick_gelu", "silu", "gelu_pytorch_tanh"})
 
 
 @dataclass(config=ConfigDict(extra="forbid"))
@@ -57,9 +58,90 @@ class GDNConfig:
 
 @dataclass(config=ConfigDict(extra="forbid"))
 class MLAConfig:
+    """Latent-attention shapes.
+
+    ``v_head_dim`` is independent of ``qk_nope_head_dim + qk_rope_head_dim`` on
+    the architectures that made MLA known (DeepSeek-V2/V3 use 128 against a
+    192-wide key); ``q_lora_rank`` enables the low-rank query path
+    (``q_a_proj`` → norm → ``q_b_proj``).
+    """
+
     kv_lora_rank: Optional[int] = None
     qk_nope_head_dim: Optional[int] = None
     qk_rope_head_dim: Optional[int] = None
+    v_head_dim: Optional[int] = None
+    q_lora_rank: Optional[int] = None
+
+    @model_validator(mode="after")
+    def _validate_dimensions(self) -> "MLAConfig":
+        for name in (
+            "kv_lora_rank",
+            "qk_nope_head_dim",
+            "qk_rope_head_dim",
+            "v_head_dim",
+            "q_lora_rank",
+        ):
+            value = getattr(self, name)
+            if value is not None and value < 1:
+                raise ValueError(f"mla.{name} must be positive, got {value}")
+        if self.qk_rope_head_dim is not None and self.qk_rope_head_dim % 2:
+            raise ValueError("mla.qk_rope_head_dim must be even for RoPE")
+        return self
+
+
+@dataclass(config=ConfigDict(extra="forbid"))
+class VisionConfig:
+    """Vision tower shapes for multimodal checkpoints.
+
+    ``mrope_section`` belongs to the text decoder (it decides how the three
+    position axes share the rotary dimensions) but is declared here because both
+    halves of a multimodal model must agree on it.
+    """
+
+    patch_size: int = 14
+    temporal_patch_size: int = 2
+    hidden_size: int = 1152
+    num_hidden_layers: int = 27
+    num_heads: int = 16
+    intermediate_size: int = 4304
+    norm_eps: float = 1e-6
+    activation: str = "gelu"
+    spatial_merge_size: int = 2
+    window_size: Optional[int] = None
+    fullatt_layers: Optional[List[int]] = None
+    #: Block indices whose output the decoder also receives (deep stacking).
+    #: Level ``i`` lands on decoder layer ``i``, so the list must not be longer
+    #: than the decoder is deep.
+    deepstack_layers: Optional[List[int]] = None
+
+    @field_validator("activation")
+    def _validate_activation(cls, value: str) -> str:
+        if value not in VISION_ACTIVATIONS:
+            raise ValueError(
+                f"vision activation must be one of {sorted(VISION_ACTIVATIONS)}, "
+                f"got {value!r}"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_dimensions(self) -> "VisionConfig":
+        for name in (
+            "patch_size",
+            "temporal_patch_size",
+            "hidden_size",
+            "num_hidden_layers",
+            "num_heads",
+            "intermediate_size",
+            "spatial_merge_size",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, int) or value < 1:
+                raise ValueError(f"vision.{name} must be positive, got {value!r}")
+        if self.hidden_size % self.num_heads:
+            raise ValueError("vision.hidden_size must divide by vision.num_heads")
+        if (self.hidden_size // self.num_heads) % 4:
+            raise ValueError("vision head dim must be a multiple of four for RoPE")
+        return self
 
 
 @dataclass(config=ConfigDict(extra="forbid"))
@@ -70,6 +152,7 @@ class AttentionConfig:
     num_kv_heads: Optional[int] = None
     qk_norm: Optional[bool] = None
     output_gate: Optional[bool] = None
+    sliding_window: Optional[int] = None
     gqa: GQAConfig = field(default_factory=GQAConfig)
     gdn: GDNConfig = field(default_factory=GDNConfig)
     mla: MLAConfig = field(default_factory=MLAConfig)
@@ -98,6 +181,8 @@ class AttentionConfig:
             and self.num_heads % self.num_kv_heads
         ):
             raise ValueError("attention.num_heads must divide by num_kv_heads")
+        if self.sliding_window is not None and self.sliding_window < 1:
+            raise ValueError("attention.sliding_window must be positive")
         return self
 
     def type_for_layer(self, layer_id: int) -> str:
@@ -109,6 +194,7 @@ class AttentionConfig:
             "n_kv_heads": self.num_kv_heads,
             "use_qk_norm": self.qk_norm,
             "use_gated_attention": self.output_gate,
+            "sliding_window": self.sliding_window,
             "head_dim": self.gqa.head_dim,
             "rotary_dim": self.gqa.rotary_dim,
             "gdn_num_key_heads": self.gdn.num_key_heads,
@@ -119,6 +205,8 @@ class AttentionConfig:
             "kv_lora_rank": self.mla.kv_lora_rank,
             "qk_nope_head_dim": self.mla.qk_nope_head_dim,
             "qk_rope_head_dim": self.mla.qk_rope_head_dim,
+            "v_head_dim": self.mla.v_head_dim,
+            "q_lora_rank": self.mla.q_lora_rank,
         }
 
 
@@ -139,6 +227,8 @@ _LEGACY_ATTENTION_PATHS = {
     "kv_lora_rank": ("mla", "kv_lora_rank"),
     "qk_nope_head_dim": ("mla", "qk_nope_head_dim"),
     "qk_rope_head_dim": ("mla", "qk_rope_head_dim"),
+    "mla_v_head_dim": ("mla", "v_head_dim"),
+    "mla_q_lora_rank": ("mla", "q_lora_rank"),
 }
 
 
@@ -206,6 +296,13 @@ class AutoRegressiveLMConfig(BaseModelConfig):
     rope_theta: Optional[float] = None
     rope_scaling: Optional[Dict] = None
     attention: AttentionConfig = field(default_factory=AttentionConfig)
+    mrope_section: Optional[List[int]] = None
+    mrope_interleaved: bool = False
+    vision: Optional[VisionConfig] = None
+    #: Token id the tokenizer uses for an image placeholder. When set, a
+    #: ``pixel_values`` forward derives its image mask from the token ids, so
+    #: callers do not have to build the mask themselves.
+    image_token_id: Optional[int] = None
     source_model_type: Optional[str] = None
     ffn_type: str = "mlp"
     n_routed_experts: Optional[int] = None
@@ -329,6 +426,23 @@ class AutoRegressiveLMConfig(BaseModelConfig):
                 and attention.gqa.rotary_dim > head_dim
             ):
                 raise ValueError("attention.gqa.rotary_dim cannot exceed head_dim")
+        if self.mrope_section is not None:
+            if len(self.mrope_section) != 3 or any(
+                not isinstance(width, int) or width < 0 for width in self.mrope_section
+            ):
+                raise ValueError("mrope_section must carry three non-negative widths")
+            rotary = attention.gqa.rotary_dim or (
+                attention.gqa.head_dim
+                or (
+                    self.hidden_size // attention.num_heads
+                    if self.hidden_size and attention.num_heads
+                    else None
+                )
+            )
+            if rotary is not None and sum(self.mrope_section) > rotary // 2:
+                raise ValueError(
+                    "mrope_section widths must sum to at most half the rotary dim"
+                )
         return self
 
     @model_validator(mode="after")

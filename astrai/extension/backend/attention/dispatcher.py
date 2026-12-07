@@ -9,7 +9,7 @@ from torch import Tensor
 
 from astrai.extension.backend.attention import cuda, flash
 from astrai.extension.backend.attention import torch as native
-from astrai.extension.backend.attention.common import AttentionSpec
+from astrai.extension.backend.attention.common import AttentionSpec, is_causal_window
 from astrai.extension.runtime.operation import ExplicitSelectionError, OpDispatcher
 
 
@@ -18,7 +18,9 @@ class AttentionDispatcher(OpDispatcher[AttentionSpec]):
     def operation(self) -> str:
         return "attention"
 
-    def build_spec(self, q, k, v, mask, is_causal, scale=None, *, k_cache=None):
+    def build_spec(
+        self, q, k, v, mask, is_causal, scale=None, *, k_cache=None, window=None
+    ):
         mode = "cache" if k_cache is not None else "varlen" if q.ndim == 3 else "dense"
         needs_backward = torch.is_grad_enabled() and any(
             t.requires_grad for t in (q, k, v)
@@ -34,6 +36,7 @@ class AttentionDispatcher(OpDispatcher[AttentionSpec]):
             mask_last_stride=0 if mask is None or not mask.ndim else mask.stride(-1),
             is_causal=is_causal,
             scale=scale,
+            window=None if window is None else (int(window[0]), int(window[1])),
         )
 
     def select(self, spec, choice, origin, *args, **kwargs):
@@ -52,6 +55,7 @@ class AttentionDispatcher(OpDispatcher[AttentionSpec]):
                 spec.mode != "varlen"
                 and (spec.mode == "dense" or not spec.needs_backward)
                 and spec.dtype == torch.bfloat16
+                and is_causal_window(spec.window)
                 and cuda.supports(spec)
             ):
                 return (
@@ -102,6 +106,7 @@ def attention(
         None,
         None,
     ),
+    window: Optional[Tuple[int, int]] = None,
 ) -> Tensor:
     """Attend over dense or packed inputs, optionally appending K/V to a cache.
 
@@ -109,6 +114,8 @@ def attention(
     Cache inputs are BSHD, packed THD with offsets, or one THD row per request.
     Cache attention uses the default scale.
     The inference runner owns graph scratch in ``workspace``.
+    ``window`` is a ``(left, right)`` sliding window in tokens, ``-1`` meaning
+    unbounded; packed (3-D) calls have no windowed path yet.
     """
     # Only reject ambiguous routing options here; each implementation checks tensors.
     if any(t is not None for t in (k_cache, v_cache, cache_seqlens, page_table)):
@@ -130,8 +137,14 @@ def attention(
                 raise ValueError("3D attention requires cu_seqlens_q without a cache")
             if mask is not None:
                 raise ValueError("varlen attention does not accept an explicit mask")
+            if window is not None:
+                raise ValueError("varlen attention has no sliding-window path yet")
+    if window is not None:
+        window = (int(window[0]), int(window[1]))
+        if window[0] < -1 or window[1] < -1:
+            raise ValueError("window bounds must be -1 or non-negative")
     selected = _attention_dispatcher.dispatch(
-        q, k, v, mask, is_causal, scale=scale, k_cache=k_cache
+        q, k, v, mask, is_causal, scale=scale, k_cache=k_cache, window=window
     )
     if k_cache is not None:
         return selected(
@@ -146,7 +159,8 @@ def attention(
             mask,
             is_causal,
             workspace,
+            window,
         )
     if q.ndim == 3:
         return selected(q, k, v, cu_seqlens_q, cu_seqlens_k, is_causal, scale)
-    return selected(q, k, v, mask, is_causal, scale=scale)
+    return selected(q, k, v, mask, is_causal, scale=scale, window=window)

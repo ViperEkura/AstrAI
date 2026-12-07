@@ -21,6 +21,10 @@ Three interfaces expose the same rule:
   holding the state. This is the decode operator; its state has a fixed shape
   independent of the number of steps taken.
 
+Packed documents go through :func:`chunk_gated_delta_rule_varlen`, which gathers
+the segments into a padded batch so no segment's state can see the token before
+it.
+
 Layout conventions (matching the rest of the attention components):
 
 - ``chunk``/``recurrent`` take ``query``/``key``/``value`` as ``[B, T, H, D]``
@@ -34,40 +38,35 @@ and casts the output back to the input dtype. The recurrent state stays float32
 regardless of the activation dtype, matching the FLA/HF reference implementations
 and the kernels' requirement that state snapshots be fp32.
 
-These are reference operators: pure PyTorch, no fused kernels, no backward
-kernels of their own (autograd differentiates the ops directly). Padding is
-handled by the caller's mask; document boundaries are not interpreted here.
+The chunked operator itself is an extension operator
+(:func:`astrai.extension.backend.gdn.gdn_chunk`), so a call can be served by the
+CUDA preparation kernel or by the float32 reference without a change here. The
+recurrent operators below stay in this module: they are the definition the
+chunked path is checked against, not an implementation to select between.
 """
 
 from typing import Optional, Tuple
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor
 
-DEFAULT_CHUNK_SIZE = 64
+from astrai.extension.backend.gdn import (
+    DEFAULT_CHUNK_SIZE,
+    _from_heads,
+    _normalize_and_scale,
+    _to_heads_fp32,
+    gdn_chunk,
+    l2norm,
+)
 
-
-def l2norm(x: Tensor, dim: int = -1, eps: float = 1e-6) -> Tensor:
-    """L2 normalization with eps inside the sqrt, matching FLA's ``l2norm``."""
-    return x * torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
-
-
-def _to_heads_fp32(x: Tensor) -> Tensor:
-    """[B, T, H, ...] -> contiguous float32 [B, H, T, ...]."""
-    return x.transpose(1, 2).contiguous().float()
-
-
-def _from_heads(x: Tensor, dtype: torch.dtype) -> Tensor:
-    """[B, H, T, ...] -> contiguous ``dtype`` [B, T, H, ...]."""
-    return x.transpose(1, 2).contiguous().to(dtype)
-
-
-def _normalize_and_scale(query: Tensor, key: Tensor) -> Tuple[Tensor, Tensor]:
-    """L2-normalize both, then scale q by 1/sqrt(K). Order matches the reference:
-    the scale is applied to the normalized query, not before."""
-    query, key = l2norm(query), l2norm(key)
-    return query * (key.shape[-1] ** -0.5), key
+__all__ = [
+    "DEFAULT_CHUNK_SIZE",
+    "chunk_gated_delta_rule",
+    "chunk_gated_delta_rule_varlen",
+    "l2norm",
+    "recurrent_gated_delta_rule",
+    "recurrent_gated_delta_rule_step",
+]
 
 
 def chunk_gated_delta_rule(
@@ -100,84 +99,106 @@ def chunk_gated_delta_rule(
     Returns:
         ``(output [B, T, H, V], final_state [B, H, K, V] float32 or None)``.
     """
-    if chunk_size < 1:
-        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    return gdn_chunk(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        chunk_size=chunk_size,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+    )
 
-    dtype = query.dtype
-    query, key, value = (_to_heads_fp32(x) for x in (query, key, value))
-    g, beta = (_to_heads_fp32(x) for x in (g, beta))
-    query, key = _normalize_and_scale(query, key)
 
-    batch, heads, seq_len, key_dim = key.shape
+def chunk_gated_delta_rule_varlen(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    cu_seqlens,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    output_final_state: bool = False,
+) -> Tuple[Tensor, Optional[Tensor]]:
+    """Packed documents: every segment starts the recurrence from a zero state.
+
+    A segment's state must never see the token before it, which the dense
+    operator cannot express because its state carry is per batch row. The
+    segments are instead gathered into a padded batch and evaluated in one
+    chunked pass, so the cost is a single call over ``documents x longest``
+    rather than one call per document. Padding is inert: a padded row carries a
+    zero gate and a zero write, and its state is dropped with the segment.
+
+    Args:
+        query/key/value: ``[B, T, H, D]`` packed tokens.
+        g/beta: ``[B, T, H]``.
+        cu_seqlens: ``documents + 1`` offsets into the token axis.
+        chunk_size: as :func:`chunk_gated_delta_rule`.
+        output_final_state: also return ``[B, documents, H, K, V]``.
+
+    Returns:
+        ``(output [B, T, H, V], final_state or None)``.
+    """
+    offsets = [int(offset) for offset in cu_seqlens]
+    if len(offsets) < 2:
+        raise ValueError("cu_seqlens must carry at least one segment")
+    if offsets[0] != 0 or offsets[-1] != query.shape[1]:
+        raise ValueError("cu_seqlens must start at zero and end at the token count")
+    if any(a > b for a, b in zip(offsets, offsets[1:])):
+        raise ValueError("cu_seqlens must be non-decreasing")
+
+    batch, _, heads, key_dim = key.shape
     value_dim = value.shape[-1]
-
-    pad = (chunk_size - seq_len % chunk_size) % chunk_size
-    if pad:
-        query, key, value = (F.pad(x, (0, 0, 0, pad)) for x in (query, key, value))
-        beta, g = (F.pad(x, (0, pad)) for x in (beta, g))
-    total = seq_len + pad
-    num_chunks = total // chunk_size
-
-    v_beta = value * beta.unsqueeze(-1)
-    k_beta = key * beta.unsqueeze(-1)
-    query, key, value, k_beta, v_beta = (
-        x.reshape(batch, heads, num_chunks, chunk_size, x.shape[-1])
-        for x in (query, key, value, k_beta, v_beta)
-    )
-    g = g.reshape(batch, heads, num_chunks, chunk_size)
-
-    # Padded rows carry g = 0 and beta = 0, so they neither decay the state nor
-    # contribute a write: the final state is identical to the unpadded run.
-    g = g.cumsum(dim=-1)
-    # e^(G_i - G_j) for i >= j, zero above the diagonal.
-    decay_mask = (g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().tril()
-    upper = torch.triu(
-        torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device),
-        diagonal=0,
-    )
-
-    # UT transform: A = (I + tril(diag(beta) K K^T * decay))^-1, solved by
-    # forward substitution. The loop is inherently sequential in the row index
-    # but runs over every chunk at once; the clones keep autograd's saved
-    # tensors unmodified while rows are still being read.
-    attn = -((k_beta @ key.transpose(-1, -2)) * decay_mask).masked_fill(upper, 0)
-    for i in range(1, chunk_size):
-        row = attn[..., i, :i].clone()
-        sub = attn[..., :i, :i].clone()
-        attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
-    attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
-    value = attn @ v_beta
-    k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
-
-    state = (
-        torch.zeros(
-            batch,
-            heads,
-            key_dim,
-            value_dim,
-            dtype=value.dtype,
-            device=value.device,
-        )
-        if initial_state is None
-        else initial_state.to(value)
-    )
-    output = torch.zeros_like(value)
-    for i in range(num_chunks):
-        q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
-        attn_i = q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]
-        v_new = v_i - k_cumdecay[:, :, i] @ state
-        attn_inter = (q_i * g[:, :, i, :, None].exp()) @ state
-        output[:, :, i] = attn_inter + attn_i @ v_new
-        state = (
-            state * g[:, :, i, -1, None, None].exp()
-            + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(
-                -1, -2
+    lengths = [b - a for a, b in zip(offsets, offsets[1:])]
+    documents = len(lengths)
+    longest = max(lengths) if lengths else 0
+    if longest == 0:
+        return torch.zeros_like(value), (
+            torch.zeros(
+                batch, documents, heads, key_dim, value_dim, device=value.device
             )
-            @ v_new
+            if output_final_state
+            else None
         )
 
-    output = output.reshape(batch, heads, total, value_dim)[:, :, :seq_len]
-    return _from_heads(output, dtype), (state if output_final_state else None)
+    def _padded(source: Tensor) -> Tensor:
+        """``[B, T, ...]`` → ``[B, documents, longest, ...]``, zero padded."""
+        shape = (batch, documents, longest, *source.shape[2:])
+        padded = source.new_zeros(shape)
+        for index, (start, length) in enumerate(zip(offsets, lengths)):
+            if length:
+                padded[:, index, :length] = source[:, start : start + length]
+        return padded, shape
+
+    padded_q, _ = _padded(query)
+    padded_k, _ = _padded(key)
+    padded_v, (_, _, _, _, v_width) = _padded(value)
+    padded_g, _ = _padded(g)
+    padded_beta, _ = _padded(beta)
+
+    flat = lambda x: x.reshape(batch * documents, longest, *x.shape[3:])  # noqa: E731
+    out, state = chunk_gated_delta_rule(
+        flat(padded_q),
+        flat(padded_k),
+        flat(padded_v),
+        flat(padded_g),
+        flat(padded_beta),
+        chunk_size=chunk_size,
+        output_final_state=output_final_state,
+    )
+    out = out.reshape(batch, documents, longest, heads, v_width)
+
+    output = torch.zeros_like(value)
+    for index, (start, length) in enumerate(zip(offsets, lengths)):
+        if length:
+            output[:, start : start + length] = out[:, index, :length]
+    final_state = (
+        state.reshape(batch, documents, heads, key_dim, value_dim)
+        if output_final_state
+        else None
+    )
+    return output, final_state
 
 
 def recurrent_gated_delta_rule_step(

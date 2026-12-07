@@ -53,7 +53,9 @@ def test_gated_deltanet_rejects_packed_document_mask():
     model = AutoRegressiveLM(config)
     input_ids = torch.randint(0, config.vocab_size, (1, 4))
     mask = torch.ones(1, 1, 4, 4, dtype=torch.bool).tril()
-    with pytest.raises(ValueError, match="Packed document masks need GDN state resets"):
+    # A dense document mask cannot reset the recurrence at a boundary; the error
+    # has to say which interface can.
+    with pytest.raises(ValueError, match="pass cu_seqlens"):
         model(input_ids, input_mask=mask)
 
 

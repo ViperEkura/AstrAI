@@ -1,0 +1,185 @@
+"""GDN operator selection, and the prepared-input body the kernel shares.
+
+The CUDA path differs from the reference only in *where the inputs are
+prepared*, so replaying that preparation in torch exercises the whole body the
+kernel path runs — everything except the launch itself.
+"""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from astrai.extension import gdn_chunk, op_backend
+from astrai.extension.backend import gdn as backend
+from astrai.extension.backend.gdn import (
+    GDNDispatcher,
+    _to_heads_fp32,
+    chunk_from_prepared,
+    l2norm,
+)
+from astrai.extension.runtime.operation import ExplicitSelectionError
+from astrai.model.components.gdn_ops import (
+    chunk_gated_delta_rule,
+    chunk_gated_delta_rule_varlen,
+)
+
+
+def _inputs(batch=2, seq=70, heads=2, key_dim=4, value_dim=3):
+    torch.manual_seed(29)
+    q = torch.randn(batch, seq, heads, key_dim)
+    k = torch.randn(batch, seq, heads, key_dim)
+    v = torch.randn(batch, seq, heads, value_dim)
+    g = -torch.rand(batch, seq, heads)
+    beta = torch.rand(batch, seq, heads)
+    return q, k, v, g, beta
+
+
+def _chunk_local_cumsum(g, chunk_size):
+    """The gate scan the preparation kernel performs, on the ``[B, H, T]`` layout.
+
+    Kept here rather than imported: this is the definition the kernel is checked
+    against, and a shared helper would let a bug in it hide on both sides.
+    """
+    total = g.shape[-1]
+    padded = -(-total // chunk_size) * chunk_size
+    if padded != total:
+        g = F.pad(g, (0, padded - total))
+    shaped = g.reshape(*g.shape[:-1], padded // chunk_size, chunk_size)
+    return shaped.cumsum(dim=-1).reshape(*g.shape[:-1], padded)
+
+
+def test_prepared_body_matches_the_reference_operator():
+    """The kernel's own preparation, fed to the shared body, reproduces the op."""
+    chunk_size = 32
+    q, k, v, g, beta = _inputs(seq=70)
+    expected, _ = gdn_chunk(q, k, v, g, beta, chunk_size=chunk_size)
+
+    q_hat, k_hat, v_hat = (_to_heads_fp32(x) for x in (q, k, v))
+    g_hat, beta_hat = (_to_heads_fp32(x) for x in (g, beta))
+    # The kernel pads the gate scan out to whole chunks; the body takes the
+    # real-length prefix and pads with inert rows itself.
+    seq_len = q.shape[1]
+    prepared, _ = chunk_from_prepared(
+        l2norm(q_hat),
+        l2norm(k_hat),
+        v_hat,
+        _chunk_local_cumsum(g_hat, chunk_size)[..., :seq_len],
+        beta_hat,
+        chunk_size=chunk_size,
+        out_dtype=q.dtype,
+        g_scanned=True,
+    )
+    torch.testing.assert_close(prepared, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_the_body_applies_the_query_scale_exactly_once():
+    """The kernel normalizes but does not scale, so the body owns the 1/sqrt(K)."""
+    q, k, v, g, beta = _inputs(batch=1, seq=8, heads=1, key_dim=4, value_dim=2)
+    q_hat, k_hat, v_hat = (_to_heads_fp32(x) for x in (q, k, v))
+    g_hat, beta_hat = (_to_heads_fp32(x) for x in (g, beta))
+
+    def run(pre_scale):
+        return chunk_from_prepared(
+            l2norm(q_hat) * pre_scale,
+            l2norm(k_hat),
+            v_hat,
+            g_hat,
+            beta_hat,
+            out_dtype=q.dtype,
+        )[0]
+
+    # Attention is linear in the query, so pre-scaling by sqrt(K) cancels the
+    # body's own 1/sqrt(K) and the output grows by exactly that factor.
+    torch.testing.assert_close(
+        run(k.shape[-1] ** 0.5),
+        run(1.0) * k.shape[-1] ** 0.5,
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+
+def test_the_reference_is_selected_and_cuda_needs_the_kernel():
+    q, k, v, g, beta = _inputs()
+    assert GDNDispatcher().dispatch(q, k, v, g, beta) is backend._torch_chunked
+    with pytest.raises(ExplicitSelectionError), op_backend(gdn="cuda"):
+        gdn_chunk(q, k, v, g, beta)
+
+
+def test_packed_documents_go_through_the_dispatched_operator():
+    q, k, v, g, beta = _inputs(batch=1, seq=9)
+    offsets = [0, 4, 9]
+    with op_backend(gdn="torch"):
+        packed, _ = chunk_gated_delta_rule_varlen(q, k, v, g, beta, offsets)
+    pieces = [
+        chunk_gated_delta_rule(
+            q[:, start:end],
+            k[:, start:end],
+            v[:, start:end],
+            g[:, start:end],
+            beta[:, start:end],
+        )[0]
+        for start, end in zip(offsets, offsets[1:])
+    ]
+    torch.testing.assert_close(packed, torch.cat(pieces, dim=1), rtol=1e-5, atol=1e-5)
+
+
+def test_state_threads_through_the_dispatched_path():
+    q, k, v, g, beta = _inputs(batch=1, seq=9, heads=2, key_dim=4, value_dim=3)
+    _, state = gdn_chunk(q, k, v, g, beta, output_final_state=True)
+    assert state.shape == (1, 2, 4, 3)
+
+    q2, k2, v2, g2, beta2 = _inputs(batch=1, seq=5, heads=2, key_dim=4, value_dim=3)
+    continued, _ = gdn_chunk(q2, k2, v2, g2, beta2, initial_state=state)
+    whole, _ = gdn_chunk(
+        torch.cat((q, q2), 1),
+        torch.cat((k, k2), 1),
+        torch.cat((v, v2), 1),
+        torch.cat((g, g2), 1),
+        torch.cat((beta, beta2), 1),
+    )
+    torch.testing.assert_close(continued, whole[:, 9:], rtol=1e-4, atol=1e-4)
+
+
+def test_spec_records_the_chunk_geometry():
+    q, k, v, g, beta = _inputs()
+    spec = GDNDispatcher().build_spec(
+        q, k, v, g, beta, chunk_size=32, output_final_state=True
+    )
+    assert spec.operation == "gdn"
+    assert (spec.chunk_size, spec.seq_len) == (32, 70)
+    assert (spec.head_dim, spec.value_dim) == (4, 3)
+    assert spec.output_final_state and not spec.has_initial_state
+
+
+def test_zero_chunk_is_rejected():
+    q, k, v, g, beta = _inputs(batch=1, seq=4)
+    with pytest.raises(ValueError, match="chunk_size must be positive"):
+        gdn_chunk(q, k, v, g, beta, chunk_size=0)
+
+
+def test_prepared_body_returns_the_same_state_on_a_partial_last_chunk():
+    """A pre-scanned gate must not lose the last chunk's decay in the padding.
+
+    ``g_scanned`` means the kernel already summed each chunk, so the body pads
+    with the last live value; a zero pad would carry ``exp(0)`` into the next
+    chunk and scale the returned state by ``exp(-G)``, which the output hides
+    but every decode that continues from it does not.
+    """
+    chunk_size, seq_len = 32, 70
+    q, k, v, g, beta = _inputs(batch=1, seq=seq_len)
+    _, expected = gdn_chunk(
+        q, k, v, g, beta, chunk_size=chunk_size, output_final_state=True
+    )
+    q_hat, k_hat, v_hat = (_to_heads_fp32(x) for x in (q, k, v))
+    g_hat, beta_hat = (_to_heads_fp32(x) for x in (g, beta))
+    _, state = chunk_from_prepared(
+        l2norm(q_hat),
+        l2norm(k_hat),
+        v_hat,
+        _chunk_local_cumsum(g_hat, chunk_size)[..., :seq_len],
+        beta_hat,
+        chunk_size=chunk_size,
+        output_final_state=True,
+        g_scanned=True,
+    )
+    torch.testing.assert_close(state, expected, rtol=1e-5, atol=1e-5)

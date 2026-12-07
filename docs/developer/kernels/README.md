@@ -37,7 +37,8 @@ Additionally, optimized `.cuh` variants with tensor-core MMA (Matrix Multiply-Ac
 | Quantize (FP8 / int8) | [quantize.md](quantize.md) | `csrc/quantize/` (bindings + entry; headers: `csrc/include/`) | `astrai/extension/kernel/quantize.py`; FP8 strategy `astrai/extension/policy/quantization/autocast.py` (`fp8_autocast`, Module-owned `state.py`) |
 | GEMM / Linear (bf16 · fp8 · w8a16 · w8a8) | [gemm.md](gemm.md) | `csrc/gemm/` (headers: `csrc/include/`) | adapter `astrai/extension/kernel/gemm.py` |
 | Attention (decode / paged / split-Q prefill, MMA variants) | [attention.md](attention.md) | `csrc/attention/` (module `attention`; headers: `csrc/include/`) | `astrai/extension/kernel/attention.py`; dispatch `astrai/extension/backend/attention/dispatcher.py` |
-| Gated DeltaNet (chunked fwd prep / bwd output stage) | [attention.md](attention.md) (§GDN) | `csrc/gated_deltanet/` (headers: `csrc/include/`) | `astrai/extension/kernel/gdn.py` |
+| Gated DeltaNet (chunked fwd prep / fused decode step / bwd output stage) | [attention.md](attention.md) (§GDN) | `csrc/gated_deltanet/` (headers: `csrc/include/`) | `astrai/extension/kernel/gdn.py` |
+| MLA (fused absorbed decode preparation) | [attention.md](attention.md) (§MLA) | `csrc/mla/` (headers: `csrc/include/`) | `astrai/extension/kernel/mla.py` |
 | Rotary embedding | [rotary.md](rotary.md) | `csrc/rotary_emb.cu` | `astrai/extension/kernel/rotary.py`; dispatch `astrai/extension/backend/rotary.py` |
 | SwiGLU | [swiglu.md](swiglu.md) | `csrc/swiglu.cu` | `astrai/extension/kernel/swiglu.py`; dispatch `astrai/extension/backend/swiglu.py` |
 | Cross-entropy | [cross_entropy.md](cross_entropy.md) | `csrc/cross_entropy.cu` | `astrai/extension/kernel/cross_entropy.py`; `astrai/trainer/strategy/supervised.py` |
@@ -78,7 +79,8 @@ cmake -S csrc -B build/cmake \
   -DTORCH_HOME=<site-packages>/torch \
   -DPYTHON_INCLUDE_DIR=<python include> \
   -DPY_SOABI=cpython-312-x86_64-linux-gnu
-cmake --build build/cmake -j 16
+# Let the same variable drive the job count and the ptxas thread count.
+CMAKE_BUILD_PARALLEL_LEVEL=16 cmake --build build/cmake
 ```
 
 ### Architecture flags
@@ -111,28 +113,117 @@ unavailable, and the Python loader can run without compiled modules.
 
 ### Build configuration
 
-`csrc/CMakeLists.txt` defines the CUDA extension build:
+`csrc/CMakeLists.txt` only lists what to build; each concern lives in one file
+under `csrc/cmake/`:
+
+| File | Responsibility |
+| --- | --- |
+| `options.cmake` | language standard, build parallelism, ptxas verbosity |
+| `torch.cmake` | torch headers, import libraries and the Python include dir |
+| `arch.cmake` | target validation, the feature split, `generated/gemm_build.h` |
+| `windows.cmake` / `linux.cmake` | the host compiler's flags and the link step |
+| `kernels.cmake` | the shape of a module: output name, suffix, job pool |
+
+`astrai_kernel_module(<name> <sources>...)` is one line per module, and
+`astrai_kernel_object` / `astrai_gemm_objects` cover object libraries. A module
+can contain several translation units: all four attention entry points share the
+`attention` module, while GEMM splits dtype-pair instantiations so they compile
+in parallel. Both `quantize` and `gemm` link the shared `quantize_entry` object
+library.
+
+**The CUDA dialect is pinned, not inherited.** `CMAKE_CUDA_STANDARD 20` with
+`CMAKE_CUDA_STANDARD_REQUIRED ON`: nvcc otherwise falls back to the host
+compiler's default, which on MSVC is C++14, and the downgrade is silent.
+
+`/Zc:__cplusplus` is **deliberately not set**, even though it would make
+`__cplusplus` honest on MSVC (it reads `199711L` under `/std:c++20` otherwise).
+The switch is not cosmetic here: `cuda.h` only declares its 128-byte alignment on
+`CUtensorMap` when `__cplusplus` tells the truth, so enabling it changes the type
+the TMA kernels take by value —
+
+```
+alignof(CUtensorMap) = 8    without /Zc:__cplusplus
+alignof(CUtensorMap) = 128  with    /Zc:__cplusplus
+```
+
+— and MSVC then rejects those kernel parameters in the GEMM entry
+(`C2719: a 128-byte aligned formal parameter will not be aligned`). Nothing in the
+tree tests `__cplusplus`, so the lie is free; `memory/tma.cuh` carries the same
+warning from the other side.
+
+Device flags:
 
 ```
 NVCC_FLAGS = -O3 --expt-relaxed-constexpr --use_fast_math
-             --ptxas-options=-O3,-v --extra-device-vectorization
-             -Xfatbin --compress-all --threads=4
+             --ptxas-options=-O3 --extra-device-vectorization
+             -Xfatbin --compress-all --threads=<ptxas threads>
 ```
 
 `--compress-all` stores every fatbin entry (SASS and PTX) compressed; the
 driver decompresses at module load, so the executed code is unchanged and the
 `.so` is ~4x smaller (measured per gemm TU: 8.03 MB -> 1.89 MB).
+`ASTRAI_PTXAS_VERBOSE=ON` adds the `-v` resource report for kernel work; it is
+off by default because it floods a normal build log.
 
-`KERNEL_TARGETS` in `csrc/CMakeLists.txt` lists object libraries and pybind11
-modules as `name|OBJECT/MODULE|sources...`. A module can contain several
-translation units: all four attention entry points share the `attention`
-module, while GEMM splits dtype-pair instantiations for parallel compilation.
-Both `quantize` and `gemm` link the shared `quantize_entry` object library.
+### Build parallelism
+
+The budget the defaults respect is the machine, not the core count. A CUDA
+translation unit is a heavy process — nvcc plus its own ptxas workers, ~1.5 GB
+peak — so filling every core with them costs little wall clock and makes the box
+unusable while it builds (a desktop pinned at 90 C, a machine that starts
+swapping).
+
+```
+jobs = min((cores - 2) / ASTRAI_PTXAS_THREADS, memory / 1.5 GB, ASTRAI_MAX_JOBS)
+```
+
+Two cores stay free, the process count follows from the per-process thread count,
+and memory caps both. Overrides, in priority order:
+
+```
+BUILD_PARALLEL / CMAKE_BUILD_PARALLEL_LEVEL (env)  ->  BUILD_FULL_SPEED  ->  formula
+```
+
+`setup.py` resolves that once, exports it, and lets `cmake --build` use it, so the
+configure step and the build step cannot disagree.
+
+| Machine | jobs | ptxas threads | thread demand |
+| --- | --- | --- | --- |
+| 24 cores / 32 GB, default | 8 | 2 | 16 of 24 |
+| 8 cores / 16 GB, default | 3 | 2 | 6 of 8 |
+| 24 cores, `BUILD_FULL_SPEED=1` | 24 | 1 | 24 of 24 |
+| CI runner, `BUILD_PARALLEL=2` | 2 | 2 | 4 |
+
+CUDA compiles are additionally gated by a job pool of the same size, which is
+what keeps the limit even when the job count comes from outside: `cmake --build -j
+32` on a desktop still compiles at most `ASTRAI_JOBS` units at a time. A release
+build compiles the same sources once per architecture, and that is where an
+unpooled `-j 32` turns into swapping.
+
+### Full speed
+
+```bash
+BUILD_FULL_SPEED=1 python setup.py build_ext --inplace   # or -DASTRAI_FULL_SPEED=ON
+```
+
+The opt-in for a build server, or for a desktop nobody is typing on. It drops
+every reservation at once: one compile process per core, one ptxas thread each,
+no `ASTRAI_MAX_JOBS` cap and **no job pool** — so an explicit `-j` on top of it is
+honoured rather than clamped. The thread demand equals the core count, which is
+what "full speed" should mean: every core busy, nothing oversubscribed.
+
+That is the difference between the two modes in one line. The default is sized
+so the machine stays usable (24 cores → 16 threads); full speed is sized so the
+build finishes soonest (24 cores → 24 threads). On a laptop that means louder
+fans and a hot chassis; on a server it means nothing at all.
 
 Compiled `_C_*` modules live directly in `astrai/extension/` (`.so` on Linux,
 `.pyd` on Windows). `runtime/loader.py` discovers them and imports each module
 lazily. A new native module needs a build entry and bindings; its Python
 wrapper and public API must also be added where applicable.
+
+
+
 
 ## Python Extension Architecture
 
@@ -223,10 +314,28 @@ registry. The spec records device, dtype, phase, backward need, and
 operator-specific capability facts for one forward call.
 
 Attention dispatches directly to module functions in `backend/attention/`.
-Rotary and SwiGLU use their own dispatchers; SYRK/SYMM keep shape planning in
-`policy.newton_schulz`. Exact compiled operations remain in `kernel/`. An
-explicit argument or `op_backend(...)` context is strict when unsupported.
-`ASTR_OPS` and `set_op(...)` are soft process defaults.
+Rotary, SwiGLU, MLA and Gated DeltaNet each use their own dispatcher;
+SYRK/SYMM keep shape planning in `policy.newton_schulz`. Exact compiled
+operations remain in `kernel/`. An explicit argument or `op_backend(...)`
+context is strict when unsupported. `ASTR_OPS` and `set_op(...)` are soft
+process defaults.
+
+The families are named `attention`, `gdn`, `mla`, `rotary`, `swiglu`, `syrk` and
+`symm`. A family name missing from `runtime/context.py`'s `_OPERATIONS` cannot
+be selected at all — the context call raises and the env entry is dropped — so
+adding a dispatcher means adding its name there too.
+`tests/extension/test_families.py` pins that.
+
+The Muon update is the one operator with no family of its own: `torch.optim` now
+ships Muon, so `ShardedMuon` subclasses `torch.optim.Muon` and runs torch's own
+single-tensor step. The in-tree part is only the Newton-Schulz kernels behind
+`use_ns_kernels`, which replace the orthogonalization inside that step.
+
+`mla` is the one family with no compiled implementation: the absorbed-decode
+kernel it was prototyped with measured 0.4x-1.2x of torch's scaled dot product
+attention on an RTX 5060 Ti, so it was dropped and the reference is the only
+implementation. `MLADispatcher.select` is where a faster kernel would be added;
+until then asking for anything but `torch` fails loudly.
 
 ```python
 from astrai.extension import attention, op_backend
@@ -248,7 +357,7 @@ When extending this package:
 | Add a pybind call for a compiled kernel | `astrai/extension/kernel/` |
 | Add argument translation required by the compiled ABI | `astrai/extension/kernel/` |
 | Add an implementation to an operator | Extend that operator's `select` and capability check in `backend/` |
-| Add a new operator | Add an `OpSpec` and `OpDispatcher` subclass plus its public entry point |
+| Add a new operator | Add an `OpSpec` and `OpDispatcher` subclass plus its public entry point, and register its family name in `runtime/context.py` |
 | Add an attention implementation | Add functions under `backend/attention/` and update `AttentionDispatcher.select` |
 | Add attention KV cache behavior | `astrai/extension/backend/attention/` |
 | Expose a supported user-facing symbol | `astrai/extension/__init__.py` |
@@ -321,8 +430,14 @@ nvcc -I csrc/include -arch=sm_120 -O3 --use_fast_math \
 
 ```text
 csrc/
-├── CMakeLists.txt           # Module/object targets and linking
-├── cmake/arch.cmake         # Exact target validation and build manifest
+├── CMakeLists.txt           # What to build: one astrai_kernel_module per family
+├── cmake/
+│   ├── options.cmake        # Standard, build parallelism, ptxas verbosity
+│   ├── torch.cmake          # Torch headers, import libraries, Python include
+│   ├── arch.cmake           # Exact target validation and build manifest
+│   ├── windows.cmake        # MSVC host flags and the Python libs directory
+│   ├── linux.cmake          # Host flags and the torch rpath
+│   └── kernels.cmake        # The shape of a module, object libraries, job pool
 ├── include/                # Shared, root-qualified headers
 │   ├── api/native/         # Framework-free caller contracts
 │   ├── api/torch/          # Tensor interfaces and dtype dispatch
@@ -334,6 +449,7 @@ csrc/
 │   ├── epilogue/           # Output transforms and stores
 │   └── arith/, datatype/, utils/  # Shared primitives
 ├── attention/              # One module: bindings and four entry TUs
+├── mla/                    # One module: fused decode preparation
 ├── gemm/                   # Bindings, entry and dtype instantiations
 │   ├── plan/               # Host planner and measured rows
 │   └── fp8/                # Training composition and persistent state

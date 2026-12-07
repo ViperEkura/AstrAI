@@ -55,13 +55,14 @@ sharded chunks as well as plain parameters; each matrix is normalized separately
 `ns_backend` selects dispatch independently of batching, and `reuse_ns_buffers`
 also applies to gathered sharded updates.
 
-Gather breaks BF16 non-Nesterov momentum aliasing. After NS normalizes its
-full input, the optimizer writes that normalized momentum back to the
-shards. This preserves Torch's multi-step state transition and adds a
-distribution of the normalized input for this case. FP32 and Nesterov
-momentum do not take that writeback. Gather, NS scratch and distribution
-remain full-matrix costs; owner-only or pipelined collectives are separate
-work.
+Gather and in-place normalization both alias BF16 non-Nesterov momentum, where
+the update *is* the buffer: both `newton_schulz` and PyTorch 2.13's
+`_zeropower_via_newtonschulz` normalize a BF16 matrix in place, and a gather
+over a one-rank mesh can return the shard itself. `ShardedMuon` hands the
+orthogonalizer a copy across all paths (plain standard, buffered, and sharded),
+so the state always keeps the raw EMA momentum. FP32 and Nesterov momentum
+never alias. Gather, NS scratch and distribution remain full-matrix costs;
+owner-only or pipelined collectives are separate work.
 
 CUDA/NCCL tests compare parameters and exact momentum over five updates,
 including zero/tiny gradients and state restore, at 2/4/8 ranks. They observe
@@ -69,9 +70,10 @@ full-matrix shape and backend arguments, not actual CUDA launches. Native
 CUDA dispatch, peak memory and complete RL cost require the assigned GPU
 test pool; enabling `auto` alone is not evidence of a kernel speedup.
 
-BF16 inputs are normalized in place, matching Torch Muon semantics. Later
-iterations use separate buffers, preserving the normalized caller input and
-persistent momentum state. Dense transposed inputs are passed to BLAS
+A BF16 input is normalized in place; later
+iterations use separate buffers, so the caller's normalized input survives but
+its storage does not. Callers that pass a buffer they need back — the optimizer
+does for BF16 non-Nesterov momentum — copy first so the raw EMA state survives. Dense transposed inputs are passed to BLAS
 operations as column-major views. When automatic Gram dispatch permits row-major
 scratch, the first update writes that layout directly; the final update writes
 the caller's orientation directly. A measured column-work case keeps column

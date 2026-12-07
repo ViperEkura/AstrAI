@@ -116,11 +116,21 @@ def _sha256(path: Path) -> str:
 
 
 def _sync_file(path: Path):
-    with path.open("rb") as file:
-        os.fsync(file.fileno())
+    # FlushFileBuffers needs a writable handle on Windows, so the file is
+    # reopened for writing; only the flush happens, no bytes move.
+    fd = os.open(path, os.O_RDWR)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _sync_directory(path: Path):
+    # Windows cannot open a directory as a file descriptor (CreateFile needs
+    # FILE_FLAG_BACKUP_SEMANTICS), so the flush is POSIX-only; the per-file
+    # flush above still makes the staged bytes durable before the rename.
+    if os.name == "nt":
+        return
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     fd = os.open(path, flags)
     try:

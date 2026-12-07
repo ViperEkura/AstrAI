@@ -66,8 +66,8 @@ def prepare_decoder_masks(
         if input_mask is not None:
             if input_mask.ndim != 2:
                 raise ValueError(
-                    "Packed document masks need GDN state resets; train with "
-                    "unpacked sequences until boundary resets are supported"
+                    "Gated DeltaNet states must reset at document boundaries; pass "
+                    "cu_seqlens for packed documents instead of a dense mask"
                 )
             if input_mask.dtype != torch.bool:
                 raise ValueError("GDN requires a boolean 2D right-padding mask")

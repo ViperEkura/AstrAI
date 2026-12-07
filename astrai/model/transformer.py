@@ -1,4 +1,4 @@
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 import torch
 import torch.nn as nn
@@ -8,6 +8,7 @@ from astrai.config.model_config import AutoRegressiveLMConfig
 from astrai.model.components.decoder_block import DecoderBlock
 from astrai.model.components.embedding import Embedding
 from astrai.model.components.initialization import should_initialize
+from astrai.model.components.multimodal import DeepStack
 from astrai.model.components.norm import RMSNorm
 from astrai.model.components.rope import RotaryEmbedding
 from astrai.model.kv_cache import KVCache
@@ -58,10 +59,13 @@ class TransformerModel(nn.Module):
                     config.max_position_embeddings,
                     rope_base,
                     rope_scaling=config.rope_scaling,
+                    mrope_section=config.mrope_section,
+                    mrope_interleaved=config.mrope_interleaved,
                 )
                 for kind, dim in rope_dims.items()
             }
         )
+
         self.embed_tokens = Embedding(
             config.vocab_size,
             config.hidden_size,
@@ -83,26 +87,39 @@ class TransformerModel(nn.Module):
 
     def forward(
         self,
-        input_ids: Tensor,
+        input_ids: Optional[Tensor],
         input_mask: Optional[Tensor] = None,
         kv_cache: Optional[KVCache] = None,
         position_ids: Optional[Tensor] = None,
         *,
         logits_positions: Optional[Tensor] = None,
         cu_seqlens: Optional[Tensor] = None,
+        inputs_embeds: Optional[Tensor] = None,
+        deepstack: Optional[List[Optional[Tensor]]] = None,
     ) -> Dict[str, Tensor]:
         if cu_seqlens is not None and input_mask is not None:
             raise ValueError("cu_seqlens cannot be combined with input_mask")
-        x = self.embed_tokens(input_ids)
+        if inputs_embeds is None:
+            if input_ids is None:
+                raise ValueError("forward needs input_ids or inputs_embeds")
+            x = self.embed_tokens(input_ids)
+        else:
+            # A multimodal front end has already scattered visual features into
+            # the placeholder positions, so the token table is skipped.
+            x = inputs_embeds
         rotary_by_type = {
             kind: embedding(x, position_ids)
             for kind, embedding in self.rotary_embeddings.items()
         }
         masks = prepare_decoder_masks(input_mask, self.layer_types)
+        if deepstack is not None and len(deepstack) > len(self.layers):
+            raise ValueError(
+                f"{len(deepstack)} deep-stack levels for {len(self.layers)} layers"
+            )
 
         aux_losses = []
         router_stats_list = []
-        for layer, kind in zip(self.layers, self.layer_types):
+        for index, (layer, kind) in enumerate(zip(self.layers, self.layer_types)):
             mask = masks[kind]
             layer_output = layer(
                 x,
@@ -113,6 +130,10 @@ class TransformerModel(nn.Module):
                 cu_seqlens=cu_seqlens,
             )
             x = layer_output["hidden_states"]
+            # Levels land on the decoder's first layers, so a tower shallower
+            # than the decoder simply fuses into fewer of them.
+            if deepstack is not None and index < len(deepstack):
+                x = DeepStack.inject(x, deepstack[index])
             stats = layer_output.get("router_stats")
             if stats is not None:
                 aux_losses.append(layer_output["aux_loss"])

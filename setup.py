@@ -15,6 +15,9 @@ from setuptools.dist import Distribution as _Distribution
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+#: Spellings accepted for the on/off environment switches (BUILD_FULL_SPEED).
+_TRUE_WORDS = frozenset({"1", "on", "true", "yes"})
+
 
 def _should_build():
     force = os.environ.get("CSRC_KERNELS", "").strip().lower()
@@ -28,6 +31,46 @@ def _should_build():
         return shutil.which("nvcc") is not None and torch.cuda.is_available()
     except Exception:
         return False
+
+
+def _cached_jobs(build_dir: Path) -> str | None:
+    """Read the resolved ``ASTRAI_JOBS`` value written by CMake configure."""
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.is_file():
+        return None
+    for line in cache.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if line.startswith("ASTRAI_JOBS:"):
+            value = line.partition("=")[2].strip()
+            if value.isdigit() and int(value) > 0:
+                return value
+    return None
+
+
+def _build_parallel() -> str:
+    """The one parallel level this build uses.
+
+    Deliberately conservative. A CUDA translation unit is a heavy process — nvcc
+    plus its own ptxas workers, around 1.5 GB peak — so filling every core with
+    them does not buy much wall clock and does make the machine unusable while it
+    builds. Two cores stay free and the count is capped, matching the default in
+    ``csrc/cmake/options.cmake``, which additionally tightens the CUDA job pool to
+    this same number when memory is short.
+
+    CI sets ``BUILD_PARALLEL`` because a multi-architecture wheel costs far more
+    per unit than a developer's single-target build.
+    """
+    for name in ("BUILD_PARALLEL", "CMAKE_BUILD_PARALLEL_LEVEL"):
+        raw = os.environ.get(name, "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return raw
+        if raw:
+            warnings.warn(
+                f"Ignoring {name}={raw!r}: expected a positive integer",
+                stacklevel=3,
+            )
+    if os.environ.get("BUILD_FULL_SPEED", "").strip().lower() in _TRUE_WORDS:
+        return str(os.cpu_count() or 4)
+    return str(max(1, min(((os.cpu_count() or 4) - 2) // 2, 8)))
 
 
 def _torch_prefix():
@@ -81,10 +124,6 @@ class _CMakeBuildExt(_build_ext):
         if cmake is None:
             raise RuntimeError("cmake not found on PATH; install it to build kernels")
 
-        # Job-level parallelism: one nvcc job per compile unit x arch pass;
-        # each job already pools its own ptxas via --threads. Default fills
-        # the box (capped), BUILD_PARALLEL overrides.
-        parallel = os.environ.get("BUILD_PARALLEL", str(min(os.cpu_count() or 4, 32)))
         cfg = [
             cmake,
             "-S",
@@ -133,20 +172,32 @@ class _CMakeBuildExt(_build_ext):
             cfg.append(f"-DASTRAI_CUDA_ARCH={arch}")
         # CUDACXX: a cold-cache configure cannot find nvcc when it is off
         # PATH — and caches the failure.
+        # Leave CMAKE_BUILD_PARALLEL_LEVEL unset during configure so
+        # options.cmake applies its memory-bounded formula, then reuse the
+        # resolved ASTRAI_JOBS for `cmake --build`.
         env = dict(os.environ)
         if (nvcc := _find_nvcc()) and not env.get("CUDACXX"):
             env["CUDACXX"] = nvcc
         subprocess.run(cfg, check=True, env=env)
-        subprocess.run(
-            [cmake, "--build", str(build_dir), "-j", parallel], check=True, env=env
+        build_env = dict(env)
+        build_env["CMAKE_BUILD_PARALLEL_LEVEL"] = (
+            _cached_jobs(build_dir) or _build_parallel()
         )
+        subprocess.run([cmake, "--build", str(build_dir)], check=True, env=build_env)
 
         # After compilation finishes, verify mandatory CUDA kernels to confirm build succeeded.
         # CMake may report partial‑target success even if some architecture‑specific kernels are skipped.
         # Prevent editable install from reporting success when critical kernel shared objects are missing.
         lib_dir = src / "astrai" / "extension"
         required = (
-            ("attention", "rotary_emb", "swiglu", "cross_entropy", "gated_deltanet")
+            (
+                "attention",
+                "rotary_emb",
+                "swiglu",
+                "cross_entropy",
+                "gated_deltanet",
+                "mla",
+            )
             if arch
             else ()
         )

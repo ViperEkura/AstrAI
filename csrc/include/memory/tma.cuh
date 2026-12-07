@@ -189,6 +189,35 @@ tma_spec(const void* ptr, int64_t rows, int64_t k, int64_t ld, int batch, int64_
     return s;
 }
 
+/*
+ * Kernel-parameter carrier for one descriptor.
+ *
+ * cp.async.bulk.tensor reads the map out of const/param space and requires at
+ * least 64B alignment. cuda.h gives CUtensorMap that alignment only when
+ * __cplusplus reports the real standard (8B otherwise), and passing the raw type
+ * as a kernel parameter lets it land wherever the preceding arguments left the
+ * param buffer — GemmParams is not a multiple of 64 — so every copy fails at
+ * launch with cudaErrorMisalignedAddress.
+ *
+ * /Zc:__cplusplus would make the type 128B aligned, and that is worse on MSVC:
+ * it then rejects the kernel parameter outright (C2719, measured on 19.52 with
+ * CUDA 13.4), which is why cmake/windows.cmake leaves the switch off. The
+ * carrier pins the boundary instead, so neither the header's default alignment
+ * nor a future one can move it.
+ *
+ * The asserts state the contract rather than a literal value: the instruction
+ * needs 64B and consecutive descriptor parameters have to stay aligned, so "at
+ * least 64 and a multiple of it" is what has to hold. cuda.h happens to use 128
+ * today, and a future 256B descriptor would still satisfy this.
+ */
+struct alignas(64) TmaMapParam {
+    CUtensorMap map;
+};
+static_assert(alignof(TmaMapParam) >= 64,
+              "the TMA descriptor parameter must be at least 64B aligned");
+static_assert(sizeof(TmaMapParam) % 64 == 0,
+              "keep consecutive descriptor parameters aligned");
+
 using TmaEncodeFn = CUresult (*)(CUtensorMap*,
                                  CUtensorMapDataType,
                                  cuuint32_t,

@@ -34,6 +34,25 @@ _MOE_SHARED = re.compile(
     r"^model\.layers\.(\d+)\.mlp\.shared_expert(?:s)?(?:\.(\d+))?\."
     r"(gate|up|down)_proj\.(weight|bias)$"
 )
+#: MLA projections, in the layout DeepSeek-V2/V3 checkpoints store. ``q_proj``
+#: and ``o_proj`` are shared with GQA, so the type decides which branch runs.
+_MLA_SELF = re.compile(
+    r"^model\.layers\.(\d+)\.self_attn\."
+    r"(q_proj|q_a_proj|q_a_layernorm|q_b_proj|kv_a_proj_with_mqa|kv_a_layernorm|"
+    r"kv_b_proj|o_proj)\.(weight|bias)$"
+)
+
+#: HF MLA projection name → AstrAI module attribute.
+_MLA_TARGETS = {
+    "q_proj": "q_proj",
+    "q_a_proj": "q_a_proj",
+    "q_a_layernorm": "q_a_norm",
+    "q_b_proj": "q_b_proj",
+    "kv_a_proj_with_mqa": "kv_a_proj",
+    "kv_a_layernorm": "kv_norm",
+    "kv_b_proj": "kv_b_proj",
+    "o_proj": "o_proj",
+}
 
 _ASTR_KEY = re.compile(
     r"^(?:model\.(?:embed_tokens|norm)\."
@@ -56,6 +75,103 @@ def _half_to_interleaved(head_dim: int) -> torch.Tensor:
     perm[0::2] = torch.arange(half)
     perm[1::2] = torch.arange(half, head_dim)
     return perm
+
+
+def _interleave_rope_rows(
+    tensor: torch.Tensor, head_dim: int, rotary_dim: int, offset: int = 0
+) -> torch.Tensor:
+    """Permute the rotary rows inside every ``head_dim`` block of a weight.
+
+    ``offset`` is where the rotary slice starts inside the block: zero for a
+    plain Q/K projection whose head is all rotary, ``qk_nope_head_dim`` for MLA's
+    ``[nope | rope]`` head. Rows outside the slice keep their position.
+    """
+    rows = tensor.shape[0]
+    if rows % head_dim:
+        raise ValueError(f"{rows} rows not divisible by head_dim={head_dim}")
+    if rotary_dim <= 0 or offset + rotary_dim > head_dim:
+        raise ValueError("rotary slice does not fit inside the head block")
+    base = _half_to_interleaved(rotary_dim).to(tensor.device)
+    blocks = torch.arange(rows // head_dim, device=tensor.device) * head_dim
+    indices = torch.arange(rows, device=tensor.device).reshape(-1, head_dim).clone()
+    indices[:, offset : offset + rotary_dim] = blocks[:, None] + offset + base[None, :]
+    return tensor.index_select(0, indices.flatten())
+
+
+def _mla_dim(config: BaseConfig, name: str) -> Optional[int]:
+    """Read one MLA shape from the nested block, then the legacy flat field."""
+    attention = getattr(config, "attention", None)
+    mla = getattr(attention, "mla", None) if attention is not None else None
+    value = getattr(mla, name, None) if mla is not None else None
+    return value if value is not None else getattr(config, name, None)
+
+
+def _convert_mla_tensor(
+    config: BaseConfig, name: str, tensor: torch.Tensor, key: str
+) -> torch.Tensor:
+    """Reorder the rotary rows of one MLA projection to interleaved pairs.
+
+    DeepSeek stores each head as ``[nope | rope]`` and rotates the rope slice
+    with ``rotate_half``; AstrAI rotates interleaved pairs, so those rows move.
+    ``kv_b_proj`` has no rotary rows at all — its per-head ``[key | value]``
+    grouping already matches :func:`split_kv_b_projection`, which is checked
+    here rather than assumed.
+    """
+    nope = _mla_dim(config, "qk_nope_head_dim")
+    rope = _mla_dim(config, "qk_rope_head_dim")
+    lora = _mla_dim(config, "kv_lora_rank")
+    if nope is None or rope is None or lora is None:
+        raise ValueError(
+            f"{key}: MLA conversion needs qk_nope_head_dim, qk_rope_head_dim and "
+            "kv_lora_rank on the config"
+        )
+    heads = config.num_attention_heads
+    if name in ("q_proj", "q_b_proj"):
+        expected = heads * (nope + rope)
+        if tensor.shape[0] != expected:
+            raise ValueError(
+                f"{key}: expected {expected} rows for {heads} heads of "
+                f"{nope}+{rope}, got {tensor.shape[0]}"
+            )
+        return _interleave_rope_rows(tensor, nope + rope, rope, offset=nope)
+    if name == "kv_a_proj_with_mqa":
+        expected = lora + rope
+        if tensor.shape[0] != expected:
+            raise ValueError(
+                f"{key}: expected {expected} rows (kv_lora_rank + "
+                f"qk_rope_head_dim), got {tensor.shape[0]}"
+            )
+        return _interleave_rope_rows(tensor, expected, rope, offset=lora)
+    if name == "kv_b_proj":
+        value_dim = _mla_dim(config, "v_head_dim") or (nope + rope)
+        expected = heads * (nope + value_dim)
+        if tensor.shape[0] != expected:
+            raise ValueError(
+                f"{key}: expected {expected} rows for {heads} heads of "
+                f"[{nope} keys | {value_dim} values], got {tensor.shape[0]}"
+            )
+    return tensor
+
+
+def _convert_mla_norm_tensor(
+    config: BaseConfig, tensor: torch.Tensor, key: str
+) -> torch.Tensor:
+    """Reorder an MLA per-head norm weight the same way as its Q/K rows.
+
+    ``q_norm``/``k_norm`` scale the concatenated ``[nope | rope]`` head, so the
+    rope channels move exactly like the rope rows of the projection. A weight
+    that is not one head wide (the latent norm) is left alone.
+    """
+    nope = _mla_dim(config, "qk_nope_head_dim")
+    rope = _mla_dim(config, "qk_rope_head_dim")
+    if nope is None or rope is None:
+        raise ValueError(
+            f"{key}: MLA norm conversion needs qk_nope_head_dim and "
+            "qk_rope_head_dim on the config"
+        )
+    if tensor.shape[0] != nope + rope:
+        return tensor
+    return _interleave_rope_rows(tensor, nope + rope, rope, offset=nope)
 
 
 #: Component names only HuggingFace uses; AstrAI keys share the ``model.*``
@@ -108,19 +224,18 @@ def convert_hf_weights(
     Keys that are already AstrAI-style pass through unchanged; unmapped
     HF keys are dropped with a warning, or rejected when ``strict=True``.
     Mapping-declared ``skip_prefixes`` remain explicit exclusions.
-    """
-    if getattr(config, "attn_type", "gqa") == "mla":
-        if any("kv_a_proj_with_mqa" in key for key in state_dict):
-            raise NotImplementedError(
-                "MLA attention (DeepSeek-V2/V3 kv_a_proj_with_mqa) uses a "
-                "different KV factorization and cannot be converted"
-            )
 
+    MLA checkpoints need two shape-aware conversions that a key rename cannot
+    express: the rotary slice of a ``[nope | rope]`` head is reordered to
+    AstrAI's interleaved pairs, and ``kv_a_proj_with_mqa`` is kept whole because
+    the module already stores ``[c_kv | k_rope]`` in one projection.
+    """
     weight_options = mapping.get("weights", {}) if mapping is not None else {}
     norm_offset = weight_options.get("norm_weight_offset", 0)
     skip_prefixes = tuple(weight_options.get("skip_prefixes", []))
     ffn_type = getattr(config, "ffn_type", "mlp")
-    permute_rope = getattr(config, "attn_type", "gqa") != "mla"
+    attn_type = getattr(config, "attn_type", "gqa")
+    permute_rope = attn_type != "mla"
     head_dim = None
     if permute_rope:
         head_dim = config.hidden_size // config.num_attention_heads
@@ -204,6 +319,16 @@ def convert_hf_weights(
             if m:
                 new_key = f"model.layers.{m.group(1)}.mlp.{m.group(2)}.{m.group(3)}"
 
+        if new_key is None and attn_type == "mla":
+            m = _MLA_SELF.match(key)
+            if m:
+                layer, name, suffix = m.groups()
+                new_key = (
+                    f"model.layers.{layer}.attention.{_MLA_TARGETS[name]}.{suffix}"
+                )
+                if suffix == "weight":
+                    tensor = _convert_mla_tensor(config, name, tensor, key)
+
         if new_key is None:
             m = _ATTN.match(key)
             if m:
@@ -232,34 +357,28 @@ def convert_hf_weights(
                             f"{key}: expected {expected} or {2 * expected} rows"
                         )
                 if permute_rope and projection in ("q", "k"):
-                    rows = tensor.shape[0]
-                    if rows % hd != 0:
+                    if tensor.shape[0] % hd:
                         raise ValueError(
-                            f"{key}: {rows} rows not divisible by head_dim={hd}"
+                            f"{key}: {tensor.shape[0]} rows not divisible by "
+                            f"head_dim={hd}"
                         )
-                    base = _half_to_interleaved(rd).to(tensor.device)
-                    blocks = torch.arange(rows // hd, device=tensor.device) * hd
-                    indices = (
-                        torch.arange(rows, device=tensor.device).reshape(-1, hd).clone()
-                    )
-                    indices[:, :rd] = blocks[:, None] + base[None, :]
-                    tensor = tensor.index_select(0, indices.flatten())
+                    tensor = _interleave_rope_rows(tensor, hd, rd)
             elif (m := _Q_NORM.match(key)) is not None:
                 new_key = f"model.layers.{m.group(1)}.attention.q_norm.weight"
                 hd = getattr(config, "head_dim", None) or head_dim
                 rd = getattr(config, "rotary_dim", None) or hd
-                if permute_rope and tensor.shape[0] == hd:
-                    indices = torch.arange(hd, device=tensor.device)
-                    indices[:rd] = _half_to_interleaved(rd).to(tensor.device)
-                    tensor = tensor.index_select(0, indices)
+                if attn_type == "mla":
+                    tensor = _convert_mla_norm_tensor(config, tensor, key)
+                elif permute_rope and tensor.shape[0] == hd:
+                    tensor = _interleave_rope_rows(tensor, hd, rd)
             elif (m := _K_NORM.match(key)) is not None:
                 new_key = f"model.layers.{m.group(1)}.attention.k_norm.weight"
                 hd = getattr(config, "head_dim", None) or head_dim
                 rd = getattr(config, "rotary_dim", None) or hd
-                if permute_rope and tensor.shape[0] == hd:
-                    indices = torch.arange(hd, device=tensor.device)
-                    indices[:rd] = _half_to_interleaved(rd).to(tensor.device)
-                    tensor = tensor.index_select(0, indices)
+                if attn_type == "mla":
+                    tensor = _convert_mla_norm_tensor(config, tensor, key)
+                elif permute_rope and tensor.shape[0] == hd:
+                    tensor = _interleave_rope_rows(tensor, hd, rd)
             elif (m := _INPUT_NORM.match(key)) is not None:
                 new_key = f"model.layers.{m.group(1)}.input_norm.weight"
             elif (m := _POST_NORM.match(key)) is not None:

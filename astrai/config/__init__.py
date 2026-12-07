@@ -15,6 +15,7 @@ from astrai.config.model_config import (
     GDNConfig,
     GQAConfig,
     MLAConfig,
+    VisionConfig,
 )
 from astrai.config.preprocess_config import (
     InputConfig,
@@ -31,6 +32,7 @@ __all__ = [
     "GQAConfig",
     "GDNConfig",
     "MLAConfig",
+    "VisionConfig",
     "EncoderConfig",
     "ConfigFactory",
     "TrainConfig",

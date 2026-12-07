@@ -250,6 +250,14 @@ run inference:
 | `recurrent_gated_delta_rule` | `O(T)`, one step per token | agreement reference |
 | `recurrent_gated_delta_rule_step` | single token | `GDN.decode_step` |
 
+The chunked operator and the decode step are both extension operators
+(`astrai/extension/backend/gdn.py`, family `gdn`): `chunk_gated_delta_rule` only
+forwards to `gdn_chunk`, and `recurrent_gated_delta_rule_step` only forwards to
+`gdn_step`, so either call is served by the CUDA kernels or by the float32
+reference depending on the selection and the tensors. The full-sequence
+recurrent entry stays in the model layer, because it is the definition both are
+checked against rather than an implementation to choose between.
+
 Chunk size defaults to 64 (the kernel convention) and any positive value must
 give the same result; the operator is checked against the per-token path at 16,
 32, 64 and 128. Causality comes from the lower-triangular decay mask, so the
@@ -272,15 +280,19 @@ Interface contract:
 recurrent matrix) and are validated to reproduce the training forward token for
 token. `GDN.forward` still rejects a KV cache: the paged cache stores
 token-indexed K/V, not a recurrent matrix, and wiring a state pool is not done.
-Packed-document boundaries are not interpreted either — `prefill` refuses a
-padding mask rather than folding pad rows into the state.
+Packed documents are supported through `cu_seqlens`, which gathers the segments
+into a padded batch and runs one chunked pass, so a segment's state never sees
+the token before it.
 
 Numerical agreement: the chunked and per-token paths agree to ~1e-6 absolute in
 float32 on these shapes, and their input gradients agree to ~1e-4.
 
-This PyTorch reference path supports right-padding masks in training, rejects
-non-right padding, and does not yet have a paged state pool or ReplaySSM-style
-decode bandwidth reduction.
+The intra-chunk UT transform is one batched `torch.linalg.solve_triangular` call
+rather than a per-row forward substitution, so the sequential depth lives inside
+cuBLAS instead of the autograd graph. This PyTorch reference path supports
+right-padding masks in training, rejects non-right padding, and does not yet have
+a paged state pool or ReplaySSM-style decode bandwidth reduction.
+
 
 ## Gated DeltaNet CUDA kernels
 
@@ -288,6 +300,14 @@ decode bandwidth reduction.
 is `gated_deltanet` and exposes `gated_deltanet_fwd` and `gated_deltanet_bwd`; the
 Python wrappers live in `astrai/extension/kernel/gdn.py`, where `gdn_fwd` mirrors the
 entry point it calls.
+
+The operator that selects between them is
+`astrai/extension/backend/gdn.py`: `gdn_chunk` dispatches to `_torch_chunked` or
+`_cuda_chunked` under the usual `gdn` family, and both run the shared
+`chunk_from_prepared` body. The kernel path therefore changes only how the
+inputs arrive (prepared and head-major instead of raw), never the arithmetic —
+which is also why its body can be tested by replaying the preparation in torch.
+
 
 ### `gated_deltanet_fwd`: preparation
 
@@ -322,6 +342,40 @@ Two traps this kernel produced, both worth keeping:
 It requires head dim 128, fp32 gates, the projection layout and a sequence length
 that is a multiple of the chunk; anything else is rejected rather than guessed at.
 
+### `gated_deltanet_step`: the decode step
+
+One token per call, so this is the operator a generator hits once per emitted
+token. Done with torch it is four passes — two L2 norms, the decayed state, the
+prediction, the write-back and the read-out — and the update materializes two
+`[B, H, K, V]` temporaries that exist only to be read once. The kernel does one
+launch, reads the state once and writes the new one once.
+
+The state columns are independent: the decay, the prediction and the write all
+act on one column, so a tile of columns is a whole problem. One block owns 32
+columns, one lane each, so a row of the state is one coalesced transaction, and
+the rows are staged a block at a time to keep the shared footprint at a few KB.
+The two L2 norms reduce across the warp once per block, not once per column.
+
+Measured on an RTX 5060 Ti against `recurrent_gated_delta_rule_step`, which is
+the same arithmetic in torch:
+
+| shape `[B, H, K, V]` | torch | kernel | ratio |
+| --- | --- | --- | --- |
+| `[1, 16, 128, 128]` bf16 | 288 us | 16.4 us | 17.6x |
+| `[1, 32, 128, 128]` bf16 | 323 us | 12.7 us | 25.5x |
+| `[8, 16, 128, 128]` bf16 | 314 us | 25.5 us | 12.3x |
+| `[64, 16, 128, 128]` bf16 | 1618 us | 430 us | 3.8x |
+
+At decode batch sizes the win is launch count: twelve torch launches become one,
+and the wall clock is dispatch-bound rather than bandwidth-bound. At a batch of
+64 the kernel is bandwidth-bound and the win is the removed temporaries — the
+state itself is 64 MB there, and torch moves several multiples of it.
+
+It is forward-only and returns plain tensors, so the dispatcher keeps the torch
+reference for anything that needs a gradient. Key dim is capped at 128 and
+`q`/`k`/`v` must be contiguous; `state` is fp32 and is never written in place,
+because a decode loop feeds the returned state straight back in.
+
 ### `gated_deltanet_bwd`: the output stage's backward
 
 One of the four stages of the reverse pass, and the first written (FLA's
@@ -343,6 +397,64 @@ with the UT solve's backward, and the chunk-local cumsum — are not written yet
 and the reference `chunk_gated_delta_rule` remains the only complete trainable
 path. Autograd through the reference is the ground truth for checking a complete
 backward kernel; a separate backward wrapper is unnecessary.
+
+## Multi-head Latent Attention (MLA)
+
+`astrai/extension/backend/mla.py` owns the family. The attention call itself is
+torch's scaled dot product attention and nothing else: a fused absorbed-decode
+kernel was written and measured at 0.4x-1.2x of SDPA, so it was dropped rather
+than kept behind a flag. What *is* native is the preparation an absorbed decode
+step needs before it can attend.
+
+### `mla_absorb_step`: the decode preparation
+
+Three pieces, each its own launch on a tensor far too small to pay for one:
+
+| piece | what torch does |
+| --- | --- |
+| `q_nope @ W_UK` per head | an `einsum` that makes an fp32 copy of the weight first |
+| `rope(q_rope)`, `rope(k_rope)` | two rotations of a single token |
+| `[c_kv \| rope(k_rope)]` | two cats and an unsqueeze |
+
+Measured at DeepSeek-ish widths (`nope=128`, `lora=512`, `rope=64`, 16 heads,
+bf16) they cost **103-123 us** per decode token against a ~5 us bandwidth floor
+for the weight read alone. One launch replaces all of it.
+
+The layout does the work: a block owns (batch, head, 32 latent columns) and a
+lane owns one column, so the weight row for 32 neighbouring columns is one
+coalesced transaction per key row. The rotary slices and the latent row have no
+latent column axis, so the first tile of each head writes them instead of
+spinning up extra launches. Pairs are interleaved, matching what
+`apply_rotary_emb` consumes and what the checkpoint conversion rewrites the
+weights into.
+
+**Strides are part of the contract.** These tensors are slices of wider blocks —
+`q_rope` is the tail of the same `[nope | rope]` query, `c_kv` the head of
+`[c_kv | k_rope]` — so their outer strides are not the widths. Only the
+innermost axis has to be dense. A capability check that demanded contiguity
+rejected every tensor a decode step actually produces, which left the kernel
+unreachable while isolated tests passed; `test_sliced_projections_still_select_the_kernel`
+is the guard.
+
+Measured on an RTX 5060 Ti against the same three pieces in torch:
+
+| scope | torch | kernel | ratio |
+| --- | --- | --- | --- |
+| the absorb operator alone | 143.7 us | 13.8 us | **10.4x** |
+| whole `decode_step`, past 64 | 399.5 us | 233.2 us | 41.6% saved |
+| whole `decode_step`, past 512 | 443.5 us | 230.8 us | 48.0% saved |
+| whole `decode_step`, past 2048 | 514.4 us | 461.5 us | 10.3% saved |
+
+The share falls with context length because SDPA grows with the cache while the
+preparation does not — at 2048 tokens the attention call is 58% of the step.
+
+Numerics: the absorption accumulates in fp32 with the same width the reference
+uses, so bf16 stays within one output ULP (and is bit-exact on most elements);
+fp32 differs only by summation order, ~1e-5 absolute over a 128-term dot
+product.
+
+It is forward-only and returns new tensors, so the dispatcher keeps the torch
+reference for anything that needs a gradient.
 
 ## FP8 (E4M3) Paged KV Cache
 

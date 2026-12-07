@@ -56,4 +56,33 @@ def gdn_fwd(
     return tuple(mod.gated_deltanet_fwd(q, k, v, g, beta, eps, chunk))
 
 
-__all__ = ["gdn_fwd"]
+def gdn_step(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    state: torch.Tensor,
+    scale: float,
+) -> tuple:
+    """One fused decode step: normalize, gate, write back, read out.
+
+    Args:
+        q/k: ``[B, H, K]`` fp32, bf16 or fp16, already the raw projections — the
+            kernel does the L2 normalization and applies ``scale`` to q.
+        v: ``[B, H, V]`` in the same dtype.
+        g: ``[B, H]`` fp32 log decay, ``beta``: ``[B, H]`` fp32 write gate.
+        state: ``[B, H, K, V]`` fp32, read but not modified.
+        scale: the attention scale, ``1/sqrt(K)``.
+
+    Returns:
+        ``(output [B, H, V] in q's dtype, next_state [B, H, K, V] fp32)``.
+
+    Raises ``RuntimeError`` when the kernel is not built; callers fall back to
+    the torch path.
+    """
+    mod = get_module("gated_deltanet")
+    return tuple(mod.gated_deltanet_step(q, k, v, g, beta, state, scale))
+
+
+__all__ = ["gdn_fwd", "gdn_step"]

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -56,10 +56,23 @@ class AttentionSpec(OpSpec):
     is_causal: bool
     scale: Optional[float]
     mode: str = "dense"
+    #: ``(left, right)`` context window in tokens, ``-1`` for unbounded. ``None``
+    #: means global attention; ``(-1, 0)`` is plain causality.
+    window: Optional[Tuple[int, int]] = None
 
     @property
     def operation(self) -> str:
         return "attention"
+
+
+def is_causal_window(window: Optional[Tuple[int, int]], is_causal: bool = True) -> bool:
+    """Whether a window adds no restriction beyond ``is_causal``."""
+    if window is None:
+        return True
+    left, right = window
+    if is_causal:
+        return left < 0
+    return left < 0 and right < 0
 
 
 def _cache_view(q, k, v, qs):

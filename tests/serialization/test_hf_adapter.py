@@ -310,11 +310,62 @@ def test_convert_hf_weights_skips_unmapped_keys():
     assert "model.rotary_emb.inv_freq" not in converted
 
 
-def test_convert_hf_weights_rejects_mla():
-    cfg = make_tiny_config(attn_type="mla", kv_lora_rank=2)
-    sd = {"model.layers.0.self_attn.kv_a_proj_with_mqa.weight": 1}
-    with pytest.raises(NotImplementedError):
-        convert_hf_weights(sd, cfg)
+def test_convert_hf_weights_interleaves_mla_rope_rows():
+    """MLA weights convert: each head's ``[nope | rope]`` slice becomes interleaved.
+
+    DeepSeek rotates its rope slice with ``rotate_half``; AstrAI rotates
+    interleaved pairs, so only those rows move. ``kv_a_proj_with_mqa`` is one
+    ``[kv_lora_rank | qk_rope_head_dim]`` block, ``q_proj`` is one block per head.
+    """
+    cfg = make_tiny_config(
+        attn_type="mla", kv_lora_rank=4, qk_nope_head_dim=4, qk_rope_head_dim=4
+    )
+    hidden = cfg.hidden_size
+    kv_a_rows = cfg.kv_lora_rank + cfg.qk_rope_head_dim
+    q_rows = cfg.num_attention_heads * (cfg.qk_nope_head_dim + cfg.qk_rope_head_dim)
+
+    def labelled(rows):
+        return torch.arange(rows).float().unsqueeze(1).repeat(1, hidden)
+
+    converted = convert_hf_weights(
+        {
+            "model.layers.0.self_attn.kv_a_proj_with_mqa.weight": labelled(kv_a_rows),
+            "model.layers.0.self_attn.q_proj.weight": labelled(q_rows),
+        },
+        cfg,
+    )
+    assert set(converted) == {
+        "model.layers.0.attention.kv_a_proj.weight",
+        "model.layers.0.attention.q_proj.weight",
+    }
+    # nope rows keep their place; the rope slice 4..7 becomes [4, 6, 5, 7].
+    torch.testing.assert_close(
+        converted["model.layers.0.attention.kv_a_proj.weight"][:, 0],
+        torch.tensor([0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 5.0, 7.0]),
+    )
+    torch.testing.assert_close(
+        converted["model.layers.0.attention.q_proj.weight"][:, 0],
+        torch.tensor(
+            [
+                0.0,
+                1.0,
+                2.0,
+                3.0,
+                4.0,
+                6.0,
+                5.0,
+                7.0,
+                8.0,
+                9.0,
+                10.0,
+                11.0,
+                12.0,
+                14.0,
+                13.0,
+                15.0,
+            ]
+        ),
+    )
 
 
 def test_convert_hf_weights_moe_with_dense_layers_roundtrip():
@@ -474,7 +525,6 @@ def _hf_reference_attn(
 
 
 def _run_converted_gqa(x, hf_sd, cfg):
-
     attn = GQA(
         dim=cfg.hidden_size,
         n_heads=cfg.num_attention_heads,

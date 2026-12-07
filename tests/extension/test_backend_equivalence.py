@@ -446,14 +446,16 @@ def test_mla_chunk_and_decode_match_dense():
         attn_type="mla",
         hidden_size=128,
         num_attention_heads=2,
-        num_key_value_heads=1,
+        # MLA reconstructs one key and one value per query head, so the paged
+        # cache has to be allocated for the query head count.
+        num_key_value_heads=2,
         qk_nope_head_dim=32,
         qk_rope_head_dim=32,
         kv_lora_rank=16,
     )
     device = torch.device("cuda")
     model = AutoRegressiveLM(cfg).to(device=device, dtype=torch.bfloat16).eval()
-    pool = BlockPool(2, 1, 64, 1, 16, device, torch.bfloat16, page_size=4, n_tokens=16)
+    pool = BlockPool(2, 2, 64, 1, 16, device, torch.bfloat16, page_size=4, n_tokens=16)
     manager, workspace = KVCacheManager(pool), _ws(pool)
     ids = torch.arange(1, 7, device=device)
     pos = torch.arange(6, device=device)

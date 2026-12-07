@@ -63,6 +63,7 @@ set(KERNEL_TARGETS
     "gated_deltanet|MODULE|gated_deltanet/gated_deltanet_fwd.cu
         gated_deltanet/gated_deltanet_step.cu gated_deltanet/gated_deltanet_bwd.cu
         gated_deltanet/bindings.cu"
+    "mla|MODULE|mla/mla_step.cu mla/bindings.cu"
     "quantize|MODULE|quantize/bindings.cu $<TARGET_OBJECTS:quantize_entry>"
     "gemm|MODULE|gemm/entry.cu gemm/bindings.cu gemm/plan/planner.cpp
         gemm/plan/table.cpp gemm/plan/builtin.cpp")

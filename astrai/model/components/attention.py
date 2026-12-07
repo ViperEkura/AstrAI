@@ -16,9 +16,9 @@ from astrai.model.components.gdn_ops import (
 from astrai.model.components.initialization import should_initialize
 from astrai.model.components.linear import Linear
 from astrai.model.components.mla_ops import (
-    absorb_query,
     fold_output_projection,
     latent_attention,
+    mla_absorb_step,
     mla_attention,
     split_kv_b_projection,
 )
@@ -466,12 +466,18 @@ class MLA(nn.Module):
             q, (self.qk_nope_head_dim, self.qk_rope_head_dim), dim=-1
         )
         c_kv, k_rope = self._compress(x)
-        q_absorbed = torch.cat(
-            (absorb_query(q_nope, w_uk), apply_rotary_emb(q_rope, rotary_emb)),
-            dim=-1,
+        # Absorb, rotate both slices and assemble the latent row in one operator
+        # call; the sequence axis is gone, so the tensors are the operator's
+        # [B, H, D] form rather than the [B, 1, H, D] decoder layout.
+        q_absorbed, latent = mla_absorb_step(
+            q_nope[:, 0],
+            w_uk,
+            q_rope[:, 0],
+            k_rope[:, 0],
+            c_kv[:, 0],
+            rotary_emb[:, 0],
         )
-        latent = torch.cat((c_kv, self._rotate_shared_key(k_rope, rotary_emb)), dim=-1)
-        latent = latent.unsqueeze(-2)
+        q_absorbed = q_absorbed.unsqueeze(1)
         if past_latent is not None:
             if past_latent.size(-1) != latent.size(-1):
                 raise ValueError(

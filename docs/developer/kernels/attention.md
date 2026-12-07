@@ -398,6 +398,64 @@ and the reference `chunk_gated_delta_rule` remains the only complete trainable
 path. Autograd through the reference is the ground truth for checking a complete
 backward kernel; a separate backward wrapper is unnecessary.
 
+## Multi-head Latent Attention (MLA)
+
+`astrai/extension/backend/mla.py` owns the family. The attention call itself is
+torch's scaled dot product attention and nothing else: a fused absorbed-decode
+kernel was written and measured at 0.4x-1.2x of SDPA, so it was dropped rather
+than kept behind a flag. What *is* native is the preparation an absorbed decode
+step needs before it can attend.
+
+### `mla_absorb_step`: the decode preparation
+
+Three pieces, each its own launch on a tensor far too small to pay for one:
+
+| piece | what torch does |
+| --- | --- |
+| `q_nope @ W_UK` per head | an `einsum` that makes an fp32 copy of the weight first |
+| `rope(q_rope)`, `rope(k_rope)` | two rotations of a single token |
+| `[c_kv \| rope(k_rope)]` | two cats and an unsqueeze |
+
+Measured at DeepSeek-ish widths (`nope=128`, `lora=512`, `rope=64`, 16 heads,
+bf16) they cost **103-123 us** per decode token against a ~5 us bandwidth floor
+for the weight read alone. One launch replaces all of it.
+
+The layout does the work: a block owns (batch, head, 32 latent columns) and a
+lane owns one column, so the weight row for 32 neighbouring columns is one
+coalesced transaction per key row. The rotary slices and the latent row have no
+latent column axis, so the first tile of each head writes them instead of
+spinning up extra launches. Pairs are interleaved, matching what
+`apply_rotary_emb` consumes and what the checkpoint conversion rewrites the
+weights into.
+
+**Strides are part of the contract.** These tensors are slices of wider blocks —
+`q_rope` is the tail of the same `[nope | rope]` query, `c_kv` the head of
+`[c_kv | k_rope]` — so their outer strides are not the widths. Only the
+innermost axis has to be dense. A capability check that demanded contiguity
+rejected every tensor a decode step actually produces, which left the kernel
+unreachable while isolated tests passed; `test_sliced_projections_still_select_the_kernel`
+is the guard.
+
+Measured on an RTX 5060 Ti against the same three pieces in torch:
+
+| scope | torch | kernel | ratio |
+| --- | --- | --- | --- |
+| the absorb operator alone | 143.7 us | 13.8 us | **10.4x** |
+| whole `decode_step`, past 64 | 399.5 us | 233.2 us | 41.6% saved |
+| whole `decode_step`, past 512 | 443.5 us | 230.8 us | 48.0% saved |
+| whole `decode_step`, past 2048 | 514.4 us | 461.5 us | 10.3% saved |
+
+The share falls with context length because SDPA grows with the cache while the
+preparation does not — at 2048 tokens the attention call is 58% of the step.
+
+Numerics: the absorption accumulates in fp32 with the same width the reference
+uses, so bf16 stays within one output ULP (and is bit-exact on most elements);
+fp32 differs only by summation order, ~1e-5 absolute over a 128-term dot
+product.
+
+It is forward-only and returns new tensors, so the dispatcher keeps the torch
+reference for anything that needs a gradient.
+
 ## FP8 (E4M3) Paged KV Cache
 
 `attention_with_kvcache` accepts `float8_e4m3fn` `k_cache` and `v_cache` along

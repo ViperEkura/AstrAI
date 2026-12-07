@@ -11,8 +11,8 @@ from astrai.extension.runtime import context
 
 def _dispatchers():
     from astrai.extension.backend.attention import AttentionDispatcher
-    from astrai.extension.backend.gdn import GDNDispatcher
-    from astrai.extension.backend.mla import MLADispatcher
+    from astrai.extension.backend.gdn import GDNDispatcher, GDNStepDispatcher
+    from astrai.extension.backend.mla import MLAAbsorbDispatcher, MLADispatcher
     from astrai.extension.backend.newton_schulz import SymmDispatcher, SyrkDispatcher
     from astrai.extension.backend.rotary import RotaryDispatcher
     from astrai.extension.backend.swiglu import SwiGLUDispatcher
@@ -20,6 +20,8 @@ def _dispatchers():
     return [
         AttentionDispatcher(),
         GDNDispatcher(),
+        GDNStepDispatcher(),
+        MLAAbsorbDispatcher(),
         MLADispatcher(),
         RotaryDispatcher(),
         SwiGLUDispatcher(),

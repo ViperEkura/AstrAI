@@ -185,7 +185,7 @@ def test_prefix_replacement_keeps_allocator_identity_consistent(release_first):
     assert prefix.lookup(prompt) == second_pages
     assert all(not prefix.has_page(page) for page in first_pages)
     task_cache.free([req_first])
-    assert all(alloc._free_mask & (1 << page) for page in first_pages)
+    assert set(first_pages).issubset(alloc.free_pages)
     task_cache.free([req_second])
     assert_allocator_cache_consistent(alloc, prefix)
     req_reader = Request("reader", prompt)

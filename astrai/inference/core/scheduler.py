@@ -18,6 +18,7 @@ from astrai.inference.contracts import (
     FINISH_LENGTH,
     FINISH_REJECTED,
     FINISH_STOP_TOKEN,
+    ExecutionRequest,
     ModelRunnerOutput,
     OutputEvent,
     OutputEventSink,
@@ -28,7 +29,6 @@ from astrai.inference.contracts import (
 )
 from astrai.inference.core.cache import BlockPool, KVCacheManager
 from astrai.inference.core.metrics import MetricsCollector
-from astrai.inference.core.planner import StepPlanner
 from astrai.inference.core.request import Request, RequestStatus
 
 logger = logging.getLogger(__name__)
@@ -67,7 +67,9 @@ class Scheduler:
         )
         self.refresh_stop_ids()
         effective_budget = token_budget or _config.max_num_batched_tokens or None
-        self._planner = StepPlanner(self._kv_manager, effective_budget)
+        if effective_budget is not None and effective_budget <= 0:
+            raise ValueError("token_budget must be positive or None")
+        self._token_budget = effective_budget
         self._event_sink: Optional[OutputEventSink] = None
         self._states: Dict[str, Request] = {}
         self._step_id = 0
@@ -441,7 +443,7 @@ class Scheduler:
                 self.finish(request, FINISH_LENGTH)
             else:
                 eligible.append(request)
-        entries, failed = self._planner.plan(eligible)
+        entries, failed = self._plan_step(eligible)
         for request in failed:
             self.finish(
                 request,
@@ -582,3 +584,41 @@ class Scheduler:
     def release_tokenized_request(self, request):
         self._kv_manager.free([request])
         self._states.pop(request.request_id, None)
+
+    def _plan_step(
+        self, requests: List[Request]
+    ) -> tuple[List[ExecutionRequest], List[Request]]:
+        """Share the step budget across prefill windows and reserve decode KV."""
+        entries: List[ExecutionRequest] = []
+        groups: Dict[int, List[Request]] = {}
+        decode: List[Request] = []
+        for request in requests:
+            if not request.prefill_complete:
+                start = min(
+                    max(request.num_computed_tokens, request.cached_tokens),
+                    len(request.prompt_ids) - 1,
+                )
+                groups.setdefault(start, []).append(request)
+            else:
+                decode.append(request)
+
+        remaining = self._token_budget
+        for start, group in groups.items():
+            for request in group:
+                need = len(request.prompt_ids) - start
+                count = need if remaining is None else min(need, remaining)
+                if count <= 0:
+                    break
+                entries.append(request.execution("prefill", start, count))
+                if remaining is not None:
+                    remaining -= count
+
+        failed: List[Request] = []
+        if decode:
+            extended = self._kv_manager.alloc(decode, [r.next_pos + 1 for r in decode])
+            for request, ok in zip(decode, extended):
+                if ok:
+                    entries.append(request.execution("decode", request.next_pos, 1))
+                else:
+                    failed.append(request)
+        return entries, failed

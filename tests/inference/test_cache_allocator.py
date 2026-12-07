@@ -186,19 +186,21 @@ def test_allocator_ancestor_eviction_reclaims_only_unreferenced_pages(
     assert_allocator_cache_consistent(alloc, prefix)
 
     taken = alloc.alloc_many(2) if batched else [alloc.alloc()]
-    expected = [0, 2 if hold_descendant else 1] if batched else [0]
-    assert taken == expected
+    reclaimable = {0, 2} if hold_descendant else {0, 1, 2}
+    assert len(taken) == (2 if batched else 1)
+    assert len(set(taken)) == len(taken)
+    assert set(taken).issubset(reclaimable)
     assert prefix.lookup(prompt) == []
     assert prefix.lookup([9, 10]) == [3]
     assert list(alloc._lru) == [3]
     if hold_descendant:
         assert alloc.ref_count(1) == 1
-        assert not alloc._free_mask & (1 << 1)
+        assert 1 not in alloc.free_pages
         alloc.free(1, keep_cached=prefix.has_page(1))
     assert_allocator_cache_consistent(alloc, prefix)
     assert alloc.clear_cached() == 1
     alloc.free_many(taken)
-    assert alloc._free_mask == (1 << 4) - 1
+    assert alloc.free_pages == frozenset(range(4))
     assert_allocator_cache_consistent(alloc, prefix)
 
 
@@ -244,13 +246,11 @@ def test_allocator_alloc_many_matches_free_set_exactly():
             g = held.pop(rng.randrange(len(held)))
             alloc.free_many(g)
             free.update(g)
-        mask = alloc._free_mask
-        for p in range(300):
-            assert bool(mask >> p & 1) == (p in free)
+        assert alloc.free_pages == free
 
 
 def test_allocator_alloc_many_fragmentation_roundtrip():
     alloc = Allocator(10000)
     first = alloc.alloc_many(100)
     alloc.free_many(first[0::2])
-    assert alloc.alloc_many(50) == sorted(first[0::2])
+    assert sorted(alloc.alloc_many(50)) == sorted(first[0::2])

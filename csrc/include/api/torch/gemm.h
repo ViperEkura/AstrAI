@@ -10,16 +10,17 @@ namespace gemm {
 
 /*
  * The single quantized-GEMM entry (one kernel per cell); semantics, validation
- * and dispatch at the definition in gemm/entry.cu. pybind's quant_gemm is a thin
+ * and dispatch at the definition in gemm/entry.cu. pybind's gemm is a thin
  * None-tolerant wrapper.
  */
-torch::Tensor quant_gemm_impl(torch::Tensor a,
-                              torch::Tensor b,
-                              c10::optional<torch::Tensor> a_scale,
-                              c10::optional<torch::Tensor> b_scale,
-                              bool trans_a,
-                              bool trans_b,
-                              c10::optional<torch::Tensor> bias);
+torch::Tensor gemm_impl(torch::Tensor a,
+                        torch::Tensor b,
+                        c10::optional<torch::Tensor> bias,
+                        c10::optional<torch::Tensor> a_scale,
+                        c10::optional<torch::Tensor> b_scale,
+                        bool trans_a,
+                        bool trans_b,
+                        int split_k = 0);
 
 PlanProbe plan_probe(int64_t m,
                      int64_t n,

@@ -137,16 +137,15 @@ PreparedGemm prepare_gemm(const torch::Tensor& a,
     const auto opt_scale = [&](const c10::optional<torch::Tensor>& s, int64_t extent,
                                const char* name, at::ScalarType dtype) -> QuantScale {
         if (!s.has_value()) {
-            TORCH_CHECK(dtype != at::kChar, "quant_gemm: ", name,
-                        " is required for an int8 operand");
+            TORCH_CHECK(dtype != at::kChar, "gemm: ", name, " is required for an int8 operand");
             return {nullptr, 0};
         }
-        TORCH_CHECK(dtype != at::kBFloat16, "quant_gemm: ", name,
+        TORCH_CHECK(dtype != at::kBFloat16, "gemm: ", name,
                     " given for a bf16 operand (nothing to dequant)");
         return resolve_quant_scale(*s, extent, name, a.device());
     };
-    const bool is_mx = a_scale.has_value() && a_scale->defined() &&
-                       a_scale->scalar_type() == at::kByte;
+    const bool is_mx =
+        a_scale.has_value() && a_scale->defined() && a_scale->scalar_type() == at::kByte;
     QuantScale sa{}, sb{};
     const uint8_t* a_mx_ptr = nullptr;
     const uint8_t* b_mx_ptr = nullptr;
@@ -155,21 +154,22 @@ PreparedGemm prepare_gemm(const torch::Tensor& a,
     if (is_mx) {
         TORCH_CHECK(b_scale.has_value() && b_scale->defined() &&
                         b_scale->scalar_type() == at::kByte,
-                    "quant_gemm: MXFP8 requires both a_scale and b_scale as uint8 UE8M0 tensors");
+                    "gemm: MXFP8 requires both a_scale and b_scale as uint8 UE8M0 tensors");
         TORCH_CHECK((dt_a == at::kFloat8_e4m3fn || dt_a == at::kFloat8_e5m2) && dt_a == dt_b,
-                    "quant_gemm: MXFP8 requires matching FP8 operands");
-        TORCH_CHECK((k % 32) == 0, "quant_gemm: MXFP8 requires K divisible by 32 (got ", k, ")");
+                    "gemm: MXFP8 requires matching FP8 operands");
+        TORCH_CHECK((k % 32) == 0, "gemm: MXFP8 requires K divisible by 32 (got ", k, ")");
         const int64_t kb = k / 32;
         auto check_mx = [&](const torch::Tensor& s, int64_t rows, int64_t b_dim, const char* name) {
             TORCH_CHECK(s.is_cuda() && s.is_contiguous() && s.device() == a.device(),
-                        "quant_gemm: ", name, " must be a contiguous CUDA uint8 tensor on operand device");
+                        "gemm: ", name,
+                        " must be a contiguous CUDA uint8 tensor on operand device");
             if (s.dim() == 2) {
-                TORCH_CHECK(s.size(0) == rows && s.size(1) == kb, "quant_gemm: ", name,
+                TORCH_CHECK(s.size(0) == rows && s.size(1) == kb, "gemm: ", name,
                             " shape mismatch, expected (", rows, ", ", kb, ")");
                 return int64_t(0);
             }
             TORCH_CHECK(s.dim() == 3 && s.size(0) == b_dim && s.size(1) == rows && s.size(2) == kb,
-                        "quant_gemm: ", name, " 3D shape mismatch");
+                        "gemm: ", name, " 3D shape mismatch");
             return (b_dim == 1 && batch > 1) ? int64_t(0) : rows * kb;
         };
         a_mx_bs = check_mx(*a_scale, m, batch_a, "a_scale");
@@ -384,16 +384,29 @@ int choose_split_k(const GemmParams& p, const DeviceFacts& dev) {
     sk = std::min(sk, max_sk);
     return sk >= 2 ? sk : 1;
 }
+
+int choose_consistent_split_k(int64_t n, int64_t k, const DeviceFacts& dev) {
+    if (k < 1024)
+        return 1;
+    const int64_t n_tiles = (n + 63) / 64;
+    if (n_tiles >= dev.sms / 2)
+        return 1;
+    int sk = static_cast<int>(dev.sms / std::max<int64_t>(n_tiles, 1));
+    int max_sk = std::min(4, static_cast<int>(k / 512));
+    sk = std::min(sk, max_sk);
+    return sk >= 2 ? sk : 1;
+}
 } // namespace
 
 /* Torch entry owns the device guard, prepared storage and selected variant. */
-torch::Tensor quant_gemm_impl(torch::Tensor a,
-                              torch::Tensor b,
-                              c10::optional<torch::Tensor> a_scale,
-                              c10::optional<torch::Tensor> b_scale,
-                              bool trans_a,
-                              bool trans_b,
-                              c10::optional<torch::Tensor> bias) {
+torch::Tensor gemm_impl(torch::Tensor a,
+                        torch::Tensor b,
+                        c10::optional<torch::Tensor> bias,
+                        c10::optional<torch::Tensor> a_scale,
+                        c10::optional<torch::Tensor> b_scale,
+                        bool trans_a,
+                        bool trans_b,
+                        int split_k) {
     TORCH_CHECK(a.is_cuda() && b.is_cuda(), "CUDA tensors required");
     TORCH_CHECK((a.dim() == 2 || a.dim() == 3) && (b.dim() == 2 || b.dim() == 3),
                 "a and b must be 2D or 3D (batched)");
@@ -402,7 +415,12 @@ torch::Tensor quant_gemm_impl(torch::Tensor a,
     const auto variant = select_gemm_variant(a.scalar_type(), b.scalar_type());
     auto prepared = prepare_gemm(a, b, a_scale, b_scale, trans_a, trans_b, bias);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    const int sk = choose_split_k(prepared.params, variant.device);
+    const int sk =
+        (split_k > 0)
+            ? std::min(split_k, std::max(1, static_cast<int>((prepared.params.k + 63) / 64)))
+            : (split_k < 0
+                   ? choose_consistent_split_k(prepared.params.n, prepared.params.k, variant.device)
+                   : choose_split_k(prepared.params, variant.device));
     torch::Tensor split_ws;
     if (sk > 1) {
         split_ws = torch::empty({prepared.params.batch, sk, prepared.params.m, prepared.params.n},
@@ -419,8 +437,8 @@ torch::Tensor quant_gemm_impl(torch::Tensor a,
         split_k_reduce_kernel<<<grid, kThreads, 0, stream>>>(
             prepared.params.split_k_buf,
             reinterpret_cast<const __nv_bfloat16*>(prepared.params.bias_ptr),
-            reinterpret_cast<__nv_bfloat16*>(prepared.output.data_ptr()),
-            sk, mn, prepared.params.n);
+            reinterpret_cast<__nv_bfloat16*>(prepared.output.data_ptr()), sk, mn,
+            prepared.params.n);
     }
     C10_CUDA_CHECK(cudaGetLastError());
     return prepared.output;

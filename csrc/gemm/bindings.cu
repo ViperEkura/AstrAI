@@ -42,20 +42,21 @@ torch::Tensor cast_tensor_arg(const py::object& o, const char* name) {
  * keeps the "must be a torch.Tensor or None" message), then the shared
  * implementation the composed fp8 linear also calls (see api/torch/gemm.h).
  */
-torch::Tensor quant_gemm(torch::Tensor a,
-                         torch::Tensor b,
-                         py::object a_scale,
-                         py::object b_scale,
-                         bool trans_a,
-                         bool trans_b,
-                         py::object bias) {
+torch::Tensor gemm(torch::Tensor a,
+                   torch::Tensor b,
+                   py::object bias,
+                   py::object a_scale,
+                   py::object b_scale,
+                   bool trans_a,
+                   bool trans_b,
+                   int split_k = 0) {
     auto opt = [](const py::object& o, const char* name) -> c10::optional<torch::Tensor> {
         if (o.is_none())
             return c10::nullopt;
         return cast_tensor_arg(o, name);
     };
-    return quant_gemm_impl(a, b, opt(a_scale, "a_scale"), opt(b_scale, "b_scale"), trans_a, trans_b,
-                           opt(bias, "bias"));
+    return gemm_impl(a, b, opt(bias, "bias"), opt(a_scale, "a_scale"), opt(b_scale, "b_scale"),
+                     trans_a, trans_b, split_k);
 }
 
 /*
@@ -228,10 +229,10 @@ py::dict config_state_binding() { return config_dict(config_state()); }
 } // namespace astrai
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("quant_gemm", &astrai::gemm::quant_gemm, py::arg("a"), py::arg("b"),
+    m.def("gemm", &astrai::gemm::gemm, py::arg("a"), py::arg("b"), py::arg("bias") = py::none(),
           py::arg("a_scale") = py::none(), py::arg("b_scale") = py::none(),
-          py::arg("trans_a") = false, py::arg("trans_b") = true, py::arg("bias") = py::none(),
-          "Quantized GEMM: (a @ b) * a_scale * b_scale (+ bias), bf16 out");
+          py::arg("trans_a") = false, py::arg("trans_b") = true, py::arg("split_k") = 0,
+          "GEMM: (a @ b) * a_scale * b_scale (+ bias), bf16 out");
     m.def("plan_probe", &astrai::gemm::probe_binding, py::arg("m"), py::arg("n"), py::arg("k"),
           py::arg("dt_a"), py::arg("dt_b"), py::arg("trans_a") = false, py::arg("trans_b") = true,
           py::arg("batch") = 1,

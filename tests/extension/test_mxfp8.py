@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from astrai.extension import quantize_mxfp8
-from astrai.extension.kernel.gemm import quant_gemm
+from astrai.extension.kernel.gemm import gemm
 from astrai.extension.runtime.loader import is_available
 
 skip_no_mx = pytest.mark.skipif(
@@ -40,7 +40,7 @@ def test_mxfp8_quantize_and_gemm_parity(dtype, shape):
     assert xs.dtype == torch.uint8 and xs.shape == (m, k // 32)
     assert ws.dtype == torch.uint8 and ws.shape == (n, k // 32)
 
-    out = quant_gemm(xq, wq, a_scale=xs, b_scale=ws, bias=bias)
+    out = gemm(xq, wq, a_scale=xs, b_scale=ws, bias=bias)
     ref = (_dequant_mx(xq, xs) @ _dequant_mx(wq, ws).T + bias.float()).to(
         torch.bfloat16
     )
@@ -62,7 +62,7 @@ def test_split_k_small_m_bf16_and_mxfp8(shape):
     bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
 
     ref = (a.float() @ b.float().T + bias.float()).to(torch.bfloat16)
-    out_bf16 = quant_gemm(a, b, bias=bias)
+    out_bf16 = gemm(a, b, bias=bias)
     rel = (out_bf16.float() - ref.float()).abs().max().item() / (
         ref.float().abs().max().item() + 1e-6
     )
@@ -70,7 +70,7 @@ def test_split_k_small_m_bf16_and_mxfp8(shape):
 
     aq, as_ = quantize_mxfp8(a)
     bq, bs_ = quantize_mxfp8(b)
-    out_mx = quant_gemm(aq, bq, a_scale=as_, b_scale=bs_, bias=bias)
+    out_mx = gemm(aq, bq, a_scale=as_, b_scale=bs_, bias=bias)
     cos = torch.nn.functional.cosine_similarity(
         out_mx.float().flatten(), ref.float().flatten(), dim=0
     ).item()

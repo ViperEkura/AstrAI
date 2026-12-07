@@ -156,7 +156,7 @@ Headers under `csrc/include` contain declarations and device templates;
 | `gemm/plan/table.h` / `gemm/plan/table.cpp` | Private host row contract, parsing, row sources, configuration and row selection |
 | `gemm/plan/builtin.cpp` | Generated measured rows, compiled in a separate host TU |
 | `gemm/plan/planner.cpp` | Recipe vocabulary, model ranking and raster selection |
-| `api/torch/gemm.h` | Tensor-based `quant_gemm_impl` and `ScalarType`-based `plan_probe`; imports native result types and contains no Python interfaces or kernel instantiations |
+| `api/torch/gemm.h` | Tensor-based `gemm_impl` and `ScalarType`-based `plan_probe`; imports native result types and contains no Python interfaces or kernel instantiations |
 | `gemm/entry.cu` | Typed host dispatch using the launcher header: one dtype-pair visitor feeds launch and probe; the schedule visitor selects the compiled architecture variant. Holds no `py::` type |
 | `gemm/fp8/linear.cu` | Composed fp8 training linear (forward and backward) in one C++ `autograd::Function` |
 | `gemm/fp8/runtime.cu` / `gemm/fp8/linear.h` | Single `State` owner, checkpoint/debug and pybind interface; internal declarations connecting the runtime to the autograd entry |
@@ -178,7 +178,7 @@ its planner/state instances.
 
 `quantize` takes the current quantization *multiplier*; the
 strategy layer passes `scale.reciprocal()` and the kernel multiplies by it.
-`quant_gemm` takes per-operand dequant scales (`a_scale`, `b_scale`;
+`gemm` takes per-operand dequant scales (`a_scale`, `b_scale`;
 the fp8 training path passes `sa` / `sb` separately). `amax` is produced
 only by the delayed-scaling ring fold (the in-kernel fused reduction) or
 measured by the caller — the plain no-ring quantize runs a pure scale+cast
@@ -207,13 +207,13 @@ varying along K cannot be folded into its epilogue.
 
 Python layer (two levels): `astrai/extension/kernel/quantize.py` and
 `kernel/gemm.py` are the stateless kernel adapters (`quantize` /
-`quantize_scaled` / `quant_gemm` wrappers, one adapter file per compiled kernel
+`quantize_scaled` / `gemm` wrappers, one adapter file per compiled kernel
 module). `astrai/extension/policy/quantization/autocast.py` owns the FP8
 strategy: recipes, history / dynamic scaling and `fp8_autocast`. The same quantize
 adapter executes FP8 and int8 casts with caller-provided multipliers.
 FP8 linear is composed in Python (`astrai/extension/policy/quantization/state.py`)
 on top of stateless C++ primitives (`quantize` / `quantize_scaled` and `gemm` /
-`quant_gemm`). Each `Linear` module owns its `FP8LinearState` (`ScaleRing` +
+`gemm`). Each `Linear` module owns its `FP8LinearState` (`ScaleRing` +
 version-checked `WeightCast`), and `_FP8LinearFn` executes forward and backward
 GEMMs directly. No-grad / recompute passes read current scales without advancing
 history rings, and unaligned shapes are padded to 16-element alignment.
@@ -658,7 +658,7 @@ output orientation (out_layout Dual) produced from one read.
 
 - **OCP MXFP8 block scaling (`sm_120a`)**: passing contiguous `uint8` UE8M0
   block-scale tensors (`[M, K/32]` and `[N, K/32]`, produced by
-  `quantize_mxfp8`) as `a_scale` / `b_scale` to `quant_gemm` automatically
+  `quantize_mxfp8`) as `a_scale` / `b_scale` to `gemm` automatically
   dispatches to `Sm120Mma` (`mma.sync.aligned.kind::mxf8f6f4.block_scale`).
   Scales are preloaded per K-tile in `GemmCollectiveMainloop` under a
   compile-time `kMxScale` specialization so per-tensor FP8 incurs zero overhead.

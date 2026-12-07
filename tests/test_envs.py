@@ -41,3 +41,18 @@ def test_canonical_overrides_legacy_and_active_vars(monkeypatch):
 
     monkeypatch.setenv("ASTRAI_LOG_LEVEL", "warning")
     assert envs.ASTRAI_LOG_LEVEL == "WARNING"
+
+
+def test_batch_invariant_seeds_attention_selection(monkeypatch):
+    from astrai.extension.runtime import context as op_ctx
+
+    monkeypatch.delenv("ASTRAI_OPS", raising=False)
+    monkeypatch.delenv("ASTR_OPS", raising=False)
+    monkeypatch.setenv("ASTRAI_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(op_ctx, "_process_choices", None)
+    try:
+        assert (
+            op_ctx.snapshot_op_selection().choice("attention")[0] == "cuda_consistent"
+        )
+    finally:
+        op_ctx._process_choices = None

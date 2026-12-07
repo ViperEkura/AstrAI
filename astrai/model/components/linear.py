@@ -6,9 +6,65 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from astrai.extension.kernel.cross_entropy import is_available, linear_cross_entropy
+from astrai.extension.kernel.gemm import gemm as _native_gemm
 from astrai.extension.policy.quantization.autocast import active_fp8_config
 from astrai.extension.policy.quantization.state import FP8LinearState, fp8_linear
+from astrai.extension.runtime.context import snapshot_op_selection
+from astrai.extension.runtime.loader import is_available as _ext_available
 from astrai.model.components.initialization import should_initialize
+
+
+class _ConsistentBF16Linear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: Tensor, weight: Tensor, bias: Optional[Tensor]) -> Tensor:
+        ctx.save_for_backward(x, weight)
+        ctx.has_bias = bias is not None
+        x2d = x.reshape(-1, x.shape[-1])
+        out = _native_gemm(x2d, weight, bias, split_k=-1)
+        return out.reshape(*x.shape[:-1], weight.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor):
+        x, weight = ctx.saved_tensors
+        g2d = grad_output.reshape(-1, grad_output.shape[-1])
+        x2d = x.reshape(-1, x.shape[-1])
+        grad_x = (g2d @ weight).reshape_as(x) if ctx.needs_input_grad[0] else None
+        grad_w = g2d.t() @ x2d if ctx.needs_input_grad[1] else None
+        grad_b = g2d.sum(0) if ctx.has_bias and ctx.needs_input_grad[2] else None
+        return grad_x, grad_w, grad_b
+
+
+def consistent_linear(
+    x: Tensor,
+    weight: Tensor,
+    bias: Optional[Tensor] = None,
+    *,
+    consistent: Optional[bool] = None,
+) -> Tensor:
+    """Linear projection that routes BF16 CUDA to batch-invariant gemm in consistent mode."""
+    use_consistent = (
+        snapshot_op_selection().choice("attention")[0] == "cuda_consistent"
+        if consistent is None
+        else consistent
+    )
+    if (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and use_consistent
+        and _ext_available("gemm")
+    ):
+        if torch.is_grad_enabled() and (
+            x.requires_grad
+            or weight.requires_grad
+            or (bias is not None and bias.requires_grad)
+        ):
+            return _ConsistentBF16Linear.apply(x, weight, bias)
+        x2d = x.reshape(-1, x.shape[-1])
+        return _native_gemm(x2d, weight, bias, split_k=-1).reshape(
+            *x.shape[:-1], weight.shape[0]
+        )
+    return F.linear(x, weight, bias)
 
 
 class Linear(nn.Module):
@@ -45,7 +101,7 @@ class Linear(nn.Module):
                 recipe=cfg.recipe,
                 fp8_format=cfg.fp8_format,
             )
-        return F.linear(x, self.weight, self.bias)
+        return consistent_linear(x, self.weight, self.bias)
 
 
 class LinearCrossEntropyHead(Linear):

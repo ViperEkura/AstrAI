@@ -314,9 +314,13 @@ def test_fixed_attention_rollout_and_checkpointed_replay(cuda_graph):
         checkpointing.on_train_begin(context)
         chunked = rollout_token_logprobs(*args, grad_chunked=True)["logprobs"]
 
-    # Compare replay paths separately from generation-side GEMM numerics.
+    gen_lp = torch.tensor([result.logprobs for result in results], device="cuda").view(
+        2, 2, 17
+    )
     for replayed in (full, chunked):
         torch.testing.assert_close(replayed, expected, atol=1e-5, rtol=0)
+        if is_available("gemm"):
+            torch.testing.assert_close(replayed[mask], gen_lp[mask], atol=1e-4, rtol=0)
         assert torch.count_nonzero(replayed[~mask]) == 0
 
     # Backward runs outside the original selection scope.

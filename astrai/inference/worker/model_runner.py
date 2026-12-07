@@ -50,9 +50,13 @@ def select_inference_ops(config, device, dtype: torch.dtype) -> OpSelection:
             "ASTRAI_BATCH_INVARIANT=1 requires the native attention extension"
         )
 
-    # PyTorch's BLAS settings apply to all work in this process.
-    torch.backends.cuda.preferred_blas_library("cublaslt")
-    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (False, False)
+    if not is_available("gemm"):
+        # Fallback when native batch-invariant GEMM is not built.
+        torch.backends.cuda.preferred_blas_library("cublaslt")
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (
+            False,
+            False,
+        )
     return selection.with_choices({"attention": "cuda_consistent"})
 
 

@@ -38,7 +38,7 @@ import click
 import torch
 
 from astrai.extension import is_available, kernel
-from astrai.extension.kernel.gemm import facts, quant_gemm
+from astrai.extension.kernel.gemm import facts, gemm
 from astrai.extension.policy.gemm.plan import Tile, device_signature
 from astrai.extension.runtime.loader import get_module
 
@@ -411,7 +411,7 @@ def sweep(
                 acts = random_operand((batch, m, k), act_dtype, device)
 
                 def run(acts=acts, weight=weight, a_scale=a_scale, b_scale=b_scale):
-                    return quant_gemm(acts, weight, a_scale, b_scale)
+                    return gemm(acts, weight, a_scale=a_scale, b_scale=b_scale)
 
                 for recipe in candidate_recipes(combo):
                     if wanted and recipe not in wanted:
@@ -999,7 +999,7 @@ def plan_table_command(
         "= auto.\n"
         "# k_tile is the row's ring K (32, 64 or 128; omitted means 64).\n"
         "# Unsupported dtype/recipe pairs are excluded before measurement.\n"
-        "# The sweep times quant_gemm's fused-linear (NT) layout, so every "
+        "# The sweep times gemm's fused-linear (NT) layout, so every "
         "row carries\n"
         "# crosswise 0: TT/TN shapes miss this table and use the heuristic "
         "in hybrid mode.\n"
@@ -1072,7 +1072,7 @@ def validate(
             acts = random_operand((batch, m, k), act_dtype, device)
 
             def run(acts=acts, weight=weight, a_scale=a_scale, b_scale=b_scale):
-                return quant_gemm(acts, weight, a_scale, b_scale)
+                return gemm(acts, weight, a_scale=a_scale, b_scale=b_scale)
 
             best = {table: float("inf") for table in names}
             for _ in range(trials):
@@ -1610,7 +1610,7 @@ def diff_command(
                 row = _candidate_rows()[recipe]
 
                 def run(acts=acts, weight=weight, a_scale=a_scale, b_scale=b_scale):
-                    return quant_gemm(acts, weight, a_scale, b_scale)
+                    return gemm(acts, weight, a_scale=a_scale, b_scale=b_scale)
 
                 best = {"model": float("inf"), recipe: float("inf")}
                 for trial in range(trials):

@@ -82,77 +82,24 @@ class RequestCacheState:
 
 
 class Allocator:
-    """Bitmask-based page allocator with ref-counting and LRU eviction.
-
-    The free set is a Python big-int bitmask (kept as the source of truth:
-    ``_free_mask`` is read by tests and debug tooling). Scanning it
-    directly costs a full limb-chain walk per extracted page on
-    serving-scale pools, so the fast paths go through a shadow index of
-    per-64-page words (``_words``) plus a cursor to the lowest non-empty
-    word. Allocation only touches the handful of words it consumes;
-    freeing sets one bit and pulls the cursor back. The two structures
-    are updated together under the same lock, and ``_words`` can be
-    rebuilt from the mask at any time (see ``_sync_words``).
-    """
-
-    _WORD_BITS = 64
+    """Free-list page allocator with ref-counting and LRU eviction."""
 
     def __init__(self, n_pages: int):
-        self._free_mask = (1 << n_pages) - 1
         self._n_pages = n_pages
+        self._free: List[int] = list(range(n_pages - 1, -1, -1))
         self._refs: List[int] = [0] * n_pages
         self._lru: OrderedDict[int, None] = OrderedDict()
         # Eviction may revoke an entire prefix subtree, not just its root.
         self.on_evict: Optional[Callable[[int], Optional[List[int]]]] = None
         self._lock = threading.Lock()
-        self._sync_words()
 
-    def _sync_words(self):
-        """Rebuild the word index from ``_free_mask`` (caller holds or
-        owns exclusive access, e.g. at init or after mask surgery)."""
-        n_words = (self._n_pages + self._WORD_BITS - 1) // self._WORD_BITS
-        self._words: List[int] = [0] * n_words
-        m = self._free_mask
-        w = 0
-        while m:
-            self._words[w] = m & 0xFFFFFFFFFFFFFFFF
-            m >>= self._WORD_BITS
-            w += 1
-        self._first_nonempty = 0
-        while self._first_nonempty < n_words and self._words[self._first_nonempty] == 0:
-            self._first_nonempty += 1
-
-    def _mask_alloc_bits(self, pages: List[int]):
-        # One aggregated mask subtraction for the whole batch: per-page
-        # big-int clears cost a limb walk each, which is what the word
-        # index exists to avoid.
-        clear = 0
-        for idx in pages:
-            clear |= 1 << idx
-            w = idx >> 6
-            self._words[w] &= ~(1 << (idx & 63))
-        self._free_mask &= ~clear
-        # Advance the cursor past every word the batch emptied, in order.
-        for w in range(self._first_nonempty, len(self._words)):
-            if self._words[w] == 0:
-                self._first_nonempty = w + 1
-            else:
-                break
-
-    def _mask_free_bit(self, idx: int):
-        bit = 1 << idx
-        self._free_mask |= bit
-        w = idx >> 6
-        self._words[w] |= 1 << (idx & 63)
-        if w < self._first_nonempty:
-            self._first_nonempty = w
+    @property
+    def free_pages(self) -> frozenset[int]:
+        with self._lock:
+            return frozenset(self._free)
 
     def _discard_cached(self, idxs: List[int]) -> int:
-        """Release revoked cache identities; caller holds ``_lock``.
-
-        Referenced pages remain owned by their requests. Only unreferenced
-        LRU pages return to the free mask, without recursively evicting.
-        """
+        """Release revoked cache identities; caller holds ``_lock``."""
         released = 0
         for idx in idxs:
             if idx not in self._lru:
@@ -160,7 +107,7 @@ class Allocator:
             if self._refs[idx] != 0:
                 raise RuntimeError("Cannot invalidate a referenced cache page")
             del self._lru[idx]
-            self._mask_free_bit(idx)
+            self._free.append(idx)
             released += 1
         return released
 
@@ -175,61 +122,28 @@ class Allocator:
         """Evict one LRU victim and reclaim its revoked descendants."""
         revoked = self.on_evict(idx) if self.on_evict is not None else None
         released = self._discard_cached(revoked or [])
-        # Also support callbacks that only notify and return None.
         return released + self._discard_cached([idx])
 
     def alloc(self) -> int:
         with self._lock:
-            if self._free_mask:
-                lsb = self._free_mask & -self._free_mask
-                idx = lsb.bit_length() - 1
-                self._mask_alloc_bits([idx])
-                self._refs[idx] = 1
-                return idx
-            if self._lru:
-                idx = next(iter(self._lru))
-                self._evict_cached(idx)
-                self._mask_alloc_bits([idx])
-                self._refs[idx] = 1
-                return idx
-            return -1
+            if not self._free:
+                if not self._lru:
+                    return -1
+                self._evict_cached(next(iter(self._lru)))
+            idx = self._free.pop()
+            self._refs[idx] = 1
+            return idx
 
     def alloc_many(self, n: int) -> Optional[List[int]]:
-        """Allocate exactly ``n`` pages, or ``None`` if fewer are free.
-
-        One lock acquisition per prompt. Free pages come from the low
-        words of the mask in bulk; only when the free set cannot satisfy
-        the request does it promote LRU pages (page-by-page, evicting as
-        it goes).
-        """
+        """Allocate exactly ``n`` pages, or ``None`` if fewer are available."""
         if n <= 0:
             return []
         with self._lock:
-            free = self._free_mask.bit_count()
-            if free + len(self._lru) < n:
+            if len(self._free) + len(self._lru) < n:
                 return None
-            while free < n:
-                # One ancestor eviction can release several LRU pages.
-                free += self._evict_cached(next(iter(self._lru)))
-            # Word-index harvest: only the words actually consumed are
-            # touched, so a fragmented pool costs the skipped empty words
-            # (cursor advance) instead of a big-int limb walk per page.
-            out: List[int] = []
-            w = self._first_nonempty
-            words = self._words
-            while len(out) < n and w < len(words):
-                word = words[w]
-                if word == 0:
-                    w += 1
-                    continue
-                base = w * self._WORD_BITS
-                while word and len(out) < n:
-                    lsb = word & -word
-                    out.append(base + lsb.bit_length() - 1)
-                    word ^= lsb
-                words[w] = word
-                w += 1
-            self._mask_alloc_bits(out)
+            while len(self._free) < n:
+                self._evict_cached(next(iter(self._lru)))
+            out = [self._free.pop() for _ in range(n)]
             for idx in out:
                 self._refs[idx] = 1
             return out
@@ -241,48 +155,23 @@ class Allocator:
                 if keep_cached:
                     self._lru[idx] = None
                 else:
-                    self._mask_free_bit(idx)
+                    self._free.append(idx)
 
     def free_many(self, idxs: List[int], keep_cached_for=None):
-        """Release many pages under one lock acquisition.
-
-        ``keep_cached_for`` is a predicate over the page index: pages it
-        accepts stay in the LRU (prefix-cache hits), the rest return to the
-        free mask.
-        """
+        """Release many pages under one lock acquisition."""
         if not idxs:
             return
         with self._lock:
-            # Set-latch pass first (refs may drop to zero multiple times in
-            # one batch; the freed bits are aggregated into ONE big-int
-            # insertion and the word index updated per page — the index is
-            # what the fast paths read, the mask follows in bulk).
-            freed_bits = 0
-            lowest_word = len(self._words)
             for idx in idxs:
                 self._refs[idx] -= 1
                 if self._refs[idx] == 0:
                     if keep_cached_for and keep_cached_for(idx):
                         self._lru[idx] = None
                     else:
-                        freed_bits |= 1 << idx
-                        w = idx >> 6
-                        self._words[w] |= 1 << (idx & 63)
-                        if w < lowest_word:
-                            lowest_word = w
-            if freed_bits:
-                self._free_mask |= freed_bits
-                if lowest_word < self._first_nonempty:
-                    self._first_nonempty = lowest_word
+                        self._free.append(idx)
 
     def can_ever_satisfy(self, n_pages: int) -> bool:
-        """Whether ``n_pages`` could ever be allocated, evicting freely.
-
-        A request larger than the whole pool must be rejected at admission
-        instead of looping: every retry would promote (and evict) the same
-        pages forever — the busy-spin livelock this check exists to close.
-        Must be called without the lock held (read-only probes).
-        """
+        """Whether ``n_pages`` could ever be allocated, evicting freely."""
         with self._lock:
             return n_pages <= self._n_pages
 

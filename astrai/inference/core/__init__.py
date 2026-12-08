@@ -8,7 +8,6 @@ detokenizes and never runs consumer callbacks.
 
 from astrai.inference.contracts import GenerationResult, OutputEventSink
 from astrai.inference.core.engine import EngineCore
-from astrai.inference.core.planner import StepPlanner
 from astrai.inference.core.request import (
     Request,
     RequestStatus,
@@ -23,6 +22,5 @@ __all__ = [
     "Request",
     "RequestStatus",
     "Scheduler",
-    "StepPlanner",
     "StreamDecoder",
 ]

@@ -40,14 +40,13 @@ def assert_prefix_reachable(prefix):
 
 def assert_allocator_cache_consistent(alloc, prefix):
     assert_prefix_reachable(prefix)
+    free_pages = alloc.free_pages
+    assert len(free_pages) == len(alloc._free)
     for page in range(alloc._n_pages):
         cached = prefix.has_page(page)
-        free = bool(alloc._free_mask & (1 << page))
+        free = page in free_pages
         assert free == (alloc._refs[page] == 0 and not cached)
         assert (page in alloc._lru) == (alloc._refs[page] == 0 and cached)
-    assert alloc._free_mask == sum(
-        word << (64 * i) for i, word in enumerate(alloc._words)
-    )
 
 
 def make_contiguous_pool(**kwargs):

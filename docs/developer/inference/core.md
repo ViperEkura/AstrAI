@@ -10,12 +10,12 @@ token-ID events; model execution consumes neutral data contracts.
 entry points, pending execution handles, policy version boundary, `Scheduler` and
 `GPUModelRunner`. `Scheduler` owns request queues, logical KV state, planning
 and result application. It never holds or invokes `EngineCore` or the model
-runner. `StepPlanner` only builds execution entries and reports KV extension
+runner. `Scheduler._plan_step` builds execution entries and reports KV extension
 failures; `EngineCore` submits plans and drains results.
 
 This separates orchestration from scheduling policy: changing admission or
-prefill windows should not change GPU submission and shutdown. `StepPlanner`
-works with scheduler-owned requests and KV reservations; it is not a second
+prefill windows should not change GPU submission and shutdown. Planning works directly
+with scheduler-owned requests and KV reservations; it is not a second
 training or inference loop.
 
 ```mermaid
@@ -31,9 +31,6 @@ classDiagram
         add_request() / add_requests()
         cancel_request()
         schedule() / update_from_output()
-    }
-    class StepPlanner {
-        plan(requests)
     }
     class GPUModelRunner {
         execute_model(plan)
@@ -53,7 +50,6 @@ classDiagram
     EngineCore *-- Scheduler
     EngineCore *-- GPUModelRunner
     EngineCore *-- PolicyVersionGuard
-    Scheduler *-- StepPlanner
     Scheduler *-- KVCacheManager
     KVCacheManager --> BlockPool : owns reservations
     class Request {

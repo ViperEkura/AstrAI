@@ -27,7 +27,6 @@ classDiagram
     namespace Core {
         class EngineCore
         class Scheduler
-        class StepPlanner
         class KVCacheManager
         class PolicyVersionGuard
     }
@@ -44,7 +43,6 @@ classDiagram
     InferenceEngine --> EngineCore : submit and cancel
     EngineCore *-- Scheduler : schedule and apply results
     EngineCore *-- PolicyVersionGuard : serialize operations
-    Scheduler *-- StepPlanner : plan windows
     Scheduler *-- KVCacheManager : allocate and release KV
     EngineCore *-- GPUModelRunner : execute plans
     EngineCore --> PendingExecution : materialize results
@@ -81,8 +79,8 @@ base classes, registries or forwarding layers.
 | Resource reuse | `InferenceWorkspace`, `ResultRing`, `CUDAGraphRunner` | Stable buffers reduce allocation and copying; their reuse must wait for the relevant execution to retire |
 
 `EngineCore` coordinates these collaborators directly. There is no need for a
-second executor facade while execution remains local. `StepPlanner` is a small
-planning collaborator, not a scheduler plugin hierarchy. Sampling is a function,
+second executor facade while execution remains local. Window planning lives directly in `Scheduler._plan_step`, not a scheduler
+plugin hierarchy. Sampling is a function,
 and is not represented as a class in the diagrams.
 
 ## Cooperation across one execution

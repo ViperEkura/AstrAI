@@ -323,9 +323,9 @@ context is strict when unsupported. `ASTR_OPS` and `set_op(...)` are soft
 process defaults.
 
 The families are named `attention`, `gdn`, `mla`, `rotary`, `swiglu`, `syrk` and
-`symm`. A family name missing from `runtime/context.py`'s `_OPERATIONS` cannot
-be selected at all — the context call raises and the env entry is dropped — so
-adding a dispatcher means adding its name there too.
+`symm` (with sub-ops such as `gdn_chunk`/`gdn_step` and `mla_attention`/`mla_absorb`).
+Each `OpDispatcher` subclass auto-registers its `operation` and optional `family`
+name in `runtime/context.py` via `__init_subclass__`.
 `tests/extension/test_families.py` pins that.
 
 The Muon update is the one operator with no family of its own: `torch.optim` now

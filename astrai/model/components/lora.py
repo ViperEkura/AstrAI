@@ -1,13 +1,13 @@
 import logging
 from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, Optional, Set, Tuple
+from typing import Dict, Optional, Set
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from pydantic.dataclasses import dataclass
 
+from astrai.config.types import LoRAConfig
 from astrai.model.components.linear import Linear
 from astrai.serialization import (
     load_json,
@@ -20,13 +20,6 @@ logger = logging.getLogger(__name__)
 
 TARGET_MODULES_ATTN = {"q_proj", "k_proj", "v_proj", "o_proj"}
 TARGET_MODULES_FFN = {"up", "gate", "down"}
-
-
-@dataclass
-class LoRAConfig:
-    r: int = 16
-    alpha: int = 32
-    target_modules: Tuple = ("q_proj", "v_proj")
 
 
 class LoRALinear(nn.Module):

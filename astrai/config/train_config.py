@@ -11,71 +11,18 @@ from dataclasses import (
 from math import isfinite
 from typing import Any, Callable, Dict, List, Literal, Optional, Type
 
-from pydantic import ConfigDict, field_validator, model_validator
+from pydantic import ConfigDict, ValidationInfo, field_validator, model_validator
 from pydantic.dataclasses import dataclass
 from pydantic_core import ArgsKwargs
 
 from astrai.config.base import BaseConfig
 from astrai.config.rollout import resolve_rollout_devices
-from astrai.model.components.lora import LoRAConfig
-
-
-@plain_dataclass(frozen=True)
-class PrecisionConfig:
-    """Explicit compute, accumulation, persistent-state and export formats."""
-
-    compute_dtype: Optional[str] = None
-    gradient_dtype: str = "float32"
-    master_dtype: str = "float32"
-    optimizer_state_dtype: str = "float32"
-    export_dtype: Optional[str] = None
-
-    def __post_init__(self) -> None:
-        supported = {"float32", "bfloat16"}
-        for name in ("compute_dtype", "master_dtype", "optimizer_state_dtype"):
-            value = getattr(self, name)
-            if (
-                name != "compute_dtype" or value is not None
-            ) and value not in supported:
-                raise ValueError(f"precision.{name} must be float32 or bfloat16")
-        if self.gradient_dtype not in supported | {"model"}:
-            raise ValueError(
-                "precision.gradient_dtype must be float32, bfloat16 or model"
-            )
-        if self.export_dtype not in supported | {"float16", None}:
-            raise ValueError(
-                "precision.export_dtype must be float32, bfloat16, float16 or None"
-            )
-
-
-@plain_dataclass(frozen=True, kw_only=True)
-class ComponentSpec:
-    """Serializable component target and constructor parameters."""
-
-    type: str
-    params: Dict[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if not self.type:
-            raise ValueError("Component type must not be empty")
-        try:
-            json.dumps(self.params, allow_nan=False)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("Component params must contain only JSON values") from exc
-
-
-@plain_dataclass(frozen=True)
-class StrategyCapabilities:
-    """Configuration requirements declared by a training strategy."""
-
-    online: bool = False
-    reference_model: bool = False
-    old_model: bool = False
-    initialize_old_model: bool = False
-    critic: bool = False
-    async_round: bool = False
-    min_group_size: int = 1
-
+from astrai.config.types import (
+    ComponentSpec,
+    LoRAConfig,
+    PrecisionConfig,
+    StrategyCapabilities,
+)
 
 # StrategyFactory populates this when its implementations are imported.
 _STRATEGY_CAPABILITIES: Dict[str, StrategyCapabilities] = {}
@@ -335,12 +282,6 @@ class TrainConfig(BaseConfig):
             raise ValueError(f"dp_mode must be one of {sorted(DP_MODES)}, got {v!r}")
         return v
 
-    @field_validator("dp_size")
-    def _validate_dp_size(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError(f"dp_size must be >= 1, got {v}")
-        return v
-
     @property
     def nprocs(self) -> int:
         """Total training processes: dp_size x cp_size x tp_size x pp_size.
@@ -383,18 +324,6 @@ class TrainConfig(BaseConfig):
             )
         return self
 
-    @field_validator("cp_size")
-    def _validate_cp_size(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError(f"cp_size must be >= 1, got {v}")
-        return v
-
-    @field_validator("tp_size")
-    def _validate_tp_size(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError(f"tp_size must be >= 1, got {v}")
-        return v
-
     @field_validator("backend")
     def _validate_backend(cls, v: str) -> str:
         if v not in BACKENDS:
@@ -434,6 +363,9 @@ class TrainConfig(BaseConfig):
         return v
 
     @field_validator(
+        "dp_size",
+        "cp_size",
+        "tp_size",
         "n_epoch",
         "batch_per_device",
         "grad_accum_steps",
@@ -444,30 +376,52 @@ class TrainConfig(BaseConfig):
         "rollout_max_tokens",
         "rl_update_epochs",
         "async_train_microbatch_prompts",
+        "rollout_val_max_tokens",
+        "rollout_val_group_size",
+        "rollout_pool_seq_len",
+        "rl_minibatch_prompts",
     )
-    def _validate_positive_int(cls, v: int) -> int:
-        if v <= 0:
-            raise ValueError(f"must be positive, got {v}")
-        return v
-
-    @field_validator("rollout_temperature")
-    def _validate_positive_float(cls, v: float) -> float:
-        if not isfinite(v) or v <= 0:
-            raise ValueError(f"must be finite and positive, got {v}")
-        return v
-
-    @field_validator("rollout_top_p")
-    def _validate_top_p(cls, v: float) -> float:
-        if not 0 < v <= 1:
-            raise ValueError(f"rollout_top_p must be in (0, 1], got {v}")
+    def _validate_positive_int(
+        cls, v: Optional[int], info: ValidationInfo
+    ) -> Optional[int]:
+        if v is not None and v <= 0:
+            raise ValueError(f"{info.field_name} must be positive (>= 1), got {v}")
         return v
 
     @field_validator(
-        "rollout_top_k", "num_workers", "neftune_alpha", "moe_aux_loss_coef"
+        "rollout_temperature",
+        "rollout_worker_timeout_s",
+        "rollout_startup_timeout_s",
+        "rollout_weight_timeout_s",
+        "max_grad_norm",
     )
-    def _validate_non_negative(cls, v):
-        if v < 0:
-            raise ValueError(f"must be non-negative, got {v}")
+    def _validate_positive_float(
+        cls, v: Optional[float], info: ValidationInfo
+    ) -> Optional[float]:
+        if v is not None and (not isfinite(v) or v <= 0):
+            raise ValueError(f"{info.field_name} must be finite and positive, got {v}")
+        return v
+
+    @field_validator("rollout_top_p", "rollout_val_top_p")
+    def _validate_top_p(
+        cls, v: Optional[float], info: ValidationInfo
+    ) -> Optional[float]:
+        if v is not None and not 0 < v <= 1:
+            raise ValueError(f"{info.field_name} must be in (0, 1], got {v}")
+        return v
+
+    @field_validator(
+        "rollout_top_k",
+        "num_workers",
+        "neftune_alpha",
+        "moe_aux_loss_coef",
+        "rollout_max_policy_lag",
+        "rollout_val_top_k",
+        "rollout_val_temperature",
+    )
+    def _validate_non_negative(cls, v, info: ValidationInfo):
+        if v is not None and ((isinstance(v, float) and not isfinite(v)) or v < 0):
+            raise ValueError(f"{info.field_name} must be non-negative, got {v}")
         return v
 
     @model_validator(mode="after")
@@ -485,50 +439,6 @@ class TrainConfig(BaseConfig):
             )
         return self
 
-    @field_validator("rollout_max_policy_lag")
-    def _validate_optional_non_negative_int(cls, v: Optional[int]) -> Optional[int]:
-        if v is not None and v < 0:
-            raise ValueError(f"rollout_max_policy_lag must be non-negative, got {v}")
-        return v
-
-    @field_validator("rollout_val_temperature")
-    def _validate_rollout_val_temperature(cls, v: Optional[float]) -> Optional[float]:
-        # 0.0 is legal here (unlike rollout_temperature): validation may
-        # want greedy decode while training keeps a positive temperature.
-        if v is not None and (not isfinite(v) or v < 0):
-            raise ValueError(f"rollout_val_temperature must be non-negative, got {v}")
-        return v
-
-    @field_validator("rollout_val_top_p")
-    def _validate_rollout_val_top_p(cls, v: Optional[float]) -> Optional[float]:
-        if v is not None and not 0 < v <= 1:
-            raise ValueError(f"rollout_val_top_p must be in (0, 1], got {v}")
-        return v
-
-    @field_validator("rollout_val_top_k")
-    def _validate_rollout_val_top_k(cls, v: Optional[int]) -> Optional[int]:
-        if v is not None and v < 0:
-            raise ValueError(f"rollout_val_top_k must be non-negative, got {v}")
-        return v
-
-    @field_validator("rollout_val_max_tokens")
-    def _validate_rollout_val_max_tokens(cls, v: Optional[int]) -> Optional[int]:
-        if v is not None and v <= 0:
-            raise ValueError(f"rollout_val_max_tokens must be positive, got {v}")
-        return v
-
-    @field_validator("rollout_val_group_size")
-    def _validate_rollout_val_group_size(cls, v: Optional[int]) -> Optional[int]:
-        if v is not None and v < 1:
-            raise ValueError(f"rollout_val_group_size must be >= 1, got {v}")
-        return v
-
-    @field_validator("rollout_pool_seq_len", "rl_minibatch_prompts")
-    def _validate_optional_positive_int(cls, v: Optional[int]) -> Optional[int]:
-        if v is not None and v <= 0:
-            raise ValueError(f"must be positive or None, got {v}")
-        return v
-
     @field_validator("rollout_device", "rollout_val_device")
     def _validate_rollout_device(cls, v: Optional[str]) -> Optional[str]:
         # Index-range and availability checks happen at build time (the
@@ -542,16 +452,6 @@ class TrainConfig(BaseConfig):
     def _validate_rollout_mode(cls, v: str) -> str:
         if v not in ROLLOUT_MODES:
             raise ValueError(f"rollout_mode must be one of {sorted(ROLLOUT_MODES)}")
-        return v
-
-    @field_validator(
-        "rollout_worker_timeout_s",
-        "rollout_startup_timeout_s",
-        "rollout_weight_timeout_s",
-    )
-    def _validate_rollout_worker_timeout(cls, v: float) -> float:
-        if not isfinite(v) or v <= 0:
-            raise ValueError("rollout timeouts must be finite and positive")
         return v
 
     def rollout_val_overrides(self) -> Dict[str, Any]:
@@ -572,12 +472,6 @@ class TrainConfig(BaseConfig):
             if value is not None:
                 overrides[name.removeprefix("rollout_val_")] = value
         return overrides
-
-    @field_validator("max_grad_norm")
-    def _validate_max_grad_norm(cls, v: Optional[float]) -> Optional[float]:
-        if v is not None and v <= 0:
-            raise ValueError(f"max_grad_norm must be positive or None, got {v}")
-        return v
 
     @field_validator("val_split")
     def _validate_val_split(cls, v: Optional[float]) -> Optional[float]:

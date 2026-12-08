@@ -228,7 +228,6 @@ classDiagram
     namespace Core {
         class EngineCore
         class Scheduler
-        class StepPlanner
         class KVCacheManager
         class PolicyVersionGuard
     }
@@ -245,7 +244,6 @@ classDiagram
     InferenceEngine --> EngineCore : submit and cancel
     EngineCore *-- Scheduler : schedule and apply results
     EngineCore *-- PolicyVersionGuard : serialize operations
-    Scheduler *-- StepPlanner : plan windows
     Scheduler *-- KVCacheManager : allocate and release KV
     EngineCore *-- GPUModelRunner : execute plans
     EngineCore --> PendingExecution : materialize results

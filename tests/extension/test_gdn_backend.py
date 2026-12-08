@@ -15,13 +15,13 @@ from astrai.extension.backend.gdn import (
     GDNDispatcher,
     _to_heads_fp32,
     chunk_from_prepared,
+    chunk_gated_delta_rule_varlen,
     l2norm,
 )
-from astrai.extension.runtime.operation import ExplicitSelectionError
-from astrai.model.components.gdn_ops import (
-    chunk_gated_delta_rule,
-    chunk_gated_delta_rule_varlen,
+from astrai.extension.backend.gdn import (
+    gdn_chunk as chunk_gated_delta_rule,
 )
+from astrai.extension.runtime.operation import ExplicitSelectionError
 
 
 def _inputs(batch=2, seq=70, heads=2, key_dim=4, value_dim=3):

@@ -5,9 +5,6 @@ from astrai.model.components.attention import (
     GQA,
     MLA,
     GDNState,
-    absorb_query,
-    fold_output_projection,
-    latent_attention,
     split_kv_b_projection,
 )
 from astrai.model.components.conv import Conv1d
@@ -51,9 +48,6 @@ __all__ = [
     "apply_rotary_emb",
     "get_rotary_emb",
     "ntk_base",
-    "absorb_query",
-    "fold_output_projection",
-    "latent_attention",
     "mla_attention",
     "split_kv_b_projection",
     "DeepStack",

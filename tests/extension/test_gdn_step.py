@@ -14,12 +14,14 @@ import torch
 from astrai.extension import op_backend
 from astrai.extension.backend import gdn as backend
 from astrai.extension.backend.gdn import GDNStepDispatcher, gdn_step
+from astrai.extension.backend.gdn import (
+    gdn_chunk as chunk_gated_delta_rule,
+)
+from astrai.extension.backend.gdn import (
+    gdn_step as recurrent_gated_delta_rule_step,
+)
 from astrai.extension.runtime.loader import is_available
 from astrai.extension.runtime.operation import ExplicitSelectionError
-from astrai.model.components.gdn_ops import (
-    chunk_gated_delta_rule,
-    recurrent_gated_delta_rule_step,
-)
 
 skip_no_step = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_available("gated_deltanet"),

@@ -240,7 +240,7 @@ normalization.
 
 ## GDN operators (training and inference)
 
-`astrai/model/components/gdn_ops.py` holds the three interfaces over the one
+`astrai/extension/backend/gdn/` holds the three interfaces over the one
 rule. Training uses the chunked operator; the other two exist to check it and to
 run inference:
 

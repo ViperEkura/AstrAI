@@ -64,6 +64,19 @@ struct SplitEpilogue {
     }
 };
 
+// Unified split/direct epilogue: uniform warp branch avoids duplicating kernel instantiations.
+template <typename Traits, bool Vectorized = false, bool MultiQ = false>
+struct SplitOrDirectEpilogue {
+    static DEVICE_FORCEINLINE void store(const AttentionParams& p,
+                                         const AttentionTile<Traits>& tile) {
+        if (!p.o_part) {
+            OutputEpilogue<Traits, Vectorized>::store(p, tile);
+            return;
+        }
+        SplitEpilogue<Traits, MultiQ>::store(p, tile);
+    }
+};
+
 /*
  * Split-combine: merges the per-split partials (o_part/ml_part) into the
  * final normalised O (KV selects the O addressing and element type).

@@ -263,7 +263,7 @@ struct VarlenKV : ContigKV<T> {
 };
 
 // Paged K/V backed by an SGLang-style flat pool
-template <typename T, bool AlignedNewKV = true>
+template <typename T>
 struct PagedKV {
     using Elem = T;
     static constexpr bool kPaged = true;
@@ -289,20 +289,6 @@ struct PagedKV {
     }
 
     static HOST_FORCEINLINE int host_kv_len(const AttentionParams& p) { return p.kv_len; }
-
-    // Check both ends of the new-token copy without reading device metadata.
-    static HOST_FORCEINLINE bool new_kv_aligned(const AttentionParams& p) {
-        if (!p.new_k_ptr)
-            return true;
-        const uintptr_t addresses =
-            reinterpret_cast<uintptr_t>(p.k_ptr) | reinterpret_cast<uintptr_t>(p.v_ptr) |
-            reinterpret_cast<uintptr_t>(p.new_k_ptr) | reinterpret_cast<uintptr_t>(p.new_v_ptr);
-        const uintptr_t batch_stride =
-            p.batch > 1 ? static_cast<uintptr_t>(p.new_kv_token_stride) * sizeof(T) : 0;
-        const uintptr_t head_stride =
-            p.kv_head > 1 ? static_cast<uintptr_t>(p.new_kv_h_stride) * sizeof(T) : 0;
-        return ((addresses | batch_stride | head_stride) & 15) == 0;
-    }
 
     // decode: Q is [batch, q_head, head_dim], so batch is the outer row
     static DEVICE_FORCEINLINE int q_base(const AttentionParams& p, int batch, int q_head) {
@@ -362,7 +348,8 @@ struct PagedKV {
             (int64_t)batch * p.new_kv_token_stride + (int64_t)kv_head * p.new_kv_h_stride + d;
         const T* __restrict__ nk = new_kptr(p);
         const T* __restrict__ nv = new_vptr(p);
-        return {&nk[off], &nv[off], true, AlignedNewKV};
+        const bool aligned = ((reinterpret_cast<uintptr_t>(&nk[off]) | reinterpret_cast<uintptr_t>(&nv[off])) & 15) == 0;
+        return {&nk[off], &nv[off], true, aligned};
     }
 
     template <int VEC>
@@ -375,11 +362,16 @@ struct PagedKV {
         T* __restrict__ v = const_cast<T*>(vptr(p)) + off;
         const T* __restrict__ nk = static_cast<const T*>(src.k);
         const T* __restrict__ nv = static_cast<const T*>(src.v);
-        if constexpr (AlignedNewKV && VEC * sizeof(T) == 16) {
-            // The host checks source and pool alignment before selecting this policy.
-            *reinterpret_cast<uint4*>(k) = *reinterpret_cast<const uint4*>(nk);
-            *reinterpret_cast<uint4*>(v) = *reinterpret_cast<const uint4*>(nv);
-            return;
+        if constexpr (VEC * sizeof(T) == 16) {
+            const uintptr_t ptrs = reinterpret_cast<uintptr_t>(k) |
+                                   reinterpret_cast<uintptr_t>(v) |
+                                   reinterpret_cast<uintptr_t>(nk) |
+                                   reinterpret_cast<uintptr_t>(nv);
+            if ((ptrs & 15) == 0) {
+                *reinterpret_cast<uint4*>(k) = *reinterpret_cast<const uint4*>(nk);
+                *reinterpret_cast<uint4*>(v) = *reinterpret_cast<const uint4*>(nv);
+                return;
+            }
         }
 #pragma unroll
         for (int j = 0; j < VEC; ++j) {
@@ -410,8 +402,8 @@ struct PagedKV {
 
 // Paged K/V backed by an E4M3 FP8 flat pool; Q/O stay in T (bf16/fp16).
 template <typename T>
-struct PagedKVFp8 : PagedKV<T, true> {
-    using Base = PagedKV<T, true>;
+struct PagedKVFp8 : PagedKV<T> {
+    using Base = PagedKV<T>;
     using Elem = T;
     using typename Base::Context;
     static constexpr bool kPaged = true;

@@ -14,12 +14,41 @@ namespace attention {
 
 // A CTA shares K/V across its warps. Within a KV head, successive packed
 // rows span the query heads of one token before advancing to the next token.
+template <typename Traits,
+          bool IsFp8,
+          bool HasMask,
+          SumReduction Reduction = SumReduction::PerTile,
+          typename MaskT>
+DEVICE_FORCEINLINE void process_kv_tile(const typename Traits::QueryFragment& query,
+                                        const typename Traits::Elem* bK,
+                                        const typename Traits::Elem* bV,
+                                        int kv0,
+                                        bool apply_mask,
+                                        const MaskT& mask,
+                                        float scale_log2,
+                                        int lane,
+                                        AttentionAccumulator<Traits>& accum,
+                                        int row_count = 2) {
+    using Mma = AttentionMma<Traits>;
+    typename Traits::ScoreFragment scores;
+    if constexpr (IsFp8)
+        Mma::scores_fp8(query, reinterpret_cast<const uint8_t*>(bK), lane, scores);
+    else
+        Mma::scores(query, bK, lane, scores);
+    if (apply_mask)
+        mask.apply(scores, kv0);
+    accum.template update_softmax<Reduction>(scores, scale_log2, row_count);
+    if constexpr (IsFp8)
+        Mma::values_fp8(scores, reinterpret_cast<const uint8_t*>(bV), lane, accum.output);
+    else
+        Mma::values(scores, bV, lane, accum.output);
+}
+
 template <typename Tile,
           typename QSchedule,
           typename KV,
           bool IsCausal,
           bool HasMask,
-          bool MaskCoversShape = false,
           bool FixedSplits = false,
           bool SplitKV = false>
 struct PrefillMainloop {
@@ -68,7 +97,7 @@ struct PrefillMainloop {
         Mma::load_query(p, tile.query, lane, query);
 
         const VisibleKeys<IsCausal> keys{seq_len, q_len};
-        const AttentionMask<Layout, HasMask, MaskCoversShape> mask{p, tile.query, keys, lane};
+        const AttentionMask<Layout, HasMask> mask{p, tile.query, keys, lane};
         const int full_tiles = keys.count(packed0 / G) / Traits::BC;
         const int warp_end = keys.count((warp_begin + Traits::BR - 1) / G);
         const int block_end = keys.count((packed0 + BLOCK_M - 1) / G);
@@ -99,24 +128,11 @@ struct PrefillMainloop {
                 const T* bV = storage.v + buf * Traits::BC * Traits::LD;
                 const int kv0 = ti * Traits::BC;
                 if (!IsCausal || kv0 < warp_end) {
-                    typename Traits::ScoreFragment scores;
-                    if constexpr (KV::kFp8Cache)
-                        Mma::scores_fp8(query, reinterpret_cast<const uint8_t*>(bK), lane, scores);
-                    else
-                        if constexpr (KV::kFp8Cache)
-                Mma::scores_fp8(query, reinterpret_cast<const uint8_t*>(bK), lane, scores);
-            else
-                Mma::scores(query, bK, lane, scores);
-                    if (HasMask || ti >= full_tiles)
-                        mask.apply(scores, kv0);
-                    // Fixed segments reproduce the decode reduction order for replay.
                     constexpr auto reduction =
                         FixedSplits ? SumReduction::PerTile : SumReduction::Deferred;
-                    accum.template update_softmax<reduction>(scores, scale_log2);
-                    if constexpr (KV::kFp8Cache)
-                        Mma::values_fp8(scores, reinterpret_cast<const uint8_t*>(bV), lane, accum.output);
-                    else
-                        Mma::values(scores, bV, lane, accum.output);
+                    process_kv_tile<Traits, KV::kFp8Cache, HasMask, reduction>(
+                        query, bK, bV, kv0, HasMask || ti >= full_tiles, mask, scale_log2, lane,
+                        accum);
                 }
             }
         };
@@ -232,20 +248,10 @@ struct DecodeMainloop {
         auto process_tile = [&](int it, int buf) {
             const T* bK = sK + buf * Traits::BC * Traits::LD;
             const T* bV = sV + buf * Traits::BC * Traits::LD;
-            int kv0 = tile_index(it) * Traits::BC;
-
-            typename Traits::ScoreFragment scores;
-            if constexpr (KV::kFp8Cache)
-                Mma::scores_fp8(query, reinterpret_cast<const uint8_t*>(bK), lane, scores);
-            else
-                Mma::scores(query, bK, lane, scores);
-            if (HasMask || seq_len - kv0 < Traits::BC)
-                mask.apply(scores, kv0);
-            tile.accum.update_softmax(scores, scale_log2, row_count);
-            if constexpr (KV::kFp8Cache)
-                Mma::values_fp8(scores, reinterpret_cast<const uint8_t*>(bV), lane, tile.accum.output);
-            else
-                Mma::values(scores, bV, lane, tile.accum.output);
+            const int kv0 = tile_index(it) * Traits::BC;
+            process_kv_tile<Traits, KV::kFp8Cache, HasMask>(
+                query, bK, bV, kv0, HasMask || seq_len - kv0 < Traits::BC, mask, scale_log2, lane,
+                tile.accum, row_count);
         };
 
         if (ntiles >= STAGES) {

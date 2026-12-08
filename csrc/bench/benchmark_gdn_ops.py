@@ -30,11 +30,13 @@ import click
 import torch
 import torch.nn.functional as F
 
-from astrai.model.components.attention import GDN, GQA
-from astrai.model.components.gdn_ops import (
-    chunk_gated_delta_rule,
+from astrai.extension.backend.gdn import (
+    gdn_chunk as chunk_gated_delta_rule,
+)
+from astrai.extension.backend.gdn import (
     recurrent_gated_delta_rule,
 )
+from astrai.model.components.attention import GDN, GQA
 from astrai.model.components.rope import RotaryEmbedding
 from astrai.performance import measure_operations, summarize
 

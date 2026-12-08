@@ -17,7 +17,6 @@ from astrai.extension.backend.mla import MLAAbsorbDispatcher, mla_absorb_step
 from astrai.extension.runtime.loader import is_available
 from astrai.extension.runtime.operation import ExplicitSelectionError
 from astrai.model.components.attention import MLA
-from astrai.model.components.mla_ops import absorb_query
 from astrai.model.components.rope import RotaryEmbedding
 
 skip_no_mla = pytest.mark.skipif(
@@ -89,7 +88,9 @@ def test_the_absorb_keeps_bf16_within_one_output_ulp():
         (1, 16, 128, 512, 64), dtype=torch.bfloat16
     )
     q_kernel, _ = backend._cuda_absorb(q_nope, w_uk, q_rope, k_rope, c_kv, cos_sin, 1.0)
-    expected = absorb_query(q_nope.unsqueeze(1), w_uk, 1.0).squeeze(1)
+    expected = torch.einsum("bhd,hdk->bhk", q_nope.float(), w_uk.float()).to(
+        q_nope.dtype
+    )
     torch.testing.assert_close(q_kernel[..., :512], expected, rtol=0, atol=0.02)
 
 

@@ -12,20 +12,22 @@ import torch
 
 from astrai.config.model_config import AutoRegressiveLMConfig
 from astrai.extension.backend.attention import torch as torch_backend
-from astrai.model.components.attention import GDN, MLA
-from astrai.model.components.gdn_ops import (
-    chunk_gated_delta_rule,
+from astrai.extension.backend.gdn import (
     chunk_gated_delta_rule_varlen,
     recurrent_gated_delta_rule,
 )
-from astrai.model.components.multimodal import (
+from astrai.extension.backend.gdn import (
+    gdn_chunk as chunk_gated_delta_rule,
+)
+from astrai.model.components.attention import GDN, MLA
+from astrai.model.components.rope import RotaryEmbedding
+from astrai.model.components.vision import (
     PatchEmbed,
     Projector,
     SpatialMerge,
     VisionRotaryEmbedding,
     scatter_visual_embeddings,
 )
-from astrai.model.components.rope import RotaryEmbedding
 from astrai.serialization.hf_adapter import _half_to_interleaved, convert_hf_weights
 
 
@@ -148,7 +150,7 @@ def test_mla_rejects_a_value_width_the_paged_cache_cannot_hold():
     attn = _tiny_mla()  # v_head_dim=3 against head_dim=4
     x = torch.randn(1, 2, 16)
     rotary = RotaryEmbedding(attn.qk_rope_head_dim, 32)
-    with pytest.raises(NotImplementedError, match="one width for K and V"):
+    with pytest.raises(NotImplementedError, match="paged latent cache is not wired"):
         attn(x, rotary(x, torch.arange(2)[None]), kv_cache=object())
 
 

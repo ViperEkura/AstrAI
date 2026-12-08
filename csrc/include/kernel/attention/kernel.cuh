@@ -116,7 +116,7 @@ struct VisibleKeys {
     }
 };
 
-template <class Layout, bool HasMask, bool MaskCoversShape = false>
+template <class Layout, bool HasMask>
 struct AttentionMask {
     const bool* mask;
     int base[2], end[2], columns[2];
@@ -130,11 +130,9 @@ struct AttentionMask {
             const auto& row = q.row[r];
             end[r] = row.valid ? keys.count(row.token) : 0;
             if constexpr (HasMask) {
-                if constexpr (!MaskCoversShape) {
-                    end[r] = p.mask_q_size == 1 || row.token < p.mask_q_size
-                                 ? min(end[r], p.mask_k_size)
-                                 : 0;
-                }
+                end[r] = p.mask_q_size == 1 || row.token < p.mask_q_size
+                             ? min(end[r], p.mask_k_size)
+                             : 0;
                 base[r] = end[r] ? q.batch * p.mask_b_stride + row.head * p.mask_h_stride +
                                        row.token * p.mask_q_stride
                                  : 0;
@@ -179,7 +177,7 @@ __global__ void attention_kernel(const AttentionParams p) {
         Epilogue::store(p, tile);
 }
 
-template <typename T>
+template <typename T, bool Fp8 = false>
 __global__ void append_kv(AttentionParams p) {
     int batch = blockIdx.y;
     int token = blockIdx.x;
@@ -209,59 +207,22 @@ __global__ void append_kv(AttentionParams p) {
     const int page = p.page_table[(int64_t)batch * p.table_stride + pos / p.page_size];
     if (page < 0 || page >= p.num_pages)
         __trap();
-    int64_t slot = (int64_t)page * p.page_size + pos % p.page_size;
-    for (int i = threadIdx.x; i < p.kv_head * p.head_dim; i += blockDim.x) {
-        int64_t src = (int64_t)token * p.new_kv_token_stride +
-                      (i / p.head_dim) * p.new_kv_h_stride + i % p.head_dim;
-        int64_t dst = slot * p.kv_head * p.head_dim + i;
-        static_cast<T*>(const_cast<void*>(p.k_ptr))[dst] = static_cast<const T*>(p.new_k_ptr)[src];
-        static_cast<T*>(const_cast<void*>(p.v_ptr))[dst] = static_cast<const T*>(p.new_v_ptr)[src];
-    }
-}
-
-template <typename T>
-__global__ void append_kv_fp8(AttentionParams p) {
-    int batch = blockIdx.y;
-    int token = blockIdx.x;
-    int local = token, count = p.q_len;
-    if (p.cu_seqlens_q) {
-        int lo = 0, hi = p.batch;
-        while (lo + 1 < hi) {
-            const int mid = lo + (hi - lo) / 2;
-            if (p.cu_seqlens_q[mid] <= token)
-                lo = mid;
-            else
-                hi = mid;
-        }
-        batch = lo;
-        const int begin = p.cu_seqlens_q[batch], end = p.cu_seqlens_q[batch + 1];
-        if (begin < 0 || begin > token || token >= end || end > p.q_len)
-            __trap();
-        local = token - begin;
-        count = end - begin;
-    } else {
-        token += batch * count;
-    }
-    const int past = p.cache_seqlens[batch];
-    if (past < 0 || past > p.kv_len - count)
-        __trap();
-    const int pos = past + local;
-    const int page = p.page_table[(int64_t)batch * p.table_stride + pos / p.page_size];
-    if (page < 0 || page >= p.num_pages)
-        __trap();
-    int64_t slot = (int64_t)page * p.page_size + pos % p.page_size;
-    auto* kc = static_cast<__nv_fp8_e4m3*>(const_cast<void*>(p.k_ptr));
-    auto* vc = static_cast<__nv_fp8_e4m3*>(const_cast<void*>(p.v_ptr));
+    const int64_t slot = (int64_t)page * p.page_size + pos % p.page_size;
     const auto* nk = static_cast<const T*>(p.new_k_ptr);
     const auto* nv = static_cast<const T*>(p.new_v_ptr);
     for (int i = threadIdx.x; i < p.kv_head * p.head_dim; i += blockDim.x) {
-        int64_t src = (int64_t)token * p.new_kv_token_stride +
-                      (i / p.head_dim) * p.new_kv_h_stride + i % p.head_dim;
-        int64_t dst = slot * p.kv_head * p.head_dim + i;
-        float fk = ElemTrait<T>::to_float(nk[src]) * p.k_inv_scale;
-        float fv = ElemTrait<T>::to_float(nv[src]) * p.v_inv_scale;
-        kc[dst] = __nv_fp8_e4m3(fk);
-        vc[dst] = __nv_fp8_e4m3(fv);
+        const int64_t src = (int64_t)token * p.new_kv_token_stride +
+                            (i / p.head_dim) * p.new_kv_h_stride + i % p.head_dim;
+        const int64_t dst = slot * p.kv_head * p.head_dim + i;
+        if constexpr (Fp8) {
+            static_cast<__nv_fp8_e4m3*>(const_cast<void*>(p.k_ptr))[dst] =
+                __nv_fp8_e4m3(ElemTrait<T>::to_float(nk[src]) * p.k_inv_scale);
+            static_cast<__nv_fp8_e4m3*>(const_cast<void*>(p.v_ptr))[dst] =
+                __nv_fp8_e4m3(ElemTrait<T>::to_float(nv[src]) * p.v_inv_scale);
+        } else {
+            static_cast<T*>(const_cast<void*>(p.k_ptr))[dst] = nk[src];
+            static_cast<T*>(const_cast<void*>(p.v_ptr))[dst] = nv[src];
+        }
     }
 }
 

@@ -1,26 +1,4 @@
-"""MLA attention dispatch (family "mla").
-
-Multi-head latent attention attends with Q/K of ``qk_head_dim`` and V of
-``v_head_dim``. The two widths differ by construction — DeepSeek-V3 pairs a
-192-wide key with a 128-wide value — which the generic ``attention`` operator
-cannot express, because it requires one width for all three. That is the whole
-reason this operator exists separately, and it is also why the absorbed decode
-path can attend over the latent: there V is the latent prefix, far narrower than
-the reconstructed value.
-
-The reference below is the only implementation. A fused absorbed-decode kernel
-was written and measured on an RTX 5060 Ti: it reached 0.4x-1.2x of torch's
-scaled dot product attention depending on cache length, because it walks the
-latent twice (scores, then values) while SDPA's decode kernel has a single-pass
-tuned path. It was therefore dropped rather than kept behind a flag, and the
-operator routes everything to torch. The dispatcher stays because selection,
-capability checks and the packed-segment contract are what the model layer and
-the test suite call into: a future kernel registers as one more branch in
-:meth:`MLADispatcher.select` without touching any caller.
-
-Layout: ``[batch, seq, heads, dim]`` with a batch axis. Packed batches pass
-``cu_seqlens`` and are attended segment by segment.
-"""
+"""MLA attention dispatch (operation "mla_attention", family "mla")."""
 
 from __future__ import annotations
 
@@ -45,7 +23,6 @@ from astrai.extension.runtime.operation import (
     needs_backward,
 )
 
-#: Implementations this operator can select; mirrors the backends on ``MLADispatcher``.
 _IMPLEMENTATIONS: Tuple[str, ...] = ("torch",)
 
 
@@ -59,7 +36,6 @@ def _torch_dense(
     window: Optional[Tuple[int, int]],
     mask: Optional[Tensor],
 ) -> Tensor:
-    """Scaled dot product attention with an independent V width."""
     n_rep = q.size(2) // k.size(2)
     if n_rep != 1:
         k, v = repeat_kv(k, n_rep), repeat_kv(v, n_rep)
@@ -91,23 +67,19 @@ def _torch_segments(
     is_causal: bool,
     scale: Optional[float],
 ) -> Tensor:
-    """Per-segment dense attention; documents never see each other."""
-    pieces = []
-    for start, end in zip(offsets, offsets[1:]):
-        if end == start:
-            continue
-        # Segments live on the sequence axis, so the batch axis is preserved.
-        pieces.append(
-            _torch_dense(
-                q[:, start:end],
-                k[:, start:end],
-                v[:, start:end],
-                is_causal=is_causal,
-                scale=scale,
-                window=None,
-                mask=None,
-            )
+    pieces = [
+        _torch_dense(
+            q[:, start:end],
+            k[:, start:end],
+            v[:, start:end],
+            is_causal=is_causal,
+            scale=scale,
+            window=None,
+            mask=None,
         )
+        for start, end in zip(offsets, offsets[1:])
+        if end > start
+    ]
     if not pieces:
         return q.new_zeros(*q.shape[:-1], v.size(-1))
     return torch.cat(pieces, dim=1)
@@ -124,25 +96,17 @@ def _torch_mla(
     mask: Optional[Tensor] = None,
     cu_seqlens: Optional[Sequence[int]] = None,
 ) -> Tensor:
-    """Reference path: torch scaled dot product attention, dense or segmented."""
     if cu_seqlens is None:
         return _torch_dense(
             q, k, v, is_causal=is_causal, scale=scale, window=window, mask=mask
         )
     return _torch_segments(
-        q,
-        k,
-        v,
-        [int(offset) for offset in cu_seqlens],
-        is_causal=is_causal,
-        scale=scale,
+        q, k, v, [int(o) for o in cu_seqlens], is_causal=is_causal, scale=scale
     )
 
 
 @dataclass(frozen=True)
 class MLASpec(OpSpec):
-    """What a candidate implementation has to accept."""
-
     qk_head_dim: int
     v_head_dim: int
     q_len: int
@@ -202,24 +166,7 @@ def mla_attention(
     mask: Optional[Tensor] = None,
     cu_seqlens: Optional[Sequence[int]] = None,
 ) -> Tensor:
-    """Dense or ragged attention with independent Q/K and V widths.
-
-    Args:
-        q: ``[batch, seq, heads, qk_head_dim]``.
-        k: ``[batch, seq, kv_heads, qk_head_dim]``.
-        v: ``[batch, seq, kv_heads, v_head_dim]``. ``v_head_dim`` may differ from
-            ``qk_head_dim``, which is what makes the materialized MLA path and
-            the absorbed latent path share this operator.
-        is_causal: bottom-right causal visibility.
-        scale: defaults to ``1 / sqrt(qk_head_dim)``.
-        window: ``(left, right)`` in tokens, ``-1`` unbounded.
-        mask: bool or additive mask broadcastable to ``[B, 1, S, S]``.
-        cu_seqlens: per-segment offsets; segments are attended independently.
-
-    Returns:
-        ``[batch, seq, heads, v_head_dim]``.
-    """
-    # Only reject ambiguous routing options here; implementations check tensors.
+    """Dense or ragged attention with independent Q/K and V head widths."""
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise ValueError("MLA attention expects [batch, seq, heads, dim] tensors")
     if q.size(0) != k.size(0) or k.size(0) != v.size(0):
@@ -235,7 +182,7 @@ def mla_attention(
     if cu_seqlens is not None:
         if window is not None or mask is not None:
             raise ValueError("ragged MLA attention takes neither window nor mask")
-        offsets = [int(offset) for offset in cu_seqlens]
+        offsets = [int(o) for o in cu_seqlens]
         if len(offsets) < 2 or offsets[0] != 0 or offsets[-1] != q.size(1):
             raise ValueError("cu_seqlens must start at zero and end at the token count")
         if any(a > b for a, b in zip(offsets, offsets[1:])):
@@ -248,12 +195,7 @@ def mla_attention(
         mask=mask,
         cu_seqlens=cu_seqlens,
     )
-    selected = _mla_dispatcher.dispatch(q, k, v, **options)
-    return selected(q, k, v, **options)
+    return _mla_dispatcher.dispatch(q, k, v, **options)(q, k, v, **options)
 
 
-__all__ = [
-    "MLADispatcher",
-    "MLASpec",
-    "mla_attention",
-]
+__all__ = ["MLADispatcher", "MLASpec", "mla_attention"]

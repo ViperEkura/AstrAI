@@ -52,7 +52,7 @@ class EngineCore:
         cache: Optional[BlockPool] = None,
         enable_cuda_graph: bool = True,
         policy_version: int = 0,
-        enable_overlap: bool = False,
+        enable_overlap: bool = True,
         page_size: Optional[int] = None,
         kv_tokens: Optional[int] = None,
         token_budget: Optional[int] = None,

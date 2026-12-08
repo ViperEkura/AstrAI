@@ -57,7 +57,7 @@ class InferenceEngine:
         max_seq_len: Optional[int] = None,
         cache: Optional[BlockPool] = None,
         enable_cuda_graph: bool = True,
-        enable_overlap: bool = False,
+        enable_overlap: bool = True,
         core: Optional[EngineCore] = None,
         generation_config=None,
     ):

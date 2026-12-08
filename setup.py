@@ -120,7 +120,10 @@ class _CMakeBuildExt(_build_ext):
                 stacklevel=2,
             )
 
-        cmake = shutil.which("cmake")
+        venv_cmake = Path(sys.executable).parent / (
+            "cmake.exe" if sys.platform == "win32" else "cmake"
+        )
+        cmake = str(venv_cmake) if venv_cmake.is_file() else shutil.which("cmake")
         if cmake is None:
             raise RuntimeError("cmake not found on PATH; install it to build kernels")
 

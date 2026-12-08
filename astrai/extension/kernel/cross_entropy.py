@@ -11,6 +11,10 @@ from torch import Tensor
 from torch.autograd.function import once_differentiable
 
 from astrai.extension.runtime.loader import is_available as _available
+from astrai.extension.runtime.loader import require_op
+
+_linear_ce_forward_op = require_op("cross_entropy", "linear_ce_forward")
+_linear_ce_backward_op = require_op("cross_entropy", "linear_ce_backward")
 
 
 def is_available() -> bool:
@@ -37,7 +41,7 @@ def _check(logits, targets, label_smoothing):
 class _LinearCrossEntropy(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, weight, targets, ignore_index, smoothing, chunk_size):
-        loss, dx, dw = torch.ops.astrai.linear_ce_forward(
+        loss, dx, dw = _linear_ce_forward_op(
             hidden,
             weight,
             targets,
@@ -56,7 +60,7 @@ class _LinearCrossEntropy(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_loss):
         dx_raw, dw_raw, hidden, weight = ctx.saved_tensors
-        dx, dw = torch.ops.astrai.linear_ce_backward(
+        dx, dw = _linear_ce_backward_op(
             dx_raw, dw_raw, grad_loss.float().contiguous(), hidden, weight
         )
         return (
@@ -102,7 +106,7 @@ def linear_cross_entropy(
     ):
         raise ValueError("chunk_size must be a positive integer")
     if not torch.is_grad_enabled():
-        return torch.ops.astrai.linear_ce_forward(
+        return _linear_ce_forward_op(
             hidden.contiguous(),
             weight.contiguous(),
             targets.contiguous(),

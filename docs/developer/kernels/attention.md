@@ -276,10 +276,10 @@ Interface contract:
   padded update; outputs at padded positions are zeroed. Prefill does not
   accept padding when returning a state for continued decoding.
 
-`GDN.prefill` and `GDN.decode_step` carry a `GatedDeltaNetState` (convolution window plus
+`GDN.prefill` and `GDN.decode_step` carry a `GDNState` (convolution window plus
 recurrent matrix) and are validated to reproduce the training forward token for
-token. `GDN.forward` still rejects a KV cache: the paged cache stores
-token-indexed K/V, not a recurrent matrix, and wiring a state pool is not done.
+token. Cached inference routes through slot-indexed `RecurrentStateStorage`
+attached to `PrefillKVCache` / `DecodeKVCache` (`GDN._forward_cached`).
 Packed documents are supported through `cu_seqlens`, which gathers the segments
 into a padded batch and runs one chunked pass, so a segment's state never sees
 the token before it.

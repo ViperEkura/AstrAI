@@ -7,9 +7,7 @@
 if(NOT DEFINED TORCH_HOME OR TORCH_HOME STREQUAL "")
     message(FATAL_ERROR "TORCH_HOME must point at site-packages/torch")
 endif()
-if(NOT DEFINED PYTHON_INCLUDE_DIR OR PYTHON_INCLUDE_DIR STREQUAL "")
-    message(FATAL_ERROR "PYTHON_INCLUDE_DIR must point at the Python headers")
-endif()
+# PYTHON_INCLUDE_DIR is optional for pure TORCH_LIBRARY modules (only used on Windows link path).
 if(NOT DEFINED PY_SOABI OR PY_SOABI STREQUAL "")
     message(FATAL_ERROR "PY_SOABI (the extension suffix, e.g. cp312-win_amd64) is required")
 endif()

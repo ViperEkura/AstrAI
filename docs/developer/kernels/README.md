@@ -217,10 +217,12 @@ so the machine stays usable (24 cores → 16 threads); full speed is sized so th
 build finishes soonest (24 cores → 24 threads). On a laptop that means louder
 fans and a hot chassis; on a server it means nothing at all.
 
-Compiled `_C_*` modules live directly in `astrai/extension/` (`.so` on Linux,
-`.pyd` on Windows). `runtime/loader.py` discovers them and imports each module
-lazily. A new native module needs a build entry and bindings; its Python
-wrapper and public API must also be added where applicable.
+Compiled `_C_*` libraries live directly in `astrai/extension/` (`.so` on Linux,
+`.pyd` on Windows). Each library registers its operators directly into
+`torch.ops.astrai` via `TORCH_LIBRARY_FRAGMENT` / `TORCH_LIBRARY_IMPL`.
+`runtime/loader.py` discovers and loads them eagerly with
+`torch.ops.load_library`, and exposes `require_op` for zero-overhead binding in
+`astrai/extension/kernel/`.
 
 
 
@@ -286,8 +288,8 @@ of model, cache, fallback, and backend-selection policy.
 
 `astrai.extension.kernel` is the low-level boundary around compiled extensions:
 
-- Wrappers are stateless and map Python arguments to pybind or
-  `torch.library.custom_op` calls.
+- Wrappers are stateless and bind directly to native `torch.ops.astrai.*`
+  operators via `require_op` (registered in C++ with `TORCH_LIBRARY_FRAGMENT`).
 - Wrappers validate kernel availability and raise `RuntimeError` when a
   requested extension was not built.
 - Wrappers do not choose another implementation, gather KV cache entries, or

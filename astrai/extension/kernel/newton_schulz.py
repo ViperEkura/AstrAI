@@ -8,6 +8,13 @@ import torch
 from torch import Tensor
 
 from astrai.extension.runtime.loader import is_available as _available
+from astrai.extension.runtime.loader import require_op
+
+_ns_tiles_op = require_op("newton_schulz", "ns_tiles")
+_ns_plan_op = require_op("newton_schulz", "ns_plan")
+_ns_syrk_out_op = require_op("newton_schulz", "ns_syrk_out")
+_ns_symm_out_op = require_op("newton_schulz", "ns_symm_out")
+_ns_iterate_op = require_op("newton_schulz", "ns_iterate")
 
 
 def is_available() -> bool:
@@ -16,7 +23,7 @@ def is_available() -> bool:
 
 def tiles(operation: str) -> List[Dict[str, Any]]:
     """Enumerate compiled GEMM recipes available to a symmetric operation."""
-    names, layouts_list, dims_list = torch.ops.astrai.ns_tiles(operation)
+    names, layouts_list, dims_list = _ns_tiles_op(operation)
     return [
         {
             "name": name,
@@ -46,7 +53,7 @@ def _plan(
     device: int,
     mode: str,
 ) -> Dict[str, Any]:
-    tile_names, sources, ints_list, floats_list = torch.ops.astrai.ns_plan(
+    tile_names, sources, ints_list, floats_list = _ns_plan_op(
         operation,
         rows,
         cols,
@@ -124,7 +131,7 @@ def syrk_out(
 ) -> None:
     """Write alpha * X X.T + beta * C; C must be fully symmetric."""
     options = {} if tile is None else {"tile": tile}
-    torch.ops.astrai.ns_syrk_out(x, output, addend, alpha, beta, **options)
+    _ns_syrk_out_op(x, output, addend, alpha, beta, **options)
 
 
 def symm_out(
@@ -142,7 +149,7 @@ def symm_out(
     options = {"raster": raster}
     if tile is not None:
         options["tile"] = tile
-    torch.ops.astrai.ns_symm_out(symmetric, x, output, addend, alpha, beta, **options)
+    _ns_symm_out_op(symmetric, x, output, addend, alpha, beta, **options)
 
 
 def iterate(
@@ -162,7 +169,7 @@ def iterate(
     trans = [1 if item[0] else 0 for item in choices]
     tile_names = [item[1] for item in choices]
     rasters = [int(item[2]) for item in choices]
-    return torch.ops.astrai.ns_iterate(
+    return _ns_iterate_op(
         x,
         gram,
         polynomial,

@@ -8,7 +8,7 @@ from torch import Tensor
 from astrai.config.model_config import AutoRegressiveLMConfig
 from astrai.model.automodel import AutoModel, ModelFactory
 from astrai.model.components.linear import LinearCrossEntropyHead
-from astrai.model.components.multimodal import (
+from astrai.model.components.vision import (
     DeepStack,
     Projector,
     VisionTower,

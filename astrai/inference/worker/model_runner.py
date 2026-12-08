@@ -27,6 +27,7 @@ from astrai.inference.worker.sample import (
 )
 from astrai.inference.worker.workspace import InferenceWorkspace
 from astrai.model.automodel import AutoModel
+from astrai.model.kv_cache import cache_layout_from_config
 
 logger = logging.getLogger(__name__)
 
@@ -213,11 +214,18 @@ class GPUModelRunner:
         # so the workspace is CUDA-graph-capture friendly — no allocation
         # during capture.
         config = model.config
+        layout = cache_layout_from_config(config)
         max_q_heads = config.num_attention_heads
-        head_dim = config.hidden_size // config.num_attention_heads
+        head_dim = layout.head_dim
+        self._n_kv_layers = layout.n_kv_layers
         graph_device = torch.device(self.device).type == "cuda"
-        self._graph_supported = graph_device and _attention_supports_graph(
-            head_dim, self.dtype
+        self._graph_supported = (
+            graph_device
+            and not layout.has_mla
+            and (
+                layout.n_kv_layers == 0
+                or _attention_supports_graph(head_dim, self.dtype)
+            )
         )
         self._workspace = InferenceWorkspace(
             max_batch_size=pool.max_batch_size,
@@ -502,7 +510,10 @@ class GPUModelRunner:
         use_graph = (
             self._graph_ctx.enabled
             and self._graph_supported
-            and _attention_supports_graph(self._workspace.head_dim, self.dtype)
+            and (
+                self._n_kv_layers == 0
+                or _attention_supports_graph(self._workspace.head_dim, self.dtype)
+            )
         )
         key = (b,)
         with (

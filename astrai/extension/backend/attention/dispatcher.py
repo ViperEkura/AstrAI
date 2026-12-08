@@ -10,21 +10,30 @@ from torch import Tensor
 from astrai.extension.backend.attention import cuda, flash
 from astrai.extension.backend.attention import torch as native
 from astrai.extension.backend.attention.common import AttentionSpec, is_causal_window
-from astrai.extension.runtime.operation import ExplicitSelectionError, OpDispatcher
+from astrai.extension.runtime.operation import (
+    Backend,
+    ExplicitSelectionError,
+    OpDispatcher,
+)
+from astrai.extension.runtime.operation import (
+    needs_backward as _needs_backward,
+)
 
 
 class AttentionDispatcher(OpDispatcher[AttentionSpec]):
-    @property
-    def operation(self) -> str:
-        return "attention"
+    operation = "attention"
+    backends = (
+        Backend("cuda", cuda.forward),
+        Backend("cuda_consistent", cuda.forward_consistent, auto=False),
+        Backend("flash", flash.forward),
+        Backend("torch", native.forward, aliases=("torch_native",)),
+    )
 
     def build_spec(
         self, q, k, v, mask, is_causal, scale=None, *, k_cache=None, window=None
     ):
         mode = "cache" if k_cache is not None else "varlen" if q.ndim == 3 else "dense"
-        needs_backward = torch.is_grad_enabled() and any(
-            t.requires_grad for t in (q, k, v)
-        )
+        needs_backward = _needs_backward(q, k, v)
         return AttentionSpec(
             device=q.device,
             dtype=q.dtype,

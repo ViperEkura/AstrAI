@@ -14,9 +14,10 @@ from astrai.extension.kernel import newton_schulz as cuda
 from astrai.extension.policy import newton_schulz as plan
 from astrai.extension.runtime.context import selection_cache_token
 from astrai.extension.runtime.operation import (
-    ExplicitSelectionError,
+    Backend,
     OpDispatcher,
     OpSpec,
+    needs_backward,
 )
 
 
@@ -124,8 +125,7 @@ def _matrix_spec(operation: str, spec_type, matrices, kwargs):
         device=x.device,
         dtype=x.dtype,
         phase="train" if torch.is_grad_enabled() else "infer",
-        needs_backward=torch.is_grad_enabled()
-        and any(bool(t.requires_grad) for t in operands),
+        needs_backward=needs_backward(*operands),
         shape=tuple(x.shape),
         layout=plan.layout(x),
         cuda_eligible=ax["cuda"],
@@ -133,56 +133,36 @@ def _matrix_spec(operation: str, spec_type, matrices, kwargs):
     )
 
 
-def _select_matrix(
-    operation: str,
-    spec: Union[SyrkSpec, SymmSpec],
-    choice: Any,
-    origin: str,
-) -> Callable[..., None]:
-    """SYRK and SYMM share shape planning, then select their own callable."""
+def _cuda_eligible(spec: Union[SyrkSpec, SymmSpec], *_: Any, **__: Any) -> bool:
+    return spec.cuda_eligible
 
-    cuda_op = cuda.syrk_out if operation == "syrk" else cuda.symm_out
-    torch_op = _torch_syrk if operation == "syrk" else _torch_symm
-    if choice == "torch" or choice is torch_op:
-        return torch_op
-    if (choice == "cuda" or choice is cuda_op) and spec.cuda_eligible:
-        return cuda_op
-    if choice == "measured" and spec.cuda_eligible and spec.measured:
-        return cuda_op
-    if choice is not None and origin in ("explicit", "context"):
-        raise ExplicitSelectionError(
-            f"Explicitly-set {operation} implementation {choice!r} "
-            "cannot handle this call"
-        )
-    return cuda_op if spec.cuda_eligible and spec.measured else torch_op
+
+def _cuda_measured(spec: Union[SyrkSpec, SymmSpec], *_: Any, **__: Any) -> bool:
+    return spec.cuda_eligible and spec.measured
 
 
 class SyrkDispatcher(OpDispatcher[SyrkSpec]):
-    @property
-    def operation(self) -> str:
-        return "syrk"
+    operation = "syrk"
+    backends = (
+        Backend("cuda", cuda.syrk_out, _cuda_eligible, auto=False),
+        Backend("measured", cuda.syrk_out, _cuda_measured),
+        Backend("torch", _torch_syrk),
+    )
 
     def build_spec(self, *matrices: Tensor, **kwargs: Any) -> SyrkSpec:
         return _matrix_spec("syrk", SyrkSpec, matrices, kwargs)
 
-    def select(
-        self, spec: SyrkSpec, choice: Any, origin: str, *matrices: Tensor, **kwargs: Any
-    ) -> Callable[..., None]:
-        return _select_matrix("syrk", spec, choice, origin)
-
 
 class SymmDispatcher(OpDispatcher[SymmSpec]):
-    @property
-    def operation(self) -> str:
-        return "symm"
+    operation = "symm"
+    backends = (
+        Backend("cuda", cuda.symm_out, _cuda_eligible, auto=False),
+        Backend("measured", cuda.symm_out, _cuda_measured),
+        Backend("torch", _torch_symm),
+    )
 
     def build_spec(self, *matrices: Tensor, **kwargs: Any) -> SymmSpec:
         return _matrix_spec("symm", SymmSpec, matrices, kwargs)
-
-    def select(
-        self, spec: SymmSpec, choice: Any, origin: str, *matrices: Tensor, **kwargs: Any
-    ) -> Callable[..., None]:
-        return _select_matrix("symm", spec, choice, origin)
 
 
 _SYRK_DISPATCHER = SyrkDispatcher()

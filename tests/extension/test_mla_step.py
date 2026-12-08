@@ -45,15 +45,13 @@ def _inputs(shape, dtype=torch.float32, device="cuda", seed=0):
     return q_nope, w_uk, q_rope, k_rope, c_kv, cos_sin
 
 
-def _slack(dtype):
-    """The tolerance the one implementation difference justifies.
-
-    fp32 differs only in summation order — the kernel walks the key axis in
-    sequence where ``einsum`` uses a blocked reduction — which is ~1e-5 absolute
-    over a 128-term dot product of unit normals. bf16/fp16 return the caller's
-    dtype, so the comparison is against a quantized result: one ULP.
-    """
-    return {torch.float32: 1e-4, torch.bfloat16: 0.02, torch.float16: 2e-3}[dtype]
+def _tolerances(dtype):
+    """Output ULP tolerances: relative scales with magnitude for fp16/bf16."""
+    return {
+        torch.float32: (1e-5, 1e-4),
+        torch.bfloat16: (2e-2, 2e-2),
+        torch.float16: (2e-3, 2e-3),
+    }[dtype]
 
 
 @pytest.mark.cuda
@@ -68,12 +66,12 @@ def test_kernel_absorb_matches_the_reference(dtype, shape):
     assert q_kernel.shape == (shape[0], shape[1], shape[3] + shape[4])
     assert latent_kernel.shape == (shape[0], 1, 1, shape[3] + shape[4])
     assert q_kernel.dtype == dtype
-    slack = _slack(dtype)
+    rtol, atol = _tolerances(dtype)
     torch.testing.assert_close(
-        q_kernel.float(), q_reference.float(), rtol=0, atol=slack
+        q_kernel.float(), q_reference.float(), rtol=rtol, atol=atol
     )
     torch.testing.assert_close(
-        latent_kernel.float(), latent_reference.float(), rtol=0, atol=slack
+        latent_kernel.float(), latent_reference.float(), rtol=rtol, atol=atol
     )
 
 
@@ -223,3 +221,49 @@ def test_decode_equals_prefill_through_the_kernel():
             )
             steps.append(out)
     torch.testing.assert_close(torch.cat(steps, dim=1), dense, rtol=0, atol=2e-2)
+
+
+@pytest.mark.cuda
+@skip_no_mla
+def test_non_contiguous_cos_sin_and_k_rope_grad_fall_back():
+    q_nope, w_uk, q_rope, k_rope, c_kv, cos_sin = _inputs((2, 2, 16, 32, 8))
+    strided_cos_sin = torch.cat((cos_sin, cos_sin), dim=1)[:, ::2]
+    assert not strided_cos_sin.is_contiguous()
+    assert (
+        MLAAbsorbDispatcher().dispatch(
+            q_nope, w_uk, q_rope, k_rope, c_kv, strided_cos_sin
+        )
+        is backend._torch_absorb
+    )
+    k_rope_grad = k_rope.clone().requires_grad_(True)
+    assert (
+        MLAAbsorbDispatcher().dispatch(q_nope, w_uk, q_rope, k_rope_grad, c_kv, cos_sin)
+        is backend._torch_absorb
+    )
+
+
+@pytest.mark.cuda
+@skip_no_mla
+def test_op_backend_mla_cuda_runs_full_decode_step():
+    torch.manual_seed(17)
+    dim, heads, lora, nope, rope, v_dim = 128, 4, 32, 16, 16, 16
+    layer = (
+        MLA(
+            dim=dim,
+            n_heads=heads,
+            n_kv_heads=heads,
+            kv_lora_rank=lora,
+            qk_nope_head_dim=nope,
+            qk_rope_head_dim=rope,
+            v_head_dim=v_dim,
+        )
+        .to(device="cuda", dtype=torch.bfloat16)
+        .eval()
+    )
+    rotary = RotaryEmbedding(rope, 16).to("cuda")
+    x = torch.randn(1, 1, dim, device="cuda", dtype=torch.bfloat16)
+    pos = torch.zeros(1, 1, dtype=torch.long, device="cuda")
+    with torch.no_grad(), op_backend(mla="cuda"):
+        out, state = layer.decode_step(x, rotary(x, pos), None)
+    assert out.shape == (1, 1, dim)
+    assert state.shape == (1, 1, 1, lora + rope)

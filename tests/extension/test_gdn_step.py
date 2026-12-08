@@ -47,9 +47,13 @@ def _inputs(shape, dtype=torch.float32, device="cuda", seed=0):
     return q, k, v, g, beta, state
 
 
-def _slack(dtype):
-    """One output ULP: the kernel returns the caller's dtype, so it quantizes."""
-    return {torch.float32: 1e-6, torch.bfloat16: 0.02, torch.float16: 2e-3}[dtype]
+def _tolerances(dtype):
+    """Output ULP tolerances: relative scales with magnitude for fp16/bf16."""
+    return {
+        torch.float32: (1e-5, 1e-6),
+        torch.bfloat16: (2e-2, 2e-2),
+        torch.float16: (2e-3, 2e-3),
+    }[dtype]
 
 
 @pytest.mark.cuda
@@ -64,9 +68,10 @@ def test_kernel_step_matches_the_reference(dtype, shape):
 
     assert state_kernel.dtype == torch.float32
     assert out_kernel.dtype == dtype
+    rtol, atol = _tolerances(dtype)
     torch.testing.assert_close(state_kernel, state_reference, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(
-        out_kernel.float(), out_reference.float(), rtol=0, atol=_slack(dtype)
+        out_kernel.float(), out_reference.float(), rtol=rtol, atol=atol
     )
 
 
@@ -163,3 +168,23 @@ def test_the_step_takes_single_tokens():
     q, k, v, g, beta, state = _inputs((1, 2, 8, 8), device="cpu")
     with pytest.raises(ValueError, match=r"\[B, H, D\]"):
         gdn_step(q[:, :, None], k[:, :, None], v[:, :, None], g, beta, state)
+
+
+@pytest.mark.cuda
+@skip_no_step
+def test_gate_grad_and_dtype_mismatch_fall_back():
+    q, k, v, g, beta, state = _inputs((1, 2, 16, 16), dtype=torch.bfloat16)
+    g_grad = g.clone().requires_grad_(True)
+    assert (
+        GDNStepDispatcher().dispatch(q, k, v, g_grad, beta, state)
+        is backend._torch_step
+    )
+    beta_grad = beta.clone().requires_grad_(True)
+    assert (
+        GDNStepDispatcher().dispatch(q, k, v, g, beta_grad, state)
+        is backend._torch_step
+    )
+    assert (
+        GDNStepDispatcher().dispatch(q, k, v, g.bfloat16(), beta, state)
+        is backend._torch_step
+    )

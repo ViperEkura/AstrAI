@@ -83,6 +83,9 @@ class InferenceWorkspace:
             self.req_pool_indices = torch.empty(
                 (max_batch_size,), dtype=torch.int32, device=device
             )
+            self.req_slots = torch.empty(
+                (max_batch_size,), dtype=torch.long, device=device
+            )
             self.cache_seqlens = torch.empty(
                 max_batch_size, dtype=torch.int32, device=device
             )
@@ -134,9 +137,9 @@ class InferenceWorkspace:
             with torch.inference_mode(False):
                 self.page_table = table.new_empty((self.max_batch_size, table.size(1)))
         if changed:
-            self.req_pool_indices[:b].copy_(
-                torch.as_tensor(rows, dtype=torch.int32, device=self.device)
-            )
+            row_tensor = torch.as_tensor(rows, dtype=torch.int32, device=self.device)
+            self.req_pool_indices[:b].copy_(row_tensor)
+            self.req_slots[:b].copy_(row_tensor)
         if changed or version != self._page_version:
             torch.index_select(
                 table, 0, self.req_pool_indices[:b], out=self.page_table[:b]
@@ -155,6 +158,9 @@ class InferenceWorkspace:
                     self.ml_part,
                     self.output,
                     layer_views=storage.layer_views,
+                    layer_indices=storage.layer_indices,
+                    req_indices=self.req_slots[:b],
+                    recurrent=pool.recurrent,
                 )
             past = self._decode.cache_seqlens
             if reuse and all(
@@ -195,6 +201,9 @@ class InferenceWorkspace:
             cu_seqlens_q,
             q_len=q_len,
             layer_views=storage.layer_views,
+            layer_indices=storage.layer_indices,
+            req_indices=self.req_slots[:b],
+            recurrent=pool.recurrent,
         )
 
     def fill_input_ids(self, ids: "list[int]") -> Tensor:

@@ -22,6 +22,7 @@ from astrai.inference.core.scheduler import Scheduler
 from astrai.inference.core.versioning import PolicyVersionGuard
 from astrai.inference.worker.model_runner import GPUModelRunner, select_inference_ops
 from astrai.model.automodel import AutoModel
+from astrai.model.kv_cache import cache_layout_from_config
 from astrai.tokenize.tokenizer import AutoTokenizer
 
 logger = logging.getLogger(__name__)
@@ -79,14 +80,18 @@ class EngineCore:
                 pool_kwargs["page_size"] = page_size
             if kv_tokens is not None:
                 pool_kwargs["n_tokens"] = kv_tokens
+            layout = cache_layout_from_config(config)
             cache = BlockPool(
-                n_layers=config.num_hidden_layers,
-                n_kv_heads=config.num_key_value_heads,
-                head_dim=config.hidden_size // config.num_attention_heads,
+                n_layers=layout.n_kv_layers,
+                n_kv_heads=layout.n_kv_heads,
+                head_dim=layout.head_dim,
                 max_batch_size=max_batch_size,
                 max_seq_len=self.max_seq_len,
                 device=self.device,
                 dtype=self.dtype,
+                kv_layer_indices=layout.kv_layer_indices,
+                recurrent_spec=layout.recurrent_spec,
+                recurrent_layer_indices=layout.recurrent_layer_indices,
                 **pool_kwargs,
             )
         self.scheduler = Scheduler(

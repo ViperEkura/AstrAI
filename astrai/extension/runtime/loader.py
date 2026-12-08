@@ -48,6 +48,8 @@ def _try_load(name: str) -> object:
             required = {
                 "rotary_emb": ("rotary_emb", "rotary_emb_backward"),
                 "swiglu": ("swiglu", "swiglu_backward"),
+                "gated_deltanet": ("gated_deltanet_fwd", "gated_deltanet_step"),
+                "mla": ("mla_absorb_step",),
             }.get(name, ())
             missing = [
                 symbol for symbol in required if not hasattr(_modules[name], symbol)

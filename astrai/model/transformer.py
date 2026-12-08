@@ -8,9 +8,9 @@ from astrai.config.model_config import AutoRegressiveLMConfig
 from astrai.model.components.decoder_block import DecoderBlock
 from astrai.model.components.embedding import Embedding
 from astrai.model.components.initialization import should_initialize
-from astrai.model.components.multimodal import DeepStack
 from astrai.model.components.norm import RMSNorm
 from astrai.model.components.rope import RotaryEmbedding
+from astrai.model.components.vision import DeepStack
 from astrai.model.kv_cache import KVCache
 from astrai.model.masking import (
     prepare_decoder_masks,

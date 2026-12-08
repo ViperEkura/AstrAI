@@ -25,7 +25,7 @@ Layout: ``[batch, seq, heads, dim]`` with a batch axis. Packed batches pass
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -38,16 +38,14 @@ from astrai.extension.backend.attention.torch import (
     _window_is_causal_only,
     window_visibility,
 )
-from astrai.extension.backend.rotary import apply_rotary_emb
-from astrai.extension.kernel.mla import mla_absorb_step as _cuda_absorb_kernel
-from astrai.extension.runtime.loader import is_available
 from astrai.extension.runtime.operation import (
-    ExplicitSelectionError,
+    Backend,
     OpDispatcher,
     OpSpec,
+    needs_backward,
 )
 
-#: Implementations this operator can select; mirrors the branches in ``select``.
+#: Implementations this operator can select; mirrors the backends on ``MLADispatcher``.
 _IMPLEMENTATIONS: Tuple[str, ...] = ("torch",)
 
 
@@ -155,13 +153,13 @@ class MLASpec(OpSpec):
 
     @property
     def operation(self) -> str:
-        return "mla"
+        return "mla_attention"
 
 
 class MLADispatcher(OpDispatcher[MLASpec]):
-    @property
-    def operation(self) -> str:
-        return "mla"
+    operation = "mla_attention"
+    family = "mla"
+    backends = (Backend("torch", _torch_mla),)
 
     def build_spec(
         self,
@@ -179,8 +177,7 @@ class MLADispatcher(OpDispatcher[MLASpec]):
             device=q.device,
             dtype=q.dtype,
             phase="train" if torch.is_grad_enabled() else "infer",
-            needs_backward=torch.is_grad_enabled()
-            and any(t.requires_grad for t in (q, k, v)),
+            needs_backward=needs_backward(q, k, v),
             qk_head_dim=q.size(-1),
             v_head_dim=v.size(-1),
             q_len=q.size(1),
@@ -189,32 +186,6 @@ class MLADispatcher(OpDispatcher[MLASpec]):
             windowed=window is not None,
             is_causal=bool(is_causal),
         )
-
-    def select(
-        self,
-        spec: MLASpec,
-        choice: Any,
-        origin: str,
-        *args: Any,
-        **kwargs: Any,
-    ):
-        if choice == "torch" or choice is _torch_mla:
-            return _torch_mla
-        if callable(choice):
-            supports = getattr(choice, "supports_call", None)
-            if supports is None or supports(spec):
-                return choice
-            if origin in ("explicit", "context"):
-                raise ExplicitSelectionError(
-                    "Explicitly-set mla implementation cannot handle this call"
-                )
-            return _torch_mla
-        if origin in ("explicit", "context"):
-            raise ValueError(
-                f"Unknown mla implementation: {choice!r}; "
-                f"available: {', '.join(_IMPLEMENTATIONS)}"
-            )
-        return _torch_mla
 
 
 _mla_dispatcher = MLADispatcher()
@@ -281,185 +252,8 @@ def mla_attention(
     return selected(q, k, v, **options)
 
 
-def _torch_absorb(
-    q_nope: Tensor,
-    w_uk: Tensor,
-    q_rope: Tensor,
-    k_rope: Tensor,
-    c_kv: Tensor,
-    cos_sin: Tensor,
-    scale: float,
-) -> Tuple[Tensor, Tensor]:
-    """Reference preparation for an absorbed decode token.
-
-    ``q_nope @ W_UK`` per head, both rotary slices rotated, and the ``[c_kv |
-    rope(k_rope)]`` row the cache stores — the three pieces the kernel fuses.
-    """
-    absorbed = (torch.einsum("bhd,hdk->bhk", q_nope.float(), w_uk.float()) * scale).to(
-        q_nope.dtype
-    )
-    table = cos_sin.unsqueeze(1)  # [B, 1, rope/2, 2]
-    rotated_q = apply_rotary_emb(q_rope.unsqueeze(1), table).squeeze(1)
-    rotated_k = apply_rotary_emb(k_rope[:, None, None, :], table).squeeze(1).squeeze(-2)
-    q_absorbed = torch.cat((absorbed, rotated_q), dim=-1)
-    latent = torch.cat((c_kv, rotated_k), dim=-1).view(c_kv.size(0), 1, 1, -1)
-    return q_absorbed, latent
-
-
-def _cuda_absorb(
-    q_nope: Tensor,
-    w_uk: Tensor,
-    q_rope: Tensor,
-    k_rope: Tensor,
-    c_kv: Tensor,
-    cos_sin: Tensor,
-    scale: float,
-) -> Tuple[Tensor, Tensor]:
-    """Kernel preparation: the same three pieces in one launch."""
-    return _cuda_absorb_kernel(
-        q_nope, w_uk, q_rope, k_rope, c_kv, cos_sin, scale, q_rope.shape[-1]
-    )
-
-
-@dataclass(frozen=True)
-class MLAAbsorbSpec(OpSpec):
-    """What a candidate absorb implementation has to accept."""
-
-    heads: int
-    nope: int
-    lora: int
-    rope: int
-
-    @property
-    def operation(self) -> str:
-        return "mla"
-
-
-class MLAAbsorbDispatcher(OpDispatcher[MLAAbsorbSpec]):
-    @property
-    def operation(self) -> str:
-        return "mla"
-
-    def build_spec(
-        self,
-        q_nope: Tensor,
-        w_uk: Tensor,
-        q_rope: Tensor,
-        k_rope: Tensor,
-        c_kv: Tensor,
-        cos_sin: Tensor,
-        scale: float = 1.0,
-    ) -> MLAAbsorbSpec:
-        return MLAAbsorbSpec(
-            device=q_nope.device,
-            dtype=q_nope.dtype,
-            phase="train" if torch.is_grad_enabled() else "infer",
-            needs_backward=torch.is_grad_enabled()
-            and any(t.requires_grad for t in (q_nope, w_uk, q_rope, c_kv)),
-            heads=q_nope.shape[1],
-            nope=q_nope.shape[2],
-            lora=w_uk.shape[2],
-            rope=q_rope.shape[2],
-        )
-
-    def select(
-        self,
-        spec: MLAAbsorbSpec,
-        choice: Any,
-        origin: str,
-        *tensors: Any,
-        scale: float = 1.0,
-    ):
-        if choice == "torch" or choice is _torch_absorb:
-            return _torch_absorb
-        if choice is None or choice == "cuda" or choice is _cuda_absorb:
-            if _absorb_cuda_capable(spec, *tensors):
-                return _cuda_absorb
-            if choice is not None and origin in ("explicit", "context"):
-                raise ExplicitSelectionError(
-                    "Explicitly-set mla cuda cannot handle this absorb call"
-                )
-            return _torch_absorb
-        if callable(choice):
-            supports = getattr(choice, "supports_call", None)
-            if supports is None or supports(spec):
-                return choice
-            if origin in ("explicit", "context"):
-                raise ExplicitSelectionError(
-                    "Explicitly-set mla implementation cannot handle this absorb call"
-                )
-            return _torch_absorb
-        if origin in ("explicit", "context"):
-            raise ValueError(
-                f"Unknown mla implementation: {choice!r}; "
-                f"available: {', '.join(_IMPLEMENTATIONS)}"
-            )
-        return _torch_absorb
-
-
-def _absorb_cuda_capable(spec: MLAAbsorbSpec, *tensors: Any) -> bool:
-    """Whether the fused absorb kernel accepts this call.
-
-    It is forward-only, covers the three activation dtypes the layer produces,
-    and needs the rotary width to be a whole number of interleaved pairs. The
-    outer axes stay strided: these tensors are slices of wider projections, so
-    demanding contiguity would silently exclude every real call — only the
-    innermost axis has to be dense.
-    """
-    return (
-        spec.device.type == "cuda"
-        and spec.dtype in (torch.float32, torch.bfloat16, torch.float16)
-        and not spec.needs_backward
-        and spec.heads >= 1
-        and spec.nope >= 1
-        and spec.lora >= 1
-        and spec.rope >= 2
-        and spec.rope % 2 == 0
-        and all(t.stride(-1) == 1 for t in tensors)
-        and is_available("mla")
-    )
-
-
-_mla_absorb_dispatcher = MLAAbsorbDispatcher()
-
-
-def mla_absorb_step(
-    q_nope: Tensor,
-    w_uk: Tensor,
-    q_rope: Tensor,
-    k_rope: Tensor,
-    c_kv: Tensor,
-    cos_sin: Tensor,
-    *,
-    scale: float = 1.0,
-) -> Tuple[Tensor, Tensor]:
-    """Prepare one absorbed decode token in a single operator call.
-
-    Args:
-        q_nope: ``[B, H, nope]``, the non-rotary query.
-        w_uk: ``[H, nope, lora]``, the key-up half of ``kv_b_proj``.
-        q_rope: ``[B, H, rope]``, the rotary half of the query.
-        k_rope: ``[B, rope]``, the one rotary key every head shares.
-        c_kv: ``[B, lora]``, the normalized latent.
-        cos_sin: ``[B, rope/2, 2]`` fp32, the current position's table.
-        scale: pre-applied to the absorbed query. The default leaves the
-            attention scale to the attention call, as the reference does.
-
-    Returns:
-        ``(q_absorbed [B, H, lora + rope], latent [B, 1, 1, lora + rope])``.
-    """
-    options = {"scale": scale}
-    selected = _mla_absorb_dispatcher.dispatch(
-        q_nope, w_uk, q_rope, k_rope, c_kv, cos_sin, **options
-    )
-    return selected(q_nope, w_uk, q_rope, k_rope, c_kv, cos_sin, **options)
-
-
 __all__ = [
-    "MLAAbsorbDispatcher",
-    "MLAAbsorbSpec",
     "MLADispatcher",
     "MLASpec",
-    "mla_absorb_step",
     "mla_attention",
 ]

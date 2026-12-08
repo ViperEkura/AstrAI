@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -12,9 +11,10 @@ from torch import Tensor
 from astrai.extension.kernel.swiglu import swiglu as fused_swiglu
 from astrai.extension.runtime.loader import is_available
 from astrai.extension.runtime.operation import (
-    ExplicitSelectionError,
+    Backend,
     OpDispatcher,
     OpSpec,
+    needs_backward,
 )
 
 
@@ -45,48 +45,23 @@ def _cuda_supports(spec: SwiGLUSpec, up: Tensor, gate: Tensor) -> bool:
 
 
 class SwiGLUDispatcher(OpDispatcher[SwiGLUSpec]):
-    @property
-    def operation(self) -> str:
-        return "swiglu"
+    operation = "swiglu"
+    backends = (
+        Backend("cuda", fused_swiglu, _cuda_supports),
+        Backend("torch", _torch_swiglu),
+    )
 
     def build_spec(self, up: Tensor, gate: Tensor) -> SwiGLUSpec:
         return SwiGLUSpec(
             device=up.device,
             dtype=up.dtype,
             phase="train" if torch.is_grad_enabled() else "infer",
-            needs_backward=torch.is_grad_enabled()
-            and bool(up.requires_grad or gate.requires_grad),
+            needs_backward=needs_backward(up, gate),
             hidden_dim=up.shape[-1],
             layout="contiguous"
             if up.is_contiguous() and gate.is_contiguous()
             else "strided",
         )
-
-    def select(
-        self,
-        spec: SwiGLUSpec,
-        choice: Any,
-        origin: str,
-        up: Tensor,
-        gate: Tensor,
-    ):
-        if choice == "torch" or choice is _torch_swiglu:
-            return _torch_swiglu
-        if choice is None or choice == "cuda" or choice is fused_swiglu:
-            if _cuda_supports(spec, up, gate):
-                return fused_swiglu
-            if choice is None:
-                return _torch_swiglu
-        elif callable(choice):
-            supports = getattr(choice, "supports_call", None)
-            if supports is None or supports(up, gate):
-                return choice
-        if origin in ("explicit", "context"):
-            raise ExplicitSelectionError(
-                f"Explicitly-set swiglu implementation {choice!r} "
-                "cannot handle this call"
-            )
-        return _torch_swiglu
 
 
 _swiglu_dispatcher = SwiGLUDispatcher()

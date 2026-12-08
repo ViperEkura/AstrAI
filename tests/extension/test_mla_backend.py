@@ -82,15 +82,27 @@ def test_an_unknown_choice_names_what_is_available():
     q, k, v = _inputs()
     with (
         pytest.raises(ValueError, match="available: torch"),
-        op_backend(mla="cuda"),
+        op_backend(mla_attention="cuda"),
     ):
         mla_attention(q, k, v)
+    with (
+        pytest.raises(ValueError, match="available: torch"),
+        op_backend(mla="unknown"),
+    ):
+        mla_attention(q, k, v)
+
+
+def test_family_cuda_choice_allows_mla_attention_fallback():
+    """Family-level mla='cuda' selects CUDA for absorb without breaking mla_attention."""
+    q, k, v = _inputs()
+    with op_backend(mla="cuda"):
+        assert MLADispatcher().dispatch(q, k, v) is backend._torch_mla
 
 
 def test_spec_records_the_widths_and_the_mode():
     q, k, v = _inputs()
     spec = MLADispatcher().build_spec(q, k, v, cu_seqlens=[0, 6])
-    assert spec.operation == "mla"
+    assert spec.operation == "mla_attention"
     assert (spec.qk_head_dim, spec.v_head_dim) == (8, 5)
     assert spec.q_len == 6
     assert spec.mode == "ragged" and not spec.masked and not spec.windowed

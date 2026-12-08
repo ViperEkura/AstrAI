@@ -1,18 +1,28 @@
+from astrai.extension.backend.mla import mla_attention
 from astrai.extension.backend.rotary import apply_rotary_emb
-from astrai.model.components.attention import GDN, GQA, MLA, GDNState
+from astrai.model.components.attention import (
+    GDN,
+    GQA,
+    MLA,
+    GDNState,
+    absorb_query,
+    fold_output_projection,
+    latent_attention,
+    split_kv_b_projection,
+)
 from astrai.model.components.conv import Conv1d
 from astrai.model.components.decoder_block import DecoderBlock
 from astrai.model.components.embedding import Embedding
 from astrai.model.components.linear import Linear
-from astrai.model.components.mla_ops import (
-    absorb_query,
-    fold_output_projection,
-    latent_attention,
-    mla_attention,
-    split_kv_b_projection,
-)
 from astrai.model.components.mlp import MLP, DeepSeekMoE
-from astrai.model.components.multimodal import (
+from astrai.model.components.norm import RMSNorm
+from astrai.model.components.rope import (
+    ROPE_SCALING_TYPES,
+    RotaryEmbedding,
+    get_rotary_emb,
+    ntk_base,
+)
+from astrai.model.components.vision import (
     DeepStack,
     PatchEmbed,
     Projector,
@@ -22,13 +32,6 @@ from astrai.model.components.multimodal import (
     VisionRotaryEmbedding,
     VisionTower,
     scatter_visual_embeddings,
-)
-from astrai.model.components.norm import RMSNorm
-from astrai.model.components.rope import (
-    ROPE_SCALING_TYPES,
-    RotaryEmbedding,
-    get_rotary_emb,
-    ntk_base,
 )
 
 __all__ = [

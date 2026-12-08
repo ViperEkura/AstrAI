@@ -1,6 +1,6 @@
 """Physical KV storage and request allocation lifecycle."""
 
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -11,7 +11,7 @@ from astrai.inference.core.cache.pages import (
     RequestPageTable,
 )
 from astrai.inference.core.request import Request
-from astrai.model.kv_cache import KVStorage
+from astrai.model.kv_cache import KVStorage, RecurrentSpec, RecurrentStateStorage
 
 
 class BlockPool:
@@ -32,6 +32,10 @@ class BlockPool:
         dtype: torch.dtype,
         page_size: int = 1,
         n_tokens: Optional[int] = None,
+        kv_layer_indices: Optional[Tuple[Optional[int], ...]] = None,
+        recurrent_spec: Optional[RecurrentSpec] = None,
+        recurrent_layer_indices: Optional[Tuple[Optional[int], ...]] = None,
+        enable_prefix_cache: Optional[bool] = None,
     ):
         if page_size <= 0:
             raise ValueError("page_size must be positive")
@@ -42,6 +46,7 @@ class BlockPool:
         self.dtype = dtype
         self.n_kv_heads = n_kv_heads
         self.head_dim = head_dim
+        self.kv_layer_indices = kv_layer_indices
 
         self.contiguous = n_tokens is None
         pages_per_req = (max_seq_len + page_size - 1) // page_size
@@ -52,12 +57,35 @@ class BlockPool:
             raise ValueError("KV cache token count exceeds the int32 slot index limit")
 
         self._storage = KVStorage(
-            self.n_tokens, n_layers, page_size, n_kv_heads, head_dim, device, dtype
+            self.n_tokens,
+            n_layers,
+            page_size,
+            n_kv_heads,
+            head_dim,
+            device,
+            dtype,
+            layer_indices=kv_layer_indices,
+        )
+        self._recurrent = (
+            RecurrentStateStorage(
+                recurrent_spec,
+                max_batch_size,
+                device,
+                dtype,
+                layer_indices=recurrent_layer_indices,
+            )
+            if recurrent_spec is not None
+            else None
         )
         self.req_pool = RequestPageTable(max_batch_size, pages_per_req, device)
 
         self.allocator = None
         self.prefix = None
+        use_prefix = (
+            (recurrent_spec is None)
+            if enable_prefix_cache is None
+            else enable_prefix_cache
+        )
         if self.contiguous:
             self.req_pool.page_table.copy_(
                 torch.arange(
@@ -66,9 +94,13 @@ class BlockPool:
             )
         else:
             self.allocator = Allocator(self.n_tokens // page_size)
-            if page_size > 1:
+            if page_size > 1 and use_prefix:
                 self.prefix = RadixCache(page_size)
                 self.allocator.on_evict = self.prefix.evict
+
+    @property
+    def recurrent(self) -> Optional[RecurrentStateStorage]:
+        return self._recurrent
 
 
 class KVCacheManager:
@@ -141,6 +173,8 @@ class KVCacheManager:
                 self._states[key] = state
                 request.cache_slot = state.req_idx
                 request.cached_tokens = state.published * self._page_size
+                if self.pool.recurrent is not None:
+                    self.pool.recurrent.reset_slots([state.req_idx])
             state.length = end
             results.append(True)
         if dirty:
@@ -189,6 +223,8 @@ class KVCacheManager:
                 pages, self._prefix.has_page if self._prefix else None
             )
         if slots:
+            if self.pool.recurrent is not None:
+                self.pool.recurrent.reset_slots(slots)
             self._req_pool.free(slots)
 
     @property

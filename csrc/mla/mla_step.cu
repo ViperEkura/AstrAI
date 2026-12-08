@@ -9,10 +9,6 @@
  *  - ``rope(q_rope)`` and ``rope(k_rope)``, two rotations of a single token;
  *  - the ``[c_kv | rope(k_rope)]`` row the cache stores, built by two cats.
  *
- * Measured at DeepSeek-ish widths they cost 103-123 us per decode token against
- * a ~5 us bandwidth floor for the weight read alone; the rest is the fp32 copy
- * of the weight that ``einsum`` makes and five launch round trips.
- *
  * One block owns (batch, head, 32 latent columns) and a lane owns one column, so
  * the weight row for 32 neighbouring columns is one coalesced transaction per
  * key row. The rotary slices and the latent row carry no latent column axis, so
@@ -25,25 +21,17 @@
 #include <cmath>
 #include <limits>
 
+#include <api/torch/dispatch.cuh>
 #include <api/torch/mla.h>
-#include <utils/element.cuh>
+#include <datatype/element.cuh>
 #include <utils/launch.cuh>
 
 namespace {
 
-//: Latent columns per block, and the block's thread count: one column per lane.
 constexpr int kTileColumns = 32;
 
-using astrai::detail::from_float;
-using astrai::detail::to_float;
+using astrai::ElemTrait;
 
-/*
- * The projections this operator consumes are slices of a wider tensor — the
- * query's rotary half is the tail of the same [nope | rope] block, the latent is
- * the head of ``[c_kv | k_rope]`` — so their outer strides are not the widths.
- * Carrying the strides keeps the kernel copy-free; every last axis is still
- * contiguous, which is what the coalescing depends on.
- */
 struct AbsorbStrides {
     int q_nope_batch;
     int q_nope_head;
@@ -63,34 +51,26 @@ __global__ void mla_absorb_step_kernel(const T* __restrict__ q_nope,
                                        T* __restrict__ q_absorbed, T* __restrict__ latent,
                                        int heads, int nope, int lora, int rope, float scale,
                                        AbsorbStrides strides) {
-    const int bh = blockIdx.y;  // batch * heads
+    const int bh = blockIdx.y;
     const int batch = bh / heads;
     const int head = bh % heads;
     const int column = blockIdx.x * kTileColumns + threadIdx.x;
     const bool live = column < lora;
     const int absorbed_width = lora + rope;
 
-    const T* q_nope_row =
-        q_nope + batch * strides.q_nope_batch + head * strides.q_nope_head;
-    const T* q_rope_row =
-        q_rope + batch * strides.q_rope_batch + head * strides.q_rope_head;
+    const T* q_nope_row = q_nope + batch * strides.q_nope_batch + head * strides.q_nope_head;
+    const T* q_rope_row = q_rope + batch * strides.q_rope_batch + head * strides.q_rope_head;
 
-    // Absorption: q_absorbed[b, h, :lora] = scale * (q_nope[b, h, :] @ W_UK[h]).
     if (live) {
         const T* weight = w_uk + (head * nope) * lora + column;
         float sum = 0.0f;
         for (int r = 0; r < nope; ++r) {
-            sum = fmaf(to_float(q_nope_row[r]), to_float(weight[r * lora]), sum);
+            sum = fmaf(ElemTrait<T>::to_float(q_nope_row[r]),
+                       ElemTrait<T>::to_float(weight[r * lora]), sum);
         }
-        from_float(q_absorbed + bh * absorbed_width + column, sum * scale);
+        q_absorbed[bh * absorbed_width + column] = ElemTrait<T>::from_float(sum * scale);
     }
 
-    /*
-     * The rotary half of the absorbed query. Pairs are interleaved — the
-     * rotation multiplies the complex number (x[2i], x[2i+1]) by e^{i theta} —
-     * which is what ``apply_rotary_emb`` consumes and what the checkpoint
-     * conversion rewrites the weights into.
-     */
     const int half = rope / 2;
     const float* table = cos_sin + batch * half * 2;
     if (blockIdx.x == 0) {
@@ -98,17 +78,13 @@ __global__ void mla_absorb_step_kernel(const T* __restrict__ q_nope,
         for (int i = threadIdx.x; i < half; i += kTileColumns) {
             const float c = table[i * 2];
             const float s = table[i * 2 + 1];
-            const float x0 = to_float(q_rope_row[i * 2]);
-            const float x1 = to_float(q_rope_row[i * 2 + 1]);
-            from_float(dst + i * 2, x0 * c - x1 * s);
-            from_float(dst + i * 2 + 1, x0 * s + x1 * c);
+            const float x0 = ElemTrait<T>::to_float(q_rope_row[i * 2]);
+            const float x1 = ElemTrait<T>::to_float(q_rope_row[i * 2 + 1]);
+            dst[i * 2] = ElemTrait<T>::from_float(x0 * c - x1 * s);
+            dst[i * 2 + 1] = ElemTrait<T>::from_float(x0 * s + x1 * c);
         }
     }
 
-    /*
-     * The latent row: the compressed vector, then the shared rotary key rotated
-     * exactly once per token rather than once per head.
-     */
     const T* k_rope_row = k_rope + batch * strides.k_rope_batch;
     const T* c_kv_row = c_kv + batch * strides.c_kv_batch;
     if (head == 0) {
@@ -120,10 +96,10 @@ __global__ void mla_absorb_step_kernel(const T* __restrict__ q_nope,
             for (int i = threadIdx.x; i < half; i += kTileColumns) {
                 const float c = table[i * 2];
                 const float s = table[i * 2 + 1];
-                const float x0 = to_float(k_rope_row[i * 2]);
-                const float x1 = to_float(k_rope_row[i * 2 + 1]);
-                from_float(dst + i * 2, x0 * c - x1 * s);
-                from_float(dst + i * 2 + 1, x0 * s + x1 * c);
+                const float x0 = ElemTrait<T>::to_float(k_rope_row[i * 2]);
+                const float x1 = ElemTrait<T>::to_float(k_rope_row[i * 2 + 1]);
+                dst[i * 2] = ElemTrait<T>::from_float(x0 * c - x1 * s);
+                dst[i * 2 + 1] = ElemTrait<T>::from_float(x0 * s + x1 * c);
             }
         }
     }
@@ -156,6 +132,7 @@ std::vector<torch::Tensor> mla_absorb_step(torch::Tensor q_nope, torch::Tensor w
     const int64_t rope = q_rope.size(2);
     const int64_t lora = w_uk.size(2);
     TORCH_CHECK(rope_dim == rope, "rope_dim must match the q_rope width");
+    TORCH_CHECK(heads > 0 && nope > 0 && lora > 0, "heads, nope, and lora must be positive");
     TORCH_CHECK(rope > 0 && rope % 2 == 0, "the rotary width must be even and positive");
     TORCH_CHECK(w_uk.size(0) == heads && w_uk.size(1) == nope,
                 "w_uk must be [heads, nope, lora] matching the query");
@@ -176,8 +153,6 @@ std::vector<torch::Tensor> mla_absorb_step(torch::Tensor q_nope, torch::Tensor w
                     q_nope.scalar_type() == torch::kFloat16,
                 "the absorb inputs must be fp32, bf16 or fp16");
     TORCH_CHECK(cos_sin.scalar_type() == torch::kFloat32, "cos_sin must be fp32");
-    // The outer axes may be strided (these tensors are slices of wider blocks);
-    // the innermost axis must be dense, because that is what coalesces.
     for (const auto* named : {&q_nope, &q_rope, &k_rope, &c_kv}) {
         TORCH_CHECK(named->stride(-1) == 1, "the innermost axis must be contiguous");
     }
@@ -191,9 +166,11 @@ std::vector<torch::Tensor> mla_absorb_step(torch::Tensor q_nope, torch::Tensor w
     auto stream = at::cuda::getCurrentCUDAStream();
 
     auto q_absorbed = torch::empty({batch, heads, lora + rope}, q_nope.options());
-    // [B, 1, 1, width]: one token, one latent head — the shape a latent cache
-    // row has, so the caller appends it without a reshape.
     auto latent = torch::empty({batch, 1, 1, lora + rope}, q_nope.options());
+
+    if (batch == 0) {
+        return {q_absorbed, latent};
+    }
 
     const AbsorbStrides strides{
         static_cast<int>(q_nope.stride(0)),
@@ -207,22 +184,30 @@ std::vector<torch::Tensor> mla_absorb_step(torch::Tensor q_nope, torch::Tensor w
     const int tiles = static_cast<int>((lora + kTileColumns - 1) / kTileColumns);
     const dim3 grid(tiles, static_cast<int>(batch * heads));
 
-    auto launch = [&](auto element) {
-        using element_t = decltype(element);
-        mla_absorb_step_kernel<element_t><<<grid, kTileColumns, 0, stream>>>(
-            q_nope.data_ptr<element_t>(), w_uk.data_ptr<element_t>(), q_rope.data_ptr<element_t>(),
-            k_rope.data_ptr<element_t>(), c_kv.data_ptr<element_t>(), cos_sin.data_ptr<float>(),
-            q_absorbed.data_ptr<element_t>(), latent.data_ptr<element_t>(),
-            static_cast<int>(heads), static_cast<int>(nope), static_cast<int>(lora),
-            static_cast<int>(rope), static_cast<float>(scale), strides);
-    };
-    if (q_nope.scalar_type() == torch::kFloat32) {
-        launch(float{});
-    } else if (q_nope.scalar_type() == torch::kBFloat16) {
-        launch(at::BFloat16{});
-    } else {
-        launch(at::Half{});
-    }
+    using Supported = TypeList<float, bf16, fp16>;
+    visit_dtype<Supported>(
+        q_nope.scalar_type(),
+        [&](auto tag) {
+            using T = typename decltype(tag)::Type;
+            mla_absorb_step_kernel<T><<<grid, kTileColumns, 0, stream>>>(
+                reinterpret_cast<const T*>(q_nope.data_ptr()),
+                reinterpret_cast<const T*>(w_uk.data_ptr()),
+                reinterpret_cast<const T*>(q_rope.data_ptr()),
+                reinterpret_cast<const T*>(k_rope.data_ptr()),
+                reinterpret_cast<const T*>(c_kv.data_ptr()),
+                cos_sin.data_ptr<float>(),
+                reinterpret_cast<T*>(q_absorbed.data_ptr()),
+                reinterpret_cast<T*>(latent.data_ptr()),
+                static_cast<int>(heads),
+                static_cast<int>(nope),
+                static_cast<int>(lora),
+                static_cast<int>(rope),
+                static_cast<float>(scale),
+                strides);
+        },
+        [](at::ScalarType dt) {
+            return unsupported_dtype_message<Supported>("mla_absorb_step", dt);
+        });
     ASTRAI_LAUNCH_CHECK();
 
     return {q_absorbed, latent};

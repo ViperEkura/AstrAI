@@ -59,10 +59,10 @@ def test_gated_deltanet_rejects_packed_document_mask():
         model(input_ids, input_mask=mask)
 
 
-def test_gated_deltanet_rejects_inference_cache():
+def test_gated_deltanet_rejects_cache_without_recurrent_storage():
     config = AutoRegressiveLMConfig(**TINY_CONFIG, attn_type="gdn")
     model = AutoRegressiveLM(config)
-    with pytest.raises(NotImplementedError, match="not wired into the paged cache"):
+    with pytest.raises(ValueError, match="recurrent state storage"):
         model(torch.tensor([1, 2]), kv_cache=object())
 
 

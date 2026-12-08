@@ -145,7 +145,7 @@ def test_spec_records_the_chunk_geometry():
     spec = GDNDispatcher().build_spec(
         q, k, v, g, beta, chunk_size=32, output_final_state=True
     )
-    assert spec.operation == "gdn"
+    assert spec.operation == "gdn_chunk"
     assert (spec.chunk_size, spec.seq_len) == (32, 70)
     assert (spec.head_dim, spec.value_dim) == (4, 3)
     assert spec.output_final_state and not spec.has_initial_state

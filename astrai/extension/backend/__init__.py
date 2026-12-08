@@ -12,11 +12,15 @@ from astrai.extension.backend.gdn import (
     GDNStepSpec,
     chunk_from_prepared,
     gdn_chunk,
+    gdn_chunk_varlen,
     gdn_step,
 )
 from astrai.extension.backend.mla import (
+    MLAAbsorbDispatcher,
+    MLAAbsorbSpec,
     MLADispatcher,
     MLASpec,
+    mla_absorb_step,
     mla_attention,
 )
 from astrai.extension.backend.newton_schulz import newton_schulz, symm_out, syrk_out
@@ -38,8 +42,12 @@ __all__ = [
     "GDNStepSpec",
     "chunk_from_prepared",
     "gdn_chunk",
+    "gdn_chunk_varlen",
     "gdn_step",
+    "MLAAbsorbDispatcher",
+    "MLAAbsorbSpec",
     "MLADispatcher",
     "MLASpec",
+    "mla_absorb_step",
     "mla_attention",
 ]

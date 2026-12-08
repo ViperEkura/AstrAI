@@ -29,8 +29,8 @@ jobs:
       ASTRAI_CUDA_ARCH: "80;89;90;100;120a"
       BUILD_PARALLEL: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -59,7 +59,7 @@ jobs:
           echo "=== kernel log ==="
           sudo dmesg -T | tail -40 || true
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: astrai-linux-cu130
           path: dist/*.whl
@@ -78,8 +78,8 @@ jobs:
       ASTRAI_CUDA_ARCH: "80;89;90;100;120a"
       BUILD_PARALLEL: "2"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -101,7 +101,7 @@ jobs:
       - name: Build wheel
         run: python -m pip wheel . --no-deps --no-build-isolation --wheel-dir dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: astrai-windows-cu130
           path: dist/*.whl
@@ -116,13 +116,13 @@ jobs:
       contents: write
     steps:
       - name: Download Linux wheel
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: astrai-linux-cu130
           path: release-assets/linux
 
       - name: Download Windows wheel
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: astrai-windows-cu130
           path: release-assets/windows

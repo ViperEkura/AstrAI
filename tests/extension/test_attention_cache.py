@@ -3,7 +3,7 @@ import torch
 
 from astrai.extension import attention, op_backend
 from astrai.extension.backend.attention import torch as torch_attention
-from astrai.extension.runtime.loader import get_module, is_available
+from astrai.extension.runtime.loader import is_available
 
 
 @pytest.mark.parametrize("regular", [False, True])
@@ -559,10 +559,8 @@ def test_torch_decode_validates_last_active_page_before_any_write():
     reason="native CUDA required",
 )
 def test_native_entries_and_regular_cache_layout():
-    from astrai.extension.runtime.loader import get_module
-
-    native = get_module("attention")
-    assert {name for name in dir(native) if not name.startswith("_")} == {
+    native = torch.ops.astrai
+    assert {name for name in dir(native) if name.startswith("attention")} == {
         "attention",
         "attention_varlen",
         "attention_with_kvcache",
@@ -683,7 +681,7 @@ def test_decode_bitwise_across_graphs(dtype):
     q = torch.randn(1, heads, dim, device=device, dtype=dtype)
     k_new = torch.randn(1, kv_heads, dim, device=device, dtype=dtype)
     v_new = torch.randn_like(k_new)
-    native = get_module("attention").attention_with_kvcache
+    native = torch.ops.astrai.attention_with_kvcache
     expected = {}
     # A graph per request capacity, followed by a larger graph with the same row
     # in a different batch slot. Other rows write a separate physical page.
@@ -729,7 +727,7 @@ def test_multiquery_split_graph_replay(dtype):
     pages = torch.randperm(n, device=device, dtype=torch.int32)
     mask = torch.ones(1, 1, tokens, n * page, device=device, dtype=torch.bool)
     mask[..., 0, :] = False
-    native = get_module("attention").attention_with_kvcache
+    native = torch.ops.astrai.attention_with_kvcache
     expected = {}
     for batch, width in [(1, 8), (1, n), (2, n)]:
         table = pages[:width].repeat(batch, 1)

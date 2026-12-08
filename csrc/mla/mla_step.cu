@@ -16,7 +16,8 @@
  */
 
 #include <c10/cuda/CUDAGuard.h>
-#include <torch/extension.h>
+#include <ATen/ATen.h>
+#include <torch/types.h>
 
 #include <cmath>
 #include <limits>

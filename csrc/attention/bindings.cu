@@ -1,18 +1,20 @@
 #include <api/torch/attention.h>
-#include <torch/extension.h>
+#include <torch/library.h>
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    using namespace astrai::attention;
-    m.def("attention", &attention, py::arg("q"), py::arg("k"), py::arg("v"),
-          py::arg("mask") = py::none(), py::arg("scale") = py::none(), py::arg("is_causal") = false,
-          py::arg("kv_split_size") = 0);
-    m.def("attention_varlen", &attention_varlen, py::arg("q"), py::arg("k"), py::arg("v"),
-          py::arg("cu_seqlens_q"), py::arg("cu_seqlens_k") = py::none(),
-          py::arg("is_causal") = false, py::arg("scale") = py::none());
-    m.def("attention_with_kvcache", &attention_with_kvcache, py::arg("q"), py::arg("k_cache"),
-          py::arg("v_cache"), py::arg("k_new"), py::arg("v_new"), py::arg("cache_seqlens"),
-          py::arg("page_table"), py::arg("cu_seqlens_q") = py::none(), py::arg("mask") = py::none(),
-          py::arg("is_causal") = false, py::arg("kv_split_size") = 0,
-          py::arg("o_part") = py::none(), py::arg("ml_part") = py::none(),
-          py::arg("output") = py::none(), py::arg("k_scale") = 1.0, py::arg("v_scale") = 1.0);
+TORCH_LIBRARY_FRAGMENT(astrai, m) {
+    m.def("attention(Tensor q, Tensor k, Tensor v, Tensor? mask=None, float? scale=None, "
+          "bool is_causal=False, int kv_split_size=0) -> Tensor");
+    m.def("attention_varlen(Tensor q, Tensor k, Tensor v, Tensor cu_seqlens_q, "
+          "Tensor? cu_seqlens_k=None, bool is_causal=False, float? scale=None) -> Tensor");
+    m.def("attention_with_kvcache(Tensor q, Tensor(a!) k_cache, Tensor(b!) v_cache, "
+          "Tensor k_new, Tensor v_new, Tensor cache_seqlens, Tensor page_table, "
+          "Tensor? cu_seqlens_q=None, Tensor? mask=None, bool is_causal=False, "
+          "int kv_split_size=0, Tensor(c!)? o_part=None, Tensor(d!)? ml_part=None, "
+          "Tensor(e!)? output=None, float k_scale=1.0, float v_scale=1.0) -> Tensor(e!)");
+}
+
+TORCH_LIBRARY_IMPL(astrai, CUDA, m) {
+    m.impl("attention", &astrai::attention::attention);
+    m.impl("attention_varlen", &astrai::attention::attention_varlen);
+    m.impl("attention_with_kvcache", &astrai::attention::attention_with_kvcache);
 }

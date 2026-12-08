@@ -1,5 +1,7 @@
 #include <c10/cuda/CUDAGuard.h>
-#include <torch/extension.h>
+#include <ATen/ATen.h>
+#include <torch/library.h>
+#include <torch/types.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -151,7 +153,25 @@ std::vector<torch::Tensor> swiglu_backward(torch::Tensor grad, torch::Tensor up,
     return {grad_up, grad_gate};
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("swiglu", &swiglu, "Fused SwiGLU forward");
-    m.def("swiglu_backward", &swiglu_backward, "Fused SwiGLU backward");
+#include <tuple>
+
+namespace {
+
+std::tuple<torch::Tensor, torch::Tensor> swiglu_backward_op(torch::Tensor grad,
+                                                            torch::Tensor up,
+                                                            torch::Tensor gate) {
+    auto out = swiglu_backward(grad, up, gate);
+    return {std::move(out[0]), std::move(out[1])};
+}
+
+} // namespace
+
+TORCH_LIBRARY_FRAGMENT(astrai, m) {
+    m.def("swiglu(Tensor up, Tensor gate) -> Tensor");
+    m.def("swiglu_backward(Tensor grad, Tensor up, Tensor gate) -> (Tensor, Tensor)");
+}
+
+TORCH_LIBRARY_IMPL(astrai, CUDA, m) {
+    m.impl("swiglu", &swiglu);
+    m.impl("swiglu_backward", &swiglu_backward_op);
 }

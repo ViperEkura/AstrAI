@@ -11,7 +11,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 import torch
 
 from astrai import envs
-from astrai.extension.runtime.loader import get_module
+from astrai.extension.runtime.loader import is_available
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +150,33 @@ class GemmAutotuner:
     # -- module indirection so tests can substitute a fake ---------------
     def _gemm(self) -> object:
         if self._mod is None:
-            self._mod = get_module("gemm")
+            if not is_available("gemm"):
+                raise RuntimeError("CUDA kernel 'gemm' is not available.")
+            ops = torch.ops.astrai
+
+            from astrai.extension.kernel import gemm as gemm_kernel
+
+            class _TorchGemmAdapter:
+                CONFIG_API = 2
+                gemm = staticmethod(ops.gemm)
+
+                @staticmethod
+                def configure(patch):
+                    kwargs = dict(patch)
+                    if (
+                        "planner" in kwargs
+                        and isinstance(kwargs["planner"], int)
+                        and not isinstance(kwargs["planner"], bool)
+                    ):
+                        kwargs["planner"] = str(kwargs["planner"])
+                    return gemm_kernel._config_dict(ops.gemm_config(**kwargs))
+
+                config_state = staticmethod(gemm_kernel.state)
+                plan_probe = staticmethod(gemm_kernel.probe)
+                tile_vocabulary = staticmethod(gemm_kernel.tile_vocabulary)
+                device_facts_info = staticmethod(gemm_kernel.facts)
+
+            self._mod = _TorchGemmAdapter()
         return self._mod
 
     def start(self, time_budget_s: float = 60.0) -> bool:

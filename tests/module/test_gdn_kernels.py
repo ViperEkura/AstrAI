@@ -11,7 +11,7 @@ import torch.nn.functional as F
 
 from astrai.extension.backend.gdn import _to_heads_fp32, l2norm
 from astrai.extension.kernel.gdn import gdn_fwd
-from astrai.extension.runtime.loader import get_module, is_available
+from astrai.extension.runtime.loader import is_available
 from astrai.model.components.attention import GDN
 
 pytestmark = pytest.mark.skipif(
@@ -137,7 +137,7 @@ def test_gated_deltanet_bwd_matches_autograd(cuda_device):
         ) * scale
     torch.autograd.backward(out, do.float())
 
-    dq, dk, dv, dh, dgh = get_module("gated_deltanet").gated_deltanet_bwd(
+    dq, dk, dv, dh, dgh = torch.ops.astrai.gated_deltanet_bwd(
         qh.to(torch.bfloat16),
         kh.to(torch.bfloat16),
         v_new,

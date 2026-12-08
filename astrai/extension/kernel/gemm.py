@@ -1,25 +1,4 @@
-"""GEMM-kernel interface adapter (the only module touching the pybind).
-
-One adapter per compiled module: this file covers the ``gemm`` module's
-``gemm`` binding — stateless, called directly — plus the flat
-``set_*`` / ``state`` / ``probe`` / ``facts`` / ``tile_vocabulary`` views over
-the planner's bindings in their raw wire shapes (the ``csrc/bench`` tools
-parse those keys, so those spellings are contract). The plan's records, the
-``plan`` facade and the runtime autotuner are policy and live next door in
-``astrai.extension.policy.gemm.plan``; the fp8/int8 quantization policy in
-``astrai.extension.policy.quantization.autocast``. The mma consumes bf16 fragments (or the native
-fp8 mma for symmetric fp8 pairs); int8 and fp8 operands dequantize in-register
-between the smem read and the mma — never a separate F2F pass — and
-per-operand scales fold multiplicatively into the epilogue.
-
-The scale contract — what a scale tensor may be and per which operand side —
-is stated once in ``docs/developer/kernels/gemm.md`` ("Scales") and in the
-kernel's ``GemmParams``: this layer validates to it, it does not restate it.
-The ``trans_a``/``trans_b`` flags name
-the math (``True`` = operand laid out ``[contract][rows]``);
-inner-transposed views fold into the kernel layout at zero copy. ``bias``
-(CUDA bf16 1D of length n) fuses into the epilogue.
-"""
+"""GEMM-kernel interface adapter over ``torch.ops.astrai``."""
 
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -27,7 +6,55 @@ from typing import Dict, List, Optional
 import torch
 
 from astrai.extension.policy.gemm.plan import PLANNER_MODES, Rows, note_launch
-from astrai.extension.runtime.loader import get_module
+from astrai.extension.runtime.loader import require_op
+
+_gemm_op = require_op("gemm", "gemm")
+_gemm_config_op = require_op("gemm", "gemm_config")
+_gemm_info_op = require_op("gemm", "gemm_info")
+_gemm_probe_op = require_op("gemm", "gemm_probe")
+
+
+def _config_dict(raw) -> Dict:
+    (
+        planner,
+        planner_mode,
+        log,
+        table_off,
+        override_rows,
+        override_source,
+        injected_rows,
+        injected_source,
+        tma,
+        mx,
+    ) = raw
+    return {
+        "planner": planner,
+        "planner_mode": planner_mode,
+        "log": log,
+        "table": {
+            "off": table_off,
+            "override_rows": override_rows,
+            "override_source": override_source,
+            "injected_rows": injected_rows,
+            "injected_source": injected_source,
+        },
+        "staging": {"tma": tma, "mx": mx},
+    }
+
+
+def _probe_dict(raw) -> Dict:
+    source, cta, k_stages, k_tile, raster, perf_class, crosswise, tma, resources = raw
+    return {
+        "source": source,
+        "cta": cta,
+        "k_stages": k_stages,
+        "k_tile": k_tile,
+        "raster": raster,
+        "perf_class": perf_class,
+        "crosswise": crosswise,
+        "tma": tma,
+        "resources": resources,
+    }
 
 
 def gemm(
@@ -40,74 +67,45 @@ def gemm(
     trans_b: bool = True,
     split_k: int = 0,
 ) -> torch.Tensor:
-    """GEMM: ``(a @ b) * a_scale * b_scale (+ bias)``.
-
-    The operand dtypes pick the kernel (see the module docstring for the
-    pairing table); int8 operands require their dequant scale, fp8
-    operands take one optionally, bf16 takes none. The result is bf16.
-    ``split_k=0`` selects adaptive split-K, ``split_k=-1`` selects a
-    batch-invariant split-K determined solely by ``(N, K)``, and
-    ``split_k > 0`` forces an explicit split count.
-    """
+    """GEMM: ``(a @ b) * a_scale * b_scale (+ bias)``."""
     note_launch(a, b, a_scale, b_scale, trans_a, trans_b, bias)
-    return get_module("gemm").gemm(
-        a, b, bias, a_scale, b_scale, trans_a, trans_b, split_k
-    )
-
-
-# ---------------------------------------------------------------------------
-# The legacy spellings: same bindings, raw wire types (dict / list of rows).
-# Reached for by astrai.extension's flat exports and by the tools that parse
-# those keys; new code reads ``plan`` instead.
-# ---------------------------------------------------------------------------
+    return _gemm_op(a, b, bias, a_scale, b_scale, trans_a, trans_b, split_k)
 
 
 def set_table(rows: Rows) -> int:
-    """Install the override plan rows (the experiment tier).
-
-    ``rows`` is a row-file path, inline row text (one row per line,
-    ``m_min m_max n_min n_max perf_class crosswise cta k_stages raster
-    [k_tile]``), ``"-"`` to disable every row tier, or ``""`` to clear the
-    override rows and fall back to injected + builtin. Returns the number
-    of rows installed.
-    """
+    """Install the override plan rows (the experiment tier)."""
     source = str(rows) if isinstance(rows, Path) else rows
-    patch = {"tier": "override", "table_off": source == "-"}
+    kwargs = {"tier": "override", "table_off": source == "-"}
     if source != "-":
-        patch["rows"] = source
-    return int(get_module("gemm").configure(patch)["table"]["override_rows"])
+        kwargs["rows"] = source
+    return int(_config_dict(_gemm_config_op(**kwargs))["table"]["override_rows"])
 
 
 def set_planner(mode: str) -> Dict:
-    """Select traffic scoring (``model``) or geometry scoring (``heuristic``).
-
-    ``table`` requires a matching row. ``hybrid`` tries rows first and then
-    geometry scoring. An empty string clears the explicit mode. The
-    unconfigured default is ``model``.
-    """
+    """Select traffic scoring (``model``) or geometry scoring (``heuristic``)."""
     if mode and mode not in PLANNER_MODES:
         raise ValueError(f"planner must be one of {PLANNER_MODES}, got {mode!r}")
-    return get_module("gemm").configure({"planner": mode})
+    return _config_dict(_gemm_config_op(planner=mode))
 
 
 def set_log(enabled: bool = True) -> Dict:
     """Toggle the read-only ``[gemm-plan]`` launch log on stderr."""
-    return get_module("gemm").configure({"log": enabled})
+    return _config_dict(_gemm_config_op(log=enabled))
 
 
 def set_staging(tma: Optional[bool] = None, mx: Optional[bool] = None) -> Dict:
     """Toggle the staging A/B switches (both default to enabled)."""
-    patch = {}
+    kwargs = {}
     if tma is not None:
-        patch["tma"] = tma
+        kwargs["tma"] = tma
     if mx is not None:
-        patch["mx"] = mx
-    return get_module("gemm").configure(patch)
+        kwargs["mx"] = mx
+    return _config_dict(_gemm_config_op(**kwargs))
 
 
 def state() -> Dict:
     """The effective configuration (planner, log, table tiers, staging)."""
-    return get_module("gemm").config_state()
+    return _config_dict(_gemm_config_op())
 
 
 def probe(
@@ -120,30 +118,34 @@ def probe(
     trans_b: bool = True,
     batch: int = 1,
 ) -> Dict:
-    """The dispatch decision for one problem: ``source`` (override /
-    injected / builtin / model / degraded) plus the recipe fields."""
-    return get_module("gemm").plan_probe(
-        m, n, k, dt_a, dt_b, trans_a=trans_a, trans_b=trans_b, batch=batch
+    """The dispatch decision for one problem."""
+    return _probe_dict(
+        _gemm_probe_op(
+            m, n, k, dt_a, dt_b, trans_a=trans_a, trans_b=trans_b, batch=batch
+        )
     )
 
 
 def capabilities() -> Dict:
     """Compiled GEMM implementations available on the current CUDA device."""
-    return get_module("gemm").capabilities()
+    cc, targets, mma, fp8, tma, mx = _gemm_info_op()[1]
+    return {"cc": cc, "targets": targets, "mma": mma, "fp8": fp8, "tma": tma, "mx": mx}
 
 
 def facts() -> Dict:
     """The device facts the planner prices against (SMs, smem, L2, cc)."""
-    return get_module("gemm").device_facts_info()
+    return dict(_gemm_info_op()[0])
+
+
+def tile_class_names() -> List[str]:
+    """The TileClass spellings, in enum order."""
+    return list(_gemm_info_op()[2])
 
 
 def tile_vocabulary() -> List:
-    """Every (crosswise, ba, bb, cta, k_stages, k_tile) recipe the ladders
-    instantiate — the sweep candidate space."""
-    return get_module("gemm").tile_vocabulary()
+    """Every (crosswise, ba, bb, cta, k_stages, k_tile) recipe the ladders instantiate."""
+    return _gemm_info_op()[3]
 
-
-# ---------------------------------------------------------------------------
 
 __all__ = [
     "gemm",
@@ -156,5 +158,6 @@ __all__ = [
     "probe",
     "facts",
     "capabilities",
+    "tile_class_names",
     "tile_vocabulary",
 ]

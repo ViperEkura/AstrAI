@@ -1,8 +1,9 @@
 #pragma once
 
 #include <api/native/gemm.h>
+#include <c10/util/Optional.h>
 #include <cuda_runtime.h>
-#include <torch/extension.h>
+#include <torch/types.h>
 
 #include <cstdint>
 #include <string>
@@ -29,6 +30,14 @@ torch::Tensor iterate(torch::Tensor x,
 
 namespace astrai::newton_schulz::symmetric {
 
+using TilesResult =
+    std::tuple<std::vector<std::string>, c10::List<c10::List<std::string>>, c10::List<c10::List<int64_t>>>;
+
+using PlanResult = std::tuple<std::vector<std::string>,
+                              std::vector<std::string>,
+                              c10::List<c10::List<int64_t>>,
+                              c10::List<c10::List<double>>>;
+
 void syrk_out(torch::Tensor x,
               torch::Tensor output,
               c10::optional<torch::Tensor> addend,
@@ -43,16 +52,16 @@ void symm_out(torch::Tensor symmetric,
               float beta,
               std::string tile,
               int raster);
-py::dict plan(std::string operation,
-              int64_t rows,
-              int64_t cols,
-              int64_t batch_size,
-              std::string input_layout,
-              std::string output_layout,
-              bool addend,
-              int device,
-              std::string mode);
-py::list tiles(std::string operation);
+PlanResult plan_rows(std::string operation,
+                     int64_t rows,
+                     int64_t cols,
+                     int64_t batch_size,
+                     std::string input_layout,
+                     std::string output_layout,
+                     bool addend,
+                     int device,
+                     std::string mode);
+TilesResult tiles_list(std::string operation);
 
 // Private launch boundary. Tensor validation and parameter packing stay in entry.cu.
 void launch_syrk(gemm::GemmParams p,

@@ -1,6 +1,8 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_bf16.h>
-#include <torch/extension.h>
+#include <ATen/ATen.h>
+#include <torch/library.h>
+#include <torch/types.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -133,9 +135,12 @@ torch::Tensor rotary_emb_backward(torch::Tensor grad, torch::Tensor freqs_cis) {
     return grad_x;
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("rotary_emb", &rotary_emb, py::arg("x"), py::arg("freqs_cis"),
-          "Fused rotary embedding for packed 3D or dense 4D tensors");
-    m.def("rotary_emb_backward", &rotary_emb_backward, py::arg("grad"), py::arg("freqs_cis"),
-          "Inverse rotary embedding gradient with respect to x");
+TORCH_LIBRARY_FRAGMENT(astrai, m) {
+    m.def("rotary_emb(Tensor x, Tensor freqs_cis) -> Tensor");
+    m.def("rotary_emb_backward(Tensor grad, Tensor freqs_cis) -> Tensor");
+}
+
+TORCH_LIBRARY_IMPL(astrai, CUDA, m) {
+    m.impl("rotary_emb", &rotary_emb);
+    m.impl("rotary_emb_backward", &rotary_emb_backward);
 }

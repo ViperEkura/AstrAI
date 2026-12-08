@@ -1,12 +1,12 @@
-"""CUDA adapters for Newton-Schulz matrix operations and iteration."""
+"""CUDA adapters for Newton-Schulz matrix operations and iteration over ``torch.ops.astrai``."""
 
 from copy import deepcopy
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
+import torch
 from torch import Tensor
 
-from astrai.extension.runtime.loader import get_module
 from astrai.extension.runtime.loader import is_available as _available
 
 
@@ -16,7 +16,22 @@ def is_available() -> bool:
 
 def tiles(operation: str) -> List[Dict[str, Any]]:
     """Enumerate compiled GEMM recipes available to a symmetric operation."""
-    return get_module("newton_schulz").tiles(operation)
+    names, layouts_list, dims_list = torch.ops.astrai.ns_tiles(operation)
+    return [
+        {
+            "name": name,
+            "input_layouts": tuple(layouts),
+            "block_m": dims[0],
+            "block_n": dims[1],
+            "block_k": dims[2],
+            "warp_m": dims[3],
+            "warp_n": dims[4],
+            "stages": dims[5],
+            "threads": dims[6],
+            "shared_memory": dims[7],
+        }
+        for name, layouts, dims in zip(names, layouts_list, dims_list)
+    ]
 
 
 @lru_cache(maxsize=256)
@@ -31,7 +46,7 @@ def _plan(
     device: int,
     mode: str,
 ) -> Dict[str, Any]:
-    args = (
+    tile_names, sources, ints_list, floats_list = torch.ops.astrai.ns_plan(
         operation,
         rows,
         cols,
@@ -40,9 +55,35 @@ def _plan(
         output_layout,
         addend,
         device,
+        mode,
     )
-    module = get_module("newton_schulz")
-    return module.plan(*args) if mode == "model" else module.plan(*args, mode)
+    if not tile_names:
+        return {}
+    candidates = [
+        {
+            "tile": tile,
+            "raster": ints[0],
+            "score": flts[0],
+            "blocks": flts[1],
+            "source": src,
+            "geometry_score": flts[2],
+            "model_score": flts[3],
+            "waves": flts[4],
+            "k_steps": flts[5],
+            "load_bytes": flts[6],
+            "mma_instructions": flts[7],
+            "epilogue_bytes": flts[8],
+            "local_traffic_bytes": flts[9],
+            "resident_ctas": ints[1],
+            "registers": ints[2],
+            "local_bytes": ints[3],
+            "shared_memory": ints[4],
+        }
+        for tile, src, ints, flts in zip(tile_names, sources, ints_list, floats_list)
+    ]
+    result = dict(candidates[0])
+    result["candidates"] = candidates
+    return result
 
 
 def plan(
@@ -56,13 +97,7 @@ def plan(
     device: int = 0,
     mode: str = "model",
 ) -> Dict[str, Any]:
-    """Inspect a cached native tile decision without allocating or launching tensors.
-
-    Device ordinals and matrix metadata fully determine a decision. Returned
-    Resource and candidate dictionaries are independent copies of cached data.
-    Mode is "model" by default; "geometry" reproduces the previous ranking.
-    An empty result means no compiled recipe is eligible.
-    """
+    """Inspect a cached native tile decision without allocating or launching tensors."""
     return deepcopy(
         _plan(
             operation,
@@ -89,7 +124,7 @@ def syrk_out(
 ) -> None:
     """Write alpha * X X.T + beta * C; C must be fully symmetric."""
     options = {} if tile is None else {"tile": tile}
-    get_module("newton_schulz").syrk_out(x, output, addend, alpha, beta, **options)
+    torch.ops.astrai.ns_syrk_out(x, output, addend, alpha, beta, **options)
 
 
 def symm_out(
@@ -107,9 +142,7 @@ def symm_out(
     options = {"raster": raster}
     if tile is not None:
         options["tile"] = tile
-    get_module("newton_schulz").symm_out(
-        symmetric, x, output, addend, alpha, beta, **options
-    )
+    torch.ops.astrai.ns_symm_out(symmetric, x, output, addend, alpha, beta, **options)
 
 
 def iterate(
@@ -126,6 +159,21 @@ def iterate(
     choices: Tuple[Tuple[bool, str, int], ...],
 ) -> Tensor:
     """Launch the selected SYRK and SYMM stages of an NS recurrence."""
-    return get_module("newton_schulz").iterate(
-        x, gram, polynomial, work, spare, final, steps, a, b, c, choices
+    trans = [1 if item[0] else 0 for item in choices]
+    tile_names = [item[1] for item in choices]
+    rasters = [int(item[2]) for item in choices]
+    return torch.ops.astrai.ns_iterate(
+        x,
+        gram,
+        polynomial,
+        work,
+        spare,
+        final,
+        steps,
+        a,
+        b,
+        c,
+        trans,
+        tile_names,
+        rasters,
     )

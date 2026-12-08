@@ -2,7 +2,9 @@
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAGuard.h>
-#include <torch/extension.h>
+#include <ATen/ATen.h>
+#include <torch/library.h>
+#include <torch/types.h>
 
 #include <algorithm>
 #include <climits>
@@ -333,7 +335,15 @@ std::tuple<torch::Tensor, torch::Tensor> linear_backward(const torch::Tensor& dx
 }
 } // namespace
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("linear_forward", &linear_forward, "Chunked linear CE sum and projected gradients");
-    m.def("linear_backward", &linear_backward, "Scale projected linear CE gradients");
+TORCH_LIBRARY_FRAGMENT(astrai, m) {
+    m.def("linear_ce_forward(Tensor hidden, Tensor weight, Tensor targets, int ignore_index, "
+          "float smoothing, int chunk_size, bool need_hidden, bool need_weight) "
+          "-> (Tensor, Tensor, Tensor)");
+    m.def("linear_ce_backward(Tensor dx_raw, Tensor dw_raw, Tensor scale, "
+          "Tensor hidden, Tensor weight) -> (Tensor, Tensor)");
+}
+
+TORCH_LIBRARY_IMPL(astrai, CUDA, m) {
+    m.impl("linear_ce_forward", &linear_forward);
+    m.impl("linear_ce_backward", &linear_backward);
 }

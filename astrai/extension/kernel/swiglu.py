@@ -1,4 +1,4 @@
-"""Fused CUDA SwiGLU with a registered first-order backward."""
+"""Fused CUDA SwiGLU with a first-order backward registered directly on torch.ops.astrai."""
 
 from typing import Tuple
 
@@ -6,18 +6,7 @@ import torch
 from torch import Tensor
 from torch.autograd.function import once_differentiable
 
-from astrai.extension.runtime.loader import get_module
-
-
-@torch.library.custom_op("astrai::swiglu", mutates_args=())
-def swiglu(up: Tensor, gate: Tensor) -> Tensor:
-    """Run one native CUDA kernel for the SwiGLU forward."""
-    return get_module("swiglu").swiglu(up, gate)
-
-
-@swiglu.register_fake
-def _swiglu_fake(up: Tensor, gate: Tensor) -> Tensor:
-    return torch.empty_like(up)
+from astrai.extension.runtime.loader import is_available
 
 
 def _setup_context(ctx, inputs, output) -> None:
@@ -28,12 +17,18 @@ def _setup_context(ctx, inputs, output) -> None:
 @once_differentiable
 def _backward(ctx, grad_output: Tensor) -> Tuple[Tensor, Tensor]:
     up, gate = ctx.saved_tensors
-    return tuple(
-        get_module("swiglu").swiglu_backward(grad_output.contiguous(), up, gate)
+    return torch.ops.astrai.swiglu_backward(grad_output.contiguous(), up, gate)
+
+
+if is_available("swiglu"):
+    torch.library.register_autograd(
+        "astrai::swiglu", _backward, setup_context=_setup_context
     )
 
 
-swiglu.register_autograd(_backward, setup_context=_setup_context)
+def swiglu(up: Tensor, gate: Tensor) -> Tensor:
+    """Run one native CUDA kernel for the SwiGLU forward."""
+    return torch.ops.astrai.swiglu(up, gate)
 
 
 __all__ = ["swiglu"]

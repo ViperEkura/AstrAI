@@ -11,8 +11,6 @@ from typing import Dict, Iterator, List, Optional, Tuple, Union
 
 import torch
 
-from astrai.extension.runtime.loader import get_module
-
 # The autotune hook: the adapter calls note_launch on every launch, so the
 # off path costs one flag check. Nothing is installed unless the deprecated
 # ASTR_GEMM_AUTOTUNE=1 seed or enable() put a tuner there.
@@ -198,7 +196,7 @@ def _tile_class_names() -> Tuple[str, ...]:
     """The CTA class names in ordinal order (static for the process)."""
     global _TILE_NAMES
     if _TILE_NAMES is None:
-        _TILE_NAMES = tuple(get_module("gemm").tile_class_names())
+        _TILE_NAMES = tuple(torch.ops.astrai.gemm_info()[2])
     return _TILE_NAMES
 
 
@@ -239,27 +237,60 @@ def configure(
         raise ValueError(f"tier must be one of {ROW_TIERS}, got {tier!r}")
     if isinstance(planner, str) and planner and planner not in PLANNER_MODES:
         raise ValueError(f"planner must be one of {PLANNER_MODES}, got {planner!r}")
-    patch = {
-        "planner": planner,
-        "log": log,
-        "tma": tma,
-        "mx": mx,
-        "table_off": table_off,
-        "rows": str(rows) if isinstance(rows, Path) else rows,
-        "tier": tier,
-    }
-    wire = get_module("gemm").configure(
-        {key: value for key, value in patch.items() if value is not None}
+    kwargs = {}
+    if planner is not None:
+        kwargs["planner"] = (
+            str(planner)
+            if isinstance(planner, int) and not isinstance(planner, bool)
+            else planner
+        )
+    if log is not None:
+        kwargs["log"] = log
+    if tma is not None:
+        kwargs["tma"] = tma
+    if mx is not None:
+        kwargs["mx"] = mx
+    if table_off is not None:
+        kwargs["table_off"] = table_off
+    if rows is not None:
+        kwargs["rows"] = str(rows) if isinstance(rows, Path) else rows
+    if tier is not None:
+        kwargs["tier"] = tier
+    return _plan_config_from_tuple(torch.ops.astrai.gemm_config(**kwargs))
+
+
+def _plan_config_from_tuple(raw) -> PlanConfig:
+    (
+        planner,
+        planner_mode,
+        log,
+        table_off,
+        override_rows,
+        override_source,
+        injected_rows,
+        injected_source,
+        tma,
+        mx,
+    ) = raw
+    return PlanConfig(
+        planner=planner,
+        planner_mode=planner_mode,
+        log=log,
+        table_off=table_off,
+        override_rows=override_rows,
+        override_source=override_source,
+        injected_rows=injected_rows,
+        injected_source=injected_source,
+        staging=Staging(tma=tma, mx=mx),
     )
-    return PlanConfig._of(wire)
 
 
 def _config() -> PlanConfig:
-    return PlanConfig._of(get_module("gemm").config_state())
+    return _plan_config_from_tuple(torch.ops.astrai.gemm_config())
 
 
 def _facts() -> DeviceFacts:
-    return DeviceFacts(**get_module("gemm").device_facts_info())
+    return DeviceFacts(**torch.ops.astrai.gemm_info()[0])
 
 
 @contextmanager
@@ -297,17 +328,28 @@ def probe(
     batch: int = 1,
 ) -> Decision:
     """Inspect dispatch without launching; heuristic mode queries CUDA metadata."""
-    info = get_module("gemm").plan_probe(
-        m, n, k, dt_a, dt_b, trans_a=trans_a, trans_b=trans_b, batch=batch
+    source, cta, k_stages, k_tile, raster, perf_class, crosswise, tma, resources = (
+        torch.ops.astrai.gemm_probe(
+            m, n, k, dt_a, dt_b, trans_a=trans_a, trans_b=trans_b, batch=batch
+        )
     )
-    info["resources"] = tuple(tuple(row) for row in info["resources"])
-    return Decision(**info)
+    return Decision(
+        source=source,
+        cta=cta,
+        k_stages=k_stages,
+        k_tile=k_tile,
+        raster=raster,
+        perf_class=perf_class,
+        crosswise=crosswise,
+        tma=tma,
+        resources=tuple(tuple(row) for row in resources),
+    )
 
 
 def tiles() -> List[Tile]:
     """Every recipe the launch ladders instantiate, each carrying its CTA
     class name and canonical ``Tile_...`` spelling."""
-    return [Tile(*row) for row in get_module("gemm").tile_vocabulary()]
+    return [Tile(*row) for row in torch.ops.astrai.gemm_info()[3]]
 
 
 def __getattr__(name: str):  # PEP 562: the two read-only values of the surface

@@ -17,13 +17,11 @@ endif()
 set(TORCH_LIB_DIR "${TORCH_HOME}/lib")
 set(TORCH_INCLUDE_DIRS
     "${TORCH_HOME}/include"
-    "${TORCH_HOME}/include/torch/csrc/api/include"
-    "${PYTHON_INCLUDE_DIR}")
+    "${TORCH_HOME}/include/torch/csrc/api/include")
 
 if(WIN32)
     set(ASTRAI_EXTENSION_SUFFIX ".pyd")
     set(ASTRAI_TORCH_IMPORT_LIBS
-        "${TORCH_LIB_DIR}/torch_python.lib"
         "${TORCH_LIB_DIR}/torch_cuda.lib"
         "${TORCH_LIB_DIR}/c10_cuda.lib"
         "${TORCH_LIB_DIR}/torch_cpu.lib"
@@ -32,7 +30,6 @@ if(WIN32)
 else()
     set(ASTRAI_EXTENSION_SUFFIX ".so")
     set(ASTRAI_TORCH_IMPORT_LIBS
-        "${TORCH_LIB_DIR}/libtorch_python.so"
         "${TORCH_LIB_DIR}/libtorch_cuda.so"
         "${TORCH_LIB_DIR}/libc10_cuda.so"
         "${TORCH_LIB_DIR}/libtorch_cpu.so"

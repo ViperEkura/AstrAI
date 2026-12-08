@@ -100,7 +100,7 @@ def main(
     kernel.gemm.set_table("")
     plan.configure(rows="", tier="injected")
     kernel.gemm.set_planner(planner)
-    names = kernel.gemm.get_module("gemm").tile_class_names()
+    names = kernel.gemm.tile_class_names()
 
     rows_out: Optional[List[Dict]] = [] if csv_path is not None else None
     for combo in (c for c in combos.split(",") if c):

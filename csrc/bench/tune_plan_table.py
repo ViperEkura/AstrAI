@@ -40,7 +40,6 @@ import torch
 from astrai.extension import is_available, kernel
 from astrai.extension.kernel.gemm import facts, gemm
 from astrai.extension.policy.gemm.plan import Tile, device_signature
-from astrai.extension.runtime.loader import get_module
 
 
 @click.group(help=__doc__)
@@ -571,7 +570,7 @@ def emit_cpp_rows(rows: List[str]) -> str:
     spellings), and each group is labelled with its builtin array so the
     paste is a straight replacement. The planner checks each class ordinal before storing a row.
     """
-    names = get_module("gemm").tile_class_names()
+    names = torch.ops.astrai.gemm_info()[2]
     by_class: Dict[int, List[str]] = {}
     for line in rows:
         m_min, m_max, n_min, n_max, perf, crosswise, cta, k_stages, _raster, k_tile = (

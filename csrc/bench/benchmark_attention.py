@@ -23,7 +23,6 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from astrai.extension import is_available
-from astrai.extension.runtime.loader import get_module
 from astrai.inference.worker.workspace import MAX_SPLITS
 from astrai.performance import measure_operations, summarize
 
@@ -244,7 +243,7 @@ def benchmark_decode(
         return sdpa(q, k_expanded, v_expanded)
 
     def cuda_op() -> torch.Tensor:
-        return get_module("attention").attention(q, k, v, is_causal=True)
+        return torch.ops.astrai.attention(q, k, v, is_causal=True)
 
     operations = {"torch": torch_op, "cuda": cuda_op}
     io_bytes = (2 * q.numel() + 2 * k.numel()) * q.element_size()
@@ -283,7 +282,7 @@ def benchmark_prefill(
         return sdpa(q, k_expanded, v_expanded, is_causal=True)
 
     def cuda_op() -> torch.Tensor:
-        return get_module("attention").attention(q, k, v, is_causal=True)
+        return torch.ops.astrai.attention(q, k, v, is_causal=True)
 
     operations = {"torch": torch_op, "cuda": cuda_op}
     io_bytes = (2 * q.numel() + 2 * k.numel()) * q.element_size()
@@ -331,7 +330,7 @@ def benchmark_paged_decode(
     )
 
     past = torch.tensor(kv_lens, dtype=torch.int32, device="cuda") - 1
-    native = get_module("attention").attention_with_kvcache
+    native = torch.ops.astrai.attention_with_kvcache
 
     def cuda_op() -> torch.Tensor:
         return native(
@@ -408,7 +407,7 @@ def benchmark_paged_prefill(
     packed_slots = torch.cat([row[:n] for row, n in zip(inputs.slots, q_lens)])
     k_new = inputs.k_cache.flatten(0, 1)[packed_slots]
     v_new = inputs.v_cache.flatten(0, 1)[packed_slots]
-    native = get_module("attention").attention_with_kvcache
+    native = torch.ops.astrai.attention_with_kvcache
 
     def cuda_op() -> torch.Tensor:
         return native(

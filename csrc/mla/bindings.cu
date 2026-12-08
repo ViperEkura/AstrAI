@@ -1,10 +1,32 @@
-#include <torch/extension.h>
-
 #include <api/torch/mla.h>
+#include <torch/library.h>
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("mla_absorb_step", &astrai::mla::mla_absorb_step, py::arg("q_nope"), py::arg("w_uk"),
-          py::arg("q_rope"), py::arg("k_rope"), py::arg("c_kv"), py::arg("cos_sin"),
-          py::arg("scale"), py::arg("rope_dim"),
-          "Absorb the query, rotate both rotary slices and assemble the latent row");
+#include <tuple>
+
+namespace {
+
+using T2 = std::tuple<torch::Tensor, torch::Tensor>;
+
+T2 mla_absorb_step_op(torch::Tensor q_nope,
+                      torch::Tensor w_uk,
+                      torch::Tensor q_rope,
+                      torch::Tensor k_rope,
+                      torch::Tensor c_kv,
+                      torch::Tensor cos_sin,
+                      double scale,
+                      int64_t rope_dim) {
+    auto out = astrai::mla::mla_absorb_step(q_nope, w_uk, q_rope, k_rope, c_kv, cos_sin, scale,
+                                            rope_dim);
+    return {std::move(out[0]), std::move(out[1])};
+}
+
+} // namespace
+
+TORCH_LIBRARY_FRAGMENT(astrai, m) {
+    m.def("mla_absorb_step(Tensor q_nope, Tensor w_uk, Tensor q_rope, Tensor k_rope, "
+          "Tensor c_kv, Tensor cos_sin, float scale, int rope_dim) -> (Tensor, Tensor)");
+}
+
+TORCH_LIBRARY_IMPL(astrai, CUDA, m) {
+    m.impl("mla_absorb_step", &mla_absorb_step_op);
 }

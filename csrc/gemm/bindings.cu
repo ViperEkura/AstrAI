@@ -1,20 +1,18 @@
 /*
- * Quantized GEMM and planner pybind surface: None-tolerant argument
- * marshalling, introspection dicts, and module registration. FP8 training
- * bindings live in fp8/runtime.cu and are registered here through bind_fp8.
- * The typed C++ face is api/torch/gemm.h; entry.cu holds its implementations.
- *
- * Dictionaries are the wire here, in both directions: the state report and the
- * config patch. Each key set is spelled exactly once — the report's keys below,
- * the patch's in `kPatchKeys` — next to the struct they mirror, because
- * csrc/bench's dispatch_grid / model_capture / tune_plan_table read
- * those keys and astrai.extension.policy.gemm.plan writes them.
+ * Quantized GEMM and planner TORCH_LIBRARY surface (100% native IValue types, no JSON):
+ *   - gemm:        CUDA + Meta Tensor op
+ *   - gemm_config: read/write planner configuration (empty args = read state)
+ *   - gemm_info:   static device facts, compiled capabilities, and tile vocabulary
+ *   - gemm_probe:  dry-run dispatch decision for a single problem shape
  */
 
-#include <torch/extension.h>
+#include <ATen/ATen.h>
+#include <torch/library.h>
+#include <torch/types.h>
 
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <api/torch/gemm.h>
@@ -24,247 +22,179 @@ namespace astrai {
 namespace gemm {
 namespace {
 
-/*
- * py::object -> torch::Tensor with a uniform error message; a none object
- * stays undefined (callers gate on is_none()).
- */
-torch::Tensor cast_tensor_arg(const py::object& o, const char* name) {
-    try {
-        return o.cast<torch::Tensor>();
-    } catch (const py::cast_error&) {
-        TORCH_CHECK(false, name, " must be a torch.Tensor or None");
-        return {};
+using IntTable = c10::List<c10::List<int64_t>>;
+using ConfigTuple =
+    std::tuple<std::string, int64_t, bool, bool, int64_t, std::string, int64_t, std::string, bool, bool>;
+using CapTuple = std::tuple<int64_t, std::string, bool, bool, bool, bool>;
+using InfoTuple =
+    std::tuple<c10::Dict<std::string, int64_t>, CapTuple, std::vector<std::string>, IntTable>;
+using ProbeTuple =
+    std::tuple<std::string, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool, IntTable>;
+
+IntTable to_int_table(const std::vector<std::vector<int>>& rows) {
+    IntTable out;
+    out.reserve(rows.size());
+    for (const auto& row : rows) {
+        c10::List<int64_t> r;
+        r.reserve(row.size());
+        for (int v : row)
+            r.push_back(static_cast<int64_t>(v));
+        out.push_back(std::move(r));
     }
+    return out;
 }
 
-/*
- * pybind surface: None-tolerant operand scales and bias (``cast_tensor_arg``
- * keeps the "must be a torch.Tensor or None" message), then the shared
- * implementation the composed fp8 linear also calls (see api/torch/gemm.h).
- */
-torch::Tensor gemm(torch::Tensor a,
-                   torch::Tensor b,
-                   py::object bias,
-                   py::object a_scale,
-                   py::object b_scale,
-                   bool trans_a,
-                   bool trans_b,
-                   int split_k = 0) {
-    auto opt = [](const py::object& o, const char* name) -> c10::optional<torch::Tensor> {
-        if (o.is_none())
-            return c10::nullopt;
-        return cast_tensor_arg(o, name);
-    };
-    return gemm_impl(a, b, opt(bias, "bias"), opt(a_scale, "a_scale"), opt(b_scale, "b_scale"),
-                     trans_a, trans_b, split_k);
+torch::Tensor gemm_op(torch::Tensor a,
+                      torch::Tensor b,
+                      c10::optional<torch::Tensor> bias,
+                      c10::optional<torch::Tensor> a_scale,
+                      c10::optional<torch::Tensor> b_scale,
+                      bool trans_a,
+                      bool trans_b,
+                      int64_t split_k) {
+    return gemm_impl(a, b, bias, a_scale, b_scale, trans_a, trans_b, static_cast<int>(split_k));
 }
 
-/*
- * Marshal the typed planner surface into the dict shapes the Python tools
- * read. One key list per struct, no second copy anywhere.
- */
-
-py::dict probe_dict(const PlanProbe& r) {
-    py::dict d;
-    d["source"] = r.source;
-    d["cta"] = r.cta;
-    d["k_stages"] = r.k_stages;
-    d["k_tile"] = r.k_tile;
-    d["raster"] = r.raster;
-    d["perf_class"] = r.perf_class;
-    d["crosswise"] = r.crosswise;
-    d["tma"] = r.tma;
-    d["resources"] = r.resources;
-    return d;
+ConfigTuple to_config_tuple(const GemmConfigState& s) {
+    return {s.planner,
+            static_cast<int64_t>(s.planner_mode),
+            s.log,
+            s.table_off,
+            static_cast<int64_t>(s.override_rows),
+            s.override_source,
+            static_cast<int64_t>(s.injected_rows),
+            s.injected_source,
+            s.staging_tma,
+            s.staging_mx};
 }
 
-py::dict config_dict(const GemmConfigState& s) {
-    py::dict d, table, staging;
-    d["planner"] = s.planner;
-    d["planner_mode"] = s.planner_mode;
-    d["log"] = s.log;
-    table["off"] = s.table_off;
-    table["override_rows"] = s.override_rows;
-    table["override_source"] = s.override_source;
-    table["injected_rows"] = s.injected_rows;
-    table["injected_source"] = s.injected_source;
-    d["table"] = table;
-    staging["tma"] = s.staging_tma;
-    staging["mx"] = s.staging_mx;
-    d["staging"] = staging;
-    return d;
-}
-
-py::dict facts_dict() {
-    const DeviceFacts dev = astrai::device_facts();
-    py::dict d;
-    d["sms"] = dev.sms;
-    d["smem_max"] = dev.smem_max;
-    d["smem_per_sm"] = dev.smem_per_sm;
-    d["regs_per_sm"] = dev.regs_per_sm;
-    d["l2_bytes"] = dev.l2_bytes;
-    d["cc"] = dev.cc;
-    return d;
-}
-
-/*
- * A patch arrives as one dict, and a key that is absent leaves its knob alone —
- * that is the whole contract. The dict is the point: with a positional parameter
- * list this file had to spell the same seven names three times (the converter's
- * parameters, its conversion bodies, and the registration's py::arg list) on top
- * of api/torch/gemm.h's struct and astrai.extension.policy.gemm.plan's ``configure`` signature.
- * The table below is the C++ half of that vocabulary; those other two are the
- * typed and the documented ends.
- */
-
-/*
- * A str planner is the binding's spelling of the mode: "" restores the unset
- * state (the env seed decides, and hybrid is what an unseeded process resolves
- * to), a name selects a mode, an int passes straight through for configure() to
- * range-check.
- */
-void patch_planner(GemmConfigPatch& patch, const py::object& value) {
-    if (py::isinstance<py::str>(value)) {
-        const std::string name = value.cast<std::string>();
+ConfigTuple gemm_config_op(c10::optional<std::string> planner,
+                           c10::optional<bool> log,
+                           c10::optional<bool> tma,
+                           c10::optional<bool> mx,
+                           c10::optional<bool> table_off,
+                           c10::optional<std::string> rows,
+                           c10::optional<std::string> tier) {
+    if (!planner.has_value() && !log.has_value() && !tma.has_value() && !mx.has_value() &&
+        !table_off.has_value() && !rows.has_value() && !tier.has_value()) {
+        return to_config_tuple(config_state());
+    }
+    GemmConfigPatch patch;
+    if (planner.has_value()) {
+        const std::string& name = *planner;
         if (name.empty()) {
             patch.planner_mode = -1;
-            return;
+        } else {
+            int mode = -1;
+            if (parse_planner_mode(name, mode)) {
+                patch.planner_mode = mode;
+            } else {
+                size_t consumed = 0;
+                int parsed = 0;
+                bool is_int = false;
+                try {
+                    parsed = std::stoi(name, &consumed);
+                    is_int = (consumed == name.size());
+                } catch (...) {
+                    is_int = false;
+                }
+                if (!is_int) {
+                    throw std::invalid_argument(
+                        "planner must be 'table', 'hybrid', 'model' or 'heuristic', got '" + name +
+                        "'");
+                }
+                patch.planner_mode = parsed;
+            }
         }
-        int mode = -1;
-        if (!parse_planner_mode(name, mode))
-            throw std::invalid_argument(
-                "planner must be 'table', 'hybrid', 'model' or 'heuristic', got '" + name + "'");
-        patch.planner_mode = mode;
-        return;
     }
-    patch.planner_mode = value.cast<int>();
-}
-
-/*
- * ``rows`` is a row-file path or inline row text; ``tier`` names which row
- * source it addresses ("override", the experimenter's, is the default).
- */
-void patch_rows(GemmConfigPatch& patch, const py::object& value) {
-    patch.rows = value.cast<std::string>();
-}
-
-void patch_tier(GemmConfigPatch& patch, const py::object& value) {
-    const std::string name = value.cast<std::string>();
-    if (name == "override") {
-        patch.tier = RowTier::Override;
-        return;
-    }
-    if (name == "injected") {
-        patch.tier = RowTier::Injected;
-        return;
-    }
-    throw std::invalid_argument("tier must be 'override' or 'injected', got '" + name + "'");
-}
-
-struct PatchKey {
-    const char* key;
-    void (*apply)(GemmConfigPatch&, const py::object&);
-};
-
-const PatchKey kPatchKeys[] = {
-    {"planner", patch_planner},
-    {"log", [](GemmConfigPatch& p, const py::object& v) { p.log = v.cast<bool>(); }},
-    {"tma", [](GemmConfigPatch& p, const py::object& v) { p.staging_tma = v.cast<bool>(); }},
-    {"mx", [](GemmConfigPatch& p, const py::object& v) { p.staging_mx = v.cast<bool>(); }},
-    {"table_off", [](GemmConfigPatch& p, const py::object& v) { p.table_off = v.cast<bool>(); }},
-    {"rows", patch_rows},
-    {"tier", patch_tier},
-};
-
-std::string patch_keys() {
-    std::string out;
-    for (const PatchKey& key : kPatchKeys) {
-        if (!out.empty())
-            out += ", ";
-        out += key.key;
-    }
-    return out;
-}
-
-GemmConfigPatch patch_from(const py::dict& patch) {
-    GemmConfigPatch out;
-    for (const auto& item : patch) {
-        const py::object key_object = py::reinterpret_borrow<py::object>(item.first);
-        TORCH_CHECK(py::isinstance<py::str>(key_object),
-                    "gemm config keys must be strings; the plan's knobs are ", patch_keys());
-        const std::string key = key_object.cast<std::string>();
-        bool known = false;
-        for (const PatchKey& candidate : kPatchKeys) {
-            if (key != candidate.key)
-                continue;
-            candidate.apply(out, py::reinterpret_borrow<py::object>(item.second));
-            known = true;
-            break;
+    if (log.has_value())
+        patch.log = *log;
+    if (tma.has_value())
+        patch.staging_tma = *tma;
+    if (mx.has_value())
+        patch.staging_mx = *mx;
+    if (table_off.has_value())
+        patch.table_off = *table_off;
+    if (rows.has_value())
+        patch.rows = *rows;
+    if (tier.has_value()) {
+        const std::string& name = *tier;
+        if (name == "override") {
+            patch.tier = RowTier::Override;
+        } else if (name == "injected") {
+            patch.tier = RowTier::Injected;
+        } else {
+            throw std::invalid_argument("tier must be 'override' or 'injected', got '" + name +
+                                        "'");
         }
-        TORCH_CHECK(known, "unknown gemm config key '", key, "'; the plan's knobs are ",
-                    patch_keys());
     }
-    return out;
+    return to_config_tuple(configure(patch));
 }
 
-py::dict probe_binding(int64_t m,
-                       int64_t n,
-                       int64_t k,
-                       at::ScalarType dt_a,
-                       at::ScalarType dt_b,
-                       bool trans_a,
-                       bool trans_b,
-                       int64_t batch) {
-    return probe_dict(plan_probe(m, n, k, dt_a, dt_b, trans_a, trans_b, batch));
+InfoTuple gemm_info_op() {
+    const DeviceFacts dev = astrai::device_facts();
+    c10::Dict<std::string, int64_t> facts;
+    facts.insert("sms", dev.sms);
+    facts.insert("smem_max", dev.smem_max);
+    facts.insert("smem_per_sm", dev.smem_per_sm);
+    facts.insert("regs_per_sm", dev.regs_per_sm);
+    facts.insert("l2_bytes", dev.l2_bytes);
+    facts.insert("cc", dev.cc);
+
+    const auto cap = astrai::gemm::capabilities();
+    CapTuple caps{static_cast<int64_t>(cap.cc), cap.targets ? std::string(cap.targets) : "",
+                  cap.mma, cap.fp8, cap.tma, cap.mx};
+
+    const auto raw_names = astrai::gemm::tile_class_names();
+    std::vector<std::string> names;
+    names.reserve(raw_names.size());
+    for (const char* name : raw_names)
+        names.emplace_back(name ? name : "");
+
+    return {std::move(facts), std::move(caps), std::move(names),
+            to_int_table(astrai::gemm::tile_vocabulary())};
 }
 
-py::dict configure_binding(const py::dict& patch) {
-    return config_dict(configure(patch_from(patch)));
+ProbeTuple gemm_probe_op(int64_t m,
+                         int64_t n,
+                         int64_t k,
+                         at::ScalarType dt_a,
+                         at::ScalarType dt_b,
+                         bool trans_a,
+                         bool trans_b,
+                         int64_t batch) {
+    const PlanProbe r = plan_probe(m, n, k, dt_a, dt_b, trans_a, trans_b, batch);
+    return {r.source,
+            static_cast<int64_t>(r.cta),
+            static_cast<int64_t>(r.k_stages),
+            static_cast<int64_t>(r.k_tile),
+            static_cast<int64_t>(r.raster),
+            static_cast<int64_t>(r.perf_class),
+            static_cast<int64_t>(r.crosswise),
+            r.tma,
+            to_int_table(r.resources)};
 }
-
-py::dict config_state_binding() { return config_dict(config_state()); }
 
 } // namespace
 } // namespace gemm
 } // namespace astrai
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("gemm", &astrai::gemm::gemm, py::arg("a"), py::arg("b"), py::arg("bias") = py::none(),
-          py::arg("a_scale") = py::none(), py::arg("b_scale") = py::none(),
-          py::arg("trans_a") = false, py::arg("trans_b") = true, py::arg("split_k") = 0,
-          "GEMM: (a @ b) * a_scale * b_scale (+ bias), bf16 out");
-    m.def("plan_probe", &astrai::gemm::probe_binding, py::arg("m"), py::arg("n"), py::arg("k"),
-          py::arg("dt_a"), py::arg("dt_b"), py::arg("trans_a") = false, py::arg("trans_b") = true,
-          py::arg("batch") = 1,
-          "The dispatch decision for one shape, with the planner that made it");
-    m.def("configure", &astrai::gemm::configure_binding, py::arg("patch"),
-          "Apply a config patch (a dict of the plan's knobs) and return the "
-          "resulting state");
-    /*
-     * The patch-dict schema, so a capability probe can tell a stale build from
-     * a current one: ``configure``'s old keyword signature is not
-     * distinguishable by hasattr, only by calling it.
-     */
-    m.attr("CONFIG_API") = 2;
-    m.def("config_state", &astrai::gemm::config_state_binding,
-          "The whole plan configuration, as a re-installable value");
-    m.def("tile_class_names", &astrai::gemm::tile_class_names,
-          "The TileClass spellings, in enum order");
-    m.def("tile_vocabulary", &astrai::gemm::tile_vocabulary,
-          "Every ladder's recipes as rows, in dispatch order");
-    m.def(
-        "capabilities",
-        [] {
-            const auto c = astrai::gemm::capabilities();
-            py::dict d;
-            d["cc"] = c.cc;
-            d["targets"] = c.targets;
-            d["mma"] = c.mma;
-            d["fp8"] = c.fp8;
-            d["tma"] = c.tma;
-            d["mx"] = c.mx;
-            return d;
-        },
-        "Compiled GEMM implementations available on the current device");
-    m.def("device_facts_info", &astrai::gemm::facts_dict, "The DeviceFacts geometry, as a dict");
+TORCH_LIBRARY_FRAGMENT(astrai, m) {
+    m.def("gemm(Tensor a, Tensor b, Tensor? bias=None, Tensor? a_scale=None, "
+          "Tensor? b_scale=None, bool trans_a=False, bool trans_b=True, int split_k=0) -> Tensor");
+    m.def("gemm_config(str? planner=None, bool? log=None, bool? tma=None, bool? mx=None, "
+          "bool? table_off=None, str? rows=None, str? tier=None) "
+          "-> (str, int, bool, bool, int, str, int, str, bool, bool)",
+          &astrai::gemm::gemm_config_op);
+    m.def("gemm_info() -> (Dict(str, int), (int, str, bool, bool, bool, bool), str[], int[][])",
+          &astrai::gemm::gemm_info_op);
+    m.def("gemm_probe(int m, int n, int k, ScalarType dt_a, ScalarType dt_b, "
+          "bool trans_a=False, bool trans_b=True, int batch=1) "
+          "-> (str, int, int, int, int, int, int, bool, int[][])",
+          &astrai::gemm::gemm_probe_op);
 }
+
+TORCH_LIBRARY_IMPL(astrai, CUDA, m) {
+    m.impl("gemm", &astrai::gemm::gemm_op);
+}
+

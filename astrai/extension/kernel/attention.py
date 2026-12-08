@@ -1,15 +1,15 @@
-"""Stateless adapters for the three native attention entries.
-
-Backend policy, fallback and autograd live in backend/attention.
-Scratch belongs to the caller and is never retained by these wrappers.
-Public input validation precedes dispatch; native entries also protect their ABI.
-"""
+"""Stateless adapters for the three native attention entries over ``torch.ops.astrai``."""
 
 from typing import Optional, Tuple
 
-from torch import Tensor
+import torch
 
-from astrai.extension.runtime.loader import get_module
+from astrai.extension.runtime.loader import require_op
+
+_attention_op = require_op("attention", "attention")
+_attention_varlen_op = require_op("attention", "attention_varlen")
+_attention_with_kvcache_op = require_op("attention", "attention_with_kvcache")
+from torch import Tensor
 
 ROLLOUT_KV_SPLIT_SIZE = 256
 
@@ -24,9 +24,7 @@ def attention(
     scale: Optional[float] = None,
     kv_split_size: int = 0,
 ) -> Tensor:
-    return get_module("attention").attention(
-        q, k, v, mask, scale, is_causal, kv_split_size
-    )
+    return _attention_op(q, k, v, mask, scale, is_causal, kv_split_size)
 
 
 def attention_varlen(
@@ -38,9 +36,7 @@ def attention_varlen(
     is_causal: bool,
     scale: Optional[float],
 ) -> Tensor:
-    return get_module("attention").attention_varlen(
-        q, k, v, cu_seqlens_q, cu_seqlens_k, is_causal, scale
-    )
+    return _attention_varlen_op(q, k, v, cu_seqlens_q, cu_seqlens_k, is_causal, scale)
 
 
 def attention_with_kvcache(
@@ -64,7 +60,7 @@ def attention_with_kvcache(
     k_scale: float = 1.0,
     v_scale: float = 1.0,
 ) -> Tensor:
-    return get_module("attention").attention_with_kvcache(
+    return _attention_with_kvcache_op(
         q,
         k_cache,
         v_cache,

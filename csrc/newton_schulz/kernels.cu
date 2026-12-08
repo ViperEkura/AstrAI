@@ -7,7 +7,8 @@
 #include <launcher/kernel_resources.cuh>
 #include <scheduler.cuh>
 #include <utils/device.cuh>
-#include <torch/extension.h>
+#include <ATen/ATen.h>
+#include <torch/types.h>
 
 #include <cmath>
 #include <limits>
@@ -263,10 +264,32 @@ bool dispatch_layout(const std::string& tile,
     return dispatch_tile<RankK, false, false>(tile, p, data, stride0, stride1, alpha, beta, stream);
 }
 
+struct PlanRow {
+    std::string tile;
+    int raster = 1;
+    double score = 0.0;
+    double blocks = 0.0;
+    std::string source;
+    double geometry_score = 0.0;
+    double model_score = 0.0;
+    double waves = 0.0;
+    double k_steps = 0.0;
+    double load_bytes = 0.0;
+    double mma_instructions = 0.0;
+    double epilogue_bytes = 0.0;
+    double local_traffic_bytes = 0.0;
+    int resident_ctas = 0;
+    int registers = 0;
+    int local_bytes = 0;
+    int shared_memory = 0;
+};
+
+
+
 // Price the kernels actually instantiated here, including layout-specific
 // register counts and shared-memory allocation. No timing or launch is used.
 template <bool RankK, bool ColumnInput, bool ColumnOutput, size_t I = 0>
-void append_plans(std::vector<std::pair<double, py::dict>>& rows,
+void append_plans(std::vector<PlanRow>& rows,
                   const PlanQuery& q,
                   bool addend,
                   const std::string& mode) {
@@ -303,63 +326,65 @@ void append_plans(std::vector<std::pair<double, py::dict>>& rows,
                 r, q, resource, blocks, (double)q.out_elem_bytes * cells / grid);
             const double score = mode == "model" ? cost.model : cost.geometry;
             if (std::isfinite(score)) {
-                py::dict row;
-                row["tile"] = tile_name<Tile>();
+                PlanRow row;
+                row.tile = tile_name<Tile>();
                 const double operands =
                     static_cast<double>(q.k) *
                     (static_cast<double>(q.m) * q.ba + static_cast<double>(q.n) * q.bb);
                 const bool cache_resident = operands <= 0.7 * q.dev.l2_bytes;
-                row["raster"] = RankK ? 1
-                                      : (mode == "model" && cache_resident
-                                             ? 0
-                                             : std::clamp(geometry_raster(q, r.bm, r.bn), -32, 32));
-                row["score"] = score;
-                row["blocks"] = blocks;
-                row["source"] = mode;
-                row["geometry_score"] = cost.geometry;
-                row["model_score"] = cost.model;
-                row["waves"] = cost.waves;
-                row["k_steps"] = cost.k_steps;
-                row["load_bytes"] = cost.load_bytes;
-                row["mma_instructions"] = cost.mma_instructions;
-                row["epilogue_bytes"] = cost.epilogue_bytes;
-                row["local_traffic_bytes"] = cost.local_traffic_bytes;
-                row["resident_ctas"] = resource.resident;
-                row["registers"] = resource.registers;
-                row["local_bytes"] = resource.local_bytes;
-                row["shared_memory"] = r.smem;
-                rows.emplace_back(score, std::move(row));
+                row.raster = RankK ? 1
+                                   : (mode == "model" && cache_resident
+                                          ? 0
+                                          : std::clamp(geometry_raster(q, r.bm, r.bn), -32, 32));
+                row.score = score;
+                row.blocks = blocks;
+                row.source = mode;
+                row.geometry_score = cost.geometry;
+                row.model_score = cost.model;
+                row.waves = cost.waves;
+                row.k_steps = cost.k_steps;
+                row.load_bytes = cost.load_bytes;
+                row.mma_instructions = cost.mma_instructions;
+                row.epilogue_bytes = cost.epilogue_bytes;
+                row.local_traffic_bytes = cost.local_traffic_bytes;
+                row.resident_ctas = resource.resident;
+                row.registers = resource.registers;
+                row.local_bytes = resource.local_bytes;
+                row.shared_memory = r.smem;
+                rows.push_back(std::move(row));
             }
         }
         append_plans<RankK, ColumnInput, ColumnOutput, I + 1>(rows, q, addend, mode);
     }
 }
 
-py::dict plan_impl(std::string operation,
-                   int64_t rows,
-                   int64_t cols,
-                   int64_t batch_size,
-                   std::string input_layout,
-                   std::string output_layout,
-                   bool addend,
-                   int device,
-                   std::string mode) {
+astrai::newton_schulz::symmetric::PlanResult plan_impl(std::string operation,
+                                                       int64_t rows,
+                                                       int64_t cols,
+                                                       int64_t batch_size,
+                                                       std::string input_layout,
+                                                       std::string output_layout,
+                                                       bool addend,
+                                                       int device,
+                                                       std::string mode) {
+    std::vector<std::string> tiles, sources;
+    c10::List<c10::List<int64_t>> ints;
+    c10::List<c10::List<double>> floats;
     TORCH_CHECK(operation == "syrk" || operation == "symm", "operation must be syrk or symm");
     TORCH_CHECK((input_layout == "row" || input_layout == "column") &&
                     (output_layout == "row" || output_layout == "column"),
                 "invalid matrix layout");
     TORCH_CHECK(mode == "model" || mode == "geometry", "planner mode must be model or geometry");
-    // Match the public BF16 domain, with overflow-safe product limits.
     const int64_t limit = std::numeric_limits<int>::max();
     if (rows < 64 || cols < 64 || rows % 64 || cols % 64 || batch_size < 1 || batch_size > 65535 ||
         rows > limit / rows || cols > limit / rows || batch_size > limit / (rows * cols) ||
         batch_size > limit / (rows * rows))
-        return py::dict();
+        return {std::move(tiles), std::move(sources), std::move(ints), std::move(floats)};
     TORCH_CHECK(device >= 0 && device < c10::cuda::device_count(), "invalid CUDA device ordinal");
     const c10::cuda::CUDAGuard guard(device);
     const auto dev = astrai::device_facts();
     if (dev.cc < 80)
-        return py::dict();
+        return {std::move(tiles), std::move(sources), std::move(ints), std::move(floats)};
     PlanQuery q{};
     q.m = operation == "syrk" ? rows : cols;
     q.n = rows;
@@ -369,7 +394,7 @@ py::dict plan_impl(std::string operation,
     q.tma = false;
     q.crosswise = operation == "syrk" ? (input_layout == "column" ? 2 : 0)
                                       : (input_layout == "column" ? 0 : 1);
-    std::vector<std::pair<double, py::dict>> ranked;
+    std::vector<PlanRow> ranked;
     const bool column_input = input_layout == "column", column_output = output_layout == "column";
     if (operation == "syrk") {
         if (column_input)
@@ -388,54 +413,67 @@ py::dict plan_impl(std::string operation,
             append_plans<false, false, false>(ranked, q, addend, mode);
     }
     if (ranked.empty())
-        return py::dict();
-    std::stable_sort(ranked.begin(), ranked.end(), [&mode](const auto& a, const auto& b) {
-        if (a.first != b.first)
-            return a.first < b.first;
-        // Equal byte work favors fewer K-loop iterations without a
-        // tuned loop penalty. Geometry mode keeps its original tie order.
-        return mode == "model" &&
-               py::cast<double>(a.second["k_steps"]) < py::cast<double>(b.second["k_steps"]);
+        return {std::move(tiles), std::move(sources), std::move(ints), std::move(floats)};
+    std::stable_sort(ranked.begin(), ranked.end(), [&mode](const PlanRow& a, const PlanRow& b) {
+        if (a.score != b.score)
+            return a.score < b.score;
+        return mode == "model" && a.k_steps < b.k_steps;
     });
-    py::dict result = ranked.front().second.attr("copy")();
-    py::list candidates;
-    for (const auto& entry : ranked)
-        candidates.append(entry.second);
-    result["candidates"] = candidates;
-    return result;
+    tiles.reserve(ranked.size());
+    sources.reserve(ranked.size());
+    ints.reserve(ranked.size());
+    floats.reserve(ranked.size());
+    for (const auto& r : ranked) {
+        tiles.push_back(r.tile);
+        sources.push_back(r.source);
+        ints.push_back(c10::List<int64_t>{
+            static_cast<int64_t>(r.raster), static_cast<int64_t>(r.resident_ctas),
+            static_cast<int64_t>(r.registers), static_cast<int64_t>(r.local_bytes),
+            static_cast<int64_t>(r.shared_memory)});
+        floats.push_back(c10::List<double>{
+            r.score, r.blocks, r.geometry_score, r.model_score, r.waves, r.k_steps,
+            r.load_bytes, r.mma_instructions, r.epilogue_bytes, r.local_traffic_bytes});
+    }
+    return {std::move(tiles), std::move(sources), std::move(ints), std::move(floats)};
 }
 
-template <size_t I = 0> void append_tiles(py::list& rows, bool rank_k) {
+template <size_t I = 0>
+void append_tiles(std::vector<std::string>& names,
+                  c10::List<c10::List<std::string>>& layouts_out,
+                  c10::List<c10::List<int64_t>>& dims_out,
+                  bool rank_k) {
     if constexpr (I < std::tuple_size_v<Tiles>) {
         using Tile = std::tuple_element_t<I, Tiles>;
         using P = Policy<Tile, false>;
         if (!rank_k ||
             (Tile::CtaShape::kM == Tile::CtaShape::kN && !std::is_same_v<Tile, NarrowSymmTile>)) {
-            py::dict row;
-            row["name"] = tile_name<Tile>();
-            if (rank_k && Tile::CtaShape::kK < 64)
-                row["input_layouts"] = py::make_tuple("row");
-            else
-                row["input_layouts"] = py::make_tuple("row", "column");
-            row["block_m"] = Tile::CtaShape::kM;
-            row["block_n"] = Tile::CtaShape::kN;
-            row["block_k"] = Tile::CtaShape::kK;
-            row["warp_m"] = Tile::WarpShape::kM;
-            row["warp_n"] = Tile::WarpShape::kN;
-            row["stages"] = Tile::kStages;
-            row["threads"] = P::kCtaThreads;
-            row["shared_memory"] = P::kSmemBytes;
-            rows.append(row);
+            names.push_back(tile_name<Tile>());
+            c10::List<std::string> layouts;
+            layouts.push_back("row");
+            if (!(rank_k && Tile::CtaShape::kK < 64))
+                layouts.push_back("column");
+            layouts_out.push_back(std::move(layouts));
+            dims_out.push_back(c10::List<int64_t>{
+                static_cast<int64_t>(Tile::CtaShape::kM),
+                static_cast<int64_t>(Tile::CtaShape::kN),
+                static_cast<int64_t>(Tile::CtaShape::kK),
+                static_cast<int64_t>(Tile::WarpShape::kM),
+                static_cast<int64_t>(Tile::WarpShape::kN),
+                static_cast<int64_t>(Tile::kStages),
+                static_cast<int64_t>(P::kCtaThreads),
+                static_cast<int64_t>(P::kSmemBytes)});
         }
-        append_tiles<I + 1>(rows, rank_k);
+        append_tiles<I + 1>(names, layouts_out, dims_out, rank_k);
     }
 }
 
-py::list tiles_impl(std::string operation) {
+astrai::newton_schulz::symmetric::TilesResult tiles_impl(std::string operation) {
     TORCH_CHECK(operation == "syrk" || operation == "symm", "operation must be syrk or symm");
-    py::list rows;
-    append_tiles(rows, operation == "syrk");
-    return rows;
+    std::vector<std::string> names;
+    c10::List<c10::List<std::string>> layouts;
+    c10::List<c10::List<int64_t>> dims;
+    append_tiles(names, layouts, dims, operation == "syrk");
+    return {std::move(names), std::move(layouts), std::move(dims)};
 }
 
 } // namespace
@@ -466,19 +504,19 @@ void launch_symm(gemm::GemmParams p,
         "unknown SYMM tile: ", tile);
 }
 
-py::dict plan(std::string operation,
-              int64_t rows,
-              int64_t cols,
-              int64_t batch_size,
-              std::string input_layout,
-              std::string output_layout,
-              bool addend,
-              int device,
-              std::string mode) {
+PlanResult plan_rows(std::string operation,
+                     int64_t rows,
+                     int64_t cols,
+                     int64_t batch_size,
+                     std::string input_layout,
+                     std::string output_layout,
+                     bool addend,
+                     int device,
+                     std::string mode) {
     return plan_impl(operation, rows, cols, batch_size, input_layout, output_layout, addend, device,
                      mode);
 }
 
-py::list tiles(std::string operation) { return tiles_impl(operation); }
+TilesResult tiles_list(std::string operation) { return tiles_impl(operation); }
 
 } // namespace astrai::newton_schulz::symmetric

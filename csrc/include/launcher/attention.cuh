@@ -88,7 +88,7 @@ template <typename KV, typename Allocate>
 inline void launch_attention_split_kv(AttentionParams& p, cudaStream_t stream, Allocate& allocate) {
     with_head_dim(p.head_dim, [&](auto dim) {
         constexpr int D = decltype(dim)::value;
-        using Traits = KernelTraits<D, 16, 1, 4, typename KV::Elem>;
+        using Traits = KernelTraits<D, 16, 1, 2, typename KV::Elem>;
         using Epilogue = SplitOrDirectEpilogue<Traits, false, false>;
         ASTRAI_ATTN_BOOL_SWITCH(p.mask != nullptr, Mask, {
             ASTRAI_ATTN_BOOL_SWITCH(p.kv_split_size != 0, FixedSplits, {

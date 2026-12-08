@@ -1,6 +1,7 @@
 #pragma once
 #include <cfloat>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <datatype/element.cuh>
@@ -132,6 +133,7 @@ struct AttentionMma {
     }
 
     static DEVICE_FORCEINLINE unsigned cvt_e4m3x2(uint16_t raw) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
         unsigned h2;
         asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(raw));
         if constexpr (std::is_same_v<T, __half>) {
@@ -141,6 +143,17 @@ struct AttentionMma {
             const __nv_bfloat162 bf = __float22bfloat162_rn(f);
             return *reinterpret_cast<const unsigned*>(&bf);
         }
+#else
+        const auto* bytes = reinterpret_cast<const __nv_fp8_e4m3*>(&raw);
+        const float2 f = make_float2(static_cast<float>(bytes[0]), static_cast<float>(bytes[1]));
+        if constexpr (std::is_same_v<T, __half>) {
+            const __half2 h2 = __float22half2_rn(f);
+            return *reinterpret_cast<const unsigned*>(&h2);
+        } else {
+            const __nv_bfloat162 bf = __float22bfloat162_rn(f);
+            return *reinterpret_cast<const unsigned*>(&bf);
+        }
+#endif
     }
 
     static DEVICE_FORCEINLINE void

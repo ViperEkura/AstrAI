@@ -92,6 +92,8 @@ class EngineCore:
                 kv_layer_indices=layout.kv_layer_indices,
                 recurrent_spec=layout.recurrent_spec,
                 recurrent_layer_indices=layout.recurrent_layer_indices,
+                latent_spec=layout.latent_spec,
+                latent_layer_indices=layout.latent_layer_indices,
                 **pool_kwargs,
             )
         self.scheduler = Scheduler(

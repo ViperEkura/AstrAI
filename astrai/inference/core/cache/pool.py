@@ -11,7 +11,13 @@ from astrai.inference.core.cache.pages import (
     RequestPageTable,
 )
 from astrai.inference.core.request import Request
-from astrai.model.kv_cache import KVStorage, RecurrentSpec, RecurrentStateStorage
+from astrai.model.kv_cache import (
+    KVStorage,
+    LatentSpec,
+    LatentStorage,
+    RecurrentSpec,
+    RecurrentStateStorage,
+)
 
 
 class BlockPool:
@@ -35,6 +41,8 @@ class BlockPool:
         kv_layer_indices: Optional[Tuple[Optional[int], ...]] = None,
         recurrent_spec: Optional[RecurrentSpec] = None,
         recurrent_layer_indices: Optional[Tuple[Optional[int], ...]] = None,
+        latent_spec: Optional[LatentSpec] = None,
+        latent_layer_indices: Optional[Tuple[Optional[int], ...]] = None,
         enable_prefix_cache: Optional[bool] = None,
     ):
         if page_size <= 0:
@@ -65,6 +73,18 @@ class BlockPool:
             device,
             dtype,
             layer_indices=kv_layer_indices,
+        )
+        self._latent = (
+            LatentStorage(
+                self.n_tokens,
+                latent_spec,
+                page_size,
+                device,
+                dtype,
+                layer_indices=latent_layer_indices,
+            )
+            if latent_spec is not None
+            else None
         )
         self._recurrent = (
             RecurrentStateStorage(
@@ -97,6 +117,10 @@ class BlockPool:
             if page_size > 1 and use_prefix:
                 self.prefix = RadixCache(page_size)
                 self.allocator.on_evict = self.prefix.evict
+
+    @property
+    def latent(self) -> Optional[LatentStorage]:
+        return self._latent
 
     @property
     def recurrent(self) -> Optional[RecurrentStateStorage]:

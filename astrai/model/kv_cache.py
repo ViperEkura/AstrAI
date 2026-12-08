@@ -8,6 +8,19 @@ from torch import Tensor
 
 
 @dataclass(frozen=True)
+class LatentSpec:
+    """Geometry for paged single-tensor MLA compressed latent cache buffers."""
+
+    n_layers: int
+    kv_lora_rank: int
+    qk_rope_head_dim: int
+
+    @property
+    def latent_dim(self) -> int:
+        return self.kv_lora_rank + self.qk_rope_head_dim
+
+
+@dataclass(frozen=True)
 class RecurrentSpec:
     """Geometry for slot-indexed Gated DeltaNet inference state buffers."""
 
@@ -30,6 +43,8 @@ class CacheLayout:
     head_dim: int
     recurrent_spec: Optional[RecurrentSpec]
     recurrent_layer_indices: Optional[Tuple[Optional[int], ...]]
+    latent_spec: Optional[LatentSpec] = None
+    latent_layer_indices: Optional[Tuple[Optional[int], ...]] = None
 
     @property
     def has_recurrent(self) -> bool:
@@ -37,17 +52,22 @@ class CacheLayout:
 
     @property
     def has_mla(self) -> bool:
-        return "mla" in self.layer_types
+        return self.latent_spec is not None
+
+    @property
+    def has_latent(self) -> bool:
+        return self.latent_spec is not None
 
 
 def cache_layout_from_config(config) -> CacheLayout:
-    """Derive paged-KV and recurrent-state layout from a model config."""
+    """Derive paged KV, MLA latent, and recurrent-state layout from a model config."""
     n_layers = config.num_hidden_layers
     attention = getattr(config, "attention", None)
     if attention is not None:
         layer_types = tuple(attention.type_for_layer(i) for i in range(n_layers))
         gqa_head_dim = attention.gqa.head_dim
         gdn_cfg = attention.gdn
+        mla_cfg = attention.mla
         n_heads = attention.num_heads
         n_kv_heads = attention.num_kv_heads
     else:
@@ -55,6 +75,7 @@ def cache_layout_from_config(config) -> CacheLayout:
         layer_types = (attn_type,) * n_layers
         gqa_head_dim = getattr(config, "head_dim", None)
         gdn_cfg = None
+        mla_cfg = None
         n_heads = config.num_attention_heads
         n_kv_heads = config.num_key_value_heads
 
@@ -68,19 +89,48 @@ def cache_layout_from_config(config) -> CacheLayout:
     kv_count = 0
     rec_indices = []
     rec_count = 0
+    mla_indices = []
+    mla_count = 0
     for kind in layer_types:
         if kind == "gdn":
             kv_indices.append(None)
+            mla_indices.append(None)
             rec_indices.append(rec_count)
             rec_count += 1
+        elif kind == "mla":
+            kv_indices.append(None)
+            rec_indices.append(None)
+            mla_indices.append(mla_count)
+            mla_count += 1
         else:
             kv_indices.append(kv_count)
             kv_count += 1
             rec_indices.append(None)
+            mla_indices.append(None)
 
     kv_layer_indices: Optional[Tuple[Optional[int], ...]] = (
         None if kv_count == n_layers else tuple(kv_indices)
     )
+
+    latent_spec: Optional[LatentSpec] = None
+    latent_layer_indices: Optional[Tuple[Optional[int], ...]] = None
+    if mla_count > 0:
+        if mla_cfg is not None:
+            kv_lora_rank = mla_cfg.kv_lora_rank
+            qk_rope_head_dim = mla_cfg.qk_rope_head_dim
+        else:
+            kv_lora_rank = getattr(config, "kv_lora_rank", None)
+            qk_rope_head_dim = getattr(config, "qk_rope_head_dim", None)
+        if not kv_lora_rank or not qk_rope_head_dim:
+            raise ValueError(
+                "MLA layers require positive kv_lora_rank and qk_rope_head_dim"
+            )
+        latent_spec = LatentSpec(
+            n_layers=mla_count,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+        )
+        latent_layer_indices = None if mla_count == n_layers else tuple(mla_indices)
 
     recurrent_spec: Optional[RecurrentSpec] = None
     recurrent_layer_indices: Optional[Tuple[Optional[int], ...]] = None
@@ -120,6 +170,8 @@ def cache_layout_from_config(config) -> CacheLayout:
         head_dim=head_dim,
         recurrent_spec=recurrent_spec,
         recurrent_layer_indices=recurrent_layer_indices,
+        latent_spec=latent_spec,
+        latent_layer_indices=latent_layer_indices,
     )
 
 
@@ -155,6 +207,110 @@ class KVStorage:
             (self.k_buffer[i].detach(), self.v_buffer[i].detach())
             for i in range(n_layers)
         )
+
+
+class LatentStorage:
+    """Per-layer single-tensor MLA latent storage indexed by physical page."""
+
+    def __init__(
+        self,
+        size: int,
+        spec: LatentSpec,
+        page_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        layer_indices: Optional[Tuple[Optional[int], ...]] = None,
+    ):
+        self.size = size
+        self.spec = spec
+        self.page_size = page_size
+        self.layer_indices = layer_indices
+        with torch.inference_mode(False):
+            self.buffer = torch.empty(
+                (spec.n_layers, size // page_size, page_size, 1, spec.latent_dim),
+                device=device,
+                dtype=dtype,
+            )
+        self.layer_views = tuple(self.buffer[i].detach() for i in range(spec.n_layers))
+
+    def layer(self, layer_id: int) -> Tensor:
+        if self.layer_indices is None:
+            buf_idx = layer_id
+        else:
+            if layer_id < 0 or layer_id >= len(self.layer_indices):
+                raise KeyError(f"layer {layer_id} out of range for latent storage")
+            buf_idx = self.layer_indices[layer_id]
+            if buf_idx is None:
+                raise KeyError(f"layer {layer_id} does not use latent storage")
+        return self.layer_views[buf_idx]
+
+    def write_prefill(
+        self,
+        layer_id: int,
+        page_table: Tensor,
+        past: Tensor,
+        latent: Tensor,
+        cu_seqlens: Optional[Tensor] = None,
+    ) -> None:
+        buf = self.layer(layer_id)
+        ps = self.page_size
+        past_l = past.long()
+        if cu_seqlens is None:
+            batch, seq_len = latent.shape[0], latent.shape[1]
+            b_idx = torch.arange(batch, device=latent.device).unsqueeze(1)
+            pos = past_l.unsqueeze(1) + torch.arange(
+                seq_len, device=latent.device
+            ).unsqueeze(0)
+            buf[page_table[b_idx, pos // ps].long(), pos % ps] = latent
+        else:
+            bounds = cu_seqlens.tolist()
+            for b in range(len(bounds) - 1):
+                start, end = bounds[b], bounds[b + 1]
+                pos = past_l[b] + torch.arange(end - start, device=latent.device)
+                buf[page_table[b, pos // ps].long(), pos % ps] = latent[start:end]
+
+    def gather_seq(self, layer_id: int, page_row: Tensor, total_len: int) -> Tensor:
+        buf = self.layer(layer_id)
+        ps = self.page_size
+        t = torch.arange(total_len, device=page_row.device)
+        return buf[page_row[t // ps].long(), t % ps].unsqueeze(0)
+
+    def write_decode_and_gather(
+        self,
+        layer_id: int,
+        page_table: Tensor,
+        pos: Tensor,
+        latent_token: Tensor,
+        *,
+        capturing: bool = False,
+        attn_mask: Optional[Tensor] = None,
+    ) -> Tuple[Tensor, Optional[Tensor]]:
+        buf = self.layer(layer_id)
+        ps = self.page_size
+        pos_l = pos.long()
+        batch = latent_token.shape[0]
+        b_idx = torch.arange(batch, device=latent_token.device)
+        buf[page_table[b_idx, pos_l // ps].long(), pos_l % ps] = latent_token
+
+        if capturing:
+            max_len = page_table.size(1) * ps
+            t = torch.arange(max_len, device=latent_token.device)
+            t_clamped = torch.minimum(t.unsqueeze(0), pos_l.unsqueeze(1))
+            mask = (t.unsqueeze(0) <= pos_l.unsqueeze(1))[:, None, None, :]
+        else:
+            max_len = int(pos_l.max().item()) + 1
+            t = torch.arange(max_len, device=latent_token.device)
+            t_clamped = torch.minimum(t.unsqueeze(0), pos_l.unsqueeze(1))
+            mask = (
+                attn_mask
+                if int(pos_l.min().item()) == int(pos_l.max().item())
+                else (t.unsqueeze(0) <= pos_l.unsqueeze(1))[:, None, None, :]
+            )
+        lat_hist = buf[
+            page_table[b_idx.unsqueeze(1), t_clamped // ps].long(),
+            t_clamped % ps,
+        ]
+        return lat_hist, mask
 
 
 class RecurrentStateStorage:
@@ -233,6 +389,7 @@ class BaseKVCache:
     recurrent: Optional[RecurrentStateStorage] = field(
         default=None, kw_only=True, repr=False
     )
+    latent: Optional[LatentStorage] = field(default=None, kw_only=True, repr=False)
 
     def layer(self, index: int) -> Tuple[Tensor, Tensor]:
         buf_idx = index if self.layer_indices is None else self.layer_indices[index]
@@ -246,6 +403,11 @@ class BaseKVCache:
         if self.recurrent is None:
             raise ValueError("recurrent state storage is not attached to this cache")
         return self.recurrent.layer(index)
+
+    def latent_layer(self, index: int) -> Tensor:
+        if self.latent is None:
+            raise ValueError("latent storage is not attached to this cache")
+        return self.latent.layer(index)
 
 
 @dataclass

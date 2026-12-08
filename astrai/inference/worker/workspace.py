@@ -161,6 +161,7 @@ class InferenceWorkspace:
                     layer_indices=storage.layer_indices,
                     req_indices=self.req_slots[:b],
                     recurrent=pool.recurrent,
+                    latent=pool.latent,
                 )
             past = self._decode.cache_seqlens
             if reuse and all(
@@ -204,6 +205,7 @@ class InferenceWorkspace:
             layer_indices=storage.layer_indices,
             req_indices=self.req_slots[:b],
             recurrent=pool.recurrent,
+            latent=pool.latent,
         )
 
     def fill_input_ids(self, ids: "list[int]") -> Tensor:

@@ -15,7 +15,7 @@ from astrai.model.components.attention.common import (
 )
 from astrai.model.components.linear import Linear
 from astrai.model.components.norm import RMSNorm
-from astrai.model.kv_cache import KVCache
+from astrai.model.kv_cache import DecodeKVCache, KVCache, PrefillKVCache
 
 
 def split_kv_b_projection(
@@ -142,6 +142,44 @@ class MLA(nn.Module):
     def _gated(self, out: Tensor, x: Tensor) -> Tensor:
         return out * F.sigmoid(self.gate(x)) if self.use_gated_attention else out
 
+    def _expand_kv(self, c_kv: Tensor, k_rope_rot: Tensor) -> Tuple[Tensor, Tensor]:
+        expanded = self.kv_b_proj(c_kv).reshape(
+            *c_kv.shape[:-1],
+            self.n_heads,
+            self.qk_nope_head_dim + self.v_head_dim,
+        )
+        k_nope, v = torch.split(
+            expanded, (self.qk_nope_head_dim, self.v_head_dim), dim=-1
+        )
+        k = torch.cat(
+            (k_nope, k_rope_rot[..., None, :].expand(*k_nope.shape[:-1], -1)), dim=-1
+        )
+        return k, v
+
+    def _project_output(self, out: Tensor, x: Tensor) -> Tensor:
+        return self.o_proj(
+            self._gated(out.reshape(*x.shape[:-1], self.n_heads * self.v_head_dim), x)
+        )
+
+    def _attend_absorbed(
+        self,
+        x3: Tensor,
+        q_absorbed: Tensor,
+        lat_hist: Tensor,
+        w_uv: Tensor,
+        mask: Optional[Tensor],
+    ) -> Tensor:
+        out = mla_attention(
+            q_absorbed.unsqueeze(1),
+            lat_hist,
+            lat_hist[..., : self.kv_lora_rank],
+            scale=self.head_dim**-0.5,
+            window=self.window,
+            mask=mask,
+        )
+        values = torch.einsum("bshk,hvk->bshv", out.float(), w_uv.float()).to(out.dtype)
+        return self._project_output(values, x3)
+
     def _materialize(
         self,
         x: Tensor,
@@ -157,18 +195,7 @@ class MLA(nn.Module):
         c_kv, k_rope = self._compress(x)
         q_rope = apply_rotary_emb(q_rope, rotary_emb)
         k_rope_rot = self._rotate_shared_key(k_rope, rotary_emb)
-
-        expanded = self.kv_b_proj(c_kv).reshape(
-            *x.shape[:-1],
-            self.n_heads,
-            self.qk_nope_head_dim + self.v_head_dim,
-        )
-        k_nope, v = torch.split(
-            expanded, (self.qk_nope_head_dim, self.v_head_dim), dim=-1
-        )
-        k = torch.cat(
-            (k_nope, k_rope_rot[..., None, :].expand(*k_nope.shape[:-1], -1)), dim=-1
-        )
+        k, v = self._expand_kv(c_kv, k_rope_rot)
         q = torch.cat((q_nope, q_rope), dim=-1)
         if self.use_qk_norm:
             q, k = self.q_norm(q), self.k_norm(k)
@@ -196,11 +223,172 @@ class MLA(nn.Module):
                 mask=attn_mask,
                 cu_seqlens=None if cu_seqlens is None else cu_seqlens.tolist(),
             )
-        out = self.o_proj(
-            self._gated(out.reshape(*x.shape[:-1], self.n_heads * self.v_head_dim), x)
-        )
         latent = torch.cat((c_kv, k_rope_rot), dim=-1).unsqueeze(-2)
-        return out, latent
+        return self._project_output(out, x), latent
+
+    def _forward_prefill_cache(
+        self,
+        x: Tensor,
+        rotary_emb: Tensor,
+        kv_cache: PrefillKVCache,
+        attn_mask: Optional[Tensor],
+        is_causal: bool,
+        cu_seqlens: Optional[Tensor],
+    ) -> Tensor:
+        offsets_q = cu_seqlens if cu_seqlens is not None else kv_cache.cu_seqlens_q
+        packed_uniform = offsets_q is None and x.ndim == 2
+        if packed_uniform:
+            batch = kv_cache.page_table.size(0)
+            seq_len = x.shape[0] // batch
+            x = x.reshape(batch, seq_len, x.shape[-1])
+            rotary_emb = rotary_emb.reshape(batch, seq_len, *rotary_emb.shape[1:])
+
+        q_nope, q_rope = torch.split(
+            self._query(x), (self.qk_nope_head_dim, self.qk_rope_head_dim), dim=-1
+        )
+        c_kv, k_rope = self._compress(x)
+        q_rope = apply_rotary_emb(q_rope, rotary_emb)
+        k_rope_rot = self._rotate_shared_key(k_rope, rotary_emb)
+        latent = torch.cat((c_kv, k_rope_rot), dim=-1).unsqueeze(-2)
+
+        storage = kv_cache.latent
+        past = kv_cache.cache_seqlens
+        storage.write_prefill(
+            self.layer_id, kv_cache.page_table, past, latent, offsets_q
+        )
+
+        q = torch.cat((q_nope, q_rope), dim=-1)
+        if int(past.max().item()) == 0:
+            k, v = self._expand_kv(c_kv, k_rope_rot)
+            if self.use_qk_norm:
+                q, k = self.q_norm(q), self.k_norm(k)
+            if offsets_q is not None and q.ndim == 3:
+                out = mla_attention(
+                    q.unsqueeze(0),
+                    k.unsqueeze(0),
+                    v.unsqueeze(0),
+                    is_causal=is_causal,
+                    scale=self.head_dim**-0.5,
+                    window=self.window,
+                    mask=attn_mask,
+                    cu_seqlens=offsets_q.tolist(),
+                ).squeeze(0)
+            else:
+                out = mla_attention(
+                    q,
+                    k,
+                    v,
+                    is_causal=is_causal,
+                    scale=self.head_dim**-0.5,
+                    window=self.window,
+                    mask=attn_mask,
+                    cu_seqlens=None if offsets_q is None else offsets_q.tolist(),
+                )
+        else:
+            pieces = []
+            bounds = None if offsets_q is None else offsets_q.tolist()
+            n_seq = x.shape[0] if bounds is None else len(bounds) - 1
+            for b in range(n_seq):
+                if bounds is None:
+                    q_b = q[b : b + 1]
+                    seq_len_b = x.shape[1]
+                else:
+                    start, end = bounds[b], bounds[b + 1]
+                    q_b = q[start:end].unsqueeze(0)
+                    seq_len_b = end - start
+                total_len = int(past[b].item()) + seq_len_b
+                lat_b = storage.gather_seq(
+                    self.layer_id, kv_cache.page_table[b], total_len
+                )
+                k_b, v_b = self._expand_kv(
+                    lat_b[..., 0, : self.kv_lora_rank],
+                    lat_b[..., 0, self.kv_lora_rank :],
+                )
+                if self.use_qk_norm:
+                    q_b, k_b = self.q_norm(q_b), self.k_norm(k_b)
+                out_b = mla_attention(
+                    q_b,
+                    k_b,
+                    v_b,
+                    is_causal=is_causal,
+                    scale=self.head_dim**-0.5,
+                    window=self.window,
+                )
+                pieces.append(out_b if bounds is None else out_b.squeeze(0))
+            out = torch.cat(pieces, dim=0)
+
+        res = self._project_output(out, x)
+        return res.reshape(-1, res.shape[-1]) if packed_uniform else res
+
+    def _forward_decode_cache(
+        self,
+        x: Tensor,
+        rotary_emb: Tensor,
+        kv_cache: DecodeKVCache,
+        attn_mask: Optional[Tensor],
+    ) -> Tensor:
+        squeezed = x.ndim == 2
+        x3 = x.unsqueeze(1) if squeezed else x
+        rot3 = rotary_emb.unsqueeze(1) if rotary_emb.ndim == 3 else rotary_emb
+        capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
+
+        q_nope, q_rope = torch.split(
+            self._query(x3), (self.qk_nope_head_dim, self.qk_rope_head_dim), dim=-1
+        )
+        c_kv, k_rope = self._compress(x3)
+
+        if not self.use_qk_norm:
+            w_uk, w_uv = split_kv_b_projection(
+                self.kv_b_proj.weight.detach(),
+                self.n_heads,
+                self.qk_nope_head_dim,
+                self.v_head_dim,
+            )
+            q_absorbed, latent = mla_absorb_step(
+                q_nope[:, 0],
+                w_uk,
+                q_rope[:, 0],
+                k_rope[:, 0],
+                c_kv[:, 0],
+                rot3[:, 0],
+            )
+            lat_hist, mask = kv_cache.latent.write_decode_and_gather(
+                self.layer_id,
+                kv_cache.page_table,
+                kv_cache.cache_seqlens,
+                latent[:, 0],
+                capturing=capturing,
+                attn_mask=attn_mask,
+            )
+            out = self._attend_absorbed(x3, q_absorbed, lat_hist, w_uv, mask)
+        else:
+            q_rope = apply_rotary_emb(q_rope, rot3)
+            k_rope_rot = self._rotate_shared_key(k_rope, rot3)
+            latent_tok = torch.cat((c_kv, k_rope_rot), dim=-1).unsqueeze(-2)[:, 0]
+            lat_hist, mask = kv_cache.latent.write_decode_and_gather(
+                self.layer_id,
+                kv_cache.page_table,
+                kv_cache.cache_seqlens,
+                latent_tok,
+                capturing=capturing,
+                attn_mask=attn_mask,
+            )
+            k_hist, v_hist = self._expand_kv(
+                lat_hist[..., 0, : self.kv_lora_rank],
+                lat_hist[..., 0, self.kv_lora_rank :],
+            )
+            q = self.q_norm(torch.cat((q_nope, q_rope), dim=-1))
+            k_hist = self.k_norm(k_hist)
+            attn_out = mla_attention(
+                q,
+                k_hist,
+                v_hist,
+                scale=self.head_dim**-0.5,
+                window=self.window,
+                mask=mask,
+            )
+            out = self._project_output(attn_out, x3)
+        return out.squeeze(1) if squeezed else out
 
     def forward(
         self,
@@ -211,10 +399,17 @@ class MLA(nn.Module):
         is_causal: bool = False,
         cu_seqlens: Optional[Tensor] = None,
     ) -> Tensor:
+        if kv_cache is not None and getattr(kv_cache, "latent", None) is not None:
+            if isinstance(kv_cache, DecodeKVCache):
+                return self._forward_decode_cache(x, rotary_emb, kv_cache, attn_mask)
+            if isinstance(kv_cache, PrefillKVCache):
+                return self._forward_prefill_cache(
+                    x, rotary_emb, kv_cache, attn_mask, is_causal, cu_seqlens
+                )
         if kv_cache is not None and self.v_head_dim != self.head_dim:
             raise NotImplementedError(
-                "MLA paged latent cache is not wired into KVCache yet; "
-                "call prefill()/decode_step() instead"
+                "MLA paged latent cache requires LatentStorage on KVCache; "
+                "pass latent_spec to BlockPool or call prefill()/decode_step()"
             )
         out, _ = self._materialize(
             x, rotary_emb, attn_mask, kv_cache, is_causal, cu_seqlens
@@ -271,17 +466,5 @@ class MLA(nn.Module):
                     f"this layer's {latent.size(-1)}"
                 )
             latent = torch.cat((past_latent.to(latent.dtype), latent), dim=1)
-        out = mla_attention(
-            q_absorbed.unsqueeze(1),
-            latent,
-            latent[..., : self.kv_lora_rank],
-            scale=self.head_dim**-0.5,
-            window=self.window,
-            mask=attn_mask,
-        )
-        values = torch.einsum("bshk,hvk->bshv", out.float(), w_uv.float()).to(out.dtype)
-        out = self.o_proj(self._gated(values.reshape(x.shape[0], 1, -1), x))
+        out = self._attend_absorbed(x, q_absorbed, latent, w_uv, attn_mask)
         return out, latent
-
-
-__all__ = ["MLA", "split_kv_b_projection"]

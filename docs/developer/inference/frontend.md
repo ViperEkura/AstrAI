@@ -33,15 +33,15 @@ classDiagram
         class StreamChunk
     }
     namespace Core {
-        class EngineCore
+        class EngineLoop
         class OutputEventSink
     }
 
-    InferenceEngine --> EngineCore
+    InferenceEngine --> EngineLoop
     InferenceEngine --> InputProcessor : uses
     InferenceEngine --> OutputProcessor : folds events
     InferenceEngine *-- RequestTracker
-    EngineCore --> OutputEventSink : installs sink on scheduler
+    EngineLoop --> OutputEventSink : installs sink on scheduler
     OutputEventSink <|-- RequestTracker
     InputProcessor ..> ProcessedInput : produces
     OutputProcessor *-- StopSequenceChecker
@@ -61,7 +61,7 @@ the same registration and terminal-state bookkeeping.
   Because the id exists before the scheduler knows about the request, an
   event cannot precede its consumer.
   Single and batch inputs then share one prepared-request submission path:
-  register every consumer, submit the IDs and tokens through EngineCore,
+  register every consumer, submit the IDs and tokens through EngineLoop,
   and release the registered requests if submission fails. Scalar tokenization
   remains available for tokenizers without a batch API; stream submission
   stays deferred until iteration starts.
@@ -72,7 +72,7 @@ the same registration and terminal-state bookkeeping.
   text to count tokens). Degrades to token-id-as-string when the
   tokenizer lacks the Rust streaming handle, so a stream always
   terminates.
-- **`EngineCore`** owns the request, scoring, status, event-sink and
+- **`EngineLoop`** owns the request, scoring, status, event-sink and
   lifecycle operations used directly by the frontend. The engine accepts an
   existing core through `core=`; otherwise it constructs one in-process.
   Input truncation and event queue capacity use the core's resolved sequence

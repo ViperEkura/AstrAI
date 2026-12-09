@@ -20,6 +20,7 @@ from typing import (
     Generator,
     List,
     Optional,
+    Tuple,
     Union,
 )
 
@@ -358,9 +359,8 @@ class InferenceEngine:
                 while not processor.finished:
                     events = pending if pending else await queue.get()
                     pending = []
-                    for event in events:
-                        text, stopped = processor.push(event)
-                        if text or stopped or processor.finished:
+                    for text, stopped, done in self._fold_events(processor, events):
+                        if text or stopped or done:
                             chunk = StreamChunk(
                                 text=text,
                                 delta_token_ids=processor.state.token_ids[
@@ -369,7 +369,7 @@ class InferenceEngine:
                                 stopped=stopped,
                             )
                             token_offset = len(processor.state.token_ids)
-                            if processor.finished:
+                            if done:
                                 self._set_terminal_chunk(chunk, processor)
                                 terminal_chunk = chunk
                                 break
@@ -440,21 +440,33 @@ class InferenceEngine:
         finally:
             self._release_requests(request_ids)
 
-    def _fold_events_incrementally(self, request_id: str, events: List[Any]) -> str:
-        proc = OutputProcessor(request_id, self.tokenizer)
-        parts = []
+    @staticmethod
+    def _fold_events(
+        processor: OutputProcessor,
+        events: List[Any],
+        *,
+        log_errors: bool = False,
+    ) -> Generator[Tuple[str, bool, bool], None, None]:
+        """Push a batch of core events through an OutputProcessor until terminal."""
         for event in events:
-            if isinstance(event, RequestError):
+            if log_errors and isinstance(event, RequestError):
                 logger.error(
                     "request %s failed (%s): %s",
-                    request_id,
+                    event.request_id,
                     event.error_code,
                     event.message,
                 )
                 break
-            text, _ = proc.push(event)
-            parts.append(text)
-        return "".join(parts)
+            text, stopped = processor.push(event)
+            yield text, stopped, processor.finished
+            if processor.finished:
+                break
+
+    def _fold_events_incrementally(self, request_id: str, events: List[Any]) -> str:
+        proc = OutputProcessor(request_id, self.tokenizer)
+        return "".join(
+            text for text, _, _ in self._fold_events(proc, events, log_errors=True)
+        )
 
     def _generate(
         self,
@@ -510,15 +522,15 @@ class InferenceEngine:
                         if finished[idx_of[rid]]:
                             continue
                         proc = processors[rid]
-                        for event in self._tracker.drain(rid):
+                        for text, _, done in self._fold_events(
+                            proc, self._tracker.drain(rid)
+                        ):
                             progressed = True
-                            text, _ = proc.push(event)
                             if text:
                                 yield (idx_of[rid], text) if is_batch else text
-                            if proc.finished:
+                            if done:
                                 finished[idx_of[rid]] = True
                                 remaining -= 1
-                                break
                     if remaining > 0 and not progressed:
                         self._tracker.wait_for_events(
                             [rid for rid in request_ids if not finished[idx_of[rid]]]

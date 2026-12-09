@@ -12,7 +12,7 @@ import torch
 from torch import Tensor
 
 from astrai.config.inference_config import InferenceConfig
-from astrai.inference.contracts import ExecutionRequest
+from astrai.inference.interface import ExecutionRequest
 from astrai.model.kv_cache import DecodeKVCache, KVCache, PrefillKVCache
 
 if TYPE_CHECKING:

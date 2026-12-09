@@ -27,7 +27,6 @@ import torch
 import torch.nn as nn
 
 from astrai.extension.runtime import OpSelection
-from astrai.inference.contracts import RequestError, TokenDelta
 from astrai.inference.core.cache import BlockPool
 from astrai.inference.core.engine import EngineCore
 from astrai.inference.frontend.input_processor import InputProcessor, ProcessedInput
@@ -37,6 +36,7 @@ from astrai.inference.frontend.tracking import (
     StreamChunk,
     map_finish_reason,
 )
+from astrai.inference.types import RequestError, TokenDelta
 from astrai.model import AutoModel
 from astrai.tokenize import AutoTokenizer
 

@@ -12,24 +12,26 @@ from astrai.config.inference_config import (
     normalize_eos_token_ids,
     resolve_generation_parameters,
 )
-from astrai.inference.contracts import (
+from astrai.inference.core.cache import BlockPool, KVCacheManager
+from astrai.inference.core.metrics import MetricsCollector
+from astrai.inference.core.request import Request, RequestStatus
+from astrai.inference.interface import (
+    ExecutionRequest,
+    ModelRunnerOutput,
+    SchedulerOutput,
+)
+from astrai.inference.types import (
     FINISH_ABORTED,
     FINISH_CANCELLED,
     FINISH_LENGTH,
     FINISH_REJECTED,
     FINISH_STOP_TOKEN,
-    ExecutionRequest,
-    ModelRunnerOutput,
     OutputEvent,
     OutputEventSink,
     RequestError,
     RequestFinished,
-    SchedulerOutput,
     TokenDelta,
 )
-from astrai.inference.core.cache import BlockPool, KVCacheManager
-from astrai.inference.core.metrics import MetricsCollector
-from astrai.inference.core.request import Request, RequestStatus
 
 logger = logging.getLogger(__name__)
 _config = InferenceConfig()

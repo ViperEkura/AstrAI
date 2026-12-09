@@ -6,13 +6,13 @@ weights shared with the trainer.  The core emits output events; it never
 detokenizes and never runs consumer callbacks.
 """
 
-from astrai.inference.contracts import GenerationResult, OutputEventSink
 from astrai.inference.core.engine import EngineCore
 from astrai.inference.core.request import (
     Request,
     RequestStatus,
 )
 from astrai.inference.core.scheduler import Scheduler
+from astrai.inference.types import GenerationResult, OutputEventSink
 from astrai.tokenize.tokenizer import StreamDecoder
 
 __all__ = [

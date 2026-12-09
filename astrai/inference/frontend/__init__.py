@@ -6,7 +6,13 @@ direct engine-core calls.  Frontend code never touches KV state or
 model tensors directly.
 """
 
-from astrai.inference.contracts import (
+from astrai.inference.frontend.engine import InferenceEngine, build_engine
+from astrai.inference.frontend.input_processor import InputProcessor
+from astrai.inference.frontend.output_processor import (
+    OutputProcessor,
+    StopSequenceChecker,
+)
+from astrai.inference.types import (
     FINISH_ABORTED,
     FINISH_CANCELLED,
     FINISH_LENGTH,
@@ -15,12 +21,6 @@ from astrai.inference.contracts import (
     RequestError,
     RequestFinished,
     TokenDelta,
-)
-from astrai.inference.frontend.engine import InferenceEngine, build_engine
-from astrai.inference.frontend.input_processor import InputProcessor
-from astrai.inference.frontend.output_processor import (
-    OutputProcessor,
-    StopSequenceChecker,
 )
 
 __all__ = [

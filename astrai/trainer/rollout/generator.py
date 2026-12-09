@@ -5,7 +5,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 
-from astrai.inference.contracts import GenerationResult
+from astrai.inference.types import GenerationResult
 from astrai.trainer.backend import RolloutBackend
 from astrai.trainer.rollout.types import _PAD, RawRollout, SamplingParams, T
 

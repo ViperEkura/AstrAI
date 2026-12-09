@@ -6,7 +6,7 @@ from typing import Optional, Tuple
 import torch
 from torch import Tensor
 
-from astrai.inference.contracts import (
+from astrai.inference.interface import (
     ModelRunnerOutput,
     RequestIdentity,
     RequestOutput,

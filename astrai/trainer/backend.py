@@ -26,12 +26,9 @@ from typing import Any, Callable, List, Optional, Protocol, TypeVar
 import torch
 from torch import nn
 
-from astrai.inference.contracts import (
-    FINISH_STOP_TOKEN,
-    GenerationResult,
-)
 from astrai.inference.core.engine import EngineCore
 from astrai.inference.core.request import Request
+from astrai.inference.types import FINISH_STOP_TOKEN, GenerationResult
 from astrai.parallel.executor import strip_compile_prefix
 
 T = TypeVar("T")

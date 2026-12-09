@@ -6,7 +6,7 @@ from typing import Callable, Dict, List, Optional, OrderedDict, Tuple
 
 import torch
 
-from astrai.inference.contracts import RequestIdentity
+from astrai.inference.interface import RequestIdentity
 
 
 class RequestPageTable:

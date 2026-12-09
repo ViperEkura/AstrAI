@@ -15,7 +15,7 @@ from astrai.extension.runtime.loader import is_available
 
 if TYPE_CHECKING:
     from astrai.inference.core.cache import BlockPool
-from astrai.inference.contracts import ExecutionRequest, SchedulerOutput
+from astrai.inference.interface import ExecutionRequest, SchedulerOutput
 from astrai.inference.worker.graph import CUDAGraphRunner
 from astrai.inference.worker.pending import (
     PendingExecution,

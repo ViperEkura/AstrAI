@@ -14,14 +14,6 @@ Layering (mirrors vLLM v1's process topology, in-process):
 Dependency rule (one-way): frontend → core → worker → model/KV ABI.
 """
 
-from astrai.inference.contracts import (
-    GenerationResult,
-    ModelRunnerOutput,
-    RequestError,
-    RequestFinished,
-    SchedulerOutput,
-    TokenDelta,
-)
 from astrai.inference.core.engine import EngineCore
 from astrai.inference.core.request import (
     Request,
@@ -31,7 +23,14 @@ from astrai.inference.core.scheduler import Scheduler
 from astrai.inference.frontend.engine import InferenceEngine, build_engine
 from astrai.inference.frontend.input_processor import InputProcessor
 from astrai.inference.frontend.output_processor import OutputProcessor
+from astrai.inference.interface import ModelRunnerOutput, SchedulerOutput
 from astrai.inference.network import get_app, run_server
+from astrai.inference.types import (
+    GenerationResult,
+    RequestError,
+    RequestFinished,
+    TokenDelta,
+)
 from astrai.inference.worker.model_runner import GPUModelRunner
 from astrai.inference.worker.sample import sample
 

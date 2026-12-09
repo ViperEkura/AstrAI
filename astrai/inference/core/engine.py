@@ -12,14 +12,11 @@ from typing import Callable, List, Optional, TypeVar
 import torch
 
 from astrai.extension.runtime.context import use_op_selection
-from astrai.inference.contracts import (
-    FINISH_ABORTED,
-    FINISH_CANCELLED,
-)
 from astrai.inference.core.cache import BlockPool
 from astrai.inference.core.request import Request, RequestStatus
 from astrai.inference.core.scheduler import Scheduler
 from astrai.inference.core.versioning import PolicyVersionGuard
+from astrai.inference.types import FINISH_ABORTED, FINISH_CANCELLED
 from astrai.inference.worker.model_runner import GPUModelRunner, select_inference_ops
 from astrai.model.automodel import AutoModel
 from astrai.model.kv_cache import cache_layout_from_config

@@ -11,7 +11,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Deque, Dict, List, Optional, Tuple
 
-from astrai.inference.contracts import (
+from astrai.inference.types import (
     FINISH_ABORTED,
     FINISH_CANCELLED,
     FINISH_LENGTH,

@@ -4,13 +4,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from astrai.inference.contracts import (
+from astrai.inference.frontend.engine import InferenceEngine
+from astrai.inference.types import (
     FINISH_CANCELLED,
     RequestError,
     RequestFinished,
     TokenDelta,
 )
-from astrai.inference.frontend.engine import InferenceEngine
 from tests.support.tokenizers import FakeTokenizer
 
 
@@ -70,12 +70,9 @@ import threading
 
 import pytest
 
-from astrai.inference.contracts import (
-    FINISH_LENGTH,
-    FINISH_STOP_TOKEN,
-)
 from astrai.inference.core.engine import EngineCore
 from astrai.inference.frontend.engine import build_engine
+from astrai.inference.types import FINISH_LENGTH, FINISH_STOP_TOKEN
 from tests.support.models import make_model
 
 

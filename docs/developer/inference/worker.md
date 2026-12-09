@@ -10,7 +10,7 @@ execution strategies and do not need a common manager base class.
 
 ## Data boundary
 
-The neutral `contracts.py` defines immutable execution-request descriptions,
+The neutral `types.py` / `interface.py` defines immutable execution-request descriptions,
 `SchedulerOutput` and `ModelRunnerOutput`. A plan identifies its step, policy
 version and request windows. It contains execution data, not a reference to a
 live scheduler request. The returned results identify the requests to which

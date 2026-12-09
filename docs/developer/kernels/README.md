@@ -346,7 +346,7 @@ with op_backend(attention="torch"):
     output = attention(q, k, v)
 ```
 
-`EngineCore` snapshots the selection at construction and installs it when
+`EngineLoop` snapshots the selection at construction and installs it when
 constructing and running the worker. Requests do not carry an implementation
 choice.
 

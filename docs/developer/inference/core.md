@@ -6,12 +6,12 @@ token-ID events; model execution consumes neutral data contracts.
 
 ## Driver and scheduler
 
-`EngineCore` owns the execution loop, tokenized request execution and scoring
+`EngineLoop` owns the execution loop, tokenized request execution and scoring
 entry points, pending execution handles, policy version boundary, `Scheduler` and
 `GPUModelRunner`. `Scheduler` owns request queues, logical KV state, planning
-and result application. It never holds or invokes `EngineCore` or the model
+and result application. It never holds or invokes `EngineLoop` or the model
 runner. `Scheduler._plan_step` builds execution entries and reports KV extension
-failures; `EngineCore` submits plans and drains results.
+failures; `EngineLoop` submits plans and drains results.
 
 This separates orchestration from scheduling policy: changing admission or
 prefill windows should not change GPU submission and shutdown. Planning works directly
@@ -21,7 +21,7 @@ training or inference loop.
 ```mermaid
 classDiagram
     direction TB
-    class EngineCore {
+    class EngineLoop {
         start() / stop()
         execute_requests() / score_ids()
         tick() / drain()
@@ -36,7 +36,7 @@ classDiagram
         execute_model(plan)
         execute_score()
     }
-    class KVCacheManager {
+    class CacheManager {
         alloc(requests, ends)
         commit(requests, ends)
         free(requests)
@@ -47,11 +47,11 @@ classDiagram
         apply_weight_update()
     }
 
-    EngineCore *-- Scheduler
-    EngineCore *-- GPUModelRunner
-    EngineCore *-- PolicyVersionGuard
-    Scheduler *-- KVCacheManager
-    KVCacheManager --> BlockPool : owns reservations
+    EngineLoop *-- Scheduler
+    EngineLoop *-- GPUModelRunner
+    EngineLoop *-- PolicyVersionGuard
+    Scheduler *-- CacheManager
+    CacheManager --> BlockPool : owns reservations
     class Request {
         cache_slot
         cached_tokens
@@ -72,7 +72,7 @@ classDiagram
 ```
 
 The scheduler owns one request registry, waiting/running queues and terminal
-accounting. EngineCore's operation lock serializes mutations. Scoring requests
+accounting. EngineLoop's operation lock serializes mutations. Scoring requests
 use the same registry without entering generation queues. Cancelled in-flight
 requests remain registered until execution retires, protecting their IDs and KV.
 
@@ -90,7 +90,7 @@ request cannot leave a valid prefix registered.
 
 `astrai.trainer.backend.run_batch` is the synchronous token-ID API used by
 training rollout. It validates and formats the batch, then calls
-`EngineCore.execute_requests` to use the same `Scheduler.schedule()` and
+`EngineLoop.execute_requests` to use the same `Scheduler.schedule()` and
 submit/drain path as serving.
 
 ## Execution and event ordering
@@ -121,7 +121,7 @@ a second loop must not be started over it.
 
 `BlockPool` owns the KV tensors and the request page table. A contiguous pool
 fills each slot's fixed page IDs at construction. For a paged pool,
-`KVCacheManager` reserves and releases physical pages using the pool's allocator.
+`CacheManager` reserves and releases physical pages using the pool's allocator.
 When pages hold multiple tokens, a radix index tracks reusable full prefixes.
 
 The request page table publishes newly allocated page IDs and increments its

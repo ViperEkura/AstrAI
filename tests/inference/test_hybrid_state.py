@@ -4,11 +4,12 @@ import pytest
 import torch
 
 from astrai.config import AutoRegressiveLMConfig
-from astrai.inference.core.cache import BlockPool, KVCacheManager
-from astrai.inference.core.engine import EngineCore
+from astrai.inference.cache import BlockPool
+from astrai.inference.cache.workspace import InferenceWorkspace
+from astrai.inference.core.cache_manager import CacheManager
+from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import Request
-from astrai.inference.frontend.engine import InferenceEngine
-from astrai.inference.worker.workspace import InferenceWorkspace
+from astrai.inference.engine.engine import InferenceEngine
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.model.kv_cache import cache_layout_from_config
 
@@ -119,7 +120,7 @@ def test_stateful_chunked_prefill_and_decode_matches_dense_forward(cfg_fn):
         recurrent_spec=layout.recurrent_spec,
         recurrent_layer_indices=layout.recurrent_layer_indices,
     )
-    mgr = KVCacheManager(pool)
+    mgr = CacheManager(pool)
     ws = InferenceWorkspace(
         max_batch_size=2,
         max_q_heads=cfg.num_attention_heads,
@@ -193,7 +194,7 @@ def test_inference_engine_greedy_generate_matches_stateless_hybrid():
     cfg = _hybrid_config()
     model = AutoRegressiveLM(cfg).eval()
     tokenizer = _DummyTokenizer()
-    core = EngineCore(
+    core = EngineLoop(
         model=model,
         tokenizer=tokenizer,
         max_batch_size=2,
@@ -254,7 +255,7 @@ def test_inference_engine_hybrid_cuda_matches_stateless(enable_cuda_graph):
     )
     model = AutoRegressiveLM(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
     tokenizer = _DummyTokenizer()
-    core = EngineCore(
+    core = EngineLoop(
         model=model,
         tokenizer=tokenizer,
         max_batch_size=2,

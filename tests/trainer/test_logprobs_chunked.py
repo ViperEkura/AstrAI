@@ -16,7 +16,7 @@ import torch.multiprocessing as mp
 from torch.nn.parallel import DistributedDataParallel
 
 from astrai.extension import is_available, op_backend
-from astrai.inference.core.engine import EngineCore
+from astrai.inference.core.loop import EngineLoop
 from astrai.parallel.setup import find_free_port
 from astrai.trainer.backend import ColocatedBackend
 from astrai.trainer.callbacks.optimization import GradientCheckpointingCallback
@@ -266,7 +266,7 @@ def test_fixed_attention_rollout_and_checkpointed_replay(cuda_graph):
     model.eval()
     prompts = [list(range(8, 25)), list(range(26, 315))]
     with op_backend(attention="cuda_consistent"):
-        core = EngineCore(
+        core = EngineLoop(
             model,
             FakeTokenizer(),
             max_batch_size=4,

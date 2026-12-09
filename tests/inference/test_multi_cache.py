@@ -14,8 +14,8 @@ from astrai.config.model_config import (
     GQAConfig,
     MLAConfig,
 )
-from astrai.inference.core.cache.pool import BlockPool
-from astrai.inference.core.engine import EngineCore
+from astrai.inference.cache.pool import BlockPool
+from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import Request
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.model.kv_cache import cache_layout_from_config
@@ -127,7 +127,7 @@ def test_pure_mla_engine_matches_stateless_and_prefix_cache(kv_tokens):
     expected_a = _greedy_stateless(model, prompt_a, steps)
     expected_b = _greedy_stateless(model, prompt_b, steps)
 
-    core = EngineCore(
+    core = EngineLoop(
         model=model,
         tokenizer=SimpleNamespace(eos_token_id=0),
         max_batch_size=4,
@@ -173,7 +173,7 @@ def test_three_way_hybrid_gqa_mla_gdn_matches_stateless_batched():
     steps = 5
     expected = [_greedy_stateless(model, p, steps) for p in prompts]
 
-    core = EngineCore(
+    core = EngineLoop(
         model=model,
         tokenizer=SimpleNamespace(eos_token_id=0),
         max_batch_size=4,

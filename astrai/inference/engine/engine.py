@@ -27,11 +27,14 @@ import torch
 import torch.nn as nn
 
 from astrai.extension.runtime.context import OpSelection
-from astrai.inference.core.cache import BlockPool
-from astrai.inference.core.engine import EngineCore
-from astrai.inference.frontend.input_processor import InputProcessor, ProcessedInput
-from astrai.inference.frontend.output_processor import OutputProcessor
-from astrai.inference.frontend.tracking import (
+from astrai.inference.cache import BlockPool
+from astrai.inference.core.loop import EngineLoop
+from astrai.inference.engine.processor import (
+    InputProcessor,
+    OutputProcessor,
+    ProcessedInput,
+)
+from astrai.inference.engine.tracker import (
     RequestTracker,
     StreamChunk,
     map_finish_reason,
@@ -58,13 +61,13 @@ class InferenceEngine:
         cache: Optional[BlockPool] = None,
         enable_cuda_graph: bool = True,
         enable_overlap: bool = True,
-        core: Optional[EngineCore] = None,
+        core: Optional[EngineLoop] = None,
         generation_config=None,
     ):
         self.model = model
         self.tokenizer = tokenizer
         if core is None:
-            core = EngineCore(
+            core = EngineLoop(
                 model=self.model,
                 tokenizer=self.tokenizer,
                 max_batch_size=max_batch_size,

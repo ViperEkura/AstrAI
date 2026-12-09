@@ -2,7 +2,7 @@ from unittest.mock import MagicMock
 
 import torch
 
-from astrai.inference import EngineCore
+from astrai.inference import EngineLoop
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from tests.support.models import make_rollout_config
 from tests.support.tokenizers import FakeTokenizer
@@ -23,7 +23,7 @@ def make_real_scheduler(device):
     model = AutoRegressiveLM(cfg).to(device=device, dtype=torch.bfloat16).eval()
     tokenizer = FakeTokenizer()
     model.generation_config = {"eos_token_id": tokenizer.eos_token_id}
-    scheduler = EngineCore(
+    scheduler = EngineLoop(
         model=model,
         tokenizer=tokenizer,
         max_batch_size=8,

@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from astrai.inference.frontend.engine import InferenceEngine
+from astrai.inference.engine.engine import InferenceEngine
 from astrai.inference.types import (
     FINISH_CANCELLED,
     RequestError,
@@ -17,9 +17,9 @@ from tests.support.tokenizers import FakeTokenizer
 @pytest.fixture
 def event_engine(monkeypatch):
     monkeypatch.setattr(
-        "astrai.inference.frontend.output_processor.StreamDecoder", _CharacterDecoder
+        "astrai.inference.engine.processor.StreamDecoder", _CharacterDecoder
     )
-    with patch("astrai.inference.frontend.engine.EngineCore") as core_cls:
+    with patch("astrai.inference.engine.engine.EngineLoop") as core_cls:
         core_cls.return_value.max_seq_len = 32
         engine = InferenceEngine(MagicMock(), FakeTokenizer(), max_seq_len=32)
     engine._core = MagicMock()
@@ -70,8 +70,8 @@ import threading
 
 import pytest
 
-from astrai.inference.core.engine import EngineCore
-from astrai.inference.frontend.engine import build_engine
+from astrai.inference.core.loop import EngineLoop
+from astrai.inference.engine.engine import build_engine
 from astrai.inference.types import FINISH_LENGTH, FINISH_STOP_TOKEN
 from tests.support.models import make_model
 
@@ -319,7 +319,7 @@ def test_non_streaming_still_bulk_decodes_once_without_helper_threads(
     event_engine.tokenizer._tokenizer = object()
     event_engine.tokenizer.decode = MagicMock(wraps=event_engine.tokenizer.decode)
     monkeypatch.setattr(
-        "astrai.inference.frontend.engine.OutputProcessor",
+        "astrai.inference.engine.engine.OutputProcessor",
         MagicMock(side_effect=AssertionError("incremental fold used")),
     )
     monkeypatch.setattr(
@@ -341,7 +341,7 @@ def test_blocking_timeout_cancels_only_unfinished_requests(event_engine, monkeyp
         return kwargs["request_ids"]
 
     event_engine._core.add_requests.side_effect = submit
-    monkeypatch.setattr("astrai.inference.frontend.engine._GENERATE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("astrai.inference.engine.engine._GENERATE_TIMEOUT_S", 0.01)
     with pytest.raises(TimeoutError, match="1/2 completed"):
         event_engine.generate(["hi", "there"])
     request_ids = event_engine._core.add_requests.call_args.kwargs["request_ids"]
@@ -395,7 +395,7 @@ def test_batch_submission_failure_releases_all_registered_consumers(event_engine
 def test_output_fold_exception_cancels_and_releases_stream(event_engine, monkeypatch):
     _emit_on_submission(event_engine, "a")
     monkeypatch.setattr(
-        "astrai.inference.frontend.engine.OutputProcessor.push",
+        "astrai.inference.engine.engine.OutputProcessor.push",
         MagicMock(side_effect=RuntimeError("fold failed")),
     )
     with pytest.raises(RuntimeError, match="fold failed"):
@@ -437,7 +437,7 @@ def test_cancellation_before_first_token_releases_request(event_engine, method):
 @pytest.mark.parametrize("full_prompt", [False, True])
 def test_real_cpu_engine_zero_output_boundaries(monkeypatch, method, full_prompt):
     model, _ = make_model("cpu", max_position_embeddings=16)
-    monkeypatch.setattr("astrai.inference.frontend.engine._GENERATE_TIMEOUT_S", 2)
+    monkeypatch.setattr("astrai.inference.engine.engine._GENERATE_TIMEOUT_S", 2)
     with build_engine(
         model=model,
         tokenizer=FakeTokenizer(),
@@ -488,7 +488,7 @@ def test_stream_deltas_keep_tokens_with_delayed_or_empty_text(
     decoder = MagicMock()
     decoder.push.side_effect = ["", "ab", ""]
     monkeypatch.setattr(
-        "astrai.inference.frontend.output_processor.StreamDecoder",
+        "astrai.inference.engine.processor.StreamDecoder",
         lambda tokenizer: decoder,
     )
     _emit_on_submission(event_engine, "abc", FINISH_LENGTH, error=error)
@@ -521,7 +521,7 @@ def test_build_engine_rejects_invalid_arguments(kwargs, error, message):
 def test_injected_core_controls_prompt_truncation_and_usage(frontend_limit):
     model, _ = make_model("cpu", max_position_embeddings=64)
     tokenizer = FakeTokenizer()
-    core = EngineCore(model, tokenizer, max_seq_len=4, enable_cuda_graph=False)
+    core = EngineLoop(model, tokenizer, max_seq_len=4, enable_cuda_graph=False)
     with InferenceEngine(
         model, tokenizer, max_seq_len=frontend_limit, core=core
     ) as engine:

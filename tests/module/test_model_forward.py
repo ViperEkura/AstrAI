@@ -5,9 +5,10 @@ import torch
 from torch import nn
 
 from astrai.config.model_config import AutoRegressiveLMConfig
-from astrai.inference.core.cache import BlockPool, KVCacheManager
+from astrai.inference.cache import BlockPool
+from astrai.inference.cache.workspace import InferenceWorkspace
+from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.request import Request
-from astrai.inference.worker.workspace import InferenceWorkspace
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.trainer.strategy import (
     SEQStrategy,
@@ -68,7 +69,7 @@ def test_model_forward_contract_uses_dense_training_and_packed_inference():
         device="cpu",
         dtype=torch.float32,
     )
-    cache = KVCacheManager(pool)
+    cache = CacheManager(pool)
     workspace = InferenceWorkspace(
         1,
         config.num_attention_heads,
@@ -110,7 +111,7 @@ def test_cached_prefill_key_mask_matches_dense_attention():
         device="cpu",
         dtype=torch.float32,
     )
-    cache = KVCacheManager(pool)
+    cache = CacheManager(pool)
     workspace = InferenceWorkspace(
         1,
         config.num_attention_heads,
@@ -155,7 +156,7 @@ def test_forward_logits_positions_projects_only_requested_rows():
         device="cpu",
         dtype=torch.float32,
     )
-    cache = KVCacheManager(pool)
+    cache = CacheManager(pool)
     workspace = InferenceWorkspace(
         2,
         config.num_attention_heads,

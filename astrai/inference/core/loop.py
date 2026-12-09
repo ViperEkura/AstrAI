@@ -12,7 +12,7 @@ from typing import Callable, List, Optional, TypeVar
 import torch
 
 from astrai.extension.runtime.context import use_op_selection
-from astrai.inference.core.cache import BlockPool
+from astrai.inference.cache import BlockPool
 from astrai.inference.core.request import Request, RequestStatus
 from astrai.inference.core.scheduler import Scheduler
 from astrai.inference.core.versioning import PolicyVersionGuard
@@ -35,7 +35,7 @@ def _synchronous(method):
     return synchronized
 
 
-class EngineCore:
+class EngineLoop:
     """Own the Scheduler, model runner, loop, and policy operation boundary."""
 
     def __init__(
@@ -443,7 +443,7 @@ class EngineCore:
         except BaseException as exc:
             error = exc
             self.stop_event.set()
-            logger.exception("EngineCore loop crashed")
+            logger.exception("EngineLoop loop crashed")
         finally:
             with self._lifecycle_lock:
                 self._closing = True
@@ -457,7 +457,7 @@ class EngineCore:
                 try:
                     self._shutdown(error)
                 except BaseException:
-                    logger.exception("EngineCore could not safely drain; retaining KV")
+                    logger.exception("EngineLoop could not safely drain; retaining KV")
 
     def start(self):
         with self.lock, self._lifecycle_lock:
@@ -483,7 +483,7 @@ class EngineCore:
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
         if thread is not None and thread.is_alive():
-            logger.warning("EngineCore stop timed out; retaining thread and KV state")
+            logger.warning("EngineLoop stop timed out; retaining thread and KV state")
             return False
         with self.lock:
             if self.loop_thread is not thread:

@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from astrai.extension import op_backend, snapshot_op_selection
-from astrai.inference import EngineCore, GenerationResult
+from astrai.inference import EngineLoop, GenerationResult
 from astrai.inference.types import OutputEventSink
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.trainer.backend import run_batch
@@ -189,7 +189,7 @@ def test_cancel_during_kv_allocation_releases_metrics_and_kv(cpu_device):
 def test_run_batch_queues_beyond_active_capacity(cpu_device):
     cfg = make_rollout_config(max_position_embeddings=64)
     model = AutoRegressiveLM(cfg).to(device=cpu_device, dtype=torch.bfloat16).eval()
-    scheduler = EngineCore(
+    scheduler = EngineLoop(
         model=model,
         tokenizer=FakeTokenizer(),
         max_batch_size=2,
@@ -419,7 +419,7 @@ def test_admission_rejects_requests_that_can_never_fit(cpu_device):
     terminated (FINISH_REJECTED) instead of retrying alloc forever."""
     cfg = make_rollout_config(max_position_embeddings=64)
     model = AutoRegressiveLM(cfg).to(device=cpu_device, dtype=torch.bfloat16).eval()
-    scheduler = EngineCore(
+    scheduler = EngineLoop(
         model=model,
         tokenizer=FakeTokenizer(),
         max_batch_size=2,

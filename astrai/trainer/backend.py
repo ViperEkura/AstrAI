@@ -5,7 +5,7 @@ it renders prompts, expands groups, pads and decodes.  Where the
 prefill/decode loop executes, on which model object and device, is a
 backend concern:
 
-- :class:`ColocatedBackend` wraps an :class:`EngineCore` that
+- :class:`ColocatedBackend` wraps an :class:`EngineLoop` that
   shares the *training* model object in-process (the historical rollout
   path; weight updates are free because there is only one model).
 - :class:`ReplicaBackend` owns a frozen copy of the policy on its own
@@ -26,7 +26,7 @@ from typing import Any, Callable, List, Optional, Protocol, TypeVar
 import torch
 from torch import nn
 
-from astrai.inference.core.engine import EngineCore
+from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import Request
 from astrai.inference.types import FINISH_STOP_TOKEN, GenerationResult
 from astrai.parallel.executor import strip_compile_prefix
@@ -49,7 +49,7 @@ def _device_context(device):
 
 
 def run_batch(
-    engine_core: EngineCore,
+    engine_loop: EngineLoop,
     prompt_ids_list: List[List[int]],
     *,
     max_tokens: Optional[int] = None,
@@ -76,12 +76,12 @@ def run_batch(
         error = None
         if not ids:
             error = "prompt_empty"
-        elif len(ids) >= engine_core.max_seq_len:
+        elif len(ids) >= engine_loop.max_seq_len:
             error = "prompt_too_long"
         limit = (
-            engine_core.max_seq_len - len(ids)
+            engine_loop.max_seq_len - len(ids)
             if max_tokens is None
-            else min(max_tokens, engine_core.max_seq_len - len(ids))
+            else min(max_tokens, engine_loop.max_seq_len - len(ids))
         )
         if error is None and limit <= 0:
             error = "max_tokens_non_positive"
@@ -100,7 +100,7 @@ def run_batch(
             )
         requests.append(request)
         errors.append(error)
-    engine_core.execute_requests(
+    engine_loop.execute_requests(
         [request for request in requests if request is not None],
         return_logprobs=return_logprobs,
     )
@@ -158,46 +158,46 @@ class RolloutBackend(Protocol):
 
 
 class ColocatedBackend:
-    """EngineCore wrapping the training model object itself (the default).
+    """EngineLoop wrapping the training model object itself (the default).
 
     Weight updates mutate the shared object in place, so publishing a
     version is bookkeeping only.  Generation toggles the shared model to
     eval mode and restores its prior mode afterwards.
     """
 
-    def __init__(self, engine_core: EngineCore):
-        self.engine_core = engine_core
+    def __init__(self, engine_loop: EngineLoop):
+        self.engine_loop = engine_loop
 
     @property
     def device(self):
-        return self.engine_core.device
+        return self.engine_loop.device
 
     @property
     def policy_version(self) -> int:
-        return self.engine_core.policy_version
+        return self.engine_loop.policy_version
 
     def generate(self, prompt_ids_list: List[List[int]], **kwargs):
         def generate_with_snapshot(_version):
-            model = self.engine_core.model
+            model = self.engine_loop.model
             was_training = model.training
             model.eval()
             try:
-                return run_batch(self.engine_core, prompt_ids_list, **kwargs)
+                return run_batch(self.engine_loop, prompt_ids_list, **kwargs)
             finally:
                 model.train(was_training)
 
-        return self.engine_core.with_policy_snapshot(generate_with_snapshot)
+        return self.engine_loop.with_policy_snapshot(generate_with_snapshot)
 
     def update_weights(self, policy_version: int) -> int:
-        return self.engine_core.update_weights(policy_version)
+        return self.engine_loop.update_weights(policy_version)
 
     def apply_weight_update(
         self, policy_version: Optional[int], update: Callable[[int], T]
     ) -> T:
-        return self.engine_core.apply_weight_update(policy_version, update)
+        return self.engine_loop.apply_weight_update(policy_version, update)
 
     def with_policy_snapshot(self, inspect: Callable[[int], T]) -> T:
-        return self.engine_core.with_policy_snapshot(inspect)
+        return self.engine_loop.with_policy_snapshot(inspect)
 
 
 class ReplicaBackend:
@@ -221,7 +221,7 @@ class ReplicaBackend:
     ):
         model.eval()
         with _device_context(device):
-            self.engine_core = EngineCore(
+            self.engine_loop = EngineLoop(
                 model=model,
                 tokenizer=tokenizer,
                 max_batch_size=max_batch_size,
@@ -235,22 +235,22 @@ class ReplicaBackend:
 
     @property
     def policy_version(self) -> int:
-        return self.engine_core.policy_version
+        return self.engine_loop.policy_version
 
     def generate(self, prompt_ids_list: List[List[int]], **kwargs):
         with _device_context(self.device):
-            return run_batch(self.engine_core, prompt_ids_list, **kwargs)
+            return run_batch(self.engine_loop, prompt_ids_list, **kwargs)
 
     def update_weights(self, policy_version: int) -> int:
-        return self.engine_core.update_weights(policy_version)
+        return self.engine_loop.update_weights(policy_version)
 
     def apply_weight_update(
         self, policy_version: Optional[int], update: Callable[[int], T]
     ) -> T:
-        return self.engine_core.apply_weight_update(policy_version, update)
+        return self.engine_loop.apply_weight_update(policy_version, update)
 
     def with_policy_snapshot(self, inspect: Callable[[int], T]) -> T:
-        return self.engine_core.with_policy_snapshot(inspect)
+        return self.engine_loop.with_policy_snapshot(inspect)
 
 
 class WeightPublisher(Protocol):

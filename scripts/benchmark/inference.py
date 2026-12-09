@@ -8,11 +8,12 @@ import torch
 
 from astrai.config import BaseModelConfig, ConfigFactory
 from astrai.extension.runtime.context import op_backend
-from astrai.inference.core.cache import BlockPool, KVCacheManager
+from astrai.inference.cache import BlockPool
+from astrai.inference.cache.workspace import InferenceWorkspace
+from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.request import Request
-from astrai.inference.frontend.engine import InferenceEngine
+from astrai.inference.engine.engine import InferenceEngine
 from astrai.inference.worker.graph import CUDAGraphRunner
-from astrai.inference.worker.workspace import InferenceWorkspace
 from astrai.model import AutoModel, AutoRegressiveLM
 from astrai.serialization import adapt_config
 from astrai.tokenize import AutoTokenizer
@@ -122,13 +123,13 @@ class GenerationBenchmark:
         )
 
     @staticmethod
-    def _make_task_cache(pool: BlockPool) -> KVCacheManager:
-        return KVCacheManager(pool)
+    def _make_task_cache(pool: BlockPool) -> CacheManager:
+        return CacheManager(pool)
 
     def _run_prefill(
         self,
         pool: BlockPool,
-        task_cache: KVCacheManager,
+        task_cache: CacheManager,
         batch_size: int,
         prompt_len: int,
         workspace: InferenceWorkspace,
@@ -172,7 +173,7 @@ class GenerationBenchmark:
     def _run_decode_step(
         self,
         pool: BlockPool,
-        task_cache: KVCacheManager,
+        task_cache: CacheManager,
         requests: List,
         seq_len: int,
         workspace: InferenceWorkspace,

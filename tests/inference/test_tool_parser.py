@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from astrai.inference.network.tool_parser import SimpleJsonToolParser
+from astrai.inference.server.tool_parser import SimpleJsonToolParser
 
 
 @pytest.mark.parametrize(

@@ -6,9 +6,9 @@ direct engine-core calls.  Frontend code never touches KV state or
 model tensors directly.
 """
 
-from astrai.inference.frontend.engine import InferenceEngine, build_engine
-from astrai.inference.frontend.input_processor import InputProcessor
-from astrai.inference.frontend.output_processor import (
+from astrai.inference.engine.engine import InferenceEngine, build_engine
+from astrai.inference.engine.processor import (
+    InputProcessor,
     OutputProcessor,
     StopSequenceChecker,
 )

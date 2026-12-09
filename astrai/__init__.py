@@ -22,10 +22,9 @@ from astrai.inference import (
     build_engine,
     get_app,
     run_server,
-    sample,
 )
-from astrai.inference.network import ProtocolHandler
-from astrai.inference.worker.sample import sample
+from astrai.inference.server import ProtocolHandler
+from astrai.inference.worker.sampler import sample
 from astrai.logging import setup_logging
 from astrai.model import (
     AutoModel,
@@ -73,7 +72,6 @@ __all__ = [
     "PipelineConfig",
     "ProtocolHandler",
     "RDSampler",
-    "sample",
     "Store",
     "StoreFactory",
     "StrategyFactory",

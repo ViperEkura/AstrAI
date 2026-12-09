@@ -15,7 +15,6 @@ from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import Request
 from astrai.inference.worker.graph import CUDAGraphRunner
-from astrai.trainer.backend import run_batch
 from tests.support.cache import appended_slots, bind_cache
 from tests.support.capabilities import skip_no_cuda
 from tests.support.models import D
@@ -405,7 +404,7 @@ def test_run_batch_cuda_matches_torch_greedy(cuda_model):
         device="cuda",
         dtype=torch.bfloat16,
     )
-    out_torch = run_batch(sched, prompts, max_tokens=5, temperature=0.0)
+    out_torch = sched.run_batch(prompts, max_tokens=5, temperature=0.0)
     sched.stop()
 
     cache_cuda = BlockPool(
@@ -427,7 +426,7 @@ def test_run_batch_cuda_matches_torch_greedy(cuda_model):
         cache=cache_cuda,
     )
     with op_backend(attention="cuda"):
-        out_cuda = run_batch(sched2, prompts, max_tokens=5, temperature=0.0)
+        out_cuda = sched2.run_batch(prompts, max_tokens=5, temperature=0.0)
     sched2.stop()
 
     assert out_torch == out_cuda, f"Torch={out_torch} != CUDA={out_cuda}"

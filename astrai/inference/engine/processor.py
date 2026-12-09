@@ -12,6 +12,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
+from astrai.inference.core.request import encode_one, validate_prompt_ids
 from astrai.inference.types import (
     FINISH_STOP_TOKEN,
     RequestError,
@@ -54,19 +55,16 @@ class InputProcessor:
         over-length prompts are truncated to the model window from the
         left (keep the tail).
         """
-        ids = self._tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
-        if ids and isinstance(ids[0], list):  # batched tokenizer shape
-            ids = ids[0]
+        ids = encode_one(self._tokenizer, prompt, add_special_tokens=add_special_tokens)
         return self._make_processed_input(prompt, ids)
 
     def _make_processed_input(self, prompt: str, ids: List[int]) -> ProcessedInput:
-        if not ids:
+        validated, _, error = validate_prompt_ids(ids, self._max_seq_len, truncate=True)
+        if error is not None or validated is None:
             raise ValueError("prompt encoded to zero tokens; refusing to schedule")
-        if len(ids) > self._max_seq_len:
-            ids = ids[-self._max_seq_len :]
         return ProcessedInput(
             request_id=self.new_request_id(),
-            prompt_ids=list(ids),
+            prompt_ids=validated,
             prompt_text=prompt,
         )
 
@@ -83,17 +81,11 @@ class InputProcessor:
         if len(encoded) != len(prompts) or not all(
             isinstance(ids, list) for ids in encoded
         ):
-            encoded = [self._coerce_single(self._tokenizer.encode(p)) for p in prompts]
+            encoded = [encode_one(self._tokenizer, p) for p in prompts]
         return [
             self._make_processed_input(prompt, ids)
             for prompt, ids in zip(prompts, encoded)
         ]
-
-    @staticmethod
-    def _coerce_single(ids) -> List[int]:
-        if ids and isinstance(ids[0], list):
-            ids = ids[0]
-        return list(ids)
 
 
 class StopSequenceChecker:

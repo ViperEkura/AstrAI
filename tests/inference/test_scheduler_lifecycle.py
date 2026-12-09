@@ -9,7 +9,6 @@ from astrai.extension import op_backend, snapshot_op_selection
 from astrai.inference import EngineLoop, GenerationResult
 from astrai.inference.types import OutputEventSink
 from astrai.model.autoregressive_lm import AutoRegressiveLM
-from astrai.trainer.backend import run_batch
 from tests.support.models import make_rollout_config
 from tests.support.scheduler import make_real_scheduler
 from tests.support.tokenizers import FakeTokenizer
@@ -199,8 +198,7 @@ def test_run_batch_queues_beyond_active_capacity(cpu_device):
     prompts = [[10, 20 + index] for index in range(5)]
     seeds = [100 + index for index in range(5)]
     try:
-        batch = run_batch(
-            scheduler,
+        batch = scheduler.run_batch(
             prompts,
             max_tokens=3,
             top_k=0,
@@ -208,8 +206,7 @@ def test_run_batch_queues_beyond_active_capacity(cpu_device):
             return_logprobs=True,
         )
         single = [
-            run_batch(
-                scheduler,
+            scheduler.run_batch(
                 [prompt],
                 max_tokens=3,
                 top_k=0,
@@ -237,8 +234,7 @@ def test_run_batch_execution_failure_releases_queued_kv(cpu_device):
             side_effect=RuntimeError("injected execution failure"),
         ):
             with pytest.raises(RuntimeError, match="injected execution failure"):
-                run_batch(
-                    scheduler,
+                scheduler.run_batch(
                     [[10, 20], [11, 21], [12, 22]],
                     max_tokens=2,
                 )
@@ -271,8 +267,8 @@ def test_run_batch_tokens_match_full_sequence_forward(cpu_device):
             expected.append(token)
             sequence.append(token)
 
-        result = run_batch(
-            scheduler, prompt_ids_list=[prompt], max_tokens=2, temperature=0
+        result = scheduler.run_batch(
+            prompt_ids_list=[prompt], max_tokens=2, temperature=0
         )
         assert result == [expected]
     finally:
@@ -284,8 +280,8 @@ def test_run_batch_return_logprobs_aligned(cpu_device):
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
     try:
         prompts = [[10, 20, 30, 40]]
-        results = run_batch(
-            scheduler, prompts, max_tokens=5, temperature=1.0, return_logprobs=True
+        results = scheduler.run_batch(
+            prompts, max_tokens=5, temperature=1.0, return_logprobs=True
         )
         assert len(results) == 1
         token_ids, logprobs = results[0]
@@ -303,12 +299,12 @@ def test_ragged_prefill_matches_sequential_greedy_tokens_and_logprobs(cpu_device
         [40, 41, 42, 43, 44],
     ]
     try:
-        ragged = run_batch(
-            scheduler, prompts, max_tokens=1, temperature=0, return_logprobs=True
+        ragged = scheduler.run_batch(
+            prompts, max_tokens=1, temperature=0, return_logprobs=True
         )
         sequential = [
-            run_batch(
-                scheduler, [prompt], max_tokens=1, temperature=0, return_logprobs=True
+            scheduler.run_batch(
+                [prompt], max_tokens=1, temperature=0, return_logprobs=True
             )[0]
             for prompt in prompts
         ]
@@ -328,7 +324,7 @@ def test_run_batch_stop_id_terminates(cpu_device):
         # one token (the stop token itself) instead of running to max_tokens.
         scheduler.scheduler.generation_config["eos_token_id"] = list(range(200))
         prompts = [[10, 20, 30]]
-        results = run_batch(scheduler, prompts, max_tokens=32, temperature=1.0)
+        results = scheduler.run_batch(prompts, max_tokens=32, temperature=1.0)
         assert len(results[0]) == 1
     finally:
         scheduler.stop()
@@ -338,7 +334,7 @@ def test_run_batch_empty_prompts(cpu_device):
     """Empty prompt list yields empty result list."""
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
     try:
-        assert run_batch(scheduler, [], max_tokens=4) == []
+        assert scheduler.run_batch([], max_tokens=4) == []
     finally:
         scheduler.stop()
 
@@ -347,8 +343,7 @@ def test_run_batch_details_distinguish_rejection_from_success(cpu_device):
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
     try:
         long_prompt = list(range(100))
-        results = run_batch(
-            scheduler,
+        results = scheduler.run_batch(
             [long_prompt, [10, 20]],
             max_tokens=2,
             temperature=0,
@@ -372,7 +367,7 @@ def test_run_batch_details_distinguish_rejection_from_success(cpu_device):
 def test_run_batch_details_report_non_positive_max_tokens(cpu_device):
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
     try:
-        result = run_batch(scheduler, [[10, 20]], max_tokens=0, return_details=True)[0]
+        result = scheduler.run_batch([[10, 20]], max_tokens=0, return_details=True)[0]
         assert result.finish_reason == "rejected"
         assert result.error_reason == "max_tokens_non_positive"
     finally:
@@ -385,9 +380,9 @@ def test_run_batch_details_report_allocation_failure(cpu_device):
         with patch.object(
             scheduler.scheduler.kv_manager, "alloc", return_value=[False]
         ):
-            result = run_batch(
-                scheduler, [[10, 20]], max_tokens=2, return_details=True
-            )[0]
+            result = scheduler.run_batch([[10, 20]], max_tokens=2, return_details=True)[
+                0
+            ]
         assert result.finish_reason == "rejected"
         assert result.error_reason == "kv_cache_allocation_failed"
     finally:
@@ -402,9 +397,9 @@ def test_run_batch_details_report_extension_failure_and_cleanup(cpu_device):
             "execute_synchronously",
             side_effect=lambda requests, **_kwargs: ([], list(requests)),
         ):
-            result = run_batch(
-                scheduler, [[10, 20]], max_tokens=2, return_details=True
-            )[0]
+            result = scheduler.run_batch([[10, 20]], max_tokens=2, return_details=True)[
+                0
+            ]
 
         assert result.finish_reason == "rejected"
         assert result.error_reason == "kv_cache_extension_failed"

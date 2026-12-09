@@ -29,6 +29,7 @@ import torch.nn as nn
 from astrai.extension.runtime import OpSelection
 from astrai.inference.cache import BlockPool
 from astrai.inference.core.loop import EngineLoop
+from astrai.inference.core.request import encode_one
 from astrai.inference.engine.processor import (
     InputProcessor,
     OutputProcessor,
@@ -37,9 +38,13 @@ from astrai.inference.engine.processor import (
 from astrai.inference.engine.tracker import (
     RequestTracker,
     StreamChunk,
+)
+from astrai.inference.types import (
+    RequestError,
+    SamplingParams,
+    TokenDelta,
     map_finish_reason,
 )
-from astrai.inference.types import RequestError, TokenDelta
 from astrai.model import AutoModel
 from astrai.tokenize import AutoTokenizer
 
@@ -100,11 +105,12 @@ class InferenceEngine:
         submit,
         *,
         max_tokens: Optional[int],
-        temperature: float,
-        top_p: float,
-        top_k: int,
-        frequency_penalty: float,
-        rep_window: int,
+        sampling: Optional[SamplingParams] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        top_k: Optional[int] = None,
+        frequency_penalty: float = 0.0,
+        rep_window: int = 64,
         **generation_kwargs,
     ):
         """Register every consumer before admitting the prepared requests."""
@@ -114,6 +120,7 @@ class InferenceEngine:
         try:
             return submit(
                 max_tokens=max_tokens,
+                sampling=sampling,
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
@@ -229,20 +236,16 @@ class InferenceEngine:
         if not is_batch:
             prompt, continuation = [prompt], [continuation]
 
-        def _encode(side: str, **kwargs) -> List[int]:
-            out = self.tokenizer.encode(side, **kwargs)
-            # Tokenizers in this repo return a flat list for a bare string;
-            # accept the batched shape too rather than depending on that.
-            if out and isinstance(out[0], list):
-                out = out[0]
-            return list(out)
-
         def _ids(side) -> List[int]:
-            return _encode(side) if isinstance(side, str) else list(side)
+            return (
+                encode_one(self.tokenizer, side)
+                if isinstance(side, str)
+                else list(side)
+            )
 
         def _cont_ids(side) -> List[int]:
             return (
-                _encode(side, add_special_tokens=False)
+                encode_one(self.tokenizer, side, add_special_tokens=False)
                 if isinstance(side, str)
                 else list(side)
             )

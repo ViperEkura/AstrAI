@@ -7,16 +7,22 @@ from collections import deque
 from concurrent.futures import Future
 from contextlib import contextmanager
 from functools import wraps
-from typing import Callable, List, Optional, TypeVar
+from typing import Any, Callable, List, Optional, TypeVar
 
 import torch
 
 from astrai.extension.runtime import use_op_selection
 from astrai.inference.cache import BlockPool
-from astrai.inference.core.request import Request, RequestStatus
+from astrai.inference.core.request import Request, RequestStatus, validate_prompt_ids
 from astrai.inference.core.scheduler import Scheduler
 from astrai.inference.core.versioning import PolicyVersionGuard
-from astrai.inference.types import FINISH_ABORTED, FINISH_CANCELLED
+from astrai.inference.types import (
+    FINISH_ABORTED,
+    FINISH_CANCELLED,
+    GenerationResult,
+    SamplingParams,
+    map_finish_reason,
+)
 from astrai.inference.worker.model_runner import GPUModelRunner, select_inference_ops
 from astrai.model.automodel import AutoModel
 from astrai.model.kv_cache import cache_layout_from_config
@@ -527,6 +533,96 @@ class EngineLoop:
                         request, FINISH_ABORTED, error_reason="execution_failed"
                     )
             self._release_finished()
+
+    def run_batch(
+        self,
+        prompt_ids_list: List[List[int]],
+        *,
+        max_tokens: Optional[int] = None,
+        sampling: Optional[SamplingParams] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        top_k: Optional[int] = None,
+        frequency_penalty: Optional[float] = None,
+        rep_window: Optional[int] = None,
+        return_logprobs: bool = False,
+        return_details: bool = False,
+        seeds: Optional[List[int]] = None,
+    ) -> List[Any]:
+        """Generate a synchronous tokenized batch and restore original request order."""
+        if seeds is not None and (
+            len(seeds) != len(prompt_ids_list)
+            or any(
+                isinstance(seed, bool)
+                or not isinstance(seed, int)
+                or not 0 <= seed < 2**63
+                for seed in seeds
+            )
+        ):
+            raise ValueError("seeds must contain one integer in [0, 2**63) per request")
+
+        base = sampling if sampling is not None else SamplingParams()
+        resolved_temp = base.temperature if temperature is None else temperature
+        resolved_top_p = base.top_p if top_p is None else top_p
+        resolved_top_k = base.top_k if top_k is None else top_k
+        resolved_freq = (
+            base.frequency_penalty if frequency_penalty is None else frequency_penalty
+        )
+        resolved_rep = base.rep_window if rep_window is None else rep_window
+
+        requests: List[Optional[Request]] = []
+        errors: List[Optional[str]] = []
+        for index, raw_ids in enumerate(prompt_ids_list):
+            ids, limit, error = validate_prompt_ids(
+                raw_ids, self.max_seq_len, max_tokens=max_tokens
+            )
+            request = None
+            if error is None and ids is not None:
+                req_seed = base.seed if seeds is None else seeds[index]
+                request = Request(
+                    f"batch_{uuid.uuid4().hex}",
+                    ids,
+                    limit,
+                    SamplingParams(
+                        temperature=resolved_temp,
+                        top_p=resolved_top_p,
+                        top_k=resolved_top_k,
+                        frequency_penalty=resolved_freq,
+                        rep_window=resolved_rep,
+                        seed=req_seed,
+                    ),
+                )
+            requests.append(request)
+            errors.append(error)
+
+        self.execute_requests(
+            [request for request in requests if request is not None],
+            return_logprobs=return_logprobs,
+        )
+
+        details: List[GenerationResult] = []
+        for request, error in zip(requests, errors):
+            if request is None:
+                details.append(GenerationResult([], [], "rejected", error))
+            else:
+                reason = (
+                    "rejected"
+                    if request.error_reason
+                    else map_finish_reason(request.finish_reason)
+                )
+                details.append(
+                    GenerationResult(
+                        list(request.output_ids),
+                        list(request.output_logprobs),
+                        reason,
+                        request.error_reason,
+                    )
+                )
+        if return_details:
+            return details
+        if return_logprobs:
+            return [(result.token_ids, result.logprobs) for result in details]
+        return [result.token_ids for result in details]
 
     @_synchronous
     def score_ids(self, prompt_ids_list, continuation_ids_list, per_token=False):

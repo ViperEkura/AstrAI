@@ -6,6 +6,8 @@ from typing import List, Optional, Tuple, TypeVar
 
 from torch import Tensor
 
+from astrai.inference.types import SamplingParams as InferenceSamplingParams
+
 
 @dataclass(kw_only=True)
 class RawRollout:
@@ -110,23 +112,27 @@ class RolloutVersionError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class SamplingParams:
+class SamplingParams(InferenceSamplingParams):
     """Sampling configuration for one rollout call.
 
-    A :class:`RolloutGenerator` holds the *training* defaults; validation
-    (and any other caller) derives its own instance via
-    :func:`dataclasses.replace` so only the fields that differ from the
-    training rollout need to be stated — ``temperature=0.0`` selects the
-    greedy decode path.
+    Extends :class:`astrai.inference.types.SamplingParams` with rollout-level
+    ``max_tokens`` and ``group_size``.  Callers derive per-call overrides via
+    :func:`dataclasses.replace` (e.g. ``temperature=0.0`` for greedy eval).
     """
 
-    temperature: float = 1.0
-    top_p: float = 1.0
     top_k: int = 0
     max_tokens: int = 1024
     group_size: int = 8
-    frequency_penalty: float = 0.0
-    rep_window: int = 64
+
+    def to_inference_params(self) -> InferenceSamplingParams:
+        return InferenceSamplingParams(
+            temperature=self.temperature,
+            top_p=self.top_p,
+            top_k=self.top_k,
+            frequency_penalty=self.frequency_penalty,
+            rep_window=self.rep_window,
+            seed=self.seed,
+        )
 
 
 @dataclass(frozen=True)

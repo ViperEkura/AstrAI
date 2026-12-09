@@ -34,6 +34,18 @@ FINISH_ABORTED = "aborted"  # engine-side termination (KV cap…)
 FINISH_REJECTED = "rejected"  # request refused before running
 
 
+def map_finish_reason(reason: Optional[str]) -> str:
+    """Internal event reasons -> protocol-neutral finish vocabulary."""
+    mapping = {
+        FINISH_STOP_TOKEN: "stop",
+        FINISH_LENGTH: "length",
+        FINISH_CANCELLED: "cancelled",
+        FINISH_ABORTED: "aborted",
+        FINISH_REJECTED: "rejected",
+    }
+    return mapping.get(reason or "", "stop")
+
+
 @dataclass(frozen=True)
 class TokenDelta:
     """One committed output token for a request.

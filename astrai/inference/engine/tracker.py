@@ -12,15 +12,11 @@ from dataclasses import dataclass, field
 from typing import Deque, Dict, List, Optional, Tuple
 
 from astrai.inference.types import (
-    FINISH_ABORTED,
-    FINISH_CANCELLED,
-    FINISH_LENGTH,
-    FINISH_REJECTED,
-    FINISH_STOP_TOKEN,
     OutputEvent,
     OutputEventSink,
     RequestError,
     RequestFinished,
+    map_finish_reason,
 )
 
 
@@ -168,15 +164,3 @@ class StreamChunk:
     @property
     def is_final(self) -> bool:
         return self.finish_reason is not None
-
-
-def map_finish_reason(reason: Optional[str]) -> str:
-    """Internal event reasons → protocol-neutral finish vocabulary."""
-    mapping = {
-        FINISH_STOP_TOKEN: "stop",
-        FINISH_LENGTH: "length",
-        FINISH_CANCELLED: "cancelled",
-        FINISH_ABORTED: "aborted",
-        FINISH_REJECTED: "rejected",
-    }
-    return mapping.get(reason or "", "stop")

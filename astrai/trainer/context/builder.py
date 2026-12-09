@@ -11,7 +11,7 @@ from torch import nn
 from torch.optim import Optimizer
 
 from astrai.config.train_config import TrainConfig, _TrainRuntimeDependencies
-from astrai.inference.core.engine import EngineCore
+from astrai.inference.core.loop import EngineLoop
 from astrai.model.automodel import validate_model_state_dict
 from astrai.model.components.lora import LoRALinear, inject_lora
 from astrai.parallel.cp import CPState, CPStrategy, LossReduction
@@ -556,7 +556,7 @@ class TrainContextBuilder:
             strategy_kwargs=strategy_kwargs,
             create_ref_model=create_ref_model,
             validate=self._validate_rollout_configuration,
-            engine_core_cls=EngineCore,
+            engine_core_cls=EngineLoop,
             tokenizer_cls=AutoTokenizer,
         )
 

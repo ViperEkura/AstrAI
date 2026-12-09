@@ -2,17 +2,36 @@
 
 import time
 import uuid
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from astrai.inference.frontend.engine import InferenceEngine
-from astrai.inference.network.protocol import (
+from astrai.inference.engine.engine import InferenceEngine
+from astrai.inference.server.sse import (
     GenContext,
     ResponseBuilder,
     StopInfo,
     sse_event,
 )
+
+
+class AnthropicMessage(BaseModel):
+    role: str
+    content: Union[str, List[Dict[str, Any]]]
+
+
+class MessagesRequest(BaseModel):
+    """Anthropic Messages API request body."""
+
+    model: str = "astrai"
+    max_tokens: int = Field(default=1024, ge=1)
+    messages: List[AnthropicMessage]
+    system: Optional[str] = None
+    temperature: Optional[float] = Field(default=1.0, ge=0.0, le=2.0)
+    top_p: Optional[float] = Field(default=1.0, ge=0.0, le=1.0)
+    top_k: Optional[int] = Field(default=50, ge=1)
+    stream: Optional[bool] = False
+    stop_sequences: Optional[List[str]] = None
 
 
 def _extract_text(content: Union[str, List[Dict[str, Any]]]) -> str:

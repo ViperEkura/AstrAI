@@ -2,7 +2,7 @@ import random
 
 import pytest
 
-from astrai.inference.core.cache import (
+from astrai.inference.cache import (
     Allocator,
     RadixCache,
 )

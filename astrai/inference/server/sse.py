@@ -12,7 +12,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from astrai.inference.frontend.engine import InferenceEngine
+from astrai.inference.engine.engine import InferenceEngine
 
 
 def sse_event(data: Dict[str, Any], event: Optional[str] = None) -> str:

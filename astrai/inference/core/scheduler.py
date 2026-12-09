@@ -12,7 +12,8 @@ from astrai.config.inference_config import (
     normalize_eos_token_ids,
     resolve_generation_parameters,
 )
-from astrai.inference.core.cache import BlockPool, KVCacheManager
+from astrai.inference.cache import BlockPool
+from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.metrics import MetricsCollector
 from astrai.inference.core.request import Request, RequestStatus
 from astrai.inference.interface import (
@@ -38,7 +39,7 @@ _config = InferenceConfig()
 
 
 class Scheduler:
-    """Own request lifecycle and KV state; mutations run under EngineCore's lock."""
+    """Own request lifecycle and KV state; mutations run under EngineLoop's lock."""
 
     def __init__(
         self,
@@ -53,7 +54,7 @@ class Scheduler:
         self.max_seq_len = max_seq_len
         self._cache = cache
         self._metrics = MetricsCollector()
-        self._kv_manager = KVCacheManager(cache)
+        self._kv_manager = CacheManager(cache)
         self.tokenizer = tokenizer
         self.max_batch_size = max_batch_size
         self.waiting = deque()

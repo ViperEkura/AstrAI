@@ -4,7 +4,7 @@
 lazy singleton FastAPI instance.
 """
 
-from astrai.inference.network.app import (
+from astrai.inference.server.app import (
     AnthropicMessage,
     ChatCompletionRequest,
     ChatMessage,
@@ -14,8 +14,8 @@ from astrai.inference.network.app import (
     get_app,
     run_server,
 )
-from astrai.inference.network.protocol import GenContext, ProtocolHandler
-from astrai.inference.network.tool_parser import (
+from astrai.inference.server.sse import GenContext, ProtocolHandler
+from astrai.inference.server.tool_parser import (
     BaseToolParser,
     SimpleJsonToolParser,
 )

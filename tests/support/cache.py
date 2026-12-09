@@ -1,10 +1,10 @@
 import pytest
 import torch
 
-from astrai.inference.core.cache import (
+from astrai.inference.cache import (
     BlockPool,
 )
-from astrai.inference.worker.workspace import InferenceWorkspace
+from astrai.inference.cache.workspace import InferenceWorkspace
 
 
 def make_cache_workspace(pool: BlockPool) -> InferenceWorkspace:

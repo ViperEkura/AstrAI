@@ -16,7 +16,7 @@ from astrai.inference.interface import ExecutionRequest
 from astrai.model.kv_cache import DecodeKVCache, KVCache, PrefillKVCache
 
 if TYPE_CHECKING:
-    from astrai.inference.core.cache import BlockPool
+    from astrai.inference.cache import BlockPool
 
 _CONFIG = InferenceConfig()
 MAX_SPLITS = _CONFIG.max_splits

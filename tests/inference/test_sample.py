@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from astrai.inference.worker.sample import SamplingMeta, sample
+from astrai.inference.worker.sampler import SamplingMeta, sample
 
 
 def test_sample_return_logprobs_greedy_path():

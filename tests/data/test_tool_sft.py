@@ -10,9 +10,8 @@ from tokenizers import decoders
 
 from astrai.config.preprocess_config import InputConfig, PipelineConfig
 from astrai.dataset import DatasetFactory, sft_collate_fn
-from astrai.inference.network.app import ChatCompletionRequest
-from astrai.inference.network.openai import OpenAIResponseBuilder
-from astrai.inference.network.tool_parser import SimpleJsonToolParser
+from astrai.inference.server.openai import ChatCompletionRequest, OpenAIResponseBuilder
+from astrai.inference.server.tool_parser import SimpleJsonToolParser
 from astrai.preprocessing.builder import render_batch, render_item
 from astrai.preprocessing.pipeline import Pipeline
 from astrai.tokenize import AutoTokenizer, ChatTemplate

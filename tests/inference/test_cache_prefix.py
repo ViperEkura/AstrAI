@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from astrai.inference.core.cache import KVCacheManager
+from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.request import Request
 from tests.support.cache import (
     appended_slots,
@@ -17,7 +17,7 @@ from tests.support.cache import kv_device as kv_device
 
 def test_page_pool_prefix_hit_populates_request_mapping():
     pool = make_paged_pool_ps64(page_size=2, max_seq_len=8, n_tokens=16)
-    task_cache = KVCacheManager(pool)
+    task_cache = CacheManager(pool)
     prompt = [11, 12, 13, 14]
 
     req_first = Request("first", prompt)
@@ -48,7 +48,7 @@ def test_page_pool_prefix_hit_populates_request_mapping():
 
 def test_task_cache_invalidation_drops_cross_version_prefix_hits():
     pool = make_paged_pool_ps64(page_size=2, max_seq_len=8, n_tokens=16)
-    task_cache = KVCacheManager(pool)
+    task_cache = CacheManager(pool)
     prompt = [11, 12, 13, 14]
 
     req_first = Request("first", prompt)
@@ -71,7 +71,7 @@ def test_task_cache_invalidation_drops_cross_version_prefix_hits():
 
 def test_publish_prefix_requires_explicit_materialized_end():
     pool = make_paged_pool(page_size=4)
-    task_cache = KVCacheManager(pool)
+    task_cache = CacheManager(pool)
     prompt = list(range(8))
     req_writer = Request("writer", prompt)
     assert task_cache.alloc([req_writer])[0]
@@ -86,7 +86,7 @@ def test_publish_prefix_is_bounded_by_token_ids_and_allocated_pages(
     allocated, ids_len, end
 ):
     pool = make_paged_pool(page_size=4)
-    task_cache = KVCacheManager(pool)
+    task_cache = CacheManager(pool)
     req_writer = Request("writer", list(range(allocated)))
     assert task_cache.alloc([req_writer])[0]
     req_writer.prompt_ids = list(range(ids_len))
@@ -96,7 +96,7 @@ def test_publish_prefix_is_bounded_by_token_ids_and_allocated_pages(
 
 def test_commit_rejects_negative_end():
     pool = make_paged_pool(page_size=4)
-    task_cache = KVCacheManager(pool)
+    task_cache = CacheManager(pool)
     prompt = list(range(8))
     req_writer = Request("writer", prompt)
     assert task_cache.alloc([req_writer])[0]
@@ -107,7 +107,7 @@ def test_commit_rejects_negative_end():
 
 def test_chunked_prefix_only_reuses_fully_written_kv(kv_device):
     pool = make_paged_pool(page_size=4, max_seq_len=16, n_tokens=64, device=kv_device)
-    task_cache = KVCacheManager(pool)
+    task_cache = CacheManager(pool)
     ws = make_cache_workspace(pool)
     prompt = list(range(8))
     req_writer = Request("writer", prompt)
@@ -158,7 +158,7 @@ def test_chunked_prefix_only_reuses_fully_written_kv(kv_device):
 @pytest.mark.parametrize("release_first", [False, True])
 def test_prefix_replacement_keeps_allocator_identity_consistent(release_first):
     pool = make_paged_pool(page_size=4, max_seq_len=16, n_tokens=32)
-    task_cache = KVCacheManager(pool)
+    task_cache = CacheManager(pool)
     prompt = list(range(8))
     # Both prefills reserve private pages before either publishes its KV.
     req_first = Request("first", prompt)
@@ -197,7 +197,7 @@ def test_prefix_replacement_keeps_allocator_identity_consistent(release_first):
 
 def test_batched_commit_and_free_preserve_prefix_and_slot_ownership():
     pool = make_paged_pool(page_size=2, max_seq_len=12, n_tokens=16)
-    cache = KVCacheManager(pool)
+    cache = CacheManager(pool)
     a = Request("a", [1, 2, 3, 4])
     b = Request("b", [5, 6, 7, 8])
     assert cache.alloc([a, b]) == [True, True]

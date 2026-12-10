@@ -118,13 +118,13 @@ unlisted dimensions, each compiled tile, output overlap, unsupported-input
 fallback, injected plans, deterministic settings and CUDA Graph replay.
 
 ```bash
-python scripts/benchmark/muon_ns.py --model <model-directory> --mode graph
-python scripts/benchmark/muon_ns.py --rows <rows> --cols <cols> --mode eager
-python scripts/benchmark/muon_ns.py --model <model-directory> --plan <plan.json>
-python scripts/benchmark/muon_ns.py --model <model-directory> --scope step --dtype bf16
-python scripts/benchmark/muon_ns.py --rows <rows> --cols <cols> \\
+python csrc/bench/benchmark_muon_ns.py --model <model-directory> --mode graph
+python csrc/bench/benchmark_muon_ns.py --rows <rows> --cols <cols> --mode eager
+python csrc/bench/benchmark_muon_ns.py --model <model-directory> --plan <plan.json>
+python csrc/bench/benchmark_muon_ns.py --model <model-directory> --scope step --dtype bf16
+python csrc/bench/benchmark_muon_ns.py --rows <rows> --cols <cols> \\
     --scope step --dtype bf16 --mode graph --profile-stages
-python scripts/benchmark/muon_ns.py --model <model-directory> --scope step \
+python csrc/bench/benchmark_muon_ns.py --model <model-directory> --scope step \
     --dtype bf16 --batch-size <batch-size> --mode eager
 ```
 

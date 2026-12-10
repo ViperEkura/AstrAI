@@ -12,7 +12,7 @@ The frequency tensor is treated as fixed. If it requires a gradient, dispatch us
 
 ## RTX 5090 measurement
 
-`CUDA_VISIBLE_DEVICES=4 .venv/bin/python scripts/benchmark/rotary.py --shape 4x2048x16x128 --warmup 10 --iterations 100 --trials 3`
+`CUDA_VISIBLE_DEVICES=4 .venv/bin/python csrc/bench/benchmark_rotary_training.py --shape 4x2048x16x128 --warmup 10 --iterations 100 --trials 3`
 
 BF16 training forward plus backward, identical input and upstream gradient, interleaved Torch/CUDA trials; medians of CUDA event times. Peak allocation is measured above the preallocated input, frequency, and gradient tensors.
 

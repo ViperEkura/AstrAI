@@ -210,14 +210,14 @@ The report marks both model- and geometry-selected candidates and records
 their paired measurements, so relative costs can be checked against timings.
 
 ```bash
-python scripts/benchmark/symmetric.py --operation syrk --list
-python scripts/benchmark/symmetric.py --operation syrk \
+python csrc/bench/benchmark_symmetric.py --operation syrk --list
+python csrc/bench/benchmark_symmetric.py --operation syrk \
     --shapes <rows>:<cols> --batch-size <batch-size> \
     --output <measurements-json> --plan-output <plan-json>
-python scripts/benchmark/symmetric.py --operation symm --beta <beta> \
+python csrc/bench/benchmark_symmetric.py --operation symm --beta <beta> \
     --shapes <rows>:<cols> --rasters 0,1,2,-1,-2 \
     --output <measurements-json> --plan-output <plan-json>
-python scripts/benchmark/symmetric.py --operation symm --beta <beta> \
+python csrc/bench/benchmark_symmetric.py --operation symm --beta <beta> \
     --shapes <rows>:<cols> --input-layout row --output-layout column \
     --plan-output <plan-json>
 ```

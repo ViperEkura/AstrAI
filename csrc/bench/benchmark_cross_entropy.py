@@ -1,7 +1,7 @@
 """Paired CE memory/throughput benchmark against remote-main Torch semantics.
 
 Example (lock and restore GPU clocks outside this process):
-CUDA_VISIBLE_DEVICES=0 .venv/bin/python scripts/benchmark/cross_entropy.py \
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python csrc/bench/benchmark_cross_entropy.py \
     --mode train --batch-sizes 1 2 --warmup 20 --steps 100 --rounds 3
 
 Synthetic full-vocabulary tokens, identical model/data/optimizer per variant.
@@ -205,7 +205,7 @@ def main():
                 "astrai/extension/kernel/cross_entropy.py",
                 "astrai/model/autoregressive_lm.py",
                 "astrai/trainer/strategy.py",
-                "scripts/benchmark/cross_entropy.py",
+                "csrc/bench/benchmark_cross_entropy.py",
             )
         },
         cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),

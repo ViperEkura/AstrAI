@@ -1,7 +1,7 @@
 """Compare RoPE training memory and latency on one CUDA GPU.
 
 Example:
-CUDA_VISIBLE_DEVICES=4 .venv/bin/python scripts/benchmark/rotary.py \
+CUDA_VISIBLE_DEVICES=4 .venv/bin/python csrc/bench/benchmark_rotary_training.py \
     --shape 4x2048x16x128
 """
 

@@ -10,7 +10,7 @@ The fused path supports contiguous CUDA tensors of identical shape and dtype in 
 
 ## Performance measurement
 
-`CUDA_VISIBLE_DEVICES=4 .venv/bin/python scripts/benchmark/swiglu.py --shapes 2048x6912 8192x6912 --warmup 20 --iterations 100 --trials 5`
+`CUDA_VISIBLE_DEVICES=4 .venv/bin/python csrc/bench/benchmark_swiglu.py --shapes 2048x6912 8192x6912 --warmup 20 --iterations 100 --trials 5`
 
 BF16, identical inputs and upstream gradients, interleaved Torch/CUDA trials, median CUDA event times. Times include the public per-operator dispatcher. The large shape had these results:
 

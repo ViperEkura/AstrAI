@@ -1,7 +1,7 @@
 """Benchmark dispatched Torch and fused CUDA SwiGLU on one GPU.
 
 Example:
-CUDA_VISIBLE_DEVICES=4 .venv/bin/python scripts/benchmark/swiglu.py \
+CUDA_VISIBLE_DEVICES=4 .venv/bin/python csrc/bench/benchmark_swiglu.py \
     --shapes 128x4096 2048x6912 --dtype bfloat16
 """
 

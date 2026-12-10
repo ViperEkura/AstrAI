@@ -71,9 +71,9 @@ is not registered as an attention implementation.
 
 ```bash
 .venv/bin/python -m pytest tests/extension/test_cross_entropy.py tests/trainer/test_ce_backends.py -q
-CUDA_VISIBLE_DEVICES=0 .venv/bin/python scripts/benchmark/cross_entropy.py \
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python csrc/bench/benchmark_cross_entropy.py \
   --mode head --warmup 20 --steps 100 --rounds 3 --out results/ce-head.json
-CUDA_VISIBLE_DEVICES=0 .venv/bin/python scripts/benchmark/cross_entropy.py \
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python csrc/bench/benchmark_cross_entropy.py \
   --mode train --variants torch linear512 linear1024 \
   --batch-sizes 1 2 --warmup 20 --steps 100 --rounds 3 \
   --out results/ce-train.json
@@ -104,7 +104,7 @@ allocation), records the allocated/reserved peaks, and stops each backend at its
 first CUDA OOM. A passed short probe is not a long-run stability guarantee.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 .venv/bin/python scripts/benchmark/cross_entropy.py \
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python csrc/bench/benchmark_cross_entropy.py \
   --mode capacity --variants torch linear512 \
   --batch-sizes 3 4 5 6 7 8 --seq-len 2048 --warmup 2 --steps 3 \
   --memory-fraction 0.95 --out results/ce-capacity.json

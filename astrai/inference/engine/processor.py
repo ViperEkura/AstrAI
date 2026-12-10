@@ -39,9 +39,6 @@ class InputProcessor:
         self._tokenizer = tokenizer
         self._max_seq_len = max_seq_len
 
-    def new_request_id(self) -> str:
-        return f"req_{int(time.time())}_{uuid.uuid4().hex[:8]}"
-
     def process(
         self,
         prompt: str,
@@ -63,7 +60,7 @@ class InputProcessor:
         if error is not None or validated is None:
             raise ValueError("prompt encoded to zero tokens; refusing to schedule")
         return ProcessedInput(
-            request_id=self.new_request_id(),
+            request_id=f"req_{int(time.time())}_{uuid.uuid4().hex[:8]}",
             prompt_ids=validated,
             prompt_text=prompt,
         )

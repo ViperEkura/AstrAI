@@ -141,47 +141,41 @@ class OpenAIResponseBuilder(ResponseBuilder):
         )
         return prompt, ctx, stop_sequences
 
+    def _chunk(
+        self,
+        delta: Dict[str, Any],
+        *,
+        created: int = 0,
+        finish_reason: Optional[str] = None,
+    ) -> str:
+        return sse_event(
+            {
+                "id": self._resp_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": self._model,
+                "choices": [
+                    {"index": 0, "delta": delta, "finish_reason": finish_reason}
+                ],
+            }
+        )
+
+    @staticmethod
+    def _usage(ctx: GenContext) -> Dict[str, int]:
+        return {
+            "prompt_tokens": ctx.prompt_tokens,
+            "completion_tokens": ctx.completion_tokens,
+            "total_tokens": ctx.prompt_tokens + ctx.completion_tokens,
+        }
+
     def format_stream_start(self, ctx: GenContext) -> List[str]:
-        return [
-            sse_event(
-                {
-                    "id": self._resp_id,
-                    "object": "chat.completion.chunk",
-                    "created": ctx.created,
-                    "model": self._model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"role": "assistant"},
-                            "finish_reason": None,
-                        }
-                    ],
-                }
-            )
-        ]
+        return [self._chunk({"role": "assistant"}, created=ctx.created)]
 
     def format_chunk(self, token: str, **kwargs) -> List[str]:
         if self._parser is not None:
             self._body += token
             return self._format_tool_chunk(**kwargs)
-
-        return [
-            sse_event(
-                {
-                    "id": self._resp_id,
-                    "object": "chat.completion.chunk",
-                    "created": 0,
-                    "model": self._model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"content": token},
-                            "finish_reason": None,
-                        }
-                    ],
-                }
-            )
-        ]
+        return [self._chunk({"content": token})]
 
     def _format_tool_chunk(self, **kwargs) -> List[str]:
         deltas = self._parser.feed(
@@ -190,66 +184,14 @@ class OpenAIResponseBuilder(ResponseBuilder):
         )
         events: List[str] = []
         for d in deltas:
-            if "content" in d:
-                if not self._content_started:
-                    events.append(self._role_chunk())
-                    self._content_started = True
-                events.append(
-                    sse_event(
-                        {
-                            "id": self._resp_id,
-                            "object": "chat.completion.chunk",
-                            "created": 0,
-                            "model": self._model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {"content": d["content"]},
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
-                    )
-                )
-            elif "tool_calls" in d:
-                if not self._content_started:
-                    events.append(self._role_chunk())
-                    self._content_started = True
-                events.append(
-                    sse_event(
-                        {
-                            "id": self._resp_id,
-                            "object": "chat.completion.chunk",
-                            "created": 0,
-                            "model": self._model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {"tool_calls": d["tool_calls"]},
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
-                    )
-                )
+            for key in ("content", "tool_calls"):
+                if key in d:
+                    if not self._content_started:
+                        events.append(self._chunk({"role": "assistant"}))
+                        self._content_started = True
+                    events.append(self._chunk({key: d[key]}))
+                    break
         return events
-
-    def _role_chunk(self) -> str:
-        return sse_event(
-            {
-                "id": self._resp_id,
-                "object": "chat.completion.chunk",
-                "created": 0,
-                "model": self._model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "delta": {"role": "assistant"},
-                        "finish_reason": None,
-                    }
-                ],
-            }
-        )
 
     def format_stream_end(self, ctx: GenContext, stop: StopInfo) -> List[str]:
         events: List[str] = []
@@ -257,92 +199,37 @@ class OpenAIResponseBuilder(ResponseBuilder):
             for d in self._parser.finalize(self._body):
                 if "content" in d:
                     events.append(
-                        sse_event(
-                            {
-                                "id": self._resp_id,
-                                "object": "chat.completion.chunk",
-                                "created": ctx.created,
-                                "model": self._model,
-                                "choices": [
-                                    {
-                                        "index": 0,
-                                        "delta": {"content": d["content"]},
-                                        "finish_reason": None,
-                                    }
-                                ],
-                            }
-                        )
+                        self._chunk({"content": d["content"]}, created=ctx.created)
                     )
         finish_reason = "length" if stop.finish_reason == "length" else "stop"
         if self._parser is not None and self._parser.has_tool_calls:
             finish_reason = "tool_calls"
         return events + [
-            sse_event(
-                {
-                    "id": self._resp_id,
-                    "object": "chat.completion.chunk",
-                    "created": ctx.created,
-                    "model": self._model,
-                    "choices": [
-                        {"index": 0, "delta": {}, "finish_reason": finish_reason}
-                    ],
-                }
-            ),
-            sse_event(
-                {
-                    "prompt_tokens": ctx.prompt_tokens,
-                    "completion_tokens": ctx.completion_tokens,
-                    "total_tokens": ctx.prompt_tokens + ctx.completion_tokens,
-                }
-            ),
+            self._chunk({}, created=ctx.created, finish_reason=finish_reason),
+            sse_event(self._usage(ctx)),
         ]
 
     def format_response(
         self, ctx: GenContext, content: str, stop: StopInfo
     ) -> Dict[str, Any]:
+        message: Dict[str, Any] = {"role": "assistant", "content": content}
+        finish_reason = "length" if stop.finish_reason == "length" else "stop"
         if self._parser is not None:
             parsed = self._parser.parse_complete(content)
             if parsed and parsed.get("tool_calls"):
-                return {
-                    "id": self._resp_id,
-                    "object": "chat.completion",
-                    "created": ctx.created,
-                    "model": self._model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": parsed.get("content"),
-                                "tool_calls": parsed["tool_calls"],
-                            },
-                            "finish_reason": "tool_calls",
-                        }
-                    ],
-                    "usage": {
-                        "prompt_tokens": ctx.prompt_tokens,
-                        "completion_tokens": ctx.completion_tokens,
-                        "total_tokens": ctx.prompt_tokens + ctx.completion_tokens,
-                    },
+                message = {
+                    "role": "assistant",
+                    "content": parsed.get("content"),
+                    "tool_calls": parsed["tool_calls"],
                 }
-
+                finish_reason = "tool_calls"
         return {
             "id": self._resp_id,
             "object": "chat.completion",
             "created": ctx.created,
             "model": self._model,
             "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": content},
-                    "finish_reason": "length"
-                    if stop.finish_reason == "length"
-                    else "stop",
-                }
+                {"index": 0, "message": message, "finish_reason": finish_reason}
             ],
-            "usage": {
-                "prompt_tokens": ctx.prompt_tokens,
-                "completion_tokens": ctx.completion_tokens,
-                "total_tokens": ctx.prompt_tokens + ctx.completion_tokens,
-            },
+            "usage": self._usage(ctx),
         }

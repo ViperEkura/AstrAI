@@ -157,14 +157,7 @@ class Scheduler:
         rep_window: int = 64,
         request_id: Optional[str] = None,
         prompt_ids: Optional[List[int]] = None,
-        *,
-        sampling: Optional[SamplingParams] = None,
-        caps: Optional[Sequence[LogitCap]] = None,
-        generation_config: Optional[Dict] = None,
-        max_new_tokens: Optional[int] = None,
-        max_length: Optional[int] = None,
-        do_sample: Optional[bool] = None,
-        **generation_kwargs,
+        **kwargs,
     ) -> str:
         request_id = request_id or f"req_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         if prompt_ids is None:
@@ -181,13 +174,7 @@ class Scheduler:
             rep_window=rep_window,
             request_ids=[request_id],
             prompts_ids=[prompt_ids],
-            sampling=sampling,
-            caps=caps,
-            generation_config=generation_config,
-            max_new_tokens=max_new_tokens,
-            max_length=max_length,
-            do_sample=do_sample,
-            **generation_kwargs,
+            **kwargs,
         )[0]
 
     def add_requests(

@@ -50,7 +50,6 @@ class CUDAGraphRunner:
         self._outputs: Dict[Tuple, Dict[str, Tensor]] = {}
         self._warmed: Set[Tuple] = set()
         self._capture_stream: Optional[torch.cuda.Stream] = None
-        self._captures_frozen = False
 
     @property
     def enabled(self) -> bool:
@@ -71,16 +70,6 @@ class CUDAGraphRunner:
             self._outputs.clear()
             self._warmed.clear()
             self._capture_stream = None
-            self._captures_frozen = False
-
-    def freeze_captures(self):
-        """Use eager forward for uncaptured shapes after startup warmup.
-
-        A process can only capture one CUDA graph at a time.  Multi-GPU
-        rollout workers may replay concurrently, but must never initiate a
-        new capture while another worker is generating.
-        """
-        self._captures_frozen = True
 
     def forward(self, model, *, key, **kwargs) -> Dict[str, Tensor]:
         """Run ``model(**kwargs)`` via graph replay or live forward.
@@ -101,8 +90,6 @@ class CUDAGraphRunner:
 
         if key in self._graphs:
             self._graphs[key].replay()
-        elif self._captures_frozen:
-            return model(**kwargs)
         elif key in self._warmed:
             cap_output = model(**kwargs)
             device = next(

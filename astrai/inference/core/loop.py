@@ -122,7 +122,7 @@ class EngineLoop:
                 self._warmup_cuda_graphs()
         self._policy_guard = PolicyVersionGuard(
             policy_version,
-            ensure_ready=self.ensure_weight_update_ready,
+            ensure_ready=self._ensure_weight_update_ready,
             on_commit=self.scheduler.kv_manager.clear_prefix_cache,
         )
         self.lock = self._policy_guard.lock
@@ -236,7 +236,7 @@ class EngineLoop:
                 "engine is stopping or stopped; start it before submitting"
             )
 
-    def ensure_weight_update_ready(self):
+    def _ensure_weight_update_ready(self):
         if self.loop_thread is not None and self.loop_thread.is_alive():
             raise RuntimeError("Stop the scheduler before updating model weights")
         if self.scheduler.has_requests():
@@ -422,7 +422,7 @@ class EngineLoop:
         self._release_finished()
         self._shutdown_failed = False
 
-    def run_busy_loop(self):
+    def _run_busy_loop(self):
         error = None
         try:
             with use_op_selection(self.op_selection):
@@ -475,7 +475,7 @@ class EngineLoop:
             self.scheduler.refresh_stop_ids()
             self._closing = False
             self.stop_event.clear()
-            self.loop_thread = threading.Thread(target=self.run_busy_loop, daemon=True)
+            self.loop_thread = threading.Thread(target=self._run_busy_loop, daemon=True)
             self.loop_thread.start()
 
     def stop(self, timeout=2.0):

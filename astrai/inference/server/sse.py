@@ -26,10 +26,6 @@ def sse_event(data: Dict[str, Any], event: Optional[str] = None) -> str:
     return "\n".join(lines) + "\n\n"
 
 
-def sse_done() -> str:
-    return "data: [DONE]\n\n"
-
-
 @dataclass
 class GenContext:
     """Per-generation metadata passed to builder format methods."""
@@ -158,7 +154,7 @@ class ProtocolHandler:
                 stop = StopInfo()
             for event in self.builder.format_stream_end(ctx, stop):
                 yield event
-            yield sse_done()
+            yield "data: [DONE]\n\n"
 
         return StreamingResponse(
             event_stream(),

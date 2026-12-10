@@ -270,9 +270,34 @@ class RolloutEvaluator:
         return metrics
 
 
+def _build_rollout_messages(raw: RawRollout):
+    if raw.messages:
+        return raw.messages
+    return [
+        [
+            [
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": response},
+            ]
+            for response in group
+        ]
+        for prompt, group in zip(raw.prompt_texts, raw.response_texts)
+    ]
+
+
 def _score_rewards(reward_model: BaseRewardModel, raw: RawRollout) -> Tensor:
-    """Score a rollout's decoded responses, validating shape and finiteness."""
-    rewards = reward_model.score(raw.prompt_texts, raw.response_texts)
+    """Score a rollout's trajectories, validating shape and finiteness."""
+    messages = _build_rollout_messages(raw)
+    call_kwargs = {}
+    if raw.extra_info:
+        call_kwargs["extra_info"] = raw.extra_info
+    if raw.finish_reasons:
+        call_kwargs["finish_reasons"] = raw.finish_reasons
+    rewards = reward_model.score(
+        messages,
+        ground_truths=raw.ground_truths or None,
+        **call_kwargs,
+    )
     if not isinstance(rewards, Tensor):
         rewards = torch.as_tensor(rewards, dtype=torch.float32)
     expected_shape = raw.responses.shape[:2]

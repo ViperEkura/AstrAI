@@ -5,6 +5,11 @@ remain stable for callers.
 """
 
 from astrai.trainer.rollout.generator import RolloutGenerator
+from astrai.trainer.rollout.reward import (
+    FunctionRewardModel,
+    build_reward_factory,
+    load_extern_object,
+)
 from astrai.trainer.rollout.runner import (
     RolloutEvaluator,
     RolloutRunner,
@@ -21,6 +26,9 @@ from astrai.trainer.rollout.types import (
 
 __all__ = [
     "BaseRewardModel",
+    "FunctionRewardModel",
+    "build_reward_factory",
+    "load_extern_object",
     "RawRollout",
     "RolloutEvaluator",
     "RolloutGenerator",

@@ -195,6 +195,20 @@ class RolloutGenerator:
                 )
                 finish_reasons[i].append(result.finish_reason)
 
+        base_msgs = batch.get("messages")
+        trajectories = []
+        for i, group in enumerate(response_texts):
+            prefix = (
+                list(base_msgs[i])
+                if isinstance(base_msgs, list) and i < len(base_msgs)
+                else [{"role": "user", "content": prompt_texts[i]}]
+            )
+            trajectories.append(
+                [prefix + [{"role": "assistant", "content": resp}] for resp in group]
+            )
+        gts = batch.get("ground_truth") or batch.get("ground_truths") or []
+        extra_info = batch.get("extra_info") or []
+
         return RawRollout(
             prompts=prompts_tensor,
             prompt_mask=prompt_mask,
@@ -205,6 +219,11 @@ class RolloutGenerator:
             prompt_texts=prompt_texts,
             response_texts=response_texts,
             finish_reasons=finish_reasons,
+            messages=trajectories,
+            ground_truths=list(gts) if isinstance(gts, (list, tuple)) else [],
+            extra_info=list(extra_info)
+            if isinstance(extra_info, (list, tuple))
+            else [],
         )
 
     def _prepare_prompts(self, batch: Dict) -> Tuple[List[str], List[List[int]]]:

@@ -1,4 +1,3 @@
-import importlib
 import json
 import os
 from collections.abc import Callable
@@ -736,16 +735,10 @@ def print_dry_run(config: TrainConfig, param_path: str, resume: bool) -> None:
         click.echo(f"  {key:<20s} : {value}")
 
 
-def load_reward_factory(reference: str) -> Callable:
-    module_name, separator, qualified_name = reference.partition(":")
-    if not separator or not module_name or not qualified_name:
-        raise ValueError("reward_model must use module:qualified_name")
-    factory = importlib.import_module(module_name)
-    for name in qualified_name.split("."):
-        factory = getattr(factory, name)
-    if not callable(factory):
-        raise ValueError("reward_model must resolve to a callable factory")
-    return factory
+def load_reward_factory(reference) -> Callable:
+    from astrai.trainer.rollout.reward import build_reward_factory
+
+    return build_reward_factory(reference)
 
 
 def create_value_model(config, compute_dtype):

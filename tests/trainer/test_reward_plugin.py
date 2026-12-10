@@ -1,5 +1,8 @@
 """Tests for messages-based BaseRewardModel and external script loading."""
 
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -121,10 +124,6 @@ def test_missing_script_raises(tmp_path: Path):
 
 
 def test_openai_judge_reward_model_with_mock_server():
-    import json
-    import threading
-    from http.server import BaseHTTPRequestHandler, HTTPServer
-
     seen_payloads = []
 
     class Handler(BaseHTTPRequestHandler):

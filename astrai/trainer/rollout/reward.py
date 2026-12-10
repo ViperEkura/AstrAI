@@ -1,10 +1,16 @@
-"""Dynamic reward script loading and function-based reward adapter."""
+"""Dynamic reward script loading, function adapter, and OpenAI judge reward."""
 
 from __future__ import annotations
 
 import hashlib
 import importlib
 import importlib.util
+import inspect
+import json
+import os
+import re
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Union
@@ -143,14 +149,9 @@ def build_reward_factory(
     if isinstance(target, type) and issubclass(target, BaseRewardModel):
         return lambda: target(**reward_kwargs)
 
-    # Probe factory vs per-trajectory score function:
-    # A BaseRewardModel factory takes 0 required args (or only reward_kwargs),
-    # whereas compute_score(messages, ...) takes a positional trajectory arg.
     def _factory() -> BaseRewardModel:
         if isinstance(target, BaseRewardModel):
             return target
-        import inspect
-
         sig = inspect.signature(target)
         req_pos = [
             p
@@ -201,13 +202,9 @@ def _format_trajectory(messages: List[Dict[str, Any]], ground_truth: Any = None)
 
 
 def _parse_judge_score(text: str, default: float = 0.0) -> float:
-    import json
-    import re
-
     text = (text or "").strip()
     if not text:
         return default
-    # 1) Try JSON object containing "score"
     m_json = re.search(r'\{[^{}]*"score"[^{}]*\}', text, re.S)
     if m_json:
         try:
@@ -215,7 +212,6 @@ def _parse_judge_score(text: str, default: float = 0.0) -> float:
             return max(0.0, min(1.0, val))
         except Exception:
             pass
-    # 2) Fallback: first float in [0, 1] or [0, 10]
     m_num = re.search(r"(?:score\s*[:=]?\s*)?([0-9]+(?:\.[0-9]+)?)", text, re.I)
     if m_num:
         val = float(m_num.group(1))
@@ -245,8 +241,6 @@ class OpenAIJudgeRewardModel(BaseRewardModel):
         timeout_s: float = 30.0,
         default_score: float = 0.0,
     ):
-        import os
-
         url = (
             base_url or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
         ).rstrip("/")
@@ -263,9 +257,6 @@ class OpenAIJudgeRewardModel(BaseRewardModel):
         self.default_score = float(default_score)
 
     def _score_one(self, traj: List[Dict[str, Any]], ground_truth: Any = None) -> float:
-        import json
-        import urllib.request
-
         payload = {
             "model": self.model,
             "temperature": self.temperature,
@@ -298,8 +289,6 @@ class OpenAIJudgeRewardModel(BaseRewardModel):
         ground_truths: Optional[List[Any]] = None,
         **kwargs: Any,
     ) -> Tensor:
-        from concurrent.futures import ThreadPoolExecutor
-
         batch_size = len(messages)
         if batch_size == 0:
             return torch.empty((0, 0), dtype=torch.float32)

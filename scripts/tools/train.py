@@ -36,6 +36,7 @@ from astrai.model import ValueModel
 from astrai.model.components.mlp import MLP
 from astrai.optimization.optimizer import OptimizerFactory
 from astrai.trainer import Trainer
+from astrai.trainer.rollout.reward import build_reward_factory
 from astrai.trainer.strategy import StrategyFactory
 
 _TRAIN_TYPE = StrategyFactory.list_registered()
@@ -736,8 +737,6 @@ def print_dry_run(config: TrainConfig, param_path: str, resume: bool) -> None:
 
 
 def load_reward_factory(reference) -> Callable:
-    from astrai.trainer.rollout.reward import build_reward_factory
-
     return build_reward_factory(reference)
 
 

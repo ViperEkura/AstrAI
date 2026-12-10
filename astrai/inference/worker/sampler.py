@@ -211,22 +211,14 @@ def _sample_impl(
 
 @dataclass
 class BlockCapBatchState:
-    """Vectorized device-side state for all :class:`BlockCap` instances in a batch.
-
-    Built once when the ordered batch signature changes, then updated in O(1)
-    directly on-device from ``cached.last_tokens`` with zero CPU-GPU sync so
-    overlap scheduling stays enabled under ``ensure_token_closure=True``.
-    """
+    """Vectorized device-side state for :class:`BlockCap` instances in a batch."""
 
     row_idx: Tensor
     open_id: Tensor
     close_id: Tensor
     max_tokens: Tensor
     max_blocks: Tensor
-    close_flat: Tensor
-    open_valid_cap: Tensor
-    open_flat: Tensor
-    eos_cap_idx: Tensor
+    eos_cap: Tensor
     eos_flat: Tensor
     in_block: Tensor
     tokens_in_block: Tensor
@@ -239,75 +231,61 @@ class BlockCapBatchState:
         device,
         vocab_size: int,
     ) -> Optional["BlockCapBatchState"]:
-        rows: List[int] = []
-        open_ids: List[int] = []
-        close_ids: List[int] = []
-        max_toks: List[int] = []
-        max_blks: List[int] = []
-        in_blks: List[bool] = []
-        toks_in: List[int] = []
-        done_blks: List[int] = []
-        open_valid_cap: List[int] = []
-        open_flat: List[int] = []
-        eos_cap: List[int] = []
-        eos_flat: List[int] = []
-
+        entries, eos_pairs = [], []
         for row, req in enumerate(requests):
             for cap in req.sampling.caps:
-                if not isinstance(cap, BlockCap):
+                if not isinstance(cap, BlockCap) or not (
+                    0 <= cap.close_id < vocab_size
+                ):
                     continue
                 cid = cap.close_id
-                if not (0 <= cid < vocab_size):
-                    continue
-                cap_idx = len(rows)
                 oid = (
                     cap.open_id
                     if cap.open_id is not None and 0 <= cap.open_id < vocab_size
                     else -1
                 )
+                cap_idx = len(entries)
                 in_b, t_in, c_b = cap._state(req.output_ids)
-                rows.append(row)
-                open_ids.append(oid)
-                close_ids.append(cid)
-                max_toks.append(-1 if cap.max_tokens is None else cap.max_tokens)
-                max_blks.append(-1 if cap.max_blocks is None else cap.max_blocks)
-                in_blks.append(in_b)
-                toks_in.append(t_in)
-                done_blks.append(c_b)
-                if oid >= 0 and oid != cid:
-                    open_valid_cap.append(cap_idx)
-                    open_flat.append(row * vocab_size + oid)
-                for eid in cap.eos_token_ids:
-                    if 0 <= eid < vocab_size and eid != cid:
-                        eos_cap.append(cap_idx)
-                        eos_flat.append(row * vocab_size + eid)
-
-        if not rows:
+                entries.append(
+                    (
+                        row,
+                        oid,
+                        cid,
+                        -1 if cap.max_tokens is None else cap.max_tokens,
+                        -1 if cap.max_blocks is None else cap.max_blocks,
+                        in_b,
+                        t_in,
+                        c_b,
+                    )
+                )
+                eos_pairs.extend(
+                    (cap_idx, row * vocab_size + eid)
+                    for eid in cap.eos_token_ids
+                    if 0 <= eid < vocab_size and eid != cid
+                )
+        if not entries:
             return None
 
         pin = str(device).startswith("cuda")
 
-        def _t(values, dtype):
-            return torch.tensor(values, dtype=dtype, pin_memory=pin).to(
+        def _t(vals, dtype=torch.long):
+            return torch.tensor(vals, dtype=dtype, pin_memory=pin).to(
                 device, non_blocking=True
             )
 
-        row_t = _t(rows, torch.long)
-        close_t = _t(close_ids, torch.long)
+        rows, oids, cids, mtoks, mblks, in_b, t_in, c_b = zip(*entries)
+        ecap, eflat = zip(*eos_pairs) if eos_pairs else ((), ())
         return cls(
-            row_idx=row_t,
-            open_id=_t(open_ids, torch.long),
-            close_id=close_t,
-            max_tokens=_t(max_toks, torch.long),
-            max_blocks=_t(max_blks, torch.long),
-            close_flat=row_t * vocab_size + close_t,
-            open_valid_cap=_t(open_valid_cap, torch.long),
-            open_flat=_t(open_flat, torch.long),
-            eos_cap_idx=_t(eos_cap, torch.long),
-            eos_flat=_t(eos_flat, torch.long),
-            in_block=_t(in_blks, torch.bool),
-            tokens_in_block=_t(toks_in, torch.long),
-            completed_blocks=_t(done_blks, torch.long),
+            row_idx=_t(rows),
+            open_id=_t(oids),
+            close_id=_t(cids),
+            max_tokens=_t(mtoks),
+            max_blocks=_t(mblks),
+            eos_cap=_t(ecap),
+            eos_flat=_t(eflat),
+            in_block=_t(in_b, torch.bool),
+            tokens_in_block=_t(t_in),
+            completed_blocks=_t(c_b),
         )
 
     def advance(self, last_tokens: Tensor) -> None:
@@ -315,11 +293,9 @@ class BlockCapBatchState:
         tok = last_tokens[self.row_idx].to(torch.long)
         closing = self.in_block & (tok == self.close_id)
         opening = (~self.in_block) & (self.open_id >= 0) & (tok == self.open_id)
-        staying_open = self.in_block & (~closing)
-
-        self.in_block = (self.in_block & (~closing)) | opening
+        self.in_block = (self.in_block & ~closing) | opening
         self.tokens_in_block = torch.where(
-            staying_open,
+            self.in_block & ~opening,
             self.tokens_in_block + 1,
             torch.zeros_like(self.tokens_in_block),
         )
@@ -327,51 +303,56 @@ class BlockCapBatchState:
 
     def apply(self, logits: Tensor, filter_value: float = -float("inf")) -> Tensor:
         """Apply all block closure and budget masks in-place on a cloned copy."""
+        vocab = logits.size(-1)
         out = logits.clone().contiguous()
         flat = out.view(-1)
         fv = torch.tensor(filter_value, dtype=out.dtype, device=out.device)
 
         closed = ~self.in_block
-        force_close = (
+        force = (
             self.in_block
             & (self.max_tokens >= 0)
             & (self.tokens_in_block >= self.max_tokens)
         )
-        open_normal = self.in_block & (~force_close)
+        open_norm = self.in_block & ~force
 
-        close_vals = torch.where(closed, fv, flat[self.close_flat])
+        close_flat = self.row_idx * vocab + self.close_id
         flat.scatter_reduce_(
-            0, self.close_flat, close_vals, reduce="amin", include_self=True
+            0, close_flat, torch.where(closed, fv, flat[close_flat]), reduce="amin"
         )
 
-        if self.open_flat.numel() > 0:
-            cap_i = self.open_valid_cap
-            block_open = open_normal[cap_i] | (
-                closed[cap_i]
-                & (self.max_blocks[cap_i] >= 0)
-                & (self.completed_blocks[cap_i] >= self.max_blocks[cap_i])
+        valid_open = (self.open_id >= 0) & (self.open_id != self.close_id)
+        block_open = valid_open & (
+            open_norm
+            | (
+                closed
+                & (self.max_blocks >= 0)
+                & (self.completed_blocks >= self.max_blocks)
             )
-            open_vals = torch.where(block_open, fv, flat[self.open_flat])
-            flat.scatter_reduce_(
-                0, self.open_flat, open_vals, reduce="amin", include_self=True
-            )
+        )
+        open_flat = self.row_idx * vocab + self.open_id.clamp_min(0)
+        flat.scatter_reduce_(
+            0, open_flat, torch.where(block_open, fv, flat[open_flat]), reduce="amin"
+        )
 
         if self.eos_flat.numel() > 0:
-            eos_vals = torch.where(
-                open_normal[self.eos_cap_idx], fv, flat[self.eos_flat]
-            )
             flat.scatter_reduce_(
-                0, self.eos_flat, eos_vals, reduce="amin", include_self=True
+                0,
+                self.eos_flat,
+                torch.where(open_norm[self.eos_cap], fv, flat[self.eos_flat]),
+                reduce="amin",
             )
 
         row_force = torch.zeros(out.size(0), dtype=torch.int32, device=out.device)
-        row_force.index_add_(0, self.row_idx, force_close.to(torch.int32))
-        saved_close = flat[self.close_flat].clone()
+        row_force.index_add_(0, self.row_idx, force.to(torch.int32))
+        saved_close = flat[close_flat].clone()
         out = torch.where((row_force > 0).unsqueeze(-1), fv, out)
         flat = out.view(-1)
-        restored = torch.where(force_close, saved_close, flat[self.close_flat])
         flat.scatter_reduce_(
-            0, self.close_flat, restored, reduce="amax", include_self=True
+            0,
+            close_flat,
+            torch.where(force, saved_close, flat[close_flat]),
+            reduce="amax",
         )
         return out
 

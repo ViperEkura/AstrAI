@@ -12,9 +12,7 @@ from astrai.config.inference_config import (
     normalize_eos_token_ids,
 )
 from astrai.inference.interface import ExecutionRequest, RequestIdentity
-from astrai.inference.types import GenerationResult as GenerationResult
 from astrai.inference.types import SamplingParams
-from astrai.tokenize.tokenizer import StreamDecoder as StreamDecoder
 
 _config = InferenceConfig()
 

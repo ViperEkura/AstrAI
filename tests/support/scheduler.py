@@ -2,7 +2,7 @@ from unittest.mock import MagicMock
 
 import torch
 
-from astrai.inference import EngineLoop
+from astrai.inference.core.loop import EngineLoop
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from tests.support.models import make_rollout_config
 from tests.support.tokenizers import FakeTokenizer

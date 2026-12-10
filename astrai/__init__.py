@@ -25,8 +25,6 @@ from astrai.inference import (
     get_app,
     run_server,
 )
-from astrai.inference.server import ProtocolHandler
-from astrai.inference.worker.sampler import sample
 from astrai.logging import setup_logging
 from astrai.model import (
     AutoModel,
@@ -71,7 +69,6 @@ __all__ = [
     "TransformerConfig",
     "Pipeline",
     "PipelineConfig",
-    "ProtocolHandler",
     "RDSampler",
     "Store",
     "StoreFactory",
@@ -87,7 +84,6 @@ __all__ = [
     "inject_lora",
     "only_on_rank",
     "run_server",
-    "sample",
     "setup_logging",
     "spawn_parallel_fn",
 ]

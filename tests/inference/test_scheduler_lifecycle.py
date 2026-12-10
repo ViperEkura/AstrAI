@@ -6,7 +6,8 @@ import pytest
 import torch
 
 from astrai.extension import op_backend, snapshot_op_selection
-from astrai.inference import EngineLoop, GenerationResult
+from astrai.inference import GenerationResult
+from astrai.inference.core.loop import EngineLoop
 from astrai.inference.types import OutputEventSink
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from tests.support.models import make_rollout_config

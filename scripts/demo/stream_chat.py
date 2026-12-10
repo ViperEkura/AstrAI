@@ -155,7 +155,6 @@ def parse_args():
     p.add_argument("--raw", action="store_true")
     p.add_argument("--enable-thinking", action=BooleanOptionalAction, default=False)
     p.add_argument("--thinking-budget", type=int, default=0)
-    p.add_argument("--ensure-token-closure", action=BooleanOptionalAction, default=True)
     p.add_argument("--tools", type=Path, default=None)
     p.add_argument("--demo-tools", action="store_true")
     p.add_argument("--auto-approve", action="store_true")
@@ -280,12 +279,6 @@ async def run_chat(args):
                     )
                     break
 
-                extra: Dict[str, Any] = {}
-                if args.ensure_token_closure:
-                    extra["ensure_token_closure"] = True
-                if think_on and budget is not None:
-                    extra["thinking_budget"] = budget
-
                 dec, pieces = StreamDecoder(tok), []
                 in_th, saw_th, th_nl, saw_answer = think_on, False, 0, False
                 in_tc, n_gen, t0 = False, 0, time.perf_counter()
@@ -305,7 +298,8 @@ async def run_chat(args):
                         do_sample=args.temperature > 0,
                         frequency_penalty=args.frequency_penalty,
                         rep_window=args.rep_window,
-                        **extra,
+                        ensure_token_closure=True,
+                        thinking_budget=budget if think_on else None,
                     )
                 ) as st:
                     async for ch in st:

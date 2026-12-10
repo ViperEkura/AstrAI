@@ -5,10 +5,7 @@ import tempfile
 import pytest
 import torch
 
-from astrai.dataset.dataset import (
-    DatasetFactory,
-    grpo_collate_fn,
-)
+from astrai.dataset import DatasetFactory, grpo_collate_fn
 from tests.support.data import make_grpo_config
 
 
@@ -163,3 +160,84 @@ def test_jsonl_store_lazy_getitem_returns_record(tmp_path):
     assert len(store) == 2
     torch.testing.assert_close(store[0]["x"], torch.tensor([1, 2, 3]))
     torch.testing.assert_close(store[-1]["x"], torch.tensor([4, 5]))
+
+
+def test_lazy_dpo_dataset_invokes_processor_once_per_item(tmp_path):
+    """Regression: DPODataset.__getitem__ must batch keys instead of 4x tokenizing."""
+    from astrai.dataset import JsonlStore
+
+    data_file = tmp_path / "dpo.jsonl"
+    data_file.write_text('{"prompt": "hi", "chosen": "ok", "rejected": "no"}\n')
+
+    calls = 0
+
+    def counting_processor(_record):
+        nonlocal calls
+        calls += 1
+        return {
+            "chosen": torch.tensor([1, 2], dtype=torch.int32),
+            "rejected": torch.tensor([1, 3], dtype=torch.int32),
+            "chosen_mask": torch.tensor([False, True], dtype=torch.bool),
+            "rejected_mask": torch.tensor([False, True], dtype=torch.bool),
+        }
+
+    store = JsonlStore()
+    store.load(str(data_file), processor=counting_processor)
+    ds = DatasetFactory.load("dpo", store=store)
+    calls = 0  # exclude initial key discovery in validate_keys
+
+    item = ds[0]
+    assert calls == 1, f"expected 1 processor call per __getitem__, got {calls}"
+    assert set(item.keys()) == {"chosen", "rejected", "chosen_mask", "rejected_mask"}
+
+
+def test_validate_keys_reports_actual_store_load_path(tmp_path):
+    """Regression: missing-key KeyError must show the loaded path instead of '?'."""
+    from astrai.dataset import JsonlStore
+
+    data_file = tmp_path / "empty_schema.jsonl"
+    data_file.write_text('{"x": 1}\n')
+    store = JsonlStore()
+    store.load(str(data_file), processor=lambda _r: {"only_a": torch.tensor([1])})
+
+    with pytest.raises(KeyError, match="empty_schema.jsonl"):
+        DatasetFactory.load("dpo", store=store)
+
+
+def test_resolve_collate_uses_dataset_class_metadata():
+    from astrai.config.train_config import ComponentSpec
+    from astrai.dataset import dpo_collate_fn, sft_collate_fn
+    from astrai.trainer.components import resolve_collate
+
+    assert (
+        resolve_collate(ComponentSpec(type="packed", params={"train_type": "sft"}))
+        is sft_collate_fn
+    )
+    assert (
+        resolve_collate(ComponentSpec(type="packed", params={"train_type": "dpo"}))
+        is dpo_collate_fn
+    )
+    assert (
+        resolve_collate(ComponentSpec(type="packed", params={"train_type": "grpo"}))
+        is grpo_collate_fn
+    )
+    assert (
+        resolve_collate(ComponentSpec(type="packed", params={"train_type": "seq"}))
+        is None
+    )
+
+
+def test_rdsampler_handles_zero_samples_per_replica():
+    from torch.utils.data import TensorDataset
+
+    from astrai.dataset import RDSampler
+
+    ds = TensorDataset(torch.arange(2))
+    sampler = RDSampler(ds, drop_last=True, shuffle=False)
+    sampler.num_replicas = 4
+    sampler.num_samples_per_replica = 0
+    sampler.total_size = 0
+    sampler.iter = 0
+    sampler._indices = None
+    assert list(sampler) == []
+    assert len(sampler) == 0

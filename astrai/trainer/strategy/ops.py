@@ -718,3 +718,74 @@ def _collect_moe_diagnostics(
             torch.stack(layer_imbalance_maxs).mean().cpu().item()
         ),
     }
+
+
+def rollout_result_to_batch(result, **extra) -> Dict[str, Tensor]:
+    """Assemble the common rollout batch mapping shared by GRPO and PPO."""
+    batch: Dict[str, Tensor] = {
+        "prompts": result.prompts,
+        "prompt_mask": result.prompt_mask,
+        "responses": result.responses,
+        "masks": result.response_mask,
+        "rewards": result.rewards,
+        "logprobs_old": result.logprobs_old,
+        "finish_reasons": result.finish_reasons,
+    }
+    batch.update(extra)
+    return batch
+
+
+def prepare_rollout_batch(
+    batch: Dict[str, Tensor],
+    device: str,
+    *,
+    require_logprobs_old: bool = True,
+    missing_msg: str = "Batch must provide logprobs_old captured at rollout",
+) -> Tuple[Dict[str, Tensor], Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]:
+    """Move a rollout batch to ``device`` and validate ``prompt_mask`` / ``logprobs_old``."""
+    batch = move_to_device(batch, device)
+    prompts = batch["prompts"]
+    responses = batch["responses"]
+    masks = batch["masks"]
+
+    behavior_logprobs = batch.get("logprobs_old")
+    if behavior_logprobs is not None:
+        _validate_behavior_logprobs(behavior_logprobs, responses)
+        behavior_logprobs = behavior_logprobs.detach().float()
+    elif require_logprobs_old:
+        raise ValueError(missing_msg)
+
+    prompt_mask = batch.get("prompt_mask")
+    if prompt_mask is None:
+        prompt_mask = prompts.ne(0)
+    return batch, prompts, prompt_mask, responses, masks, behavior_logprobs
+
+
+def clipped_policy_objective(
+    policy_logprobs: Tensor,
+    behavior_logprobs: Tensor,
+    advantages: Tensor,
+    token_masks: Tensor,
+    clip_eps_low: float,
+    clip_eps_high: float,
+) -> Tuple[Tensor, Dict[str, Tensor]]:
+    """Compute per-token PPO clipped surrogate loss and importance-ratio metrics."""
+    ratio = torch.exp(policy_logprobs - behavior_logprobs)
+    surr1 = ratio * advantages
+    surr2 = torch.clamp(ratio, 1 - clip_eps_low, 1 + clip_eps_high) * advantages
+    per_token_loss = -torch.min(surr1, surr2)
+    metrics = _importance_ratio_metrics(ratio, token_masks, clip_eps_low, clip_eps_high)
+    return per_token_loss, metrics
+
+
+def reduce_masked_loss(
+    loss: Tensor, mask: Tensor, aggregation: str = "token"
+) -> Tensor:
+    """Reduce masked per-token losses with token or per-sequence weighting."""
+    mask = mask.float()
+    if aggregation == "token":
+        return (loss * mask).sum() / mask.sum().clamp(min=1.0)
+    lengths = mask.sum(dim=-1)
+    valid_sequences = lengths > 0
+    per_sequence = (loss * mask).sum(dim=-1) / lengths.clamp(min=1.0)
+    return (per_sequence * valid_sequences).sum() / valid_sequences.sum().clamp(min=1)

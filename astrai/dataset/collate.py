@@ -1,0 +1,104 @@
+"""Batch collate functions for SFT, DPO, and GRPO datasets."""
+
+from typing import Dict, List
+
+import torch
+from torch import Tensor
+from torch.nn.utils.rnn import pad_sequence
+
+
+def sft_collate_fn(batch: List[Dict[str, Tensor]]) -> Dict[str, Tensor]:
+    """Pad packs at batch time; never predict across a segment or pack boundary."""
+    rows = []
+    for sample in batch:
+        if "seq_lengths" not in sample:
+            rows.append(sample)
+            continue
+        tokens = sample["input_ids"]
+        lengths = sample["seq_lengths"].tolist()
+        targets = torch.full_like(tokens, -100)
+        mask = torch.zeros_like(tokens, dtype=torch.bool)
+        targets[:-1] = tokens[1:]
+        mask[:-1] = sample["loss_mask"][1:]
+        ends = sample["seq_lengths"].cumsum(0) - 1
+        targets[ends] = -100
+        mask[ends] = False
+        positions = torch.cat([torch.arange(length) for length in lengths])
+        rows.append(
+            {
+                "input_ids": tokens,
+                "target_ids": targets,
+                "loss_mask": mask,
+                "position_ids": positions,
+            }
+        )
+    return {
+        key: pad_sequence(
+            [row[key] for row in rows],
+            batch_first=True,
+            padding_value=-100 if key == "target_ids" else 0,
+        )
+        for key in ("input_ids", "target_ids", "position_ids", "loss_mask")
+    }
+
+
+def dpo_collate_fn(batch: List[Dict[str, Tensor]]) -> Dict[str, Tensor]:
+    """Collate variable-length DPO samples into padded 2-D tensors."""
+    B = len(batch)
+    S_max = max(max(b["chosen"].size(0), b["rejected"].size(0)) for b in batch)
+
+    chosen = torch.zeros(B, S_max, dtype=torch.long)
+    rejected = torch.zeros(B, S_max, dtype=torch.long)
+    chosen_mask = torch.zeros(B, S_max, dtype=torch.bool)
+    rejected_mask = torch.zeros(B, S_max, dtype=torch.bool)
+
+    for i, b in enumerate(batch):
+        c_len = b["chosen"].size(0)
+        r_len = b["rejected"].size(0)
+        chosen[i, :c_len] = b["chosen"]
+        rejected[i, :r_len] = b["rejected"]
+        chosen_mask[i, :c_len] = b["chosen_mask"]
+        rejected_mask[i, :r_len] = b["rejected_mask"]
+
+    return {
+        "chosen": chosen,
+        "rejected": rejected,
+        "chosen_mask": chosen_mask,
+        "rejected_mask": rejected_mask,
+    }
+
+
+def grpo_collate_fn(batch: List[Dict[str, Tensor]]) -> Dict[str, Tensor]:
+    """Collate variable-length GRPO samples into padded 3-D tensors."""
+    B = len(batch)
+    G = len(batch[0]["responses"])
+    P_max = max(b["prompts"].size(0) for b in batch)
+    R_max = max(r.size(0) for b in batch for r in b["responses"])
+
+    prompts = torch.zeros(B, P_max, dtype=torch.long)
+    prompt_mask = torch.zeros(B, P_max, dtype=torch.bool)
+    responses = torch.zeros(B, G, R_max, dtype=torch.long)
+    masks = torch.zeros(B, G, R_max, dtype=torch.bool)
+    rewards = torch.zeros(B, G, dtype=torch.float32)
+
+    for i, b in enumerate(batch):
+        p_len = b["prompts"].size(0)
+        prompts[i, -p_len:] = b["prompts"]
+        prompt_mask[i, -p_len:] = True
+        rewards[i, : b["rewards"].size(0)] = b["rewards"]
+        for g in range(min(G, len(b["responses"]))):
+            r_len = b["responses"][g].size(0)
+            responses[i, g, :r_len] = b["responses"][g]
+            if g < len(b["masks"]):
+                masks[i, g, :r_len] = b["masks"][g]
+
+    return {
+        "prompts": prompts,
+        "prompt_mask": prompt_mask,
+        "responses": responses,
+        "masks": masks,
+        "rewards": rewards,
+    }
+
+
+__all__ = ["dpo_collate_fn", "grpo_collate_fn", "sft_collate_fn"]

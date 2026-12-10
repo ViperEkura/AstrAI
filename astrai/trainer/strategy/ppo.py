@@ -1,10 +1,6 @@
-"""Proximal policy optimization with a learned critic."""
+"""Proximal policy optimization objective with critic and GAE."""
 
-from typing import (
-    Dict,
-    Optional,
-    Tuple,
-)
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -17,11 +13,13 @@ from astrai.trainer.strategy.base import BaseStrategy
 from astrai.trainer.strategy.factory import StrategyCapabilities, StrategyFactory
 from astrai.trainer.strategy.ops import (
     LossOutput,
-    _importance_ratio_metrics,
     _truncation_metric,
     _validate_behavior_logprobs,
+    clipped_policy_objective,
     compute_gae,
-    move_to_device,
+    prepare_rollout_batch,
+    reduce_masked_loss,
+    rollout_result_to_batch,
     rollout_token_logprobs,
     rollout_token_values,
 )
@@ -32,32 +30,7 @@ from astrai.trainer.strategy.ops import (
     capabilities=StrategyCapabilities(online=True, reference_model=True, critic=True),
 )
 class PPOStrategy(BaseStrategy):
-    """Proximal Policy Optimization with a learned critic (actor-critic).
-
-    Uses the same token-level clipped surrogate as GRPO, but advantages
-    come from GAE(λ) over a :class:`~astrai.model.value.ValueModel` critic
-    instead of group-normalized rewards.
-
-    Roles:
-
-    * **Policy** ``self.model`` — the actor being trained.
-    * **Behaviour policy** — per-token ``logprobs_old`` captured by the
-      rollout sampler; always required (no offline old-model fallback).
-    * **Critic** ``self.critic`` — trained jointly by masked MSE regression
-      against the GAE returns.  It owns a separate optimizer, stepped by
-      :meth:`optimizer_step` *outside* the policy-version lock: the critic
-      never serves generation, so its weights are not part of a policy
-      version publication.
-    * **Reference model** ``self.ref_model`` — optional frozen copy of the
-      initial policy.  When set (and ``kl_coef > 0``), a per-token KL
-      penalty (k3 estimator, ``logπ_old − logπ_ref``) is folded into the
-      rewards before GAE, following InstructGPT-style reward shaping.
-
-    Advantages and returns are computed once per rollout — with rollout-time
-    critic values — and pinned on the :class:`RolloutResult`, so every
-    replayed gradient step optimizes the same fixed targets, mirroring
-    classic PPO's multiple epochs over one batch.
-    """
+    """Proximal Policy Optimization with token-level GAE and a learned critic."""
 
     def __init__(
         self,
@@ -104,22 +77,23 @@ class PPOStrategy(BaseStrategy):
         behavior_logprobs: Tensor,
     ) -> Tuple[Tensor, Tensor]:
         """GAE advantages/returns pinned to rollout-time critic values."""
-        device = self.device
-        prompts = prompts.to(device)
-        prompt_mask = prompt_mask.to(device)
-        responses = responses.to(device)
-        response_masks = response_masks.to(device)
-        rewards = rewards.to(device)
-        behavior_logprobs = behavior_logprobs.to(device)
-
+        prompts, prompt_mask, responses, response_masks, rewards, behavior_logprobs = (
+            t.to(self.device)
+            for t in (
+                prompts,
+                prompt_mask,
+                responses,
+                response_masks,
+                rewards,
+                behavior_logprobs,
+            )
+        )
         values = rollout_token_values(
             self.critic, prompts, prompt_mask, responses, response_masks
         )
 
-        # Terminal reward lands on each response's last valid token.
         token_rewards = torch.zeros_like(values)
-        lengths = response_masks.long().sum(dim=-1)
-        terminal = (lengths - 1).clamp(min=0)
+        terminal = (response_masks.long().sum(dim=-1) - 1).clamp(min=0)
         token_rewards.view(-1, values.size(-1)).scatter_(
             1, terminal.reshape(-1, 1), rewards.reshape(-1, 1).to(values.dtype)
         )
@@ -133,7 +107,6 @@ class PPOStrategy(BaseStrategy):
                 response_masks,
                 temperature=self.rollout_temperature,
             )["logprobs"]
-            # k3 per-token KL estimator folded into the reward.
             kl_penalty = behavior_logprobs.float() - ref_logprobs
             token_rewards = (
                 token_rewards
@@ -155,39 +128,22 @@ class PPOStrategy(BaseStrategy):
                 result.rewards,
                 result.logprobs_old,
             )
-        return {
-            "prompts": result.prompts,
-            "prompt_mask": result.prompt_mask,
-            "responses": result.responses,
-            "masks": result.response_mask,
-            "rewards": result.rewards,
-            "logprobs_old": result.logprobs_old,
-            "advantages": result.advantages,
-            "returns": result.returns,
-            "finish_reasons": result.finish_reasons,
-        }
+        return rollout_result_to_batch(
+            result, advantages=result.advantages, returns=result.returns
+        )
 
     def supports_online(self) -> bool:
         return True
 
     def compute_loss_output(self, batch: Dict[str, Tensor]) -> LossOutput:
-        batch = move_to_device(batch, self.device)
-        prompts = batch["prompts"]
-        responses = batch["responses"]
-        masks = batch["masks"]
-
-        behavior_logprobs = batch.get("logprobs_old")
-        if behavior_logprobs is None:
-            raise ValueError(
-                "PPO batches must provide logprobs_old captured at rollout"
+        batch, prompts, prompt_mask, responses, masks, behavior_logprobs = (
+            prepare_rollout_batch(
+                batch,
+                self.device,
+                require_logprobs_old=True,
+                missing_msg="PPO batches must provide logprobs_old captured at rollout",
             )
-        _validate_behavior_logprobs(behavior_logprobs, responses)
-        behavior_logprobs = behavior_logprobs.detach().float()
-
-        prompt_mask = batch.get("prompt_mask")
-        if prompt_mask is None:
-            prompt_mask = prompts.ne(0)
-
+        )
         advantages = batch.get("advantages")
         returns = batch.get("returns")
         if advantages is None or returns is None:
@@ -209,27 +165,24 @@ class PPOStrategy(BaseStrategy):
             grad_chunked=self.gradient_chunked_logprobs,
             temperature=self.rollout_temperature,
         )
-        token_log_probs_policy = policy_output["logprobs"]
-
-        # Critic forward with gradients: value regression against the
-        # rollout-pinned GAE returns.
         values = rollout_token_values(
             self.critic, prompts, prompt_mask, responses, masks
         )
         token_masks = masks.float()
-        token_count = token_masks.sum().clamp(min=1.0)
 
-        # Token-level ratio (π_θ / π_old) and PPO clipping.
-        log_ratio = token_log_probs_policy - behavior_logprobs
-        ratio = torch.exp(log_ratio)
-
-        surr1 = ratio * advantages
-        surr2 = torch.clamp(ratio, 1 - self.clip_eps, 1 + self.clip_eps) * advantages
-        per_token_policy_loss = -torch.min(surr1, surr2)
-        policy_loss = (per_token_policy_loss * token_masks).sum() / token_count
-
-        value_loss = ((values - returns) ** 2 * token_masks).sum() / token_count
+        per_token_policy_loss, ratio_metrics = clipped_policy_objective(
+            policy_output["logprobs"],
+            behavior_logprobs,
+            advantages,
+            token_masks,
+            self.clip_eps,
+            self.clip_eps,
+        )
+        policy_loss = reduce_masked_loss(per_token_policy_loss, token_masks)
+        value_loss = reduce_masked_loss((values - returns) ** 2, token_masks)
         task_loss = policy_loss + self.vf_coef * value_loss
+
+        token_count = token_masks.sum().clamp(min=1.0)
 
         def masked_variance(x: Tensor) -> Tensor:
             mean = (x * token_masks).sum() / token_count
@@ -246,9 +199,7 @@ class PPOStrategy(BaseStrategy):
                 "policy_loss": policy_loss,
                 "value_loss": value_loss,
                 "explained_variance": explained_variance,
-                **_importance_ratio_metrics(
-                    ratio, token_masks, self.clip_eps, self.clip_eps
-                ),
+                **ratio_metrics,
                 **_truncation_metric(batch.get("finish_reasons") or []),
             },
             policy_output["aux_loss"],

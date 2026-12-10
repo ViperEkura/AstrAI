@@ -82,7 +82,7 @@ class TokenLoss:
 class TokenMeanStrategy(Protocol):
     """The strategy contract :class:`CPStrategy` composes with.
 
-    Mirrors the phase methods of ``BaseStrategy`` (astrai.trainer.strategy)
+    Mirrors the token-mean phase methods of ``_CEStrategy`` (astrai.trainer.strategy.supervised)
     so this layer stays trainer-import free.  The forward/output types are
     opaque to the decorator and typed ``Any`` here; concretely they are
     the strategy's forward-result and loss-output dataclasses.

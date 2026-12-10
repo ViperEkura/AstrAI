@@ -1,12 +1,7 @@
-"""Supervised sequence and SFT objectives."""
+"""Supervised sequence and SFT objectives (token-mean CP protocol)."""
 
-from typing import (
-    Callable,
-    Dict,
-    List,
-    Tuple,
-    Union,
-)
+from abc import abstractmethod
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -22,14 +17,24 @@ from astrai.trainer.strategy.base import BaseStrategy
 from astrai.trainer.strategy.factory import StrategyFactory
 from astrai.trainer.strategy.ops import (
     ForwardResult,
+    LossOutput,
     _is_packed,
     make_cu_seqlens,
     make_doc_boundary_mask,
+    move_to_device,
 )
 
 
+def _unwrap_model(model):
+    while hasattr(model, "_orig_mod") or hasattr(model, "module"):
+        model = getattr(model, "_orig_mod", None) or model.module
+    return model
+
+
 class _CEStrategy(BaseStrategy):
-    """Shared explicit CE selection; torch remains the default."""
+    """Shared supervised token-mean CE execution and CP two-phase hooks."""
+
+    loss_reduction = LossReduction.TOKEN_MEAN
 
     def __init__(
         self,
@@ -52,6 +57,55 @@ class _CEStrategy(BaseStrategy):
         self.label_smoothing = label_smoothing
         self.loss_backend = loss_backend
         self.loss_chunk_size = loss_chunk_size
+
+    def prepare_batch(self, batch: Dict[str, Tensor]) -> Dict[str, Tensor]:
+        """Place the batch on device and synthesize missing inputs."""
+        return move_to_device(batch, self.device)
+
+    @abstractmethod
+    def shard_spec(self, batch: Dict[str, Tensor]) -> Tuple[List[Tensor], List[int]]:
+        """Buffers to shard along the sequence dimension for CPStrategy."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def forward_tokens(self, batch: Dict[str, Tensor]) -> ForwardResult:
+        """Run the model over the (possibly sharded) sequence."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def reduce_loss(
+        self, forward: ForwardResult, batch: Dict[str, Tensor]
+    ) -> TokenLoss:
+        """Local token reduction: loss sum plus contributing token count."""
+        raise NotImplementedError
+
+    def token_loss_output(
+        self,
+        loss: Tensor,
+        reported_loss: Tensor,
+        forward: ForwardResult,
+        normalizer: Optional[float] = None,
+    ) -> LossOutput:
+        """Assemble the LossOutput around an already-reduced token loss."""
+        return self._loss_output(
+            loss,
+            {"task_loss": reported_loss.detach()},
+            forward.aux_loss,
+            forward.router_stats,
+            normalizer=normalizer,
+        )
+
+    def compute_loss_output(self, batch: Dict[str, Tensor]) -> LossOutput:
+        batch = self.prepare_batch(batch)
+        forward = self.forward_tokens(batch)
+        tokens = self.reduce_loss(forward, batch)
+        mean = tokens.mean()
+        return self.token_loss_output(
+            mean,
+            mean,
+            forward,
+            normalizer=float(tokens.token_count.item()),
+        )
 
     def _forward_ce(self, targets: Tensor, **model_kwargs) -> ForwardResult:
         if self.loss_backend != "cuda_linear_ce":
@@ -84,11 +138,7 @@ class _CEStrategy(BaseStrategy):
                 chunk_size=self.loss_chunk_size,
             )
         else:
-            # Enter the FSDP head's forward so it owns the all-gather and
-            # backward reduction even when CE runs on the unsharded weight.
-            head = self.model
-            while hasattr(head, "_orig_mod") or hasattr(head, "module"):
-                head = getattr(head, "_orig_mod", None) or head.module
+            head = _unwrap_model(self.model)
             if isinstance(weight, DTensor) and isinstance(
                 head.lm_head, LinearCrossEntropyHead
             ):
@@ -120,11 +170,9 @@ class _CEStrategy(BaseStrategy):
     def _ce_sum(self, forward: ForwardResult, targets: Tensor) -> Tensor:
         if forward.loss_sum is not None:
             return forward.loss_sum
-        logits = forward.logits.flatten(0, 1)
-        targets = targets.flatten()
         return F.cross_entropy(
-            logits.float(),
-            targets,
+            forward.logits.flatten(0, 1).float(),
+            targets.flatten(),
             label_smoothing=self.label_smoothing,
             reduction="sum",
         )
@@ -132,20 +180,11 @@ class _CEStrategy(BaseStrategy):
 
 @StrategyFactory.register("seq")
 class SEQStrategy(_CEStrategy):
-    """Standard next-token prediction training strategy.
-
-    Computes cross-entropy loss for next token prediction.
-    Optionally adds MoE load balancing auxiliary loss.
-    """
-
-    loss_reduction = LossReduction.TOKEN_MEAN
+    """Standard next-token prediction training strategy."""
 
     def prepare_batch(self, batch: Dict[str, Tensor]) -> Dict[str, Tensor]:
         batch = super().prepare_batch(batch)
         if "position_ids" not in batch:
-            # Positions are explicit so the CP shard can split them with the
-            # inputs: the model's default arange is local-only and would
-            # drop higher ranks' RoPE offsets.
             input_ids = batch["input_ids"]
             batch["position_ids"] = (
                 torch.arange(input_ids.size(1), device=input_ids.device)
@@ -180,13 +219,7 @@ class SEQStrategy(_CEStrategy):
 
 @StrategyFactory.register("sft")
 class SFTStrategy(_CEStrategy):
-    """Supervised Fine-tuning strategy with loss masking.
-
-    Applies cross-entropy loss only to tokens where loss_mask is True.
-    Optionally adds MoE load balancing auxiliary loss.
-    """
-
-    loss_reduction = LossReduction.TOKEN_MEAN
+    """Supervised Fine-tuning strategy with loss masking."""
 
     def shard_spec(self, batch: Dict[str, Tensor]) -> Tuple[List[Tensor], List[int]]:
         if _is_packed(batch["position_ids"]):
@@ -206,19 +239,12 @@ class SFTStrategy(_CEStrategy):
         )
 
     def _supports_varlen(self) -> bool:
-        unwrapped = self.model
-        while hasattr(unwrapped, "_orig_mod") or hasattr(unwrapped, "module"):
-            unwrapped = getattr(unwrapped, "_orig_mod", None) or unwrapped.module
-        inner = getattr(unwrapped, "model", unwrapped)
+        inner = getattr(_unwrap_model(self.model), "model", _unwrap_model(self.model))
         layer_types = getattr(inner, "layer_types", None)
         return layer_types is not None and "gdn" not in layer_types
 
     def forward_tokens(self, batch: Dict[str, Tensor]) -> ForwardResult:
         position_ids = batch["position_ids"]
-        # Unpacked positions make the doc-boundary mask plain causality, so
-        # pass None and take the is_causal fast path — the only form ring
-        # attention accepts.  shard_spec has rejected packed documents
-        # before a sharded forward gets here.
         input_mask = None
         cu_seqlens = None
         if _is_packed(position_ids):

@@ -1,280 +1,21 @@
-"""Dataset implementations for training.
-
-Composition over inheritance — every dataset is a thin wrapper that
-binds a :class:`Store` to a particular train-type's key mapping.  All
-sample-id → token/record indexing lives on the Store; datasets never
-know about window/stride math or segment layouts.
-
-Class hierarchy:
-
-    BaseDataset (ABC)         — holds a Store, exposes __len__/keys,
-                                 overrides __getitem__
-    ├── SEQDataset            — next-token prediction (stream)
-    ├── SFTDataset            — explicit segment records or legacy stream
-    ├── DPODataset            — chosen/rejected pairs (record)
-    └── GRPODataset           — prompt + response group (record)
-
-``DatasetFactory.load(train_type, load_path, window_size, stride, …)``
-builds the Store (auto-detecting format) before constructing the
-matching dataset.  Passing ``store=`` skips Store construction.
-
-When a record dataset (DPO) reads from raw JSONL, a *processor*
-function (pure ``record -> Dict[str, Tensor]``) is forwarded to
-:class:`JsonlStore` so tokenisation happens on the fly.
-"""
+"""Dataset implementations binding a Store to each training objective's schema."""
 
 from abc import ABC, abstractmethod
 from functools import partial
-from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, ClassVar, Dict, List, Optional, Sequence, Tuple
 
 import torch
 from torch import Tensor
 from torch.utils.data import Dataset
 
-from astrai.config.preprocess_config import PipelineConfig
-from astrai.dataset.storage import (
-    MmapStore,
-    Store,
-    StoreFactory,
-    detect_format,
-)
+from astrai.dataset.collate import dpo_collate_fn, grpo_collate_fn, sft_collate_fn
+from astrai.dataset.storage import Store, StoreFactory, detect_format
+from astrai.dataset.transforms import build_jsonl_transform, dpo_processor
 from astrai.factory import BaseFactory
-from astrai.preprocessing.transform import TokenizeTransform
 from astrai.tokenize import AutoTokenizer
 
-_DEFAULT_MESSAGES_CONFIG = {
-    "version": 1,
-    "input": {"sections": [{"field": "messages", "action": "$role", "template": True}]},
-    "mask": {"system": "mask", "user": "mask", "assistant": "train"},
-    "mask_default": "mask",
-    "output": {"position_ids_mode": "doc_reset"},
-}
 
-
-def _build_jsonl_transform(
-    path: str, tokenizer_path: Optional[str] = None
-) -> Optional["TokenizeTransform"]:
-    """Auto-build a TokenizeTransform for JSONL eager loading.
-
-    Reads ``dataset_config.json`` from the data dir if present, or
-    falls back to the built-in chatml SFT config when *tokenizer_path*
-    is provided.
-    """
-    root = Path(path)
-    config_path = root / "dataset_config.json" if root.is_dir() else None
-    if config_path is not None and config_path.exists():
-        return TokenizeTransform.from_config_file(str(config_path))
-    if tokenizer_path:
-        config = PipelineConfig.from_dict(_DEFAULT_MESSAGES_CONFIG)
-        return TokenizeTransform(config, tokenizer_path)
-    return None
-
-
-def dpo_tokenize(
-    record: Dict,
-    tokenizer,
-    max_len: int = 2048,
-    *,
-    enable_thinking: Optional[bool] = None,
-    strip_history_thinking: bool = False,
-) -> Optional[Dict]:
-    """Tokenize one DPO record into chosen/rejected + masks.
-
-    Applies the tokenizer's chat template so token sequences match the
-    SFT checkpoint's format.  Prompt is rendered with
-    ``add_generation_prompt=True``; chosen/rejected are appended as
-    assistant message(s), preserving ``reasoning_content`` and ``tool_calls``.
-
-    Accepts:
-
-    - Flat:   ``{"prompt": str, "chosen": str, "rejected": str}``
-    - Conv:   ``{"prompt": [{role, content}, ...], "chosen": [...], ...}``
-    - Dict:   ``{"prompt": ..., "chosen": {content, reasoning_content, ...}, ...}``
-    - Legacy: ``{"input": str, "chosen": str, "rejected": str}``
-
-    No packing, no ``position_ids`` — DPO sequences are independent.
-    """
-    prompt = record.get("prompt") or record.get("input")
-    chosen = record.get("chosen")
-    rejected = record.get("rejected")
-    if prompt is None or chosen is None or rejected is None:
-        return None
-
-    prompt_messages = _to_messages(prompt)
-    chosen_tail = _to_assistant_messages(chosen)
-    rejected_tail = _to_assistant_messages(rejected)
-    if chosen_tail is None or rejected_tail is None:
-        return None
-    chosen_messages = prompt_messages + chosen_tail
-    rejected_messages = prompt_messages + rejected_tail
-
-    effective_thinking = record.get("enable_thinking")
-    if effective_thinking is None:
-        effective_thinking = enable_thinking
-    template_kwargs = {}
-    if record.get("tools"):
-        template_kwargs["tools"] = record["tools"]
-    if effective_thinking is not None:
-        template_kwargs["enable_thinking"] = effective_thinking
-    if strip_history_thinking:
-        template_kwargs["strip_history_thinking"] = True
-
-    prompt_ids = tokenizer.apply_chat_template(
-        prompt_messages, tokenize=True, add_generation_prompt=True, **template_kwargs
-    )
-    ch_ids = tokenizer.apply_chat_template(
-        chosen_messages, tokenize=True, add_generation_prompt=False, **template_kwargs
-    )
-    re_ids = tokenizer.apply_chat_template(
-        rejected_messages, tokenize=True, add_generation_prompt=False, **template_kwargs
-    )
-
-    full_ch = ch_ids[:max_len]
-    full_re = re_ids[:max_len]
-
-    prompt_len = min(len(prompt_ids), max_len)
-    ch_mask = [0] * prompt_len + [1] * max(0, len(full_ch) - prompt_len)
-    ch_mask = ch_mask[:max_len]
-    re_mask = [0] * prompt_len + [1] * max(0, len(full_re) - prompt_len)
-    re_mask = re_mask[:max_len]
-
-    return {
-        "chosen": full_ch,
-        "rejected": full_re,
-        "chosen_mask": ch_mask,
-        "rejected_mask": re_mask,
-    }
-
-
-def _to_messages(value) -> List:
-    """Accept str or conversation list; return message list."""
-    if isinstance(value, str):
-        return [{"role": "user", "content": value}]
-    if isinstance(value, list):
-        return value
-    return [{"role": "user", "content": str(value)}]
-
-
-def _to_assistant_messages(value) -> Optional[List[Dict]]:
-    """Accept str, message dict, or message list; preserve reasoning/tool fields."""
-    if value is None:
-        return None
-    if isinstance(value, str):
-        return [{"role": "assistant", "content": value}]
-    if isinstance(value, dict):
-        return [{"role": "assistant", **value}]
-    if isinstance(value, list):
-        msgs = [{"role": "assistant", **m} for m in value if isinstance(m, dict)]
-        return msgs if msgs else None
-    return None
-
-
-def dpo_processor(
-    record: Dict,
-    tokenizer,
-    max_len: int = 2048,
-) -> Dict[str, Tensor]:
-    """DPO processor: wraps :func:`dpo_tokenize` and returns tensors."""
-    result = dpo_tokenize(record, tokenizer, max_len=max_len)
-    if result is None:
-        raise ValueError(f"Malformed DPO record: {list(record.keys())}")
-    return {
-        "chosen": torch.tensor(result["chosen"], dtype=torch.int32),
-        "rejected": torch.tensor(result["rejected"], dtype=torch.int32),
-        "chosen_mask": torch.tensor(result["chosen_mask"], dtype=torch.bool),
-        "rejected_mask": torch.tensor(result["rejected_mask"], dtype=torch.bool),
-    }
-
-
-def dpo_collate_fn(batch: List[Dict[str, Tensor]]) -> Dict[str, Tensor]:
-    """Collate variable-length DPO samples into padded 2-D tensors.
-
-    Input: list of dicts, each with:
-      - chosen:        [C_i]
-      - rejected:      [R_i]
-      - chosen_mask:   [C_i]
-      - rejected_mask: [R_i]
-
-    Output (padded to the max length across chosen/rejected within the batch):
-      - chosen:        [B, S_max]
-      - rejected:      [B, S_max]
-      - chosen_mask:   [B, S_max]
-      - rejected_mask: [B, S_max]
-    """
-    B = len(batch)
-    S_max = max(b["chosen"].size(0) for b in batch)
-    S_max = max(S_max, max(b["rejected"].size(0) for b in batch))
-
-    chosen = torch.zeros(B, S_max, dtype=torch.long)
-    rejected = torch.zeros(B, S_max, dtype=torch.long)
-    chosen_mask = torch.zeros(B, S_max, dtype=torch.bool)
-    rejected_mask = torch.zeros(B, S_max, dtype=torch.bool)
-
-    for i, b in enumerate(batch):
-        c_len = b["chosen"].size(0)
-        r_len = b["rejected"].size(0)
-        chosen[i, :c_len] = b["chosen"]
-        rejected[i, :r_len] = b["rejected"]
-        chosen_mask[i, :c_len] = b["chosen_mask"]
-        rejected_mask[i, :r_len] = b["rejected_mask"]
-
-    return {
-        "chosen": chosen,
-        "rejected": rejected,
-        "chosen_mask": chosen_mask,
-        "rejected_mask": rejected_mask,
-    }
-
-
-def grpo_collate_fn(batch: List[Dict[str, Tensor]]) -> Dict[str, Tensor]:
-    """Collate variable-length GRPO samples into padded 3-D tensors.
-
-    Input: list of dicts, each with:
-      - prompts:  [P_i]
-      - responses: list of G tensors, each [R_ij]
-      - masks:     list of G tensors, each [R_ij]
-      - rewards:  [G]
-
-    Output:
-      - prompts:   [B, P_max], left-padded
-      - prompt_mask: [B, P_max]
-      - responses: [B, G, R_max]
-      - masks:     [B, G, R_max]
-      - rewards:   [B, G]
-    """
-    B = len(batch)
-    G = len(batch[0]["responses"])
-    P_max = max(b["prompts"].size(0) for b in batch)
-    R_max = max(r.size(0) for b in batch for r in b["responses"])
-
-    prompts = torch.zeros(B, P_max, dtype=torch.long)
-    prompt_mask = torch.zeros(B, P_max, dtype=torch.bool)
-    responses = torch.zeros(B, G, R_max, dtype=torch.long)
-    masks = torch.zeros(B, G, R_max, dtype=torch.bool)
-    rewards = torch.zeros(B, G, dtype=torch.float32)
-
-    for i, b in enumerate(batch):
-        p_len = b["prompts"].size(0)
-        prompts[i, -p_len:] = b["prompts"]
-        prompt_mask[i, -p_len:] = True
-        rewards[i, : b["rewards"].size(0)] = b["rewards"]
-        for g in range(min(G, len(b["responses"]))):
-            r_len = b["responses"][g].size(0)
-            responses[i, g, :r_len] = b["responses"][g]
-            if g < len(b["masks"]):
-                masks[i, g, :r_len] = b["masks"][g]
-
-    return {
-        "prompts": prompts,
-        "prompt_mask": prompt_mask,
-        "responses": responses,
-        "masks": masks,
-        "rewards": rewards,
-    }
-
-
-def validate_keys(store: Store, required: List[str]) -> None:
+def validate_keys(store: Store, required: Sequence[str]) -> None:
     """Raise ``KeyError`` if *store* is missing any *required* key."""
     if not required:
         return
@@ -282,64 +23,31 @@ def validate_keys(store: Store, required: List[str]) -> None:
     missing = [k for k in required if k not in actual]
     if missing:
         raise KeyError(
-            f"Store at {getattr(store, '_load_path', '?')} is missing required "
+            f"Store at {getattr(store, '_load_path', None) or '?'} is missing required "
             f"keys {missing}; available keys are {sorted(actual)}."
         )
 
 
-def sft_collate_fn(batch: List[Dict[str, Tensor]]) -> Dict[str, Tensor]:
-    """Pad packs at batch time; never predict across a segment or pack boundary."""
-    from torch.nn.utils.rnn import pad_sequence
-
-    rows = []
-    for sample in batch:
-        if "seq_lengths" not in sample:
-            rows.append(sample)
-            continue
-        tokens = sample["input_ids"]
-        lengths = sample["seq_lengths"].tolist()
-        targets = torch.full_like(tokens, -100)
-        mask = torch.zeros_like(tokens, dtype=torch.bool)
-        targets[:-1] = tokens[1:]
-        mask[:-1] = sample["loss_mask"][1:]
-        ends = sample["seq_lengths"].cumsum(0) - 1
-        targets[ends] = -100
-        mask[ends] = False
-        positions = torch.cat([torch.arange(length) for length in lengths])
-        rows.append(
-            {
-                "input_ids": tokens,
-                "target_ids": targets,
-                "loss_mask": mask,
-                "position_ids": positions,
-            }
-        )
-    return {
-        key: pad_sequence(
-            [row[key] for row in rows],
-            batch_first=True,
-            padding_value=-100 if key == "target_ids" else 0,
-        )
-        for key in ("input_ids", "target_ids", "position_ids", "loss_mask")
-    }
-
-
 class BaseDataset(Dataset, ABC):
-    """Abstract base class for dataset types.
-
-    Holds a :class:`Store`.  All sample-id indexing is delegated to the
-    store — this class exposes ``__len__`` as ``len(store)`` and the
-    ``keys`` property as ``store.keys``.  Subclasses implement
-    ``__getitem__`` with the train-type-specific key mapping and any
-    training-only index arithmetic (e.g. the next-token ``+1`` shift).
-    """
+    """Thin wrapper binding a :class:`Store` to one training objective's key schema."""
 
     required_keys: Tuple[str, ...] = ()
+    uses_window: ClassVar[bool] = False
+    collate_fn: ClassVar[Optional[Callable]] = None
 
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, *, required_keys: Optional[Sequence[str]] = None):
         super().__init__()
         self.store: Store = store
-        validate_keys(store, self.required_keys)
+        validate_keys(
+            store, self.required_keys if required_keys is None else required_keys
+        )
+
+    @classmethod
+    def build_processor(
+        cls, tokenizer_path: Optional[str], max_len: int
+    ) -> Optional[Callable[[Dict], Dict[str, Tensor]]]:
+        """Optional lazy JSONL processor factory overridden by record datasets."""
+        return None
 
     def __len__(self) -> int:
         return len(self.store)
@@ -358,11 +66,7 @@ class BaseDataset(Dataset, ABC):
 
 
 class DatasetFactory(BaseFactory["BaseDataset"]):
-    """Factory for creating dataset instances by train-type.
-
-    Use :meth:`DatasetFactory.register("custom")` to register new
-    dataset classes; they must inherit from :class:`BaseDataset`.
-    """
+    """Factory for creating dataset instances by train-type."""
 
     @classmethod
     def load(
@@ -377,55 +81,25 @@ class DatasetFactory(BaseFactory["BaseDataset"]):
         store: Optional[Store] = None,
         **kwargs,
     ) -> "BaseDataset":
-        """Create and load a dataset in one step.
-
-        Two entry points:
-
-        - **store given**: bind it directly — the caller fully controls
-          Store construction and processor setup.  *load_path*,
-          *storage_type*, *tokenizer_path*, *window_size*, *stride* are
-          ignored.
-        - **store is None**: build a Store from *load_path*, auto-detecting
-          format and constructing a processor when *tokenizer_path* is
-          given for a record dataset on JSONL.
-
-        Args:
-            train_type: Registered dataset name ("seq", "sft", "dpo",
-                "grpo", …).
-            load_path: Path to the data file or directory (ignored if
-                *store* is given).
-            window_size: Stream window length — only meaningful for
-                stream datasets (SEQ/SFT).  Record datasets ignore it.
-            stride: Stride between consecutive stream samples
-                (default: same as *window_size*).
-            storage_type: Storage backend ("bin", "jsonl") or
-                None for auto-detection.
-            tokenizer_path: Path to tokenizer for lazy JSONL
-                tokenisation (record datasets only).
-            max_len: Max sequence length forwarded to processors.
-            store: Pre-built, already-loaded Store instance.
-            **kwargs: Extra arguments forwarded to ``store.load()``.
-
-        Returns:
-            Loaded dataset instance.
-        """
+        """Create and load a dataset in one step."""
         if store is not None:
             return cls.create(train_type, store=store)
 
         if load_path is None:
             raise ValueError("Either load_path or store must be provided")
 
+        dataset_cls = cls.get_component_class(train_type)
         if storage_type is None:
             storage_type = detect_format(load_path)
-
         if stride is None:
             stride = window_size
 
-        processor = cls._maybe_build_processor(
-            train_type, storage_type, tokenizer_path, max_len
+        processor = (
+            dataset_cls.build_processor(tokenizer_path, max_len)
+            if storage_type == "jsonl"
+            else None
         )
-
-        store_window = cls._store_window_for(train_type, window_size)
+        store_window = window_size if dataset_cls.uses_window else 0
         store = StoreFactory.create(
             storage_type,
             window_size=store_window,
@@ -434,7 +108,7 @@ class DatasetFactory(BaseFactory["BaseDataset"]):
         if processor is not None:
             store.load(load_path, processor=processor, **kwargs)
         elif storage_type == "jsonl":
-            transform = _build_jsonl_transform(load_path, tokenizer_path)
+            transform = build_jsonl_transform(load_path, tokenizer_path)
             if transform is None:
                 raise FileNotFoundError(
                     "JSONL dataset config not found. Expected "
@@ -448,48 +122,13 @@ class DatasetFactory(BaseFactory["BaseDataset"]):
 
         return cls.create(train_type, store=store)
 
-    @staticmethod
-    def _store_window_for(train_type: str, window_size: int) -> int:
-        """Stream datasets consume ``window_size``; record datasets ignore it.
-
-        Record datasets (dpo/grpo) treat each record as an independent
-        training unit and never window, so the store is built with
-        ``window_size=0`` and ``len(store)`` returns the record count.
-        """
-        if train_type in ("seq", "sft"):
-            return window_size
-        return 0
-
-    @staticmethod
-    def _maybe_build_processor(
-        train_type: str,
-        storage_type: str,
-        tokenizer_path: Optional[str],
-        max_len: int,
-    ) -> Optional[Callable[[Dict], Dict[str, Tensor]]]:
-        """Build an on-the-fly tokenisation processor if applicable.
-
-        Only raw JSONL + record datasets (DPO/GRPO) need a processor;
-        pre-tokenised backends (bin) and stream datasets (SEQ/SFT)
-        return ``None`` so no tokenizer is loaded.
-        """
-        if tokenizer_path is None or storage_type != "jsonl":
-            return None
-        if train_type == "dpo":
-            tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
-            return partial(dpo_processor, tokenizer=tokenizer, max_len=max_len)
-        return None
-
 
 @DatasetFactory.register("seq")
 class SEQDataset(BaseDataset):
-    """Dataset for sequential next-token prediction training.
-
-    Stream mode: ``store.fetch(begin, end, "sequence")`` returns the
-    input window; the +1 shifted call returns the next-token target.
-    """
+    """Dataset for sequential next-token prediction training."""
 
     required_keys = ("sequence",)
+    uses_window = True
 
     def __getitem__(self, index: int):
         begin, end = self.store.sample_window(index)
@@ -503,21 +142,20 @@ class SEQDataset(BaseDataset):
 
 @DatasetFactory.register("sft")
 class SFTDataset(BaseDataset):
-    """Dataset for supervised fine-tuning with loss masking.
-
-    New packs carry sequence/loss_mask/seq_lengths record offsets and use
-    sft_collate_fn for label shifting and padding. Legacy streams retain
-    the fixed-window reader and its shifted target/mask slices.
-    """
+    """Dataset for supervised fine-tuning with loss masking."""
 
     required_keys = ("sequence", "loss_mask", "position_ids")
+    _RECORD_KEYS = ("sequence", "loss_mask", "seq_lengths")
+    uses_window = True
+    collate_fn = staticmethod(sft_collate_fn)
 
     def __init__(self, store: Store):
         self.record_mode = "seq_lengths" in store.keys
+        super().__init__(
+            store,
+            required_keys=self._RECORD_KEYS if self.record_mode else self.required_keys,
+        )
         if self.record_mode:
-            self.required_keys = ("sequence", "loss_mask", "seq_lengths")
-        super().__init__(store)
-        if self.record_mode and isinstance(store, MmapStore):
             store.validate_record_alignment(["sequence", "loss_mask"])
             store.validate_record_alignment(["seq_lengths"])
 
@@ -526,9 +164,10 @@ class SFTDataset(BaseDataset):
 
     def __getitem__(self, index: int):
         if self.record_mode:
-            sequence = self.store.fetch_record(index, "sequence").long()
-            mask = self.store.fetch_record(index, "loss_mask").bool()
-            lengths = self.store.fetch_record(index, "seq_lengths").long()
+            record = self.store.fetch_record(index, list(self._RECORD_KEYS))
+            sequence = record["sequence"].long()
+            mask = record["loss_mask"].bool()
+            lengths = record["seq_lengths"].long()
             if (
                 lengths.numel() == 0
                 or (lengths <= 0).any()
@@ -554,68 +193,47 @@ class SFTDataset(BaseDataset):
 
 @DatasetFactory.register("dpo")
 class DPODataset(BaseDataset):
-    """Record-structured dataset for Direct Preference Optimization.
-
-    Each sample is one preference pair (chosen + rejected) and is an
-    independent training unit — no windowing, stride, or cross-record
-    concatenation.  This keeps each sequence self-contained so attention
-    never leaks across preference pairs.
-
-    Two loading paths (handled by :class:`DatasetFactory`):
-
-    - **Pre-tokenized** (bin): ``store.load(path)`` reads per-record
-      tensors; ``__getitem__`` returns them directly.
-    - **Raw JSONL** (``tokenizer_path=...``): builds a lazy processor
-      via :func:`dpo_processor` that tokenises on the fly — no packing,
-      no ``position_ids``.
-    """
+    """Record-structured dataset for Direct Preference Optimization."""
 
     required_keys = ("chosen", "rejected", "chosen_mask", "rejected_mask")
+    collate_fn = staticmethod(dpo_collate_fn)
+
+    @classmethod
+    def build_processor(
+        cls, tokenizer_path: Optional[str], max_len: int
+    ) -> Optional[Callable[[Dict], Dict[str, Tensor]]]:
+        if tokenizer_path is None:
+            return None
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+        return partial(dpo_processor, tokenizer=tokenizer, max_len=max_len)
 
     def __init__(self, store: Store):
         super().__init__(store)
-        if isinstance(store, MmapStore):
-            for name in ("chosen", "rejected"):
-                store.validate_record_alignment([name, f"{name}_mask"])
+        for name in ("chosen", "rejected"):
+            store.validate_record_alignment([name, f"{name}_mask"])
 
     def __getitem__(self, index: int) -> Dict[str, Tensor]:
+        record = self.store.fetch_record(index, list(self.required_keys))
         return {
-            "chosen": self.store.fetch_record(index, "chosen").to(dtype=torch.long),
-            "rejected": self.store.fetch_record(index, "rejected").to(dtype=torch.long),
-            "chosen_mask": self.store.fetch_record(index, "chosen_mask").to(
-                dtype=torch.bool
-            ),
-            "rejected_mask": self.store.fetch_record(index, "rejected_mask").to(
-                dtype=torch.bool
-            ),
+            "chosen": record["chosen"].to(dtype=torch.long),
+            "rejected": record["rejected"].to(dtype=torch.long),
+            "chosen_mask": record["chosen_mask"].to(dtype=torch.bool),
+            "rejected_mask": record["rejected_mask"].to(dtype=torch.bool),
         }
 
 
 @DatasetFactory.register("grpo")
 class GRPODataset(BaseDataset):
-    """Dataset for offline Group Relative Policy Optimization.
-
-    Each sample is one prompt with its group of responses and scalar
-    rewards — an independent training unit with no windowing or stride.
-
-    Expected storage layout (produced by JsonlStore or pre-tokenized):
-
-    - ``prompts``:   List[Tensor]  — one 1-D token tensor per record
-    - ``responses``: List[List[Tensor]] — G response tensors per record
-    - ``masks``:     List[List[Tensor]] — G mask tensors per record
-    - ``rewards``:   List[Tensor]  — one 1-D float tensor (len G) per record
-    """
+    """Dataset for offline Group Relative Policy Optimization."""
 
     required_keys = ("prompts", "responses", "masks", "rewards")
+    collate_fn = staticmethod(grpo_collate_fn)
 
     def __getitem__(self, index: int) -> Dict[str, Tensor]:
-        prompts = self.store.fetch_record(index, "prompts")
-        responses = self.store.fetch_record(index, "responses")
-        masks = self.store.fetch_record(index, "masks")
-        rewards = self.store.fetch_record(index, "rewards")
+        record = self.store.fetch_record(index, list(self.required_keys))
         return {
-            "prompts": prompts.to(dtype=torch.long),
-            "responses": [r.to(dtype=torch.long) for r in responses],
-            "masks": [m.to(dtype=torch.bool) for m in masks],
-            "rewards": rewards.to(dtype=torch.float32),
+            "prompts": record["prompts"].to(dtype=torch.long),
+            "responses": [r.to(dtype=torch.long) for r in record["responses"]],
+            "masks": [m.to(dtype=torch.bool) for m in record["masks"]],
+            "rewards": record["rewards"].to(dtype=torch.float32),
         }

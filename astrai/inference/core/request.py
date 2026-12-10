@@ -116,6 +116,13 @@ class Request:
 
     def execution(self, phase: str, position: int, num_tokens: int) -> ExecutionRequest:
         """Detach all mutable request state at the core/worker boundary."""
+        tc = self.sampling.thinking
+        in_thinking = False
+        thinking_steps = 0
+        if tc is not None:
+            in_thinking = tc.think_end_id not in self.output_ids
+            if in_thinking:
+                thinking_steps = len(self.output_ids)
         return ExecutionRequest(
             identity=self.identity,
             cache_slot=self.cache_slot,
@@ -130,6 +137,8 @@ class Request:
             output_ids=tuple(self.output_ids)
             if self.sampling.frequency_penalty
             else (),
+            in_thinking=in_thinking,
+            thinking_steps=thinking_steps,
             cont_len=self.cont_len,
         )
 

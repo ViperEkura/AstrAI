@@ -37,6 +37,7 @@ from astrai.inference.types import (
     RequestError,
     RequestFinished,
     SamplingParams,
+    ThinkingConstraint,
     TokenDelta,
 )
 
@@ -158,6 +159,7 @@ class Scheduler:
         prompt_ids: Optional[List[int]] = None,
         *,
         sampling: Optional[SamplingParams] = None,
+        thinking: Optional[ThinkingConstraint] = None,
         generation_config: Optional[Dict] = None,
         max_new_tokens: Optional[int] = None,
         max_length: Optional[int] = None,
@@ -200,6 +202,7 @@ class Scheduler:
         prompts_ids: Optional[List[List[int]]] = None,
         *,
         sampling: Optional[SamplingParams] = None,
+        thinking: Optional[ThinkingConstraint] = None,
         generation_config: Optional[Dict] = None,
         max_new_tokens: Optional[int] = None,
         max_length: Optional[int] = None,
@@ -251,6 +254,8 @@ class Scheduler:
             frequency_penalty = sampling.frequency_penalty
             rep_window = sampling.rep_window
         seed = sampling.seed if sampling is not None else None
+        if thinking is None and sampling is not None:
+            thinking = sampling.thinking
         for name, value in (
             ("temperature", temperature),
             ("top_p", top_p),
@@ -297,6 +302,20 @@ class Scheduler:
                     frequency_penalty=frequency_penalty,
                     rep_window=rep_window,
                     seed=seed,
+                    thinking=(
+                        ThinkingConstraint(
+                            think_end_id=thinking.think_end_id,
+                            think_start_id=thinking.think_start_id,
+                            eos_token_ids=(
+                                thinking.eos_token_ids
+                                if thinking.eos_token_ids
+                                else tuple(sorted(params["eos_token_ids"]))
+                            ),
+                            max_thinking_tokens=thinking.max_thinking_tokens,
+                        )
+                        if thinking is not None
+                        else None
+                    ),
                 ),
                 eos_token_ids=params["eos_token_ids"],
             )

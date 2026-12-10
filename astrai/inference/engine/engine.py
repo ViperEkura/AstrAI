@@ -43,6 +43,7 @@ from astrai.inference.engine.tracker import (
 from astrai.inference.types import (
     RequestError,
     SamplingParams,
+    ThinkingConstraint,
     TokenDelta,
     map_finish_reason,
 )
@@ -98,6 +99,31 @@ class InferenceEngine:
         self.shutdown()
         return False
 
+    def build_thinking_constraint(
+        self,
+        *,
+        max_thinking_tokens: Optional[int] = None,
+        think_start_tag: str = "<think>",
+        think_end_tag: str = "</think>",
+    ) -> ThinkingConstraint:
+        """Build a :class:`ThinkingConstraint` from this engine's tokenizer."""
+        end_ids = self.tokenizer.encode(think_end_tag, add_special_tokens=False)
+        if end_ids and isinstance(end_ids[0], list):
+            end_ids = end_ids[0]
+        if len(end_ids) != 1:
+            raise ValueError(
+                f"think_end_tag {think_end_tag!r} must map to a single token id, got {end_ids}"
+            )
+        start_ids = self.tokenizer.encode(think_start_tag, add_special_tokens=False)
+        if start_ids and isinstance(start_ids[0], list):
+            start_ids = start_ids[0]
+        start_id = int(start_ids[0]) if len(start_ids) == 1 else None
+        return ThinkingConstraint(
+            think_end_id=int(end_ids[0]),
+            think_start_id=start_id,
+            max_thinking_tokens=max_thinking_tokens,
+        )
+
     def _submit_processed(
         self,
         processed: List[ProcessedInput],
@@ -110,8 +136,17 @@ class InferenceEngine:
         top_k: Optional[int] = None,
         frequency_penalty: float = 0.0,
         rep_window: int = 64,
+        thinking: Optional[ThinkingConstraint] = None,
+        thinking_budget: Optional[int] = None,
+        enforce_thinking_closure: bool = False,
         **generation_kwargs,
     ):
+        if thinking is None and (
+            enforce_thinking_closure or thinking_budget is not None
+        ):
+            thinking = self.build_thinking_constraint(
+                max_thinking_tokens=thinking_budget
+            )
         """Register every consumer before admitting the prepared requests."""
         request_ids = [item.request_id for item in processed]
         for request_id in request_ids:
@@ -125,6 +160,7 @@ class InferenceEngine:
                 top_k=top_k,
                 frequency_penalty=frequency_penalty,
                 rep_window=rep_window,
+                thinking=thinking,
                 **generation_kwargs,
                 request_ids=request_ids,
                 prompts_ids=[item.prompt_ids for item in processed],

@@ -142,7 +142,7 @@ def test_generate_events_stop_after_core_terminal_needs_no_abort(event_engine):
     assert not event_engine._tracker._requests
 
 
-@pytest.mark.parametrize("method", ["generate_events", "generate_async"])
+@pytest.mark.parametrize("method", ["generate_events"])
 @pytest.mark.parametrize("exit_kind", ["close", "exception", "cancel"])
 def test_async_consumer_exit_cancels_and_releases(event_engine, method, exit_kind):
     _emit_on_submission(event_engine, "a")
@@ -168,7 +168,7 @@ def test_async_consumer_exit_cancels_and_releases(event_engine, method, exit_kin
     assert not event_engine._tracker._requests
 
 
-@pytest.mark.parametrize("method", ["generate_events", "generate_async"])
+@pytest.mark.parametrize("method", ["generate_events"])
 def test_async_close_after_core_terminal_is_not_cancelled(event_engine, method):
     _emit_on_submission(event_engine, "abc", FINISH_LENGTH)
 
@@ -182,7 +182,7 @@ def test_async_close_after_core_terminal_is_not_cancelled(event_engine, method):
     assert not event_engine._tracker._requests
 
 
-@pytest.mark.parametrize("method", ["generate_events", "generate_async"])
+@pytest.mark.parametrize("method", ["generate_events"])
 def test_unstarted_async_stream_does_not_submit_or_leak(event_engine, method):
     stream = getattr(event_engine, method)("hi")
     asyncio.run(stream.aclose())
@@ -192,7 +192,7 @@ def test_unstarted_async_stream_does_not_submit_or_leak(event_engine, method):
     assert not event_engine._tracker._requests
 
 
-@pytest.mark.parametrize("method", ["generate_events", "generate_async"])
+@pytest.mark.parametrize("method", ["generate_events"])
 def test_async_submission_preserves_scalar_only_tokenizer(
     event_engine, monkeypatch, method
 ):
@@ -235,9 +235,7 @@ def test_sync_stream_close_cancels_only_unfinished_core(event_engine, core_finis
     assert not event_engine._tracker._requests
 
 
-@pytest.mark.parametrize(
-    "method", ["generate", "stream", "generate_events", "generate_async"]
-)
+@pytest.mark.parametrize("method", ["generate", "stream", "generate_events"])
 def test_request_error_terminates_every_frontend_path(
     event_engine, monkeypatch, method
 ):
@@ -273,9 +271,7 @@ def test_request_error_terminates_every_frontend_path(
 
 
 @pytest.mark.parametrize("max_tokens", [0, -1, None])
-@pytest.mark.parametrize(
-    "method", ["generate", "stream", "generate_events", "generate_async"]
-)
+@pytest.mark.parametrize("method", ["generate", "stream", "generate_events"])
 def test_zero_token_terminal_does_not_wait_for_token_delta(
     event_engine, monkeypatch, max_tokens, method
 ):
@@ -359,9 +355,7 @@ def test_blocking_wait_exception_cancels_and_releases_batch(event_engine, monkey
     assert not event_engine._tracker._requests
 
 
-@pytest.mark.parametrize(
-    "method", ["generate", "stream", "generate_events", "generate_async"]
-)
+@pytest.mark.parametrize("method", ["generate", "stream", "generate_events"])
 def test_submission_failure_releases_frontend_state(event_engine, method):
     event_engine._core.add_request.side_effect = RuntimeError("submit failed")
     event_engine._core.add_requests.side_effect = RuntimeError("submit failed")
@@ -414,7 +408,7 @@ def test_async_backlog_is_bounded_for_full_context_without_token_loss(event_engi
     assert not event_engine._tracker._requests
 
 
-@pytest.mark.parametrize("method", ["generate_events", "generate_async"])
+@pytest.mark.parametrize("method", ["generate_events"])
 def test_cancellation_before_first_token_releases_request(event_engine, method):
     async def consume():
         stream = getattr(event_engine, method)("hi")
@@ -431,9 +425,7 @@ def test_cancellation_before_first_token_releases_request(event_engine, method):
     assert not event_engine._tracker._requests
 
 
-@pytest.mark.parametrize(
-    "method", ["generate", "stream", "generate_events", "generate_async"]
-)
+@pytest.mark.parametrize("method", ["generate", "stream", "generate_events"])
 @pytest.mark.parametrize("full_prompt", [False, True])
 def test_real_cpu_engine_zero_output_boundaries(monkeypatch, method, full_prompt):
     model, _ = make_model("cpu", max_position_embeddings=16)

@@ -281,11 +281,10 @@ async def run_chat(args):
                     break
 
                 extra: Dict[str, Any] = {}
-                if hasattr(engine, "build_closure_caps"):
-                    if args.ensure_token_closure:
-                        extra["ensure_token_closure"] = True
-                    if think_on and budget is not None:
-                        extra["thinking_budget"] = budget
+                if args.ensure_token_closure:
+                    extra["ensure_token_closure"] = True
+                if think_on and budget is not None:
+                    extra["thinking_budget"] = budget
 
                 dec, pieces = StreamDecoder(tok), []
                 in_th, saw_th, th_nl, saw_answer = think_on, False, 0, False

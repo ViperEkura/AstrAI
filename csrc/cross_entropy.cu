@@ -3,6 +3,7 @@
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/ATen.h>
+#include <torch/autograd.h>
 #include <torch/library.h>
 #include <torch/types.h>
 
@@ -335,7 +336,69 @@ std::tuple<torch::Tensor, torch::Tensor> linear_backward(const torch::Tensor& dx
 }
 } // namespace
 
+struct LinearCEAutograd : public torch::autograd::Function<LinearCEAutograd> {
+    static torch::Tensor forward(torch::autograd::AutogradContext* ctx,
+                                 const torch::Tensor& hidden,
+                                 const torch::Tensor& weight,
+                                 const torch::Tensor& targets,
+                                 int64_t ignore_index,
+                                 double smoothing,
+                                 int64_t chunk_size) {
+        const bool need_hidden = hidden.requires_grad();
+        const bool need_weight = weight.requires_grad();
+        ctx->saved_data["need_hidden"] = need_hidden;
+        ctx->saved_data["need_weight"] = need_weight;
+        at::AutoDispatchBelowADInplaceOrView guard;
+        auto [loss, dx_raw, dw_raw] = linear_forward(
+            hidden, weight, targets, ignore_index, smoothing, chunk_size,
+            need_hidden, need_weight);
+        // Save immutable FP32 projected gradients + source tensors for version checks.
+        ctx->save_for_backward({dx_raw, dw_raw, hidden, weight});
+        return loss;
+    }
+
+    static torch::autograd::variable_list backward(
+        torch::autograd::AutogradContext* ctx,
+        torch::autograd::variable_list grad_outputs) {
+        auto saved = ctx->get_saved_variables();
+        const bool need_hidden = ctx->saved_data["need_hidden"].toBool();
+        const bool need_weight = ctx->saved_data["need_weight"].toBool();
+        auto scale = grad_outputs[0].to(at::kFloat).contiguous();
+        at::AutoDispatchBelowADInplaceOrView guard;
+        auto [dx, dw] = linear_backward(saved[0], saved[1], scale, saved[2], saved[3]);
+        return {
+            need_hidden ? dx : torch::Tensor(),
+            need_weight ? dw : torch::Tensor(),
+            torch::Tensor(),
+            torch::Tensor(),
+            torch::Tensor(),
+            torch::Tensor(),
+        };
+    }
+};
+
+torch::Tensor linear_ce_cuda(const torch::Tensor& hidden,
+                             const torch::Tensor& weight,
+                             const torch::Tensor& targets,
+                             int64_t ignore_index,
+                             double smoothing,
+                             int64_t chunk_size) {
+    return std::get<0>(
+        linear_forward(hidden, weight, targets, ignore_index, smoothing, chunk_size, false, false));
+}
+
+torch::Tensor linear_ce_autograd(const torch::Tensor& hidden,
+                                 const torch::Tensor& weight,
+                                 const torch::Tensor& targets,
+                                 int64_t ignore_index,
+                                 double smoothing,
+                                 int64_t chunk_size) {
+    return LinearCEAutograd::apply(hidden, weight, targets, ignore_index, smoothing, chunk_size);
+}
+
 TORCH_LIBRARY_FRAGMENT(astrai, m) {
+    m.def("linear_cross_entropy(Tensor hidden, Tensor weight, Tensor targets, "
+          "int ignore_index, float smoothing, int chunk_size) -> Tensor");
     m.def("linear_ce_forward(Tensor hidden, Tensor weight, Tensor targets, int ignore_index, "
           "float smoothing, int chunk_size, bool need_hidden, bool need_weight) "
           "-> (Tensor, Tensor, Tensor)");
@@ -344,6 +407,11 @@ TORCH_LIBRARY_FRAGMENT(astrai, m) {
 }
 
 TORCH_LIBRARY_IMPL(astrai, CUDA, m) {
+    m.impl("linear_cross_entropy", &linear_ce_cuda);
     m.impl("linear_ce_forward", &linear_forward);
     m.impl("linear_ce_backward", &linear_backward);
+}
+
+TORCH_LIBRARY_IMPL(astrai, Autograd, m) {
+    m.impl("linear_cross_entropy", &linear_ce_autograd);
 }

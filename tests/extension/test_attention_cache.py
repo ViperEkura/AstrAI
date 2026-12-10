@@ -2,8 +2,8 @@ import pytest
 import torch
 
 from astrai.extension import attention, op_backend
-from astrai.extension.backend.attention import torch as torch_attention
-from astrai.extension.runtime.loader import is_available
+from astrai.extension.attention import native as torch_attention
+from astrai.extension.runtime import is_available
 
 
 @pytest.mark.parametrize("regular", [False, True])

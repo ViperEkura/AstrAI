@@ -11,7 +11,7 @@ from torch.optim._muon import (
     _zeropower_via_newtonschulz,
 )
 
-from astrai.extension.backend.newton_schulz import newton_schulz
+from astrai.extension.newton_schulz import newton_schulz
 
 MatrixTriple = Tuple[Tensor, Tensor, Tensor]
 

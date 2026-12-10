@@ -15,13 +15,13 @@ from typing import Any, Callable, Dict, List, Tuple
 
 import torch
 
-from astrai.extension.kernel.newton_schulz import (
+from astrai.extension.newton_schulz.binding import (
     is_available,
     symm_out,
     syrk_out,
     tiles,
 )
-from astrai.extension.kernel.newton_schulz import (
+from astrai.extension.newton_schulz.binding import (
     plan as kernel_plan,
 )
 

@@ -4,11 +4,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from astrai.extension.backend.swiglu import SwiGLUDispatcher, swiglu
-from astrai.extension.kernel.swiglu import swiglu as fused_swiglu
-from astrai.extension.runtime.context import op_backend
-from astrai.extension.runtime.loader import is_available
-from astrai.extension.runtime.operation import ExplicitSelectionError
+from astrai.extension.runtime import ExplicitSelectionError, is_available, op_backend
+from astrai.extension.swiglu import fused_swiglu, swiglu, swiglu_dispatcher
 
 pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
@@ -50,7 +47,7 @@ def test_fused_forward_and_backward_match_float_reference(dtype, rtol, atol, sha
 def test_auto_selects_fused_forward_with_registered_backward():
     up = torch.randn(16, 128, device="cuda", requires_grad=True)
     gate = torch.randn_like(up, requires_grad=True)
-    assert SwiGLUDispatcher().dispatch(up, gate) is fused_swiglu
+    assert swiglu_dispatcher.select(up, gate) is fused_swiglu
     output = swiglu(up, gate)
     assert output.grad_fn is not None
     output.sum().backward()
@@ -61,7 +58,7 @@ def test_auto_selects_fused_forward_with_registered_backward():
 def test_strided_input_uses_torch_and_explicit_cuda_rejects():
     up = torch.randn(8, 16, device="cuda").T
     gate = torch.randn(8, 16, device="cuda").T
-    assert SwiGLUDispatcher().dispatch(up, gate) is not fused_swiglu
+    assert swiglu_dispatcher.select(up, gate) is not fused_swiglu
     torch.testing.assert_close(swiglu(up, gate), up * F.silu(gate))
     with op_backend(swiglu="cuda"):
         with pytest.raises(ExplicitSelectionError):

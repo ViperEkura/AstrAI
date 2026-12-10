@@ -3,8 +3,8 @@
 import pytest
 import torch
 
-from astrai.extension.kernel.attention import attention_with_kvcache
-from astrai.extension.runtime.loader import is_available
+from astrai.extension.attention.cuda import attention_with_kvcache
+from astrai.extension.runtime import is_available
 
 skip_no_attn = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_available("attention"),

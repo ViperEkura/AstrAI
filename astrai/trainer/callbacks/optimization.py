@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, List, Optional, Type
 from torch import nn
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
-from astrai.extension.runtime.context import (
+from astrai.extension.runtime import (
     snapshot_op_selection,
     use_op_selection,
 )

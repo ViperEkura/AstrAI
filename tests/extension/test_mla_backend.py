@@ -12,8 +12,8 @@ import torch
 import torch.nn.functional as F
 
 from astrai.extension import mla_attention, op_backend
-from astrai.extension.backend import mla as backend
-from astrai.extension.backend.mla import MLADispatcher
+from astrai.extension.mla import attention as backend
+from astrai.extension.mla import mla_dispatcher
 
 
 def _inputs(batch=2, seq=6, heads=2, kv_heads=1, qk_dim=8, v_dim=5):
@@ -65,17 +65,17 @@ def test_ragged_rejects_a_window_and_inconsistent_offsets():
 def test_torch_choice_selects_the_reference():
     q, k, v = _inputs()
     with op_backend(mla="torch"):
-        assert MLADispatcher().dispatch(q, k, v) is backend._torch_mla
+        assert mla_dispatcher.select(q, k, v) is backend._torch_mla
 
 
 def test_unset_choice_selects_the_reference():
     q, k, v = _inputs()
-    assert MLADispatcher().dispatch(q, k, v) is backend._torch_mla
+    assert mla_dispatcher.select(q, k, v) is backend._torch_mla
 
 
 def test_torch_is_the_only_registered_implementation():
     """The fused kernel lost to SDPA and is gone; nothing else may be selectable."""
-    assert backend._IMPLEMENTATIONS == ("torch",)
+    assert mla_dispatcher.available_names() == ("torch",)
 
 
 def test_an_unknown_choice_names_what_is_available():
@@ -96,15 +96,22 @@ def test_family_cuda_choice_allows_mla_attention_fallback():
     """Family-level mla='cuda' selects CUDA for absorb without breaking mla_attention."""
     q, k, v = _inputs()
     with op_backend(mla="cuda"):
-        assert MLADispatcher().dispatch(q, k, v) is backend._torch_mla
+        assert mla_dispatcher.select(q, k, v) is backend._torch_mla
 
 
-def test_spec_records_the_widths_and_the_mode():
-    q, k, v = _inputs()
-    spec = MLADispatcher().build_spec(q, k, v, cu_seqlens=[0, 6])
-    assert spec.operation == "mla_attention"
-    assert (spec.qk_head_dim, spec.v_head_dim) == (8, 5)
-    assert spec.q_len == 6
-    assert spec.mode == "ragged" and not spec.masked and not spec.windowed
-    dense = MLADispatcher().build_spec(q, k, v, mask=torch.ones(2, 6, dtype=torch.bool))
-    assert dense.mode == "dense" and dense.masked
+def test_causal_q_shorter_than_k_uses_bottom_right_alignment():
+    """Regression for #162: chunked prefill / prefix-cache causal alignment."""
+    torch.manual_seed(21)
+    q_len, kv_len = 3, 7
+    q = torch.randn(2, q_len, 4, 8)
+    k = torch.randn(2, kv_len, 2, 8)
+    v = torch.randn(2, kv_len, 2, 5)
+    actual = mla_attention(q, k, v, is_causal=True)
+    causal = torch.arange(q_len)[:, None] + kv_len - q_len >= torch.arange(kv_len)[None]
+    expected = F.scaled_dot_product_attention(
+        q.transpose(1, 2),
+        _expand_kv(k, 2).transpose(1, 2),
+        _expand_kv(v, 2).transpose(1, 2),
+        attn_mask=causal,
+    ).transpose(1, 2)
+    torch.testing.assert_close(actual, expected)

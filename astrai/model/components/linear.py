@@ -5,12 +5,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from astrai.extension.kernel.cross_entropy import is_available, linear_cross_entropy
-from astrai.extension.kernel.gemm import gemm as _native_gemm
-from astrai.extension.policy.quantization.autocast import active_fp8_config
-from astrai.extension.policy.quantization.state import FP8LinearState, fp8_linear
-from astrai.extension.runtime.context import snapshot_op_selection
-from astrai.extension.runtime.loader import is_available as _ext_available
+from astrai.extension.cross_entropy import is_available, linear_cross_entropy
+from astrai.extension.float8.autocast import active_fp8_config
+from astrai.extension.float8.state import FP8LinearState, fp8_linear
+from astrai.extension.gemm import gemm as _native_gemm
+from astrai.extension.runtime import is_available as _ext_available
+from astrai.extension.runtime import snapshot_op_selection
 from astrai.model.components.initialization import should_initialize
 
 

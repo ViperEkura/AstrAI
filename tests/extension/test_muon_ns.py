@@ -5,13 +5,12 @@ from importlib import import_module
 import pytest
 import torch
 
-from astrai.extension.backend.newton_schulz import newton_schulz
-from astrai.extension.kernel.newton_schulz import (
+from astrai.extension.newton_schulz import newton_schulz, plan
+from astrai.extension.newton_schulz.binding import (
     is_available,
     symm_out,
     syrk_out,
 )
-from astrai.extension.policy import newton_schulz as plan
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_available(),
@@ -159,7 +158,7 @@ def test_layout_transition_preserves_normalized_input_for_each_step_count(steps)
 @pytest.mark.cuda
 @pytest.mark.parametrize("batch_size", [1, 3])
 def test_native_iteration_matches_python_dispatch(monkeypatch, batch_size):
-    module = import_module("astrai.extension.backend.newton_schulz")
+    module = import_module("astrai.extension.newton_schulz.ops")
     shape = (256, 1536) if batch_size == 1 else (batch_size, 256, 1536)
     torch.manual_seed(149)
     source = torch.randn(shape, device="cuda", dtype=torch.bfloat16)

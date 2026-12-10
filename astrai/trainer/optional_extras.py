@@ -23,7 +23,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, Literal, Optional, Tuple
 
-from astrai.extension.policy.quantization import autocast
+from astrai.extension.float8 import autocast
 from astrai.trainer.components import load_optimizer_state_dict
 
 logger = logging.getLogger(__name__)

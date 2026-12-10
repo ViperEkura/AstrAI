@@ -105,7 +105,7 @@ both the previous rows and fallback mode on exit, including after an exception.
 
 ```python
 import json
-from astrai.extension.policy import newton_schulz as policy
+from astrai.extension.newton_schulz import plan as policy
 
 with open("symmetric-plan.json") as file:
     rows = json.load(file)
@@ -185,7 +185,7 @@ eligible. Returned dictionaries are independent copies of cached metadata.
 For automatic dispatch including optional configured rows, use `policy.probe` instead.
 
 ```python
-from astrai.extension.kernel import newton_schulz as kernel
+from astrai.extension.newton_schulz import binding as kernel
 
 metadata = kernel.plan(
     "symm", rows=ROWS, cols=COLS, batch_size=BATCH_SIZE,

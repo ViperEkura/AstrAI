@@ -1,5 +1,5 @@
-from astrai.extension.backend.mla import mla_attention
-from astrai.extension.backend.rotary import apply_rotary_emb
+from astrai.extension.mla import mla_attention
+from astrai.extension.rotary import apply_rotary_emb
 from astrai.model.components.attention import (
     GDN,
     GQA,

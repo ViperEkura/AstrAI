@@ -24,7 +24,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from astrai.extension.kernel.cross_entropy import (
+from astrai.extension.cross_entropy import (
     is_available,
     linear_cross_entropy,
 )

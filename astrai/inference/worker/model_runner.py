@@ -9,9 +9,12 @@ from torch import Tensor
 
 from astrai import envs
 from astrai.config.inference_config import InferenceConfig
-from astrai.extension.backend.attention import cuda as attention_cuda
-from astrai.extension.runtime.context import OpSelection, snapshot_op_selection
-from astrai.extension.runtime.loader import is_available
+from astrai.extension.attention import cuda as attention_cuda
+from astrai.extension.runtime import (
+    OpSelection,
+    is_available,
+    snapshot_op_selection,
+)
 
 if TYPE_CHECKING:
     from astrai.inference.core.cache import BlockPool

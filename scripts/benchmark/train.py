@@ -27,7 +27,7 @@ from torch.distributed.fsdp import FSDPModule
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from astrai.config.model_config import ModelConfig
-from astrai.extension.kernel.cross_entropy import linear_cross_entropy
+from astrai.extension.cross_entropy import linear_cross_entropy
 from astrai.model import AutoRegressiveLM
 from astrai.optimization.optimizer.muon import MuonAdamW
 from astrai.parallel.executor import FSDPExecutor

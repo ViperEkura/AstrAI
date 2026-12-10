@@ -12,10 +12,9 @@ import pytest
 import torch
 
 from astrai.extension import op_backend
-from astrai.extension.backend import mla as backend
-from astrai.extension.backend.mla import MLAAbsorbDispatcher, mla_absorb_step
-from astrai.extension.runtime.loader import is_available
-from astrai.extension.runtime.operation import ExplicitSelectionError
+from astrai.extension.mla import absorb as backend
+from astrai.extension.mla import mla_absorb_dispatcher, mla_absorb_step
+from astrai.extension.runtime import ExplicitSelectionError, is_available
 from astrai.model.components.attention import MLA
 from astrai.model.components.rope import RotaryEmbedding
 
@@ -108,7 +107,7 @@ def test_sliced_projections_still_select_the_kernel():
     assert not sliced_nope.is_contiguous() and sliced_nope.stride(-1) == 1
 
     assert (
-        MLAAbsorbDispatcher().dispatch(
+        mla_absorb_dispatcher.select(
             sliced_nope, w_uk, sliced_rope, k_rope, c_kv, cos_sin
         )
         is backend._cuda_absorb
@@ -141,7 +140,7 @@ def test_cpu_selects_the_reference():
         (1, 2, 16, 32, 8), device="cpu"
     )
     assert (
-        MLAAbsorbDispatcher().dispatch(q_nope, w_uk, q_rope, k_rope, c_kv, cos_sin)
+        mla_absorb_dispatcher.select(q_nope, w_uk, q_rope, k_rope, c_kv, cos_sin)
         is backend._torch_absorb
     )
 
@@ -150,9 +149,9 @@ def test_cpu_selects_the_reference():
 @skip_no_mla
 def test_an_explicit_torch_choice_bypasses_the_kernel():
     inputs = _inputs((1, 2, 16, 32, 8))
-    assert MLAAbsorbDispatcher().dispatch(*inputs) is backend._cuda_absorb
+    assert mla_absorb_dispatcher.select(*inputs) is backend._cuda_absorb
     with op_backend(mla="torch"):
-        assert MLAAbsorbDispatcher().dispatch(*inputs) is backend._torch_absorb
+        assert mla_absorb_dispatcher.select(*inputs) is backend._torch_absorb
 
 
 @pytest.mark.cuda
@@ -161,7 +160,7 @@ def test_a_gradient_demand_falls_back_to_the_reference():
     q_nope, w_uk, q_rope, k_rope, c_kv, cos_sin = _inputs((1, 2, 16, 32, 8))
     q_nope.requires_grad_(True)
     assert (
-        MLAAbsorbDispatcher().dispatch(q_nope, w_uk, q_rope, k_rope, c_kv, cos_sin)
+        mla_absorb_dispatcher.select(q_nope, w_uk, q_rope, k_rope, c_kv, cos_sin)
         is backend._torch_absorb
     )
 
@@ -179,13 +178,9 @@ def test_an_odd_rotary_width_keeps_the_reference():
     q_nope, w_uk, q_rope, k_rope, c_kv, cos_sin = _inputs(
         (1, 2, 16, 32, 8), device="cpu"
     )
-    odd = q_rope[..., :6]
-    spec = MLAAbsorbDispatcher().build_spec(
-        q_nope, w_uk, odd, k_rope, c_kv, cos_sin[:, :3]
-    )
-    assert spec.rope % 2 == 0  # 6 is still even; the guard is on odd widths
+    odd = q_rope[..., :5]
     assert not backend._absorb_cuda_capable(
-        spec, q_nope, w_uk, odd, k_rope, c_kv, cos_sin[:, :3]
+        q_nope, w_uk, odd, k_rope[..., :5], c_kv, cos_sin[:, :2]
     )
 
 
@@ -231,14 +226,14 @@ def test_non_contiguous_cos_sin_and_k_rope_grad_fall_back():
     strided_cos_sin = torch.cat((cos_sin, cos_sin), dim=1)[:, ::2]
     assert not strided_cos_sin.is_contiguous()
     assert (
-        MLAAbsorbDispatcher().dispatch(
+        mla_absorb_dispatcher.select(
             q_nope, w_uk, q_rope, k_rope, c_kv, strided_cos_sin
         )
         is backend._torch_absorb
     )
     k_rope_grad = k_rope.clone().requires_grad_(True)
     assert (
-        MLAAbsorbDispatcher().dispatch(q_nope, w_uk, q_rope, k_rope_grad, c_kv, cos_sin)
+        mla_absorb_dispatcher.select(q_nope, w_uk, q_rope, k_rope_grad, c_kv, cos_sin)
         is backend._torch_absorb
     )
 

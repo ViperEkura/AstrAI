@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from astrai.extension.backend.gdn import gdn_chunk, gdn_chunk_varlen, gdn_step
+from astrai.extension.gated_deltanet import gdn_chunk, gdn_chunk_varlen, gdn_step
 from astrai.model.components.attention.common import AttnFactory
 from astrai.model.components.conv import Conv1d
 from astrai.model.components.initialization import should_initialize

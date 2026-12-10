@@ -13,7 +13,7 @@ model with alternating arms. Sweep latencies are phase-ordered and cannot
 justify an installed row on their own. ``run`` re-invokes this file for its
 stages, so they keep separate GPU clock and thermal states.
 
-Row tables are served at runtime through ``kernel.gemm.set_table`` (no
+Row tables are served at runtime through ``gemm_binding.set_table`` (no
 rebuild, no environment variable); an emitted row file can also be pasted
 into csrc/gemm/plan/builtin.cpp's GENERATED block, which does
 require a rebuild. The legacy ``model`` recipe label measures the default
@@ -37,9 +37,10 @@ from typing import Dict, List, Optional, Set, Tuple
 import click
 import torch
 
-from astrai.extension import is_available, kernel
-from astrai.extension.kernel.gemm import facts, gemm
-from astrai.extension.policy.gemm.plan import Tile, device_signature
+from astrai.extension import is_available
+from astrai.extension.gemm import binding as gemm_binding
+from astrai.extension.gemm.binding import facts, gemm
+from astrai.extension.gemm.plan import Tile, device_signature
 
 
 @click.group(help=__doc__)
@@ -73,7 +74,7 @@ PERF_CLASS: Dict[str, int] = {
 # A recipe is one tile: its CTA class, its ring depth and its k-tile depth,
 # written as a row file's (cta, k_stages, k_tile) — which is exactly the dispatch
 # key dispatch_tile matches on. The vocabulary is single-sourced from the
-# compiled binding (kernel.gemm.tile_vocabulary -> gemm/plan/planner.cpp manifests):
+# compiled binding (gemm_binding.tile_vocabulary -> gemm/plan/planner.cpp manifests):
 # the extension returns, per staging pair, every dispatch key the ladders
 # carry in dispatch (manifest) order, deduped by its own first-match rule —
 # the same rule dispatch_tile applies — so this file cannot disagree with
@@ -124,7 +125,7 @@ def _binding_vocabulary():
         "TileManifestByte": [],
     }
     class_of: Dict[Tuple[int, int], int] = {}
-    for row in kernel.gemm.tile_vocabulary():
+    for row in gemm_binding.tile_vocabulary():
         tile = Tile(*row)  # a record that still unpacks like its row
         cw, ba, bb, cta, _k_stages, _k_tile, bm, bn, _wm, _wn, _threads, _smem = tile
         name = tile.name
@@ -228,8 +229,8 @@ def candidate_recipes(combo: str) -> Tuple[str, ...]:
     against the smem opt-in ceiling. What this gets wrong, the tag probe
     catches rather than records."""
     ba, bb = BYTES[combo]
-    facts = kernel.gemm.facts()
-    tma = facts["cc"] >= 90 and kernel.gemm.state()["staging"]["tma"]
+    facts = gemm_binding.facts()
+    tma = facts["cc"] >= 90 and gemm_binding.state()["staging"]["tma"]
 
     def fits(recipe: str) -> bool:
         cta, k_stages, k_tile = RECIPES[recipe]
@@ -256,18 +257,18 @@ def _last_tag(text: str) -> str:
 
 def _planned_tag(run) -> str:
     """The decision source of one launch, with the plan log on for that
-    launch only (kernel.gemm.set_log toggles the C-side flag around it, so its
+    launch only (gemm_binding.set_log toggles the C-side flag around it, so its
     fprintf stays out of the timed loop). The tag is read from fd 2 — the
     log is C-level fprintf, not Python's stderr."""
     log = tempfile.TemporaryFile()
     saved = os.dup(2)
-    kernel.gemm.set_log(True)
+    gemm_binding.set_log(True)
     os.dup2(log.fileno(), 2)
     try:
         run()
         torch.cuda.synchronize()
     finally:
-        kernel.gemm.set_log(False)
+        gemm_binding.set_log(False)
         os.dup2(saved, 2)
         os.close(saved)
     # fd 2 shares this file's offset, so the write above left it at the end.
@@ -416,11 +417,11 @@ def sweep(
                     if wanted and recipe not in wanted:
                         continue
                     if recipe == "model":
-                        kernel.gemm.set_planner("heuristic")
-                        kernel.gemm.set_table("-")
+                        gemm_binding.set_planner("heuristic")
+                        gemm_binding.set_table("-")
                     else:
-                        kernel.gemm.set_planner("table")
-                        kernel.gemm.set_table(candidate_rows[recipe])
+                        gemm_binding.set_planner("table")
+                        gemm_binding.set_table(candidate_rows[recipe])
                     expected = no_row_source if recipe == "model" else "override"
                     if (combo, recipe) not in tags:
                         try:
@@ -468,8 +469,8 @@ def sweep(
                         f"TFLOPS",
                         flush=True,
                     )
-    kernel.gemm.set_table("")
-    kernel.gemm.set_planner("")
+    gemm_binding.set_table("")
+    gemm_binding.set_planner("")
     return results
 
 
@@ -673,7 +674,7 @@ def _sweep_parallel(
     try:
         for gpu in gpu_ids:
             torch.cuda.set_device(gpu)
-            signatures.append(kernel.gemm.facts())
+            signatures.append(gemm_binding.facts())
     finally:
         torch.cuda.set_device(old_device)
     if any(facts != signatures[0] for facts in signatures[1:]):
@@ -1029,11 +1030,11 @@ def apply_table(name: str, path: Optional[str], hybrid: bool = False) -> None:
     # Retain explicit old-model comparison and the no-row heuristic reference.
     # Partial tables require hybrid mode; table-only misses are errors.
     if name in ("model", "none"):
-        kernel.gemm.set_planner("model" if name == "model" else "heuristic")
-        kernel.gemm.set_table("-")
+        gemm_binding.set_planner("model" if name == "model" else "heuristic")
+        gemm_binding.set_table("-")
         return
-    kernel.gemm.set_planner("hybrid" if hybrid else "table")
-    kernel.gemm.set_table(path or "")
+    gemm_binding.set_planner("hybrid" if hybrid else "table")
+    gemm_binding.set_table(path or "")
 
 
 def validate(
@@ -1503,7 +1504,7 @@ def main(
         dest = _install(candidate, out_dir, sig, sys.argv[1:])
     click.echo(f"installed: {dest}")
     click.echo(
-        f'serve without rebuild: kernel.gemm.set_table("{dest}")\n'
+        f'serve without rebuild: gemm_binding.set_table("{dest}")\n'
         "(the runtime autotuner picks it up as its cache automatically)"
     )
 
@@ -1615,7 +1616,7 @@ def diff_command(
                 for trial in range(trials):
                     order = ("model", recipe) if trial % 2 == 0 else (recipe, "model")
                     for arm in order:
-                        kernel.gemm.set_table("" if arm == "model" else row)
+                        gemm_binding.set_table("" if arm == "model" else row)
                         for _ in range(warmup):
                             run()
                         torch.cuda.synchronize()
@@ -1661,7 +1662,7 @@ def diff_command(
                     f"x{gain:.3f}{flag}",
                     flush=True,
                 )
-    kernel.gemm.set_table("")
+    gemm_binding.set_table("")
 
     rows = build_rows(results, min_gain=min_gain / 100.0, full_coverage=False)
     if emit == "cpp":

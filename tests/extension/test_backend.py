@@ -1,19 +1,14 @@
 """Attention Dispatcher capability and execution tests."""
 
-from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 
 from astrai.extension import attention, op_backend, set_op
-from astrai.extension.backend.attention import AttentionDispatcher, cuda, flash
-from astrai.extension.backend.attention import torch as native
-from astrai.extension.runtime.operation import ExplicitSelectionError
-
-
-def _spec(q, *, mask=None, scale=None):
-    return AttentionDispatcher().build_spec(q, q, q, mask, False, scale=scale)
+from astrai.extension.attention import attention_dispatcher, cuda, flash, native
+from astrai.extension.runtime import ExplicitSelectionError, needs_backward
 
 
 def test_explicit_incapable_choice_is_strict():
@@ -27,7 +22,7 @@ def test_process_choice_is_soft():
     q = torch.zeros(1, 2, 4, 8)
     set_op("attention", "cuda")
     try:
-        assert AttentionDispatcher().dispatch(q, q, q, None, False) is native.forward
+        assert attention_dispatcher.select(q, q, q, None, False) is native.forward
     finally:
         set_op("attention", None)
 
@@ -35,20 +30,18 @@ def test_process_choice_is_soft():
 def test_flash_capability_checks_device_dtype_and_mask(monkeypatch):
     monkeypatch.setattr(flash, "flash_attn_available", lambda: True)
     q = torch.zeros(1, 2, 4, 8, dtype=torch.bfloat16)
-    spec = _spec(q)
-    assert not flash.supports(spec)
-    cuda_spec = replace(spec, device=torch.device("cuda"))
-    assert flash.supports(cuda_spec)
-    assert not flash.supports(replace(cuda_spec, mask_kind=str(torch.bool)))
+    assert not flash.supports(q)
+    cuda_q = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16)
+    assert flash.supports(cuda_q)
+    assert not flash.supports(cuda_q, torch.ones(1, 2, dtype=torch.bool))
 
 
 def test_cuda_training_is_never_selected(monkeypatch):
-    monkeypatch.setattr(cuda, "is_available", lambda name: True)
+    monkeypatch.setattr(cuda, "supports", lambda *a, **kw: True)
     q = torch.empty(2, 4, 64, dtype=torch.bfloat16, requires_grad=True)
-    spec = replace(_spec(q), device=torch.device("cuda"))
-    assert spec.needs_backward
+    assert needs_backward(q, q, q)
     with pytest.raises(ExplicitSelectionError):
-        AttentionDispatcher().select(spec, "cuda", "explicit", q, q, q, None, False)
+        attention_dispatcher.select(q, q, q, None, False, explicit="cuda")
 
 
 @pytest.mark.parametrize("q_len,kv_len", [(7, 3), (3, 7)])
@@ -236,14 +229,14 @@ def test_cache_takes_priority_over_packed_layout():
 
 
 @pytest.mark.parametrize("rank", [3, 4])
-def test_spec_separates_layout_from_gradient_requirement(rank):
+def test_dispatch_separates_layout_from_gradient_requirement(monkeypatch, rank):
+    monkeypatch.setattr(cuda, "supports", lambda *a, **kw: True)
     q = torch.randn(1, 2, 2, 8) if rank == 4 else torch.randn(2, 2, 8)
     k = torch.randn_like(q, requires_grad=True)
-    dispatcher = AttentionDispatcher()
-    spec = dispatcher.build_spec(q, k, q, None, False)
-    assert spec.mode == ("dense" if rank == 4 else "varlen")
-    assert spec.needs_backward and spec.phase == "train"
+    assert needs_backward(q, k, q)
+    with pytest.raises(ExplicitSelectionError):
+        attention_dispatcher.select(q, k, q, None, False, explicit="cuda")
     with torch.no_grad():
-        inference = dispatcher.build_spec(q, k, q, None, False)
-    assert inference.mode == spec.mode
-    assert not inference.needs_backward and inference.phase == "infer"
+        assert not needs_backward(q, k, q)
+        selected = attention_dispatcher.select(q, k, q, None, False, explicit="cuda")
+    assert selected is (cuda.forward if rank == 4 else cuda.forward_varlen)

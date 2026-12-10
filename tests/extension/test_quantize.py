@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from astrai.extension import quantize, quantize_scaled
-from astrai.extension.runtime.loader import is_available
+from astrai.extension.runtime import is_available
 
 skip_no_quant = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_available("quantize"),

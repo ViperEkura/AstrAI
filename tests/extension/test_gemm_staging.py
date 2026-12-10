@@ -12,8 +12,8 @@ equivalence keeps that arm honest.
 import pytest
 import torch
 
-from astrai.extension.kernel.gemm import gemm, set_staging
-from astrai.extension.runtime.loader import is_available
+from astrai.extension.gemm import gemm, set_staging
+from astrai.extension.runtime import is_available
 
 skip_no_gemm = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_available("gemm"),

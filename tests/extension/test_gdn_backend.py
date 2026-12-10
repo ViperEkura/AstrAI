@@ -10,18 +10,18 @@ import torch
 import torch.nn.functional as F
 
 from astrai.extension import gdn_chunk, op_backend
-from astrai.extension.backend import gdn as backend
-from astrai.extension.backend.gdn import (
-    GDNDispatcher,
-    _to_heads_fp32,
+from astrai.extension.gated_deltanet import chunk as backend
+from astrai.extension.gated_deltanet import (
     chunk_from_prepared,
-    chunk_gated_delta_rule_varlen,
+    gdn_dispatcher,
     l2norm,
 )
-from astrai.extension.backend.gdn import (
-    gdn_chunk as chunk_gated_delta_rule,
+from astrai.extension.gated_deltanet import gdn_chunk as chunk_gated_delta_rule
+from astrai.extension.gated_deltanet import (
+    gdn_chunk_varlen as chunk_gated_delta_rule_varlen,
 )
-from astrai.extension.runtime.operation import ExplicitSelectionError
+from astrai.extension.gated_deltanet.chunk import _to_heads_fp32
+from astrai.extension.runtime import ExplicitSelectionError
 
 
 def _inputs(batch=2, seq=70, heads=2, key_dim=4, value_dim=3):
@@ -100,7 +100,7 @@ def test_the_body_applies_the_query_scale_exactly_once():
 
 def test_the_reference_is_selected_and_cuda_needs_the_kernel():
     q, k, v, g, beta = _inputs()
-    assert GDNDispatcher().dispatch(q, k, v, g, beta) is backend._torch_chunked
+    assert gdn_dispatcher.select(q, k, v, g, beta) is backend._torch_chunked
     with pytest.raises(ExplicitSelectionError), op_backend(gdn="cuda"):
         gdn_chunk(q, k, v, g, beta)
 
@@ -140,15 +140,21 @@ def test_state_threads_through_the_dispatched_path():
     torch.testing.assert_close(continued, whole[:, 9:], rtol=1e-4, atol=1e-4)
 
 
-def test_spec_records_the_chunk_geometry():
+def test_dispatcher_routes_family_and_operation_choices():
     q, k, v, g, beta = _inputs()
-    spec = GDNDispatcher().build_spec(
-        q, k, v, g, beta, chunk_size=32, output_final_state=True
-    )
-    assert spec.operation == "gdn_chunk"
-    assert (spec.chunk_size, spec.seq_len) == (32, 70)
-    assert (spec.head_dim, spec.value_dim) == (4, 3)
-    assert spec.output_final_state and not spec.has_initial_state
+    assert gdn_dispatcher.operation == "gdn_chunk"
+    assert gdn_dispatcher.family == "gdn"
+    assert gdn_dispatcher.available_names() == ("cuda", "torch")
+    with op_backend(gdn="torch"):
+        assert (
+            gdn_dispatcher.select(q, k, v, g, beta, chunk_size=32)
+            is backend._torch_chunked
+        )
+    with op_backend(gdn_chunk="torch"):
+        assert (
+            gdn_dispatcher.select(q, k, v, g, beta, chunk_size=32)
+            is backend._torch_chunked
+        )
 
 
 def test_zero_chunk_is_rejected():

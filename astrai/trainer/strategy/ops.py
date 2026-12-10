@@ -16,8 +16,8 @@ import torch.nn as nn
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
-from astrai.extension.kernel.attention import ROLLOUT_KV_SPLIT_SIZE
-from astrai.extension.runtime.context import snapshot_op_selection
+from astrai.extension.attention.cuda import ROLLOUT_KV_SPLIT_SIZE
+from astrai.extension.runtime import snapshot_op_selection
 from astrai.model.components.linear import consistent_linear
 from astrai.model.components.mlp import RouterStats
 

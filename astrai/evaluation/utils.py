@@ -9,7 +9,7 @@ import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from ctypes import c_byte
 from math import ceil
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import tqdm
@@ -77,17 +77,33 @@ def causal_sequence_logits(
 
 
 def loglikelihood_batched(
-    model: torch.nn.Module,
+    model: Union[torch.nn.Module, "InferenceEngine"],
     requests: List[Tuple[List[int], List[int]]],
     device: str,
     max_model_len: int,
 ) -> List[float]:
     """Summed log-probability of each continuation given its context.
 
-    requests: (ctx_ids, cont_ids) pairs; token sequences are concatenated as
+    Accepts either an :class:`~astrai.inference.InferenceEngine` (fast packed
+    varlen scoring via ``engine.score``) or a raw :class:`torch.nn.Module`.
+    ``requests`` are ``(ctx_ids, cont_ids)`` pairs concatenated as
     ``ctx_ids + cont_ids`` — callers must ensure the tokenization matches how
     the model saw such text in training (see lm-eval's _encode_pair caveat).
     """
+    if not requests:
+        return []
+
+    if hasattr(model, "score") and not isinstance(model, torch.nn.Module):
+        prompts: List[List[int]] = []
+        conts: List[List[int]] = []
+        for ctx_ids, cont_ids in requests:
+            keep_ctx = max(0, max_model_len - len(cont_ids))
+            trimmed_ctx = ctx_ids[-keep_ctx:] if keep_ctx > 0 else []
+            prompts.append(list(trimmed_ctx))
+            conts.append(list(cont_ids))
+        raw_scores = model.score(prompts, conts)
+        return [0.0 if s is None else float(s) for s in raw_scores]
+
     rows: List[List[int]] = []
     starts: List[int] = []
     for ctx_ids, cont_ids in requests:
@@ -101,15 +117,20 @@ def loglikelihood_batched(
 
     scores = [0.0] * len(requests)
     for i, (ids, start) in enumerate(zip(rows, starts)):
-        score = 0.0
-        for j in range(len(ids) - start):
-            pos = start - 1 + j
-            if pos < 0 or pos >= logits.size(1):
-                break
-            score += torch.nn.functional.log_softmax(logits[i, pos].float(), dim=-1)[
-                ids[start + j]
-            ].item()
-        scores[i] = score
+        end = min(len(ids), logits.size(1) + 1)
+        valid_start = max(start, 1)
+        if valid_start >= end:
+            continue
+        pos_logits = logits[i, valid_start - 1 : end - 1].float()
+        targets = torch.tensor(
+            ids[valid_start:end], dtype=torch.long, device=logits.device
+        )
+        scores[i] = (
+            torch.nn.functional.log_softmax(pos_logits, dim=-1)
+            .gather(1, targets.unsqueeze(-1))
+            .sum()
+            .item()
+        )
     return scores
 
 

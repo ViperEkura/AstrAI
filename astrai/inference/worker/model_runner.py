@@ -1,6 +1,6 @@
 import logging
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -161,6 +161,46 @@ class GPUModelRunner:
             position_ids=kv.cache_seqlens,
         )
 
+    def _pack_and_forward(
+        self,
+        requests: List[ExecutionRequest],
+        windows: List[Tuple[int, int]],
+        logits_positions: Tensor,
+        *,
+        timer_label: Optional[str] = None,
+    ) -> Tensor:
+        """Pack ragged token windows, bind cache workspace, and run model forward."""
+        batch_sz = len(requests)
+        if batch_sz > self._workspace.max_batch_size:
+            raise ValueError(
+                f"Batch size {batch_sz} exceeds max_batch_size "
+                f"{self._workspace.max_batch_size}"
+            )
+        input_ids = torch.tensor(
+            [
+                token
+                for request, (start, end) in zip(requests, windows)
+                for token in request.prompt_ids[start:end]
+            ],
+            dtype=torch.long,
+            device=self.device,
+        )
+        position_ids = torch.cat(
+            [
+                torch.arange(start, end, dtype=torch.long, device=self.device)
+                for start, end in windows
+            ]
+        )
+        timer = timed(timer_label, logger) if timer_label is not None else nullcontext()
+        with torch.inference_mode(), timer:
+            outputs = self.model(
+                input_ids,
+                position_ids=position_ids,
+                kv_cache=self._workspace.bind(self.pool, requests),
+                logits_positions=logits_positions,
+            )
+            return outputs["logits"]
+
     def execute_prefill(
         self,
         requests: List[ExecutionRequest],
@@ -173,13 +213,6 @@ class GPUModelRunner:
         num_tokens = [entry.num_tokens for entry in requests]
         batch_sz = len(requests)
 
-        # Validate batch size bounds
-        if batch_sz > self._workspace.max_batch_size:
-            raise ValueError(
-                f"Batch size {batch_sz} exceeds max_batch_size "
-                f"{self._workspace.max_batch_size}"
-            )
-
         if any(
             r.position < 0
             or r.num_tokens <= 0
@@ -188,24 +221,6 @@ class GPUModelRunner:
         ):
             raise ValueError("prefill window must fit the prompt")
         sample_mask = [r.samples for r in requests]
-        input_ids = torch.tensor(
-            [
-                token
-                for r in requests
-                for token in r.prompt_ids[r.position : r.materialized_end]
-            ],
-            dtype=torch.long,
-            device=self.device,
-        )
-
-        position_ids = torch.cat(
-            [
-                torch.arange(
-                    r.position, r.materialized_end, dtype=torch.long, device=self.device
-                )
-                for r in requests
-            ]
-        )
 
         # Last packed position per SAMPLING request; the model projects
         # only these rows.  ``logits_positions`` indexes the PACKED rows,
@@ -220,21 +235,15 @@ class GPUModelRunner:
         else:
             last_token_indices = torch.empty(0, dtype=torch.long, device=self.device)
 
-        with (
-            torch.inference_mode(),
-            timed(
+        logits = self._pack_and_forward(
+            requests,
+            [(r.position, r.materialized_end) for r in requests],
+            last_token_indices,
+            timer_label=(
                 f"execute_prefill b={batch_sz} tokens={sum(num_tokens)} "
-                f"q_len={min(num_tokens)}..{max(num_tokens)}",
-                logger,
+                f"q_len={min(num_tokens)}..{max(num_tokens)}"
             ),
-        ):
-            outputs = self.model(
-                input_ids,
-                position_ids=position_ids,
-                kv_cache=self._workspace.bind(self.pool, requests),
-                logits_positions=last_token_indices,
-            )
-            logits = outputs["logits"]
+        )
 
         sampling_requests = [t for t, m in zip(requests, sample_mask) if m]
         if sampling_requests:
@@ -268,12 +277,6 @@ class GPUModelRunner:
         """
         if not requests:
             return []
-        batch_sz = len(requests)
-        if batch_sz > self._workspace.max_batch_size:
-            raise ValueError(
-                f"Batch size {batch_sz} exceeds max_batch_size "
-                f"{self._workspace.max_batch_size}"
-            )
 
         prompt_lens = [len(t.prompt_ids) for t in requests]
         cont_lens = [t.cont_len for t in requests]
@@ -297,26 +300,11 @@ class GPUModelRunner:
             flat_targets.extend(request.prompt_ids[-cont_len:])
 
         logits_positions = torch.tensor(positions, dtype=torch.long, device=self.device)
-        input_ids = torch.tensor(
-            [token for t in requests for token in t.prompt_ids],
-            dtype=torch.long,
-            device=self.device,
+        logits = self._pack_and_forward(
+            requests,
+            [(0, prompt_len) for prompt_len in prompt_lens],
+            logits_positions,
         )
-        position_ids = torch.cat(
-            [
-                torch.arange(prompt_len, dtype=torch.long, device=self.device)
-                for prompt_len in prompt_lens
-            ]
-        )
-
-        with torch.inference_mode():
-            outputs = self.model(
-                input_ids,
-                position_ids=position_ids,
-                kv_cache=self._workspace.bind(self.pool, requests),
-                logits_positions=logits_positions,
-            )
-            logits = outputs["logits"]
 
         tgt = torch.tensor(flat_targets, dtype=torch.long, device=self.device)
         logprobs = (

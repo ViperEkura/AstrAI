@@ -1,7 +1,7 @@
 """Benchmark the fused rotary-embedding kernel against the torch fallback.
 
 The baseline is the complex-multiply fallback from
-``astrai.extension.backend.rotary``. Layouts mirror the production call
+``astrai.extension.rotary``. Layouts mirror the production call
 shapes: packed 3D [tokens, n_heads, head_dim] and dense 4D
 [batch, seq_len, n_heads, head_dim]; positions are random integers so every
 row exercises a distinct cos/sin gather.
@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from astrai.extension import is_available
-from astrai.extension.kernel import rotary_emb
+from astrai.extension.rotary import rotary_emb
 from astrai.performance import measure_operations, summarize
 
 

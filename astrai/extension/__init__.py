@@ -1,31 +1,29 @@
 """Public extension operators, kernels, and runtime selection."""
 
-from astrai.extension.backend import (
-    AttentionDispatcher,
-    AttentionSpec,
-    GDNDispatcher,
-    GDNSpec,
-    MLADispatcher,
-    MLASpec,
-    apply_rotary_emb,
-    attention,
-    gdn_chunk,
-    gdn_chunk_varlen,
-    gdn_step,
-    mla_absorb_step,
-    mla_attention,
-    newton_schulz,
-    swiglu,
-    symm_out,
-    syrk_out,
+from astrai.extension import cross_entropy
+from astrai.extension.attention import attention
+from astrai.extension.cross_entropy import linear_cross_entropy
+from astrai.extension.float8 import (
+    FP8Recipe,
+    autocast,
+    fp8_autocast,
+    fp8_format_pair,
+    fp8_linear_enable,
+    fp8_linear_enabled,
+    fp8_load_state_dict,
+    fp8_reset,
+    fp8_state_dict,
+    quantize,
+    quantize_mxfp8,
+    quantize_scaled,
 )
-from astrai.extension.kernel import (
-    cross_entropy,
-    linear_cross_entropy,
-)
-from astrai.extension.kernel.gemm import (
+from astrai.extension.gated_deltanet import gdn_chunk, gdn_chunk_varlen, gdn_step
+from astrai.extension.gemm import (
+    PLANNER_MODES,
+    autotune,
     facts,
     gemm,
+    plan,
     probe,
     set_log,
     set_planner,
@@ -34,66 +32,38 @@ from astrai.extension.kernel.gemm import (
     state,
     tile_vocabulary,
 )
-from astrai.extension.kernel.quantize import (
-    quantize,
-    quantize_mxfp8,
-    quantize_scaled,
-)
-from astrai.extension.policy.gemm import autotune as autotune
-from astrai.extension.policy.gemm import plan as plan
-from astrai.extension.policy.gemm.plan import PLANNER_MODES
-from astrai.extension.policy.quantization import (
-    autocast as autocast,
-)
-from astrai.extension.policy.quantization.autocast import (
-    FP8Recipe,
-    fp8_autocast,
-    fp8_format_pair,
-    fp8_linear_enable,
-    fp8_linear_enabled,
-    fp8_load_state_dict,
-    fp8_reset,
-    fp8_state_dict,
-)
-from astrai.extension.runtime import loader as loader
-from astrai.extension.runtime.context import (
+from astrai.extension.mla import mla_absorb_step, mla_attention
+from astrai.extension.newton_schulz import newton_schulz, symm_out, syrk_out
+from astrai.extension.rotary import apply_rotary_emb
+from astrai.extension.runtime import (
+    KERNEL_NAMES,
+    Backend,
+    Dispatcher,
+    ExplicitSelectionError,
     OpSelection,
+    is_available,
     op_backend,
     op_context,
     set_op,
     snapshot_op_selection,
     use_op_selection,
 )
-from astrai.extension.runtime.loader import KERNEL_NAMES, is_available
-from astrai.extension.runtime.operation import (
-    ExplicitSelectionError,
-    OpDispatcher,
-    OpSpec,
-)
+from astrai.extension.swiglu import swiglu
 
 __all__ = [
-    "cross_entropy",
-    "linear_cross_entropy",
-    "AttentionDispatcher",
-    "AttentionSpec",
-    "attention",
-    "GDNDispatcher",
-    "GDNSpec",
-    "gdn_chunk",
-    "gdn_chunk_varlen",
-    "gdn_step",
-    "MLADispatcher",
-    "MLASpec",
-    "mla_absorb_step",
-    "mla_attention",
-    "is_available",
-    "KERNEL_NAMES",
-    "apply_rotary_emb",
-    "newton_schulz",
-    "symm_out",
-    "syrk_out",
-    "swiglu",
+    "Backend",
+    "Dispatcher",
+    "ExplicitSelectionError",
     "FP8Recipe",
+    "KERNEL_NAMES",
+    "OpSelection",
+    "PLANNER_MODES",
+    "apply_rotary_emb",
+    "attention",
+    "autocast",
+    "autotune",
+    "cross_entropy",
+    "facts",
     "fp8_autocast",
     "fp8_format_pair",
     "fp8_linear_enable",
@@ -101,27 +71,32 @@ __all__ = [
     "fp8_load_state_dict",
     "fp8_reset",
     "fp8_state_dict",
+    "gdn_chunk",
+    "gdn_chunk_varlen",
+    "gdn_step",
     "gemm",
+    "is_available",
+    "linear_cross_entropy",
+    "mla_absorb_step",
+    "mla_attention",
+    "newton_schulz",
+    "op_backend",
+    "op_context",
+    "plan",
+    "probe",
     "quantize",
     "quantize_mxfp8",
     "quantize_scaled",
-    "OpSpec",
-    "OpDispatcher",
-    "OpSelection",
-    "op_context",
-    "snapshot_op_selection",
-    "use_op_selection",
-    "ExplicitSelectionError",
-    "set_op",
-    "op_backend",
-    "PLANNER_MODES",
-    "plan",
-    "facts",
-    "probe",
     "set_log",
+    "set_op",
     "set_planner",
     "set_staging",
     "set_table",
+    "snapshot_op_selection",
     "state",
+    "swiglu",
+    "symm_out",
+    "syrk_out",
     "tile_vocabulary",
+    "use_op_selection",
 ]

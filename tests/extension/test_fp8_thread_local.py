@@ -9,7 +9,7 @@ meta) run without a GPU. The primitives themselves are CUDA-only
 
 import threading
 
-from astrai.extension.policy.quantization.autocast import (
+from astrai.extension.float8.autocast import (
     fp8_autocast,
     fp8_linear_enabled,
 )

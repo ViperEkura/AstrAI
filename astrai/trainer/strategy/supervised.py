@@ -14,8 +14,8 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
-from astrai.extension.kernel.cross_entropy import is_available as ce_available
-from astrai.extension.kernel.cross_entropy import linear_cross_entropy
+from astrai.extension.cross_entropy import is_available as ce_available
+from astrai.extension.cross_entropy import linear_cross_entropy
 from astrai.model.components.linear import LinearCrossEntropyHead
 from astrai.parallel.cp import LossReduction, TokenLoss
 from astrai.trainer.strategy.base import BaseStrategy

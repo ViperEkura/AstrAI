@@ -7,8 +7,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from astrai.extension.backend import apply_rotary_emb
-from astrai.extension.backend.mla import mla_absorb_step, mla_attention
+from astrai.extension.mla import mla_absorb_step, mla_attention
+from astrai.extension.rotary import apply_rotary_emb
 from astrai.model.components.attention.common import (
     AttnFactory,
     scaled_dot_product_attention,

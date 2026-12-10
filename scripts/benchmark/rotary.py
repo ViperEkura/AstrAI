@@ -12,9 +12,8 @@ import statistics
 
 import torch
 
-from astrai.extension.backend.rotary import apply_rotary_emb
-from astrai.extension.runtime.context import op_backend
-from astrai.extension.runtime.loader import is_available
+from astrai.extension.rotary import apply_rotary_emb
+from astrai.extension.runtime import is_available, op_backend
 from astrai.performance import measure_operations
 
 

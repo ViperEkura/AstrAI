@@ -32,7 +32,7 @@ import torch
 import torch.nn.functional as F
 
 from astrai.extension import is_available, quantize
-from astrai.extension.kernel.gemm import gemm, probe, set_planner
+from astrai.extension.gemm import gemm, probe, set_planner
 from astrai.performance import measure_operations
 
 # GEMM shapes as (N, K) weight mats; M comes from --m-values.

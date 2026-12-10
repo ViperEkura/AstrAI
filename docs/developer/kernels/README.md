@@ -284,40 +284,38 @@ backend policy  --->  kernel wrappers  --->  loader  --->  compiled .so
 `kernel` must not import `backend`. This keeps direct kernel bindings independent
 of model, cache, fallback, and backend-selection policy.
 
-### Ops Layer
+### Operator Modules
 
-`astrai.extension.kernel` is the low-level boundary around compiled extensions:
+`astrai.extension` is organized vertically by operator (`attention/`, `mla/`,
+`gated_deltanet/`, `newton_schulz/`, `gemm/`, `float8/`, `rotary.py`, `swiglu.py`,
+`cross_entropy.py`), sharing one lightweight `astrai.extension.runtime` module:
 
-- Wrappers are stateless and bind directly to native `torch.ops.astrai.*`
-  operators via `require_op` (registered in C++ with `TORCH_LIBRARY_FRAGMENT`).
-- Wrappers validate kernel availability and raise `RuntimeError` when a
-  requested extension was not built.
-- Wrappers do not choose another implementation, gather KV cache entries, or
-  decide whether an input is supported by a backend.
-- Tests that specifically exercise a compiled kernel may import from
-  `astrai.extension.kernel`.
+- Native bindings wrap `torch.ops.astrai.*` via `require_op` (registered in
+  C++ with `TORCH_LIBRARY_FRAGMENT`) and raise `RuntimeError` when unbuilt.
+- Each operator owns its native bindings, Torch reference, and concrete
+  `Dispatcher` instance in one cohesive module or subpackage.
 
-Native attention tests can call the stateless compiled-kernel adapter:
+Native attention tests can call the CUDA adapter directly:
 
 ```python
-from astrai.extension.kernel.attention import attention
+from astrai.extension.attention.cuda import forward
 
-output = attention(q, k, v, mask=mask, is_causal=True)
+output = forward(q, k, v, mask=mask, is_causal=True)
 ```
 
-Model code uses the three public attention functions described in [Attention](attention.md).
+Model code uses the public attention entry point described in [Attention](attention.md).
 
 ### Operator dispatch
 
-`astrai.extension.runtime` owns the `ContextVar` selection and the abstract
-`OpSpec` and `OpDispatcher` contracts. Each operator has its own spec and
-dispatcher in `astrai.extension.backend`; there is no shared implementation
-registry. The spec records device, dtype, phase, backward need, and
-operator-specific capability facts for one forward call.
+`astrai.extension.runtime` owns compiled `.so` loading, `ContextVar` scoped
+selection (`op_backend`, `OpSelection`), and the concrete composition-based
+`Dispatcher`. Each operator registers a `Dispatcher` instance with its
+`Backend` predicates rather than subclassing per-operator spec/dispatcher
+hierarchies.
 
-Attention dispatches directly to module functions in `backend/attention/`.
-Rotary, SwiGLU, MLA and Gated DeltaNet each use their own dispatcher;
-SYRK/SYMM keep shape planning in `policy.newton_schulz`. Exact compiled
+Attention dispatches across `attention/{cuda,flash,native}.py`.
+Rotary, SwiGLU, MLA and Gated DeltaNet each instantiate their own `Dispatcher`;
+SYRK/SYMM keep shape planning in `astrai.extension.newton_schulz.plan`. Exact compiled
 operations remain in `kernel/`. An explicit argument or `op_backend(...)`
 context is strict when unsupported. `ASTR_OPS` and `set_op(...)` are soft
 process defaults.

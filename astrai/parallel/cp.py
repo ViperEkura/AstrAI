@@ -35,7 +35,7 @@ from torch import Tensor
 from torch.distributed.tensor.experimental import context_parallel
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from astrai.extension.runtime.context import snapshot_op_selection
+from astrai.extension.runtime import snapshot_op_selection
 from astrai.parallel.topology import ParallelTopology
 
 try:  # private torch module — torch may move or rename it between versions

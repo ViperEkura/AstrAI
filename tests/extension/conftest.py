@@ -3,10 +3,10 @@
 import pytest
 import torch
 
-import astrai.extension.runtime.context as context
+import astrai.extension.runtime as runtime
 from astrai.config.model_config import ModelConfig
-from astrai.extension import kernel
-from astrai.extension.runtime.loader import is_available
+from astrai.extension.gemm import binding as gemm_binding
+from astrai.extension.runtime import is_available
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 
 
@@ -18,19 +18,18 @@ def _reset_dispatch_state():
     configuration are process state; without this a test that touches
     them leaks into the next one.
     """
-    previous_selection = context._process_choices
+    previous_selection = runtime.get_process_choices()
     try:
         yield
     finally:
-        context._process_choices = previous_selection
-        context.invalidate_selection_cache()
+        runtime.reset_process_choices(previous_selection)
         if is_available("gemm"):
-            kernel.gemm.set_table("")
-            kernel.gemm.set_planner("")  # back to the shipped default
+            gemm_binding.set_table("")
+            gemm_binding.set_planner("")  # back to the shipped default
             # staging too: the planner prices per staging variant (gemm.cuh
             # cost_of branches on q.tma), so a test leaving tma disabled would
             # silently move every later probe to the cp.async cost form
-            kernel.gemm.set_staging(tma=True, mx=True)
+            gemm_binding.set_staging(tma=True, mx=True)
 
 
 CFG = dict(

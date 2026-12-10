@@ -11,14 +11,12 @@ import pytest
 import torch
 
 from astrai.config.model_config import ModelConfig
-from astrai.extension.backend.attention import torch as torch_backend
-from astrai.extension.backend.gdn import (
-    chunk_gated_delta_rule_varlen,
-    recurrent_gated_delta_rule,
+from astrai.extension.attention import native as torch_backend
+from astrai.extension.gated_deltanet import gdn_chunk as chunk_gated_delta_rule
+from astrai.extension.gated_deltanet import (
+    gdn_chunk_varlen as chunk_gated_delta_rule_varlen,
 )
-from astrai.extension.backend.gdn import (
-    gdn_chunk as chunk_gated_delta_rule,
-)
+from astrai.extension.gated_deltanet import recurrent_gated_delta_rule
 from astrai.model.components.attention import GDN, MLA
 from astrai.model.components.rope import RotaryEmbedding
 from astrai.model.components.vision import (

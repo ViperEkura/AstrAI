@@ -30,7 +30,8 @@ from typing import Dict, List, Optional, Tuple
 import click
 import torch
 
-from astrai.extension import kernel, plan
+from astrai.extension.gemm import binding as gemm_binding
+from astrai.extension.gemm import plan
 
 COMBOS = {
     "w16a16": (torch.bfloat16, torch.bfloat16),
@@ -97,10 +98,10 @@ def main(
 ):
     # A clean logic map: the shipped builtin rows, no runtime override or
     # injected tier shadowing them (model_capture's --check does the same).
-    kernel.gemm.set_table("")
+    gemm_binding.set_table("")
     plan.configure(rows="", tier="injected")
-    kernel.gemm.set_planner(planner)
-    names = kernel.gemm.tile_class_names()
+    gemm_binding.set_planner(planner)
+    names = gemm_binding.tile_class_names()
 
     rows_out: Optional[List[Dict]] = [] if csv_path is not None else None
     for combo in (c for c in combos.split(",") if c):
@@ -116,7 +117,7 @@ def main(
             for n in n_grid:
                 pick_by_k: Dict[Tuple[str, str], int] = {}
                 for k in k_grid:
-                    d = kernel.gemm.probe(m, n, k, act, weight)
+                    d = gemm_binding.probe(m, n, k, act, weight)
                     dec = (d["source"], recipe_name(d, names))
                     decisions[dec] += 1
                     pick_by_k[dec] = k
@@ -151,7 +152,7 @@ def main(
             for m in m_grid:
                 for n in n_grid:
                     for k in k_grid:
-                        d = kernel.gemm.probe(m, n, k, act, weight)
+                        d = gemm_binding.probe(m, n, k, act, weight)
                         rows_out.append(
                             {
                                 "combo": combo,
@@ -163,7 +164,7 @@ def main(
                                 "raster": d["raster"],
                             }
                         )
-    kernel.gemm.set_planner("")  # restore the shipped default
+    gemm_binding.set_planner("")  # restore the shipped default
     if rows_out is not None and csv_path is not None:
         with csv_path.open("w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(rows_out[0]))

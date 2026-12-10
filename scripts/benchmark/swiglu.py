@@ -11,9 +11,8 @@ import statistics
 
 import torch
 
-from astrai.extension.backend.swiglu import swiglu
-from astrai.extension.runtime.context import op_backend
-from astrai.extension.runtime.loader import is_available
+from astrai.extension.runtime import is_available, op_backend
+from astrai.extension.swiglu import swiglu
 from astrai.performance import measure_operations
 
 

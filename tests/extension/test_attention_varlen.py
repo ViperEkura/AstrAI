@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from astrai.extension import attention, op_backend
-from astrai.extension.runtime.loader import is_available
+from astrai.extension.runtime import is_available
 
 
 def compare_segments(device, dtype, dim, causal):

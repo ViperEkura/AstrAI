@@ -11,7 +11,7 @@ from typing import Callable, List, Optional, TypeVar
 
 import torch
 
-from astrai.extension.runtime.context import use_op_selection
+from astrai.extension.runtime import use_op_selection
 from astrai.inference.contracts import (
     FINISH_ABORTED,
     FINISH_CANCELLED,

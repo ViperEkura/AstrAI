@@ -12,16 +12,11 @@ import pytest
 import torch
 
 from astrai.extension import op_backend
-from astrai.extension.backend import gdn as backend
-from astrai.extension.backend.gdn import GDNStepDispatcher, gdn_step
-from astrai.extension.backend.gdn import (
-    gdn_chunk as chunk_gated_delta_rule,
-)
-from astrai.extension.backend.gdn import (
-    gdn_step as recurrent_gated_delta_rule_step,
-)
-from astrai.extension.runtime.loader import is_available
-from astrai.extension.runtime.operation import ExplicitSelectionError
+from astrai.extension.gated_deltanet import gdn_chunk as chunk_gated_delta_rule
+from astrai.extension.gated_deltanet import gdn_step, gdn_step_dispatcher
+from astrai.extension.gated_deltanet import gdn_step as recurrent_gated_delta_rule_step
+from astrai.extension.gated_deltanet import step as backend
+from astrai.extension.runtime import ExplicitSelectionError, is_available
 
 skip_no_step = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_available("gated_deltanet"),
@@ -132,7 +127,7 @@ def test_chained_kernel_steps_reproduce_a_single_chunked_pass():
 
 def test_cpu_selects_the_reference():
     q, k, v, g, beta, state = _inputs((1, 2, 8, 8), device="cpu")
-    selected = GDNStepDispatcher().dispatch(q, k, v, g, beta, state)
+    selected = gdn_step_dispatcher.select(q, k, v, g, beta, state)
     assert selected is backend._torch_step
 
 
@@ -140,9 +135,9 @@ def test_cpu_selects_the_reference():
 @skip_no_step
 def test_cuda_selects_the_kernel_and_an_explicit_choice_wins():
     inputs = _inputs((1, 2, 8, 8))
-    assert GDNStepDispatcher().dispatch(*inputs) is backend._cuda_step
+    assert gdn_step_dispatcher.select(*inputs) is backend._cuda_step
     with op_backend(gdn="torch"):
-        assert GDNStepDispatcher().dispatch(*inputs) is backend._torch_step
+        assert gdn_step_dispatcher.select(*inputs) is backend._torch_step
 
 
 @pytest.mark.cuda
@@ -151,7 +146,7 @@ def test_a_gradient_demand_falls_back_to_the_reference():
     """The kernel returns plain tensors, so it cannot serve an autograd call."""
     q, k, v, g, beta, state = _inputs((1, 2, 8, 8))
     q.requires_grad_(True)
-    assert GDNStepDispatcher().dispatch(q, k, v, g, beta, state) is backend._torch_step
+    assert gdn_step_dispatcher.select(q, k, v, g, beta, state) is backend._torch_step
 
 
 def test_cuda_cannot_be_forced_on_the_cpu_path():
@@ -178,15 +173,13 @@ def test_gate_grad_and_dtype_mismatch_fall_back():
     q, k, v, g, beta, state = _inputs((1, 2, 16, 16), dtype=torch.bfloat16)
     g_grad = g.clone().requires_grad_(True)
     assert (
-        GDNStepDispatcher().dispatch(q, k, v, g_grad, beta, state)
-        is backend._torch_step
+        gdn_step_dispatcher.select(q, k, v, g_grad, beta, state) is backend._torch_step
     )
     beta_grad = beta.clone().requires_grad_(True)
     assert (
-        GDNStepDispatcher().dispatch(q, k, v, g, beta_grad, state)
-        is backend._torch_step
+        gdn_step_dispatcher.select(q, k, v, g, beta_grad, state) is backend._torch_step
     )
     assert (
-        GDNStepDispatcher().dispatch(q, k, v, g.bfloat16(), beta, state)
+        gdn_step_dispatcher.select(q, k, v, g.bfloat16(), beta, state)
         is backend._torch_step
     )

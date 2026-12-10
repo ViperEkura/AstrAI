@@ -30,7 +30,8 @@ from typing import Dict
 import click
 import torch
 
-from astrai.extension import kernel, plan
+from astrai.extension.gemm import binding as gemm_binding
+from astrai.extension.gemm import plan
 
 _TUNE = Path(__file__).resolve().parent / "tune_plan_table.py"
 
@@ -137,7 +138,7 @@ def priced(
 def attach_resources(ctx, combo, m, n, k, batch, tma):
     da, db = tpt.COMBOS[combo]
     with plan.override(planner="heuristic", tma=tma, mx=False):
-        info = kernel.gemm.probe(m, n, k, da, db, batch=batch)
+        info = gemm_binding.probe(m, n, k, da, db, batch=batch)
     ctx["tma"] = info["tma"]
     ctx["batch"] = batch
     ctx["resources"] = {tuple(row[:3]): row for row in info["resources"]}
@@ -361,7 +362,7 @@ def main(results_json, rule, class_filter, check, staging):
                 tma=use_tma,
                 mx=False,
             ):
-                info = kernel.gemm.probe(m, n, k, da, db, batch=batch)
+                info = gemm_binding.probe(m, n, k, da, db, batch=batch)
             real = (info["cta"], info["k_stages"], info["k_tile"])
             got = tpt.RECIPES[picks[rule]] if picks[rule] else None
             checked += 1

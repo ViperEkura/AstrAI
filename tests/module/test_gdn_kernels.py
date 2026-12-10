@@ -9,9 +9,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from astrai.extension.backend.gdn import _to_heads_fp32, l2norm
-from astrai.extension.kernel.gdn import gdn_fwd
-from astrai.extension.runtime.loader import is_available
+from astrai.extension.gated_deltanet.chunk import _to_heads_fp32, gdn_fwd, l2norm
+from astrai.extension.runtime import is_available
 from astrai.model.components.attention import GDN
 
 pytestmark = pytest.mark.skipif(

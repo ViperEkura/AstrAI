@@ -7,7 +7,7 @@ import click
 import torch
 
 from astrai.config import ModelConfig
-from astrai.extension.runtime.context import op_backend
+from astrai.extension.runtime import op_backend
 from astrai.inference.core.cache import BlockPool, KVCacheManager
 from astrai.inference.core.request import Request
 from astrai.inference.frontend.engine import InferenceEngine

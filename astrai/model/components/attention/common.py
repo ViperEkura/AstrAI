@@ -5,7 +5,7 @@ from typing import Optional, Tuple
 import torch.nn as nn
 from torch import Tensor
 
-from astrai.extension.backend import attention
+from astrai.extension.attention import attention
 from astrai.factory import BaseFactory
 from astrai.model.kv_cache import DecodeKVCache, KVCache
 

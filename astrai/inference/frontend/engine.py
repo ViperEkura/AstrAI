@@ -26,7 +26,7 @@ from typing import (
 import torch
 import torch.nn as nn
 
-from astrai.extension.runtime.context import OpSelection
+from astrai.extension.runtime import OpSelection
 from astrai.inference.contracts import RequestError, TokenDelta
 from astrai.inference.core.cache import BlockPool
 from astrai.inference.core.engine import EngineCore

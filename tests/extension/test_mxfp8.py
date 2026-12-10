@@ -4,8 +4,8 @@ import pytest
 import torch
 
 from astrai.extension import quantize_mxfp8
-from astrai.extension.kernel.gemm import gemm
-from astrai.extension.runtime.loader import is_available
+from astrai.extension.gemm import gemm
+from astrai.extension.runtime import is_available
 
 skip_no_mx = pytest.mark.skipif(
     not torch.cuda.is_available()

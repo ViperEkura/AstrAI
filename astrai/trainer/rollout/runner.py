@@ -6,6 +6,7 @@ import torch
 from torch import Tensor
 
 from astrai.trainer.backend import WeightPublisher
+from astrai.trainer.rollout.batching import merge_rollout_results, slice_batch
 from astrai.trainer.rollout.generator import RolloutGenerator
 from astrai.trainer.rollout.types import (
     BaseRewardModel,
@@ -50,6 +51,9 @@ class RolloutRunner:
         max_policy_lag: Optional[int] = None,
         coordinator: Optional["AsyncRoundCoordinator"] = None,
         publishers: Sequence[WeightPublisher] = (),
+        dynamic_sampling: bool = False,
+        dynamic_sampling_max_retries: int = 3,
+        dynamic_sampling_min_std: float = 1e-6,
     ):
         if (coordinator is None and (generator is None or reward_model is None)) or (
             coordinator is not None
@@ -65,9 +69,20 @@ class RolloutRunner:
         self.generator = generator
         self.reward_model = reward_model
         self.rollout_interval = rollout_interval
+        if (
+            isinstance(dynamic_sampling_max_retries, bool)
+            or not isinstance(dynamic_sampling_max_retries, int)
+            or dynamic_sampling_max_retries <= 0
+        ):
+            raise ValueError("dynamic_sampling_max_retries must be a positive integer")
+        if dynamic_sampling_min_std < 0:
+            raise ValueError("dynamic_sampling_min_std must be non-negative")
         self.max_policy_lag = (
             rollout_interval - 1 if max_policy_lag is None else max_policy_lag
         )
+        self.dynamic_sampling = bool(dynamic_sampling)
+        self.dynamic_sampling_max_retries = dynamic_sampling_max_retries
+        self.dynamic_sampling_min_std = float(dynamic_sampling_min_std)
 
         self._cache: Optional[RolloutResult] = None
         self._cache_key = None
@@ -141,6 +156,93 @@ class RolloutRunner:
         rewards = _score_rewards(self.reward_model, raw)
         return RolloutResult.from_raw(raw, rewards.to(device=raw.prompts.device))
 
+    def _rollout_and_score(self, batch: Dict) -> RolloutResult:
+        raw = self.generator.generate(batch)
+        self._validate_policy_version(raw)
+        scored = self._score(raw)
+        if not self.dynamic_sampling or scored.rewards.shape[1] < 2:
+            return scored
+
+        total = scored.rewards.shape[0]
+        stds = scored.rewards.std(dim=-1, unbiased=False)
+        pending = [
+            idx
+            for idx, value in enumerate(stds.tolist())
+            if value <= self.dynamic_sampling_min_std
+        ]
+        if not pending:
+            return scored
+
+        # Map each prompt index -> (single_index, source_result, local_pos)
+        chosen: Dict[int, Tuple[int, RolloutResult]] = {
+            idx: (idx, scored) for idx in range(total)
+        }
+        for _ in range(self.dynamic_sampling_max_retries):
+            if not pending:
+                break
+            sub_batch = slice_batch(batch, pending, total)
+            sub_raw = self.generator.generate(sub_batch)
+            self._validate_policy_version(sub_raw)
+            if sub_raw.policy_version != scored.policy_version:
+                break
+            sub_scored = self._score(sub_raw)
+            sub_stds = sub_scored.rewards.std(dim=-1, unbiased=False).tolist()
+            still_pending = []
+            for local_idx, global_idx in enumerate(pending):
+                if sub_stds[local_idx] > self.dynamic_sampling_min_std:
+                    chosen[global_idx] = (local_idx, sub_scored)
+                else:
+                    still_pending.append(global_idx)
+            pending = still_pending
+
+        # Group chosen rows by their source RolloutResult to preserve order
+        grouped: Dict[int, Tuple[RolloutResult, list, list]] = {}
+        for global_idx, (local_idx, src) in chosen.items():
+            key = id(src)
+            if key not in grouped:
+                grouped[key] = (src, [], [])
+            grouped[key][1].append(global_idx)
+            grouped[key][2].append(local_idx)
+
+        parts = []
+        for src, global_indices, local_indices in grouped.values():
+            if len(local_indices) == src.rewards.shape[0] and local_indices == list(
+                range(src.rewards.shape[0])
+            ):
+                parts.append((global_indices, src))
+            else:
+                sliced_raw = RawRollout(
+                    prompts=src.prompts[local_indices],
+                    prompt_mask=src.prompt_mask[local_indices],
+                    responses=src.responses[local_indices],
+                    response_mask=src.response_mask[local_indices],
+                    logprobs_old=src.logprobs_old[local_indices],
+                    policy_version=src.policy_version,
+                    prompt_texts=[src.prompt_texts[i] for i in local_indices],
+                    response_texts=[src.response_texts[i] for i in local_indices],
+                    finish_reasons=[src.finish_reasons[i] for i in local_indices],
+                    messages=(
+                        [src.messages[i] for i in local_indices] if src.messages else []
+                    ),
+                    ground_truths=(
+                        [src.ground_truths[i] for i in local_indices]
+                        if src.ground_truths
+                        else []
+                    ),
+                    extra_info=(
+                        [src.extra_info[i] for i in local_indices]
+                        if src.extra_info
+                        else []
+                    ),
+                )
+                parts.append(
+                    (
+                        global_indices,
+                        RolloutResult.from_raw(sliced_raw, src.rewards[local_indices]),
+                    )
+                )
+        return merge_rollout_results(parts, total)
+
     def _validate_policy_version(
         self, result: RawRollout, *, live_version: Optional[int] = None
     ) -> None:
@@ -189,9 +291,7 @@ class RolloutRunner:
         if outcome is not None:
             return outcome
 
-        raw = self.generator.generate(batch)
-        self._validate_policy_version(raw)
-        scored = self._score(raw)
+        scored = self._rollout_and_score(batch)
         # Post-scoring check: reward scoring may call slow external services;
         # surface an over-lag policy move before the commit critical section.
         self._validate_policy_version(scored)

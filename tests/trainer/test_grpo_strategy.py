@@ -287,3 +287,90 @@ def test_after_update_refreshes_the_old_policy(grpo_strategy, with_old_model):
             strategy.old_model.parameters(), strategy.model.parameters(), strict=True
         ):
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_grpo_dr_grpo_fixed_norm_and_no_std_division(grpo_strategy):
+    strategy, device = grpo_strategy
+    dr = GRPOStrategy(
+        model=strategy.model,
+        device=device,
+        old_model=strategy.old_model,
+        ref_model=strategy.ref_model,
+        kl_coef=0.0,
+        loss_aggregation="dr_grpo",
+        loss_norm_tokens=16,
+        norm_adv_by_std=False,
+        executor=FakeExecutor(),
+    )
+    batch = _make_batch(
+        batch_size=2, group_size=4, prompt_len=4, response_len=6, device=device
+    )
+    # Prompt 0 has zero variance; prompt 1 has spread rewards
+    batch["rewards"] = torch.tensor(
+        [[1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 2.0, 2.0]], device=device
+    )
+    out = dr.compute_loss_output(batch)
+    assert torch.isfinite(out["loss"])
+    assert out["metrics"]["zero_var_group_ratio"] == pytest.approx(0.5)
+    # Microbatching with dr_grpo weights by valid sequence count -> exact match
+    micro = list(dr.loss_outputs(batch, microbatch_prompts=1))
+    assert len(micro) == 2
+    torch.testing.assert_close(
+        micro[0]["loss"] + micro[1]["loss"], out["loss"], atol=1e-5, rtol=1e-5
+    )
+
+
+def test_grpo_gspo_and_cispo_objectives(grpo_strategy):
+    strategy, device = grpo_strategy
+    batch = _make_batch(
+        batch_size=1, group_size=2, prompt_len=4, response_len=4, device=device
+    )
+    batch["rewards"] = torch.tensor([[0.0, 1.0]], device=device)
+    # Perturb old_model so ratio != 1 and triggers clipping
+    with torch.no_grad():
+        for p in strategy.old_model.parameters():
+            p.add_(1.5)
+
+    for loss_type in ("gspo", "cispo"):
+        s = GRPOStrategy(
+            model=strategy.model,
+            device=device,
+            old_model=strategy.old_model,
+            ref_model=strategy.ref_model,
+            kl_coef=0.0,
+            clip_eps=0.1,
+            policy_loss_type=loss_type,
+            executor=FakeExecutor(),
+        )
+        strategy.model.zero_grad(set_to_none=True)
+        out = s.compute_loss_output(batch)
+        assert torch.isfinite(out["loss"])
+        out["loss"].backward()
+        grad_norm = sum(
+            p.grad.abs().sum().item()
+            for p in strategy.model.parameters()
+            if p.grad is not None
+        )
+        assert grad_norm > 0.0
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"loss_aggregation": "dr_grpo"}, "loss_norm_tokens"),
+        ({"loss_aggregation": "dr_grpo", "loss_norm_tokens": 0}, "loss_norm_tokens"),
+        ({"policy_loss_type": "unknown"}, "policy_loss_type"),
+        ({"norm_adv_by_std": "yes"}, "norm_adv_by_std"),
+    ],
+)
+def test_grpo_rejects_invalid_stability_options(grpo_strategy, kwargs, match):
+    strategy, device = grpo_strategy
+    with pytest.raises((TypeError, ValueError), match=match):
+        GRPOStrategy(
+            model=strategy.model,
+            device=device,
+            old_model=strategy.old_model,
+            ref_model=strategy.ref_model,
+            executor=FakeExecutor(),
+            **kwargs,
+        )

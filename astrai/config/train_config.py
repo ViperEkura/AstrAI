@@ -175,11 +175,17 @@ class RolloutConfig(BaseConfig):
     top_k: int = 0
     top_p: float = 0.9
     max_tokens: int = 1024
+    ensure_token_closure: bool = False
+    thinking_budget: Optional[int] = None
+    dynamic_sampling: bool = False
+    dynamic_sampling_max_retries: int = 3
+    dynamic_sampling_min_std: float = 1e-6
     val_temperature: Optional[float] = None
     val_top_p: Optional[float] = None
     val_top_k: Optional[int] = None
     val_max_tokens: Optional[int] = None
     val_group_size: Optional[int] = None
+    val_thinking_budget: Optional[int] = None
     pool_seq_len: Optional[int] = None
     device: Optional[str] = None
     devices: List[str] = field(default_factory=list)
@@ -201,10 +207,13 @@ class RolloutConfig(BaseConfig):
     @field_validator(
         "interval",
         "max_tokens",
+        "thinking_budget",
+        "dynamic_sampling_max_retries",
         "rl_update_epochs",
         "async_train_microbatch_prompts",
         "val_max_tokens",
         "val_group_size",
+        "val_thinking_budget",
         "pool_seq_len",
         "rl_minibatch_prompts",
     )
@@ -232,7 +241,13 @@ class RolloutConfig(BaseConfig):
             raise ValueError(f"{info.field_name} must be in (0, 1], got {v}")
         return v
 
-    @field_validator("top_k", "max_policy_lag", "val_top_k", "val_temperature")
+    @field_validator(
+        "top_k",
+        "max_policy_lag",
+        "dynamic_sampling_min_std",
+        "val_top_k",
+        "val_temperature",
+    )
     def _validate_non_negative(cls, v, info: ValidationInfo):
         return _check_non_negative(v, info.field_name)
 
@@ -251,6 +266,7 @@ class RolloutConfig(BaseConfig):
             "val_top_k",
             "val_max_tokens",
             "val_group_size",
+            "val_thinking_budget",
         ):
             value = getattr(self, name)
             if value is not None:

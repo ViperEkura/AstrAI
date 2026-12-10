@@ -182,6 +182,8 @@ def configure_rollout(
         temperature=cfg.rollout.temperature,
         top_k=cfg.rollout.top_k,
         top_p=cfg.rollout.top_p,
+        ensure_token_closure=cfg.rollout.ensure_token_closure,
+        thinking_budget=cfg.rollout.thinking_budget,
     )
     if cfg.rollout.mode == "async_round":
         if str(getattr(inference_model.config, "ffn_type", "mlp")) == "moe":
@@ -254,4 +256,7 @@ def configure_rollout(
         rollout_interval=cfg.rollout.interval,
         max_policy_lag=cfg.rollout.max_policy_lag,
         publishers=publishers,
+        dynamic_sampling=cfg.rollout.dynamic_sampling,
+        dynamic_sampling_max_retries=cfg.rollout.dynamic_sampling_max_retries,
+        dynamic_sampling_min_std=cfg.rollout.dynamic_sampling_min_std,
     )

@@ -713,14 +713,80 @@ def clipped_policy_objective(
     return per_token_loss, metrics
 
 
+def gspo_policy_objective(
+    policy_logprobs: Tensor,
+    behavior_logprobs: Tensor,
+    advantages: Tensor,
+    token_masks: Tensor,
+    clip_eps_low: float,
+    clip_eps_high: float,
+) -> Tuple[Tensor, Dict[str, Tensor]]:
+    """Compute sequence-level importance-ratio clipped loss (GSPO).
+
+    Uses the length-normalized geometric mean ratio across valid response
+    tokens so clipping acts coherently at the sequence level under off-policy
+    updates.
+    """
+    mask = token_masks.float()
+    seq_len = mask.sum(dim=-1, keepdim=True).clamp(min=1.0)
+    seq_log_ratio = ((policy_logprobs - behavior_logprobs) * mask).sum(
+        dim=-1, keepdim=True
+    ) / seq_len
+    seq_ratio = torch.exp(seq_log_ratio.clamp(min=-20.0, max=20.0))
+    surr1 = seq_ratio * advantages
+    surr2 = torch.clamp(seq_ratio, 1 - clip_eps_low, 1 + clip_eps_high) * advantages
+    per_token_loss = -torch.min(surr1, surr2).expand_as(policy_logprobs)
+    metrics = _importance_ratio_metrics(
+        seq_ratio.expand_as(policy_logprobs), mask, clip_eps_low, clip_eps_high
+    )
+    return per_token_loss, metrics
+
+
+def cispo_policy_objective(
+    policy_logprobs: Tensor,
+    behavior_logprobs: Tensor,
+    advantages: Tensor,
+    token_masks: Tensor,
+    clip_eps_low: float,
+    clip_eps_high: float,
+) -> Tuple[Tensor, Dict[str, Tensor]]:
+    """Compute Clipped Importance Sampling Policy Optimization (CISPO) loss.
+
+    Clips only the detached importance weight instead of zeroing gradients on
+    clipped tokens, keeping policy gradients active for rare/high-ratio tokens.
+    """
+    log_ratio = (policy_logprobs - behavior_logprobs).clamp(min=-20.0, max=20.0)
+    ratio = torch.exp(log_ratio)
+    clipped_weight = torch.clamp(ratio, 1 - clip_eps_low, 1 + clip_eps_high).detach()
+    per_token_loss = -(clipped_weight * advantages * policy_logprobs)
+    metrics = _importance_ratio_metrics(ratio, token_masks, clip_eps_low, clip_eps_high)
+    return per_token_loss, metrics
+
+
 def reduce_masked_loss(
-    loss: Tensor, mask: Tensor, aggregation: str = "token"
+    loss: Tensor,
+    mask: Tensor,
+    aggregation: str = "token",
+    *,
+    norm_constant: Optional[int] = None,
 ) -> Tensor:
-    """Reduce masked per-token losses with token or per-sequence weighting."""
+    """Reduce masked token losses with token, sequence, or Dr.GRPO weighting."""
     mask = mask.float()
     if aggregation == "token":
         return (loss * mask).sum() / mask.sum().clamp(min=1.0)
     lengths = mask.sum(dim=-1)
     valid_sequences = lengths > 0
+    if aggregation == "dr_grpo":
+        if (
+            norm_constant is None
+            or isinstance(norm_constant, bool)
+            or not isinstance(norm_constant, int)
+            or norm_constant <= 0
+        ):
+            raise ValueError(
+                "norm_constant must be a positive integer when aggregation='dr_grpo'"
+            )
+        denom = valid_sequences.sum().clamp(min=1).to(loss.dtype) * float(norm_constant)
+        return (loss * mask).sum() / denom
     per_sequence = (loss * mask).sum(dim=-1) / lengths.clamp(min=1.0)
     return (per_sequence * valid_sequences).sum() / valid_sequences.sum().clamp(min=1)

@@ -7,7 +7,7 @@ from collections import deque
 from concurrent.futures import Future
 from contextlib import contextmanager
 from functools import wraps
-from typing import Any, Callable, List, Optional, TypeVar
+from typing import Any, Callable, List, Optional, Tuple, TypeVar
 
 import torch
 
@@ -550,6 +550,7 @@ class EngineLoop:
         return_logprobs: bool = False,
         return_details: bool = False,
         seeds: Optional[List[int]] = None,
+        caps_list: Optional[List[Tuple]] = None,
     ) -> List[Any]:
         """Generate a synchronous tokenized batch and restore original request order."""
         if seeds is not None and (
@@ -562,6 +563,8 @@ class EngineLoop:
             )
         ):
             raise ValueError("seeds must contain one integer in [0, 2**63) per request")
+        if caps_list is not None and len(caps_list) != len(prompt_ids_list):
+            raise ValueError("caps_list must contain one entry per request")
 
         base = sampling if sampling is not None else SamplingParams()
         resolved_temp = base.temperature if temperature is None else temperature
@@ -581,6 +584,7 @@ class EngineLoop:
             request = None
             if error is None and ids is not None:
                 req_seed = base.seed if seeds is None else seeds[index]
+                req_caps = base.caps if caps_list is None else tuple(caps_list[index])
                 request = Request(
                     f"batch_{uuid.uuid4().hex}",
                     ids,
@@ -592,6 +596,7 @@ class EngineLoop:
                         frequency_penalty=resolved_freq,
                         rep_window=resolved_rep,
                         seed=req_seed,
+                        caps=req_caps,
                     ),
                 )
             requests.append(request)

@@ -134,6 +134,8 @@ class SamplingParams(InferenceSamplingParams):
     top_k: int = 0
     max_tokens: int = 1024
     group_size: int = 8
+    ensure_token_closure: bool = False
+    thinking_budget: Optional[int] = None
 
     def to_inference_params(self) -> InferenceSamplingParams:
         return InferenceSamplingParams(

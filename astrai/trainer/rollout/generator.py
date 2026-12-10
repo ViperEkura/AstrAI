@@ -5,6 +5,12 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from astrai.inference.caps import (
+    BlockCap,
+    build_closure_caps,
+    discover_tag_pairs,
+    lookup_added_token_id,
+)
 from astrai.inference.types import GenerationResult
 from astrai.trainer.backend import RolloutBackend
 from astrai.trainer.rollout.types import _PAD, RawRollout, SamplingParams, T
@@ -31,6 +37,8 @@ class RolloutGenerator:
         self.backend = backend
         self.tokenizer = tokenizer
         self.params = params
+        self._tag_pairs = discover_tag_pairs(tokenizer)
+        self._im_start_id = lookup_added_token_id(tokenizer, "<|im_start|>")
         # Rollout tensors are handed to the training-side strategies on
         # this device; defaults to the backend's own (a no-op for a
         # colocated backend, a cross-device hop for a replica).
@@ -120,6 +128,40 @@ class RolloutGenerator:
         for ids in flat_prompt_ids:
             expanded_prompt_ids.extend([list(ids)] * G)
 
+        caps_kwargs: Dict = {}
+        if params.ensure_token_closure or params.thinking_budget is not None:
+            budgets = (
+                {"think": params.thinking_budget}
+                if params.thinking_budget is not None
+                else None
+            )
+            expanded_caps: List[Tuple] = []
+            for ids in flat_prompt_ids:
+                if params.ensure_token_closure:
+                    prompt_caps = build_closure_caps(
+                        self._tag_pairs,
+                        ids,
+                        im_start_id=self._im_start_id,
+                        budgets=budgets,
+                    )
+                else:
+                    think_pair = self._tag_pairs.get("think")
+                    if think_pair is None:
+                        raise ValueError(
+                            "tokenizer does not define <think>/</think> tag pair"
+                        )
+                    prompt_caps = (
+                        BlockCap(
+                            open_id=think_pair[0],
+                            close_id=think_pair[1],
+                            starts_open=True,
+                            max_tokens=params.thinking_budget,
+                            max_blocks=1,
+                        ),
+                    )
+                expanded_caps.extend([prompt_caps] * G)
+            caps_kwargs["caps_list"] = expanded_caps
+
         results = self.backend.generate(
             expanded_prompt_ids,
             max_tokens=params.max_tokens,
@@ -127,6 +169,7 @@ class RolloutGenerator:
             return_logprobs=True,
             return_details=True,
             **({"seeds": seeds} if seeds is not None else {}),
+            **caps_kwargs,
         )
         if len(results) != B * G:
             raise RuntimeError(

@@ -16,12 +16,20 @@ from astrai.trainer.strategy.factory import StrategyCapabilities, StrategyFactor
 from astrai.trainer.strategy.ops import (
     LossOutput,
     _truncation_metric,
+    cispo_policy_objective,
     clipped_policy_objective,
+    gspo_policy_objective,
     prepare_rollout_batch,
     reduce_masked_loss,
     rollout_result_to_batch,
     rollout_token_logprobs,
 )
+
+_POLICY_OBJECTIVES = {
+    "ppo": clipped_policy_objective,
+    "gspo": gspo_policy_objective,
+    "cispo": cispo_policy_objective,
+}
 
 
 def _validate_real(value: float, name: str, *, upper_lt_one: bool = False) -> float:
@@ -78,6 +86,9 @@ class GRPOStrategy(BaseStrategy):
         kl_coef: float = 0.01,
         group_size: int = 4,
         loss_aggregation: str = "token",
+        loss_norm_tokens: Optional[int] = None,
+        norm_adv_by_std: bool = True,
+        policy_loss_type: str = "ppo",
         overlong_max_len: Optional[int] = None,
         overlong_buffer_len: int = 0,
         overlong_penalty_scale: float = 1.0,
@@ -100,9 +111,37 @@ class GRPOStrategy(BaseStrategy):
             raise ValueError(
                 "clip_eps_high must be greater than or equal to clip_eps_low"
             )
-        if loss_aggregation not in {"token", "sequence"}:
-            raise ValueError("loss_aggregation must be 'token' or 'sequence'")
+        if loss_aggregation not in {"token", "sequence", "dr_grpo"}:
+            raise ValueError(
+                "loss_aggregation must be 'token', 'sequence', or 'dr_grpo'"
+            )
+        if loss_aggregation == "dr_grpo":
+            if (
+                loss_norm_tokens is None
+                or isinstance(loss_norm_tokens, bool)
+                or not isinstance(loss_norm_tokens, int)
+                or loss_norm_tokens <= 0
+            ):
+                raise ValueError(
+                    "loss_norm_tokens must be a positive integer when "
+                    "loss_aggregation='dr_grpo'"
+                )
+        elif loss_norm_tokens is not None and (
+            isinstance(loss_norm_tokens, bool)
+            or not isinstance(loss_norm_tokens, int)
+            or loss_norm_tokens <= 0
+        ):
+            raise ValueError("loss_norm_tokens must be a positive integer or None")
+        if not isinstance(norm_adv_by_std, bool):
+            raise TypeError("norm_adv_by_std must be a bool")
+        if policy_loss_type not in _POLICY_OBJECTIVES:
+            raise ValueError(
+                f"policy_loss_type must be one of {sorted(_POLICY_OBJECTIVES)}"
+            )
         self.loss_aggregation = loss_aggregation
+        self.loss_norm_tokens = loss_norm_tokens
+        self.norm_adv_by_std = norm_adv_by_std
+        self.policy_loss_type = policy_loss_type
         self.overlong_max_len, self.overlong_buffer_len = _validate_overlong_window(
             overlong_max_len, overlong_buffer_len
         )
@@ -175,9 +214,13 @@ class GRPOStrategy(BaseStrategy):
         )
         mean = rewards.mean(dim=-1, keepdim=True)
         std = rewards.std(dim=-1, keepdim=True, unbiased=False)
-        advantages = ((rewards - mean) / (std + eps)).unsqueeze(-1)
+        centered = rewards - mean
+        advantages = (
+            (centered / (std + eps)) if self.norm_adv_by_std else centered
+        ).unsqueeze(-1)
 
-        per_token_policy_loss, ratio_metrics = clipped_policy_objective(
+        objective_fn = _POLICY_OBJECTIVES[self.policy_loss_type]
+        per_token_policy_loss, ratio_metrics = objective_fn(
             policy_logprobs,
             old_logprobs,
             advantages,
@@ -194,6 +237,7 @@ class GRPOStrategy(BaseStrategy):
         metrics = {
             "policy_loss": policy_loss,
             "kl_loss": kl_penalty,
+            "zero_var_group_ratio": (std.squeeze(-1) <= 1e-6).float().mean(),
             **ratio_metrics,
             **_truncation_metric(batch.get("finish_reasons") or []),
         }
@@ -240,10 +284,15 @@ class GRPOStrategy(BaseStrategy):
             }
 
     def _reduce_token_loss(self, loss: Tensor, mask: Tensor) -> Tensor:
-        return reduce_masked_loss(loss, mask, self.loss_aggregation)
+        return reduce_masked_loss(
+            loss,
+            mask,
+            self.loss_aggregation,
+            norm_constant=self.loss_norm_tokens,
+        )
 
     def _response_count(self, masks: Tensor) -> int:
-        if self.loss_aggregation == "sequence":
+        if self.loss_aggregation in {"sequence", "dr_grpo"}:
             return int(masks.any(dim=-1).sum().item())
         return int(masks.sum().item())
 

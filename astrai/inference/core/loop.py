@@ -13,6 +13,7 @@ import torch
 
 from astrai.extension.runtime import use_op_selection
 from astrai.inference.cache import BlockPool
+from astrai.inference.caps import BlockCap
 from astrai.inference.core.request import Request, RequestStatus, validate_prompt_ids
 from astrai.inference.core.scheduler import Scheduler
 from astrai.inference.core.versioning import PolicyVersionGuard
@@ -316,7 +317,7 @@ class EngineLoop:
         if any(
             not r.prefill_complete
             or r.sampling.frequency_penalty
-            or bool(r.sampling.caps)
+            or any(not isinstance(c, BlockCap) for c in r.sampling.caps)
             or r.next_pos >= self.scheduler.max_seq_len
             or (r.max_tokens is not None and r.output_tokens + 1 >= r.max_tokens)
             for r in active

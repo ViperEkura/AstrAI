@@ -13,7 +13,7 @@ from astrai.inference.core.request import Request
 from astrai.inference.interface import ExecutionRequest, RequestIdentity
 from astrai.inference.types import SamplingParams
 from astrai.inference.worker.batch import _build_sampling_batch_info
-from astrai.inference.worker.sampler import apply_logit_caps, sample
+from astrai.inference.worker.sampler import BlockCapBatchState, apply_logit_caps, sample
 
 VOCAB = 32
 EOS = 2
@@ -275,3 +275,88 @@ def test_discover_tag_pairs_and_build_closure_caps():
     assert by_close[115] == BlockCap(
         open_id=114, close_id=115, starts_open=False, max_tokens=32, max_blocks=None
     )
+
+
+def test_block_cap_batch_state_and_apply_logit_caps_match_scalar():
+    think_cap = BlockCap(
+        open_id=THINK_START,
+        close_id=THINK_END,
+        starts_open=True,
+        max_tokens=3,
+        max_blocks=1,
+        eos_token_ids=(EOS,),
+    )
+    tool_cap = BlockCap(
+        open_id=TOOL_START,
+        close_id=TOOL_END,
+        starts_open=False,
+        max_tokens=2,
+        max_blocks=None,
+        eos_token_ids=(EOS,),
+    )
+    histories = [
+        [],
+        [5, THINK_END],
+        [],
+    ]
+    cap_lists = [
+        (think_cap, tool_cap),
+        (think_cap, tool_cap),
+        (),
+    ]
+    step_tokens = [
+        [5, TOOL_START, 7],
+        [6, 8, 9],
+        [7, 9, 4],
+        [THINK_END, TOOL_END, 5],
+        [TOOL_START, TOOL_START, 6],
+        [8, 9, 7],
+        [TOOL_END, TOOL_END, 8],
+    ]
+
+    reqs0 = [
+        _make_exec_req(caps=c, output_ids=tuple(h))
+        for c, h in zip(cap_lists, histories)
+    ]
+    state = BlockCapBatchState.from_requests(reqs0, "cpu", VOCAB)
+    assert state is not None
+
+    torch.manual_seed(0)
+    for step_idx, next_toks in enumerate(step_tokens):
+        reqs = [
+            _make_exec_req(caps=c, output_ids=tuple(h))
+            for c, h in zip(cap_lists, histories)
+        ]
+        logits = torch.randn(3, VOCAB)
+        ref = logits.clone()
+        for row, req in enumerate(reqs):
+            for cap in req.sampling.caps:
+                cap.apply(ref[row], req.output_ids)
+        assert torch.equal(state.apply(logits), ref), f"state mismatch at {step_idx}"
+        assert torch.equal(apply_logit_caps(logits, reqs), ref), (
+            f"fn mismatch at {step_idx}"
+        )
+
+        state.advance(torch.tensor(next_toks, dtype=torch.long))
+        for h, tok in zip(histories, next_toks):
+            h.append(tok)
+
+
+def test_sampling_meta_distinguishes_block_cap_and_custom_cap():
+    class CustomCap:
+        def with_eos(self, eos_token_ids):
+            return self
+
+        def apply(self, logits_row, output_ids, filter_value=-float("inf")):
+            logits_row[0] = filter_value
+
+    r_block = _make_exec_req(caps=(BlockCap(close_id=THINK_END),))
+    r_custom = _make_exec_req(caps=(CustomCap(),))
+
+    info_block = _build_sampling_batch_info([r_block], "cpu")
+    assert info_block.meta.has_caps is True
+    assert info_block.meta.has_custom_caps is False
+
+    info_custom = _build_sampling_batch_info([r_block, r_custom], "cpu")
+    assert info_custom.meta.has_caps is True
+    assert info_custom.meta.has_custom_caps is True

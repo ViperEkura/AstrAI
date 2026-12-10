@@ -9,8 +9,9 @@ from typing import Any, List, Optional
 import torch
 from torch import Tensor
 
+from astrai.inference.caps import BlockCap
 from astrai.inference.interface import ExecutionRequest
-from astrai.inference.worker.sampler import SamplingMeta
+from astrai.inference.worker.sampler import BlockCapBatchState, SamplingMeta
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ class DecodeSteadyState:
     task_sig: Any
     sampling_info: SamplingBatchInfo
     last_tokens: Optional[Tensor] = None
+    cap_state: Optional[BlockCapBatchState] = None
 
 
 def _build_sampling_batch_info(
@@ -98,6 +100,9 @@ def _build_sampling_batch_info(
         any_topp_lt1=any(tp < 1.0 for tp in top_ps),
         has_freq=any(f != 0.0 for f in freq_list),
         has_caps=any(bool(t.sampling.caps) for t in requests),
+        has_custom_caps=any(
+            not isinstance(c, BlockCap) for t in requests for c in t.sampling.caps
+        ),
     )
     temperatures = torch.tensor(temps, dtype=torch.float32, pin_memory=pin).to(
         device, non_blocking=True

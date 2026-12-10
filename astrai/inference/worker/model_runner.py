@@ -30,6 +30,7 @@ from astrai.inference.worker.pending import (
     ResultRing,
 )
 from astrai.inference.worker.sampler import (
+    BlockCapBatchState,
     apply_logit_caps,
     sample,
 )
@@ -382,7 +383,7 @@ class GPUModelRunner:
             if cache_valid
             else _build_sampling_batch_info(requests, self.device)
         )
-        if (info.meta.has_freq or info.meta.has_caps) and pending_same_batch:
+        if (info.meta.has_freq or info.meta.has_custom_caps) and pending_same_batch:
             # Frequency penalty subtracts per-token counts computed from the
             # host history (prompt tail + full output). With a pending step
             # in flight the histories are one step behind the device relay,
@@ -414,7 +415,16 @@ class GPUModelRunner:
             else:
                 input_ids = ws.fill_input_ids([t.input_token_id for t in requests])
             kv_cache = ws.bind(self.pool, requests)
-            self._decode_cache = DecodeSteadyState(task_sig, info)
+            cap_state: Optional[BlockCapBatchState] = None
+            if info.meta.has_caps and not info.meta.has_custom_caps:
+                if (
+                    cache_valid
+                    and cached.last_tokens is not None
+                    and cached.cap_state is not None
+                ):
+                    cap_state = cached.cap_state
+                    cap_state.advance(cached.last_tokens)
+            self._decode_cache = DecodeSteadyState(task_sig, info, cap_state=cap_state)
 
             with timer_ctx:
                 if use_graph:
@@ -433,8 +443,23 @@ class GPUModelRunner:
                     )
                 logits = outputs["logits"]
 
+            if (
+                info.meta.has_caps
+                and not info.meta.has_custom_caps
+                and cap_state is None
+            ):
+                cap_state = BlockCapBatchState.from_requests(
+                    requests, logits.device, logits.size(-1)
+                )
+                self._decode_cache.cap_state = cap_state
+
             pending = self._submit_sample(
-                logits, requests, return_logprobs, info=info, plan=plan
+                logits,
+                requests,
+                return_logprobs,
+                info=info,
+                plan=plan,
+                cap_state=cap_state,
             )
         self._result_ring.post(pending)
         self._decode_cache.last_tokens = pending.tokens
@@ -449,6 +474,7 @@ class GPUModelRunner:
         info: Optional[SamplingBatchInfo] = None,
         *,
         plan: SchedulerOutput,
+        cap_state: Optional[BlockCapBatchState] = None,
     ) -> PendingExecution:
         """Sample from ``logits`` into a :class:`PendingExecution`.
 
@@ -493,7 +519,7 @@ class GPUModelRunner:
             {"seeds": seeds} if any(seed is not None for seed in seeds) else {}
         )
         if info.meta.has_caps:
-            logits = apply_logit_caps(logits, requests)
+            logits = apply_logit_caps(logits, requests, cap_state=cap_state)
         result = sample(
             logits,
             temperature=info.temperatures,

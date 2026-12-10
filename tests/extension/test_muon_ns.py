@@ -179,3 +179,12 @@ def test_native_iteration_matches_python_dispatch(monkeypatch, batch_size):
     reference = module.newton_schulz(reference_input, COEFFICIENTS, 5, backend="auto")
     assert torch.equal(fused_input, reference_input)
     assert torch.equal(fused, reference)
+
+
+def test_auto_backend_uses_torch_path_for_cpu_tensors():
+    torch.manual_seed(151)
+    source = torch.randn((32, 64), device="cpu", dtype=torch.bfloat16)
+    actual = newton_schulz(source.clone(), COEFFICIENTS, 3, backend="auto")
+    expected = newton_schulz(source.clone(), COEFFICIENTS, 3, backend="torch")
+    assert actual.device.type == "cpu"
+    assert torch.equal(actual, expected)

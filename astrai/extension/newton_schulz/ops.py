@@ -343,7 +343,7 @@ def newton_schulz(
         if final is not None
         else update_op
     )
-    if backend == "auto" and cuda.is_available():
+    if backend == "auto" and x.is_cuda and cuda.is_available():
         choices = (
             _choice("syrk", first_gram),
             _choice("syrk", gram_op),

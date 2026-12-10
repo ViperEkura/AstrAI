@@ -44,7 +44,6 @@ def note_launch(a, b, a_scale, b_scale, trans_a, trans_b, bias) -> None:
 # win; anything unset falls to a one-time seed from the deprecated
 # ASTR_GEMM_* variables, never to a per-call env read. Sweeps toggle these
 # knobs between launches instead of rewriting the environment.
-# ---------------------------------------------------------------------------
 
 PLANNER_MODES = ("table", "hybrid", "model", "heuristic")
 ROW_TIERS = ("override", "injected")
@@ -52,7 +51,6 @@ ROW_TIERS = ("override", "injected")
 Rows = Union[str, Path]
 
 
-# ---------------------------------------------------------------------------
 # The plan surface: one value (``plan.config``), one writer
 # (``plan.configure``), one scope (``plan.override``) — over the same bindings
 # the legacy ``set_*`` / ``state`` / ``probe`` / ``facts`` functions call.
@@ -60,7 +58,6 @@ Rows = Union[str, Path]
 # those keys); the records here are for new code and stay answerable to the
 # old idioms — attribute access, ``d["key"]``, ``row[3]`` and 12-tuple
 # unpacking all work — so a call site migrates one line at a time.
-# ---------------------------------------------------------------------------
 
 
 class _Record:

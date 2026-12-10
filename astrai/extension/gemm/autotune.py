@@ -34,7 +34,6 @@ def _dtype_of(name: str):
     return getattr(torch, name.removeprefix("torch."))
 
 
-# ---------------------------------------------------------------------------
 # Runtime autotuner: humming's prepare-time dispatch, AOT form. The run
 # path stays a row lookup in C++; this half only fills holes the AOT table
 # structurally cannot — shapes nothing else owns get a one-time candidate
@@ -47,7 +46,6 @@ def _dtype_of(name: str):
 # Deliberately NOT runtime-tuned: shapes the builtin table or a set_table
 # override already serves, and any shape while an override table owns the
 # source (candidate forcing would not take and measurements would lie).
-# ---------------------------------------------------------------------------
 
 ENV_CACHE_DIR = "ASTR_GEMM_TUNE_DIR"
 ENV_MAX_SHAPES = "ASTR_GEMM_TUNE_MAX_SHAPES"

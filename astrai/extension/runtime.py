@@ -20,9 +20,7 @@ from astrai import envs
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
 # Compiled TORCH_LIBRARY discovery & loading
-# ---------------------------------------------------------------------------
 
 _LIB_DIR = os.path.dirname(__file__)
 
@@ -124,9 +122,7 @@ def require_op(name: str, op_name: str):
     return _unavailable
 
 
-# ---------------------------------------------------------------------------
 # Scoped operator backend selection (ContextVar + soft process defaults)
-# ---------------------------------------------------------------------------
 
 _BUILTIN_OPERATIONS = (
     "attention",
@@ -384,9 +380,7 @@ def selection_cache_token(
     return None if choice is not None else _state.revision
 
 
-# ---------------------------------------------------------------------------
 # Concrete, composition-based operator backend dispatcher
-# ---------------------------------------------------------------------------
 
 
 def _always_supported(*_: Any, **__: Any) -> bool:

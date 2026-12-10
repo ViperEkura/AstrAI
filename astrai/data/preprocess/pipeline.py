@@ -7,42 +7,29 @@ dispatched by configuration keys.
 
 Record iteration, mask building, primary-id extraction and per-key
 accumulation are shared with :class:`TokenizeTransform` via the
-:mod:`astrai.preprocessing.core` helpers.
+:mod:`astrai.data.preprocess.core` helpers.
 """
 
-import json
 import logging
 import os
 from collections import defaultdict
-from itertools import chain
 from typing import Dict, List, Optional
 
 import torch
 import tqdm
 
 from astrai.config.preprocess_config import PipelineConfig
-from astrai.preprocessing.builder import render_batch, render_item
-from astrai.preprocessing.core import (
+from astrai.data.io import iter_json_records, save_shard
+from astrai.data.preprocess.builder import render_batch, render_item
+from astrai.data.preprocess.core import (
     accumulate_record,
     prepare_sequences,
     primary_ids,
-    save_shard,
+    to_per_record_tensors,
 )
 from astrai.tokenize import AutoTokenizer
 
 logger = logging.getLogger(__name__)
-
-_STR_TO_DTYPE: Dict[str, torch.dtype] = {
-    "bool": torch.bool,
-    "uint8": torch.uint8,
-    "int8": torch.int8,
-    "int16": torch.int16,
-    "int32": torch.int32,
-    "int64": torch.int64,
-    "float16": torch.float16,
-    "float32": torch.float32,
-    "float64": torch.float64,
-}
 
 
 def filter_by_length(text: str, min_len: int = 50, max_len: int = 2_000_000) -> bool:
@@ -179,19 +166,7 @@ class Pipeline:
 
     def _iter_items(self):
         for path in self.paths:
-            with open(path, "r", encoding="utf-8") as f:
-                if path.endswith(".json"):
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        yield data
-                    elif isinstance(data, list):
-                        yield from data
-                else:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        yield json.loads(line)
+            yield from iter_json_records(path)
 
     def _iter_batches(self, batch_size: int):
         batch_size = max(1, batch_size)
@@ -227,34 +202,6 @@ class Pipeline:
             )
 
     def _to_tensors(self, keys: Dict[str, List]) -> Dict[str, List[torch.Tensor]]:
-        """Convert packed per-key id lists to tensors.
-
-        Honours ``config.output.dtype`` overrides per key; falls back to
-        ``int32``.  Handles three shapes (see
-        :func:`astrai.preprocessing.core.to_per_record_tensors` for the
-        equivalent online-path helper):
-        - ``List[int]`` per record → one tensor per record.
-        - ``List[List[int]]`` per record (GRPO responses/masks) → one tensor
-          per record, inner lists flattened.
-        - ``List[int]`` for the whole shard (pre-packed keys) → single tensor.
-        """
-        tensors: Dict[str, List[torch.Tensor]] = {}
-        for key, ids_list in keys.items():
-            dt = _STR_TO_DTYPE.get(
-                self.config.output.dtype.get(key, "int32"), torch.int32
-            )
-            if ids_list and isinstance(ids_list[0], list):
-                tensors[key] = [
-                    torch.tensor(
-                        list(chain.from_iterable(ids))
-                        if ids and isinstance(ids[0], list)
-                        else ids,
-                        dtype=dt,
-                    )
-                    for ids in ids_list
-                ]
-            else:
-                tensors[key] = [
-                    torch.tensor(list(chain.from_iterable(ids_list)), dtype=dt)
-                ]
-        return tensors
+        return to_per_record_tensors(
+            keys, dtypes=self.config.output.dtype, flatten_nested=True
+        )

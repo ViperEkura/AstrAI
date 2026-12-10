@@ -8,11 +8,11 @@ import torch
 from torch.utils.data import DataLoader
 
 from astrai.config.preprocess_config import PipelineConfig
-from astrai.dataset import DatasetFactory, dpo_collate_fn
-from astrai.dataset.storage import MmapStore
+from astrai.data import DatasetFactory, dpo_collate_fn
+from astrai.data.dataset.storage import MmapStore
+from astrai.data.preprocess.core import save_shard
+from astrai.data.preprocess.pipeline import Pipeline
 from astrai.model import AutoRegressiveLM
-from astrai.preprocessing.core import save_shard
-from astrai.preprocessing.pipeline import Pipeline
 from astrai.serialization import save_bin
 from astrai.trainer.strategy import DPOStrategy
 from tests.support.data import make_dpo_chat_config
@@ -413,7 +413,7 @@ def test_bin_load_preserves_discovery_order(tmp_path, monkeypatch):
         )
         paths.append(str(path / "meta.json"))
     monkeypatch.setattr(
-        "astrai.dataset.storage.glob.glob",
+        "astrai.data.dataset.storage.glob.glob",
         lambda *args, **kwargs: [paths[2], paths[0], paths[1]],
     )
     store = MmapStore(window_size=3)

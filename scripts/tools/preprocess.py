@@ -3,7 +3,7 @@
 import click
 
 from astrai.config.preprocess_config import PipelineConfig
-from astrai.preprocessing.pipeline import Pipeline
+from astrai.data.preprocess.pipeline import Pipeline
 
 
 @click.command(

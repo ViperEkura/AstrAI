@@ -9,11 +9,11 @@ import pytest
 from tokenizers import decoders
 
 from astrai.config.preprocess_config import InputConfig, PipelineConfig
-from astrai.dataset import DatasetFactory, sft_collate_fn
+from astrai.data import DatasetFactory, sft_collate_fn
+from astrai.data.preprocess.builder import render_batch, render_item
+from astrai.data.preprocess.pipeline import Pipeline
 from astrai.inference.server.openai import ChatCompletionRequest, OpenAIResponseBuilder
 from astrai.inference.server.tool_parser import SimpleJsonToolParser
-from astrai.preprocessing.builder import render_batch, render_item
-from astrai.preprocessing.pipeline import Pipeline
 from astrai.tokenize import AutoTokenizer, ChatTemplate
 from tests.support.tokenizers import build_test_tokenizer
 

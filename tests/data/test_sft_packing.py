@@ -7,11 +7,11 @@ import torch
 from torch.utils.data import DataLoader
 
 from astrai.config.preprocess_config import PipelineConfig
-from astrai.dataset import DatasetFactory, sft_collate_fn
+from astrai.data import DatasetFactory, sft_collate_fn
+from astrai.data.preprocess.core import accumulate_record
+from astrai.data.preprocess.packing import pack_sequences, plan_bfd
+from astrai.data.preprocess.pipeline import Pipeline
 from astrai.model import AutoRegressiveLM
-from astrai.preprocessing.core import accumulate_record
-from astrai.preprocessing.packing import pack_sequences, plan_bfd
-from astrai.preprocessing.pipeline import Pipeline
 from astrai.serialization import save_bin
 from astrai.trainer.strategy import SFTStrategy, make_doc_boundary_mask
 from tests.support.models import make_tiny_config

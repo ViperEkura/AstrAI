@@ -8,9 +8,10 @@ import torch
 from torch import Tensor
 from torch.utils.data import Dataset
 
-from astrai.dataset.collate import dpo_collate_fn, grpo_collate_fn, sft_collate_fn
-from astrai.dataset.storage import Store, StoreFactory, detect_format
-from astrai.dataset.transforms import build_jsonl_transform, dpo_processor
+from astrai.data.dataset.collate import dpo_collate_fn, grpo_collate_fn, sft_collate_fn
+from astrai.data.dataset.storage import Store, StoreFactory
+from astrai.data.io import detect_format
+from astrai.data.transform import build_jsonl_transform, dpo_processor
 from astrai.factory import BaseFactory
 from astrai.tokenize import AutoTokenizer
 

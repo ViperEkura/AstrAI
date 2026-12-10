@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from astrai.config import ComponentSpec
-from astrai.dataset import GlobalBatchSampler, RDSampler
+from astrai.data import GlobalBatchSampler, RDSampler
 from astrai.parallel.topology import ParallelTopology
 from astrai.serialization import Checkpoint
 from astrai.trainer.callbacks import TrainCallback

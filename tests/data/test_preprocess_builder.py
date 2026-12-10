@@ -5,7 +5,7 @@ from astrai.config.preprocess_config import (
     PipelineConfig,
     ProcessingConfig,
 )
-from astrai.preprocessing.core import prepare_sequences
+from astrai.data.preprocess.core import prepare_sequences
 from tests.support.data import (
     TEXT_SECTIONS,
     make_dpo_chat_config,
@@ -302,7 +302,7 @@ def test_grpo_single_reward(chat_tokenizer, builder):
 
 
 def test_accumulate_record_pairs_multi_output_masks():
-    from astrai.preprocessing.core import accumulate_record, primary_ids
+    from astrai.data.preprocess.core import accumulate_record, primary_ids
 
     bucket = {}
     rec0 = {"chosen": [1, 2, 3], "rejected": [4, 5, 6, 7, 8]}

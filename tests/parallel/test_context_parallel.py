@@ -14,7 +14,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from astrai.dataset import RDSampler
+from astrai.data import RDSampler
 from astrai.extension import op_backend
 from astrai.parallel.cp import CPState, CPStrategy, LossReduction
 from astrai.parallel.setup import spawn_parallel_fn

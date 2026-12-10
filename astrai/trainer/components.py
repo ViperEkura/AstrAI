@@ -14,7 +14,7 @@ from torch.utils.data import DataLoader, Dataset, random_split
 
 from astrai.config.model_config import ModelConfig
 from astrai.config.train_config import ComponentSpec, PrecisionConfig, TrainConfig
-from astrai.dataset import (
+from astrai.data import (
     DatasetFactory,
     GlobalBatchSampler,
     RDSampler,

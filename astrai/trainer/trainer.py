@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from astrai.config import TrainConfig
-from astrai.dataset import GlobalBatchSampler
+from astrai.data import GlobalBatchSampler
 from astrai.parallel.executor.gradients import parameter_gradient
 from astrai.parallel.setup import agree_stop, get_rank, spawn_parallel_fn
 from astrai.trainer.callbacks import (

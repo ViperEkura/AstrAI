@@ -2,7 +2,6 @@
 
 import bisect
 import glob
-import json
 import logging
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -11,48 +10,11 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 import torch
 from torch import Tensor
 
+from astrai.data.io import read_jsonl
 from astrai.factory import BaseFactory
 from astrai.serialization import load_bin, load_bin_offsets
 
 logger = logging.getLogger(__name__)
-
-
-def detect_format(load_path: str) -> str:
-    """Auto-detect storage format ("bin" or "jsonl") from a file or directory."""
-    root = Path(load_path)
-    if root.is_file():
-        suffix = root.suffix.lower()
-        if suffix == ".jsonl":
-            return "jsonl"
-        raise ValueError(f"Unsupported file format: {suffix}")
-
-    bin_files = glob.glob(str(root / "**" / "*.bin"), recursive=True)
-    if bin_files:
-        has_meta = (root / "meta.json").exists() or bool(
-            glob.glob(str(root / "**" / "meta.json"), recursive=True)
-        )
-        if has_meta:
-            return "bin"
-    if glob.glob(str(root / "**" / "*.jsonl"), recursive=True):
-        return "jsonl"
-    raise FileNotFoundError(f"No supported data files found at {load_path}")
-
-
-def _read_jsonl(root: Path) -> List[Dict]:
-    """Read raw records in sorted file order, skipping empty or malformed lines."""
-    records: List[Dict] = []
-    paths = [root] if root.is_file() else sorted(root.glob("*.jsonl"))
-    for path in paths:
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    records.append(json.loads(line))
-                except json.JSONDecodeError:
-                    logger.warning("Failed to parse JSON line in %s, skipping", path)
-    return records
 
 
 class Store(ABC):
@@ -366,7 +328,7 @@ class JsonlStore(Store):
 
     def load(self, path: str, transform=None, processor=None, **kwargs):
         self._load_path = path
-        self._records = _read_jsonl(Path(path))
+        self._records = read_jsonl(path)
 
         if processor is not None:
             self._processor = processor

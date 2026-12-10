@@ -30,7 +30,12 @@ import torch.nn as nn
 
 from astrai.extension.runtime import OpSelection
 from astrai.inference.cache import BlockPool
-from astrai.inference.caps import BlockCap, LogitCap
+from astrai.inference.caps import (
+    BlockCap,
+    LogitCap,
+    build_closure_caps,
+    discover_tag_pairs,
+)
 from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import encode_one
 from astrai.inference.engine.processor import (
@@ -90,6 +95,8 @@ class InferenceEngine:
         self._core.set_event_sink(self._tracker)
         self._max_seq_len = int(core.max_seq_len)
         self._input_processor = InputProcessor(tokenizer, self._max_seq_len)
+        self._tag_pairs = discover_tag_pairs(tokenizer)
+        self._im_start_id = self._encode_single_tag("<|im_start|>", required=False)
 
         self._core.start()
 
@@ -168,6 +175,22 @@ class InferenceEngine:
             max_blocks=max_blocks,
         )
 
+    def build_closure_caps(
+        self,
+        prompt_ids: Sequence[int],
+        *,
+        budgets: Optional[Dict[str, int]] = None,
+        max_blocks: Optional[Dict[str, Optional[int]]] = None,
+    ) -> Tuple[BlockCap, ...]:
+        """Auto-build :class:`BlockCap` instances for all paired tags in the tokenizer."""
+        return build_closure_caps(
+            self._tag_pairs,
+            prompt_ids,
+            im_start_id=self._im_start_id,
+            budgets=budgets,
+            max_blocks=max_blocks,
+        )
+
     def _submit_processed(
         self,
         processed: List[ProcessedInput],
@@ -181,10 +204,9 @@ class InferenceEngine:
         frequency_penalty: float = 0.0,
         rep_window: int = 64,
         caps: Optional[Sequence[LogitCap]] = None,
+        ensure_token_closure: bool = False,
+        cap_budgets: Optional[Dict[str, int]] = None,
         thinking_budget: Optional[int] = None,
-        enforce_thinking_closure: bool = False,
-        tool_call_budget: Optional[int] = None,
-        enforce_tool_call_closure: bool = False,
         **generation_kwargs,
     ):
         """Register every consumer before admitting the prepared requests."""
@@ -193,13 +215,17 @@ class InferenceEngine:
             if caps is not None
             else (sampling.caps if sampling is not None else ())
         )
-        if enforce_thinking_closure or thinking_budget is not None:
+        budgets: Dict[str, int] = dict(cap_budgets or {})
+        if thinking_budget is not None:
+            budgets.setdefault("think", thinking_budget)
+        if ensure_token_closure:
+            prompt_ids = processed[0].prompt_ids if processed else ()
+            resolved_caps.extend(
+                self.build_closure_caps(prompt_ids, budgets=budgets or None)
+            )
+        elif thinking_budget is not None:
             resolved_caps.append(
                 self.build_thinking_cap(max_thinking_tokens=thinking_budget)
-            )
-        if enforce_tool_call_closure or tool_call_budget is not None:
-            resolved_caps.append(
-                self.build_tool_call_cap(max_tool_call_tokens=tool_call_budget)
             )
         request_ids = [item.request_id for item in processed]
         for request_id in request_ids:

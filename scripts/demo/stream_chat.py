@@ -155,9 +155,7 @@ def parse_args():
     p.add_argument("--raw", action="store_true")
     p.add_argument("--enable-thinking", action=BooleanOptionalAction, default=False)
     p.add_argument("--thinking-budget", type=int, default=0)
-    p.add_argument(
-        "--enforce-thinking-closure", action=BooleanOptionalAction, default=True
-    )
+    p.add_argument("--ensure-token-closure", action=BooleanOptionalAction, default=True)
     p.add_argument("--tools", type=Path, default=None)
     p.add_argument("--demo-tools", action="store_true")
     p.add_argument("--auto-approve", action="store_true")
@@ -283,13 +281,11 @@ async def run_chat(args):
                     break
 
                 extra: Dict[str, Any] = {}
-                if hasattr(engine, "build_block_cap"):
-                    if think_on and args.enforce_thinking_closure:
-                        extra["enforce_thinking_closure"] = True
-                        if budget is not None:
-                            extra["thinking_budget"] = budget
-                    if tools_on:
-                        extra["enforce_tool_call_closure"] = True
+                if hasattr(engine, "build_closure_caps"):
+                    if args.ensure_token_closure:
+                        extra["ensure_token_closure"] = True
+                    if think_on and budget is not None:
+                        extra["thinking_budget"] = budget
 
                 dec, pieces = StreamDecoder(tok), []
                 in_th, saw_th, th_nl, saw_answer = think_on, False, 0, False

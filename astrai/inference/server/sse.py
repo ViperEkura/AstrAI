@@ -114,6 +114,7 @@ class ProtocolHandler:
             top_k=self.request.top_k,
             frequency_penalty=getattr(self.request, "frequency_penalty", 0.0),
             stop_sequences=stop_sequences,
+            ensure_token_closure=True,
         )
 
         if self.request.stream:

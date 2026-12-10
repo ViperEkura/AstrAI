@@ -1,9 +1,12 @@
 """Decoding-time logit caps for structured block closure and token budgets."""
 
+import re
 from dataclasses import dataclass, replace
-from typing import Optional, Protocol, Sequence, Tuple, runtime_checkable
+from typing import Dict, Mapping, Optional, Protocol, Sequence, Tuple, runtime_checkable
 
 from torch import Tensor
+
+_OPEN_TAG_RE = re.compile(r"^<([A-Za-z0-9_]+)>$")
 
 
 @runtime_checkable
@@ -109,3 +112,84 @@ class BlockCap:
                 and 0 <= self.open_id < vocab
             ):
                 logits_row[self.open_id] = filter_value
+
+
+def _added_token_map(tokenizer) -> Dict[str, int]:
+    """Extract ``{content: token_id}`` from AstrAI or HuggingFace tokenizers."""
+    if hasattr(tokenizer, "get_added_vocab"):
+        return {str(k): int(v) for k, v in tokenizer.get_added_vocab().items()}
+    inner = getattr(tokenizer, "_tokenizer", None)
+    if inner is not None and hasattr(inner, "get_added_tokens_decoder"):
+        return {
+            str(tok.content): int(tid)
+            for tid, tok in inner.get_added_tokens_decoder().items()
+        }
+    return {}
+
+
+def discover_tag_pairs(tokenizer) -> Dict[str, Tuple[int, int]]:
+    """Discover all single-token ``<name>`` / ``</name>`` pairs in ``tokenizer``."""
+    added = _added_token_map(tokenizer)
+    pairs: Dict[str, Tuple[int, int]] = {}
+    for content, open_id in sorted(added.items(), key=lambda kv: kv[1]):
+        match = _OPEN_TAG_RE.match(content)
+        if match is None:
+            continue
+        name = match.group(1)
+        close_id = added.get(f"</{name}>")
+        if close_id is not None and close_id != open_id:
+            pairs[name] = (open_id, close_id)
+    return pairs
+
+
+def _is_unclosed_in_tail(tail_ids: Sequence[int], open_id: int, close_id: int) -> bool:
+    in_block = False
+    for tid in tail_ids:
+        if in_block:
+            if tid == close_id:
+                in_block = False
+        elif tid == open_id:
+            in_block = True
+    return in_block
+
+
+def build_closure_caps(
+    tag_pairs: Mapping[str, Tuple[int, int]],
+    prompt_ids: Sequence[int],
+    *,
+    im_start_id: Optional[int] = None,
+    budgets: Optional[Mapping[str, int]] = None,
+    max_blocks: Optional[Mapping[str, Optional[int]]] = None,
+) -> Tuple[BlockCap, ...]:
+    """Build :class:`BlockCap` instances for all discovered paired tags.
+
+    Only the tail after the last ``im_start_id`` (when present) is inspected to
+    determine ``starts_open``, preventing user-supplied text in earlier turns
+    from falsely marking a block as pre-opened.
+    """
+    if not tag_pairs:
+        return ()
+    tail: Sequence[int] = prompt_ids
+    if im_start_id is not None:
+        for idx in range(len(prompt_ids) - 1, -1, -1):
+            if prompt_ids[idx] == im_start_id:
+                tail = prompt_ids[idx + 1 :]
+                break
+    caps = []
+    for name, (open_id, close_id) in tag_pairs.items():
+        starts_open = _is_unclosed_in_tail(tail, open_id, close_id)
+        budget = budgets.get(name) if budgets else None
+        if max_blocks is not None and name in max_blocks:
+            blocks = max_blocks[name]
+        else:
+            blocks = 1 if starts_open else None
+        caps.append(
+            BlockCap(
+                open_id=open_id,
+                close_id=close_id,
+                starts_open=starts_open,
+                max_tokens=budget,
+                max_blocks=blocks,
+            )
+        )
+    return tuple(caps)

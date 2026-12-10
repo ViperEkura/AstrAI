@@ -3,7 +3,12 @@
 import pytest
 import torch
 
-from astrai.inference.caps import BlockCap, LogitCap
+from astrai.inference.caps import (
+    BlockCap,
+    LogitCap,
+    build_closure_caps,
+    discover_tag_pairs,
+)
 from astrai.inference.core.request import Request
 from astrai.inference.interface import ExecutionRequest, RequestIdentity
 from astrai.inference.types import SamplingParams
@@ -228,3 +233,45 @@ def test_block_cap_with_eos_preserves_explicit_and_fills_empty():
     bound = cap.with_eos((EOS,))
     assert bound.eos_token_ids == (EOS,)
     assert bound.with_eos((99,)).eos_token_ids == (EOS,)
+
+
+def test_discover_tag_pairs_and_build_closure_caps():
+    class FakeTokenizer:
+        def get_added_vocab(self):
+            return {
+                "<|im_start|>": 100,
+                "<|im_end|>": 101,
+                "<think>": 110,
+                "</think>": 111,
+                "<tool_call>": 112,
+                "</tool_call>": 113,
+                "<search>": 114,
+                "</search>": 115,
+                "<orphan>": 116,
+            }
+
+    pairs = discover_tag_pairs(FakeTokenizer())
+    assert pairs == {
+        "think": (110, 111),
+        "tool_call": (112, 113),
+        "search": (114, 115),
+    }
+
+    # Earlier user turn contains an unclosed <tool_call>, but assistant turn only opens <think>.
+    prompt_ids = [100, 1, 112, 2, 101, 100, 3, 110]
+    caps = build_closure_caps(
+        pairs,
+        prompt_ids,
+        im_start_id=100,
+        budgets={"think": 64, "search": 32},
+    )
+    by_close = {c.close_id: c for c in caps}
+    assert by_close[111] == BlockCap(
+        open_id=110, close_id=111, starts_open=True, max_tokens=64, max_blocks=1
+    )
+    assert by_close[113] == BlockCap(
+        open_id=112, close_id=113, starts_open=False, max_tokens=None, max_blocks=None
+    )
+    assert by_close[115] == BlockCap(
+        open_id=114, close_id=115, starts_open=False, max_tokens=32, max_blocks=None
+    )

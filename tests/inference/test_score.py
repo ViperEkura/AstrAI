@@ -125,3 +125,22 @@ def test_loglikelihood_batched_engine_matches_raw_model(engine):
     assert len(eng_scores) == len(raw_scores)
     for got, expected in zip(eng_scores, raw_scores):
         assert got == pytest.approx(expected, abs=2e-3)
+
+
+def test_loglikelihood_batched_overlong_continuation_and_unscorable(engine):
+    import math
+
+    from astrai.evaluation.utils import loglikelihood_batched
+
+    device = str(next(engine.model.parameters()).device)
+    pairs = [
+        ([1, 2], [3, 4, 5, 6, 7, 8]),  # continuation longer than max_len=4
+        ([1, 2], []),  # empty continuation -> -inf
+        ([], [5]),  # single token with no context -> -inf
+    ]
+    raw_scores = loglikelihood_batched(engine.model, pairs, device, max_model_len=4)
+    eng_scores = loglikelihood_batched(engine, pairs, device, max_model_len=4)
+    assert eng_scores[0] == pytest.approx(raw_scores[0], abs=2e-3)
+    assert math.isfinite(eng_scores[0]) and eng_scores[0] < 0.0
+    assert raw_scores[1] == -math.inf and eng_scores[1] == -math.inf
+    assert raw_scores[2] == -math.inf and eng_scores[2] == -math.inf

@@ -9,7 +9,7 @@ MBPP specifics:
     numbers are NOT comparable to published raw-few-shot MBPP results;
     cross-checkpoint comparisons are.
   - execution = completion + test_list asserts (challenge tests excluded)
-  - pass@1 / pass@10 over n unique extracted completions
+  - pass@1 / pass@10 over all n sampled completions (unbiased)
 
 Data: `google-research-datasets/mbpp` "full" config, test split (500 problems,
 request_ids 11-510). Local cache: ./mbpp/mbpp_test.jsonl.
@@ -23,7 +23,6 @@ from dataclasses import asdict, dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import tqdm
-from datasets import load_dataset
 
 from astrai.evaluation import (
     check_output,
@@ -73,17 +72,23 @@ class EvalConfig:
     problem_indices: Optional[List[int]] = None
 
 
-def download(data_dir: str = "./mbpp"):
-    test_path = os.path.join(data_dir, "mbpp_test.jsonl")
+def download(path: str = "./mbpp/mbpp_test.jsonl"):
+    test_path = (
+        path
+        if path.endswith(".jsonl") and not os.path.isdir(path)
+        else os.path.join(path, "mbpp_test.jsonl")
+    )
     if os.path.exists(test_path):
         return
-    os.makedirs(data_dir, exist_ok=True)
+    from datasets import load_dataset
+
+    os.makedirs(os.path.dirname(test_path) or ".", exist_ok=True)
     print(f"Downloading MBPP from HuggingFace ({MBPP_HF_DATASET}) ...")
     test = load_dataset(MBPP_HF_DATASET, "full", split="test")
     with open(test_path, "w", encoding="utf-8") as f:
         for item in test:
             f.write(json.dumps(item, ensure_ascii=False) + "\n")
-    print(f"  saved {len(test)} problems to {data_dir}")
+    print(f"  saved {len(test)} problems to {test_path}")
 
 
 def build_prompt(problem: Dict, tokenizer) -> str:
@@ -129,18 +134,21 @@ def trim_stop(text: str) -> str:
 
 def clean_completion(raw: str) -> str:
     t = trim_stop(raw).strip()
-    # prefer a fenced code block when present (chat answers wrap code in ```)
     blocks = re.findall(r"```(?:[a-zA-Z]*\n)?(.*?)```", t, re.S)
     if blocks:
-        t = blocks[0]
+        t = next((b for b in blocks if re.search(r"^def\s+", b, re.M)), blocks[0])
     else:
-        # strip a bare leading fence without a closing one
         t = re.sub(r"^```[a-zA-Z]*\s*\n?", "", t)
-    # anchor to the first function definition: drops leading prose or extra
-    # assert lines the model may emit before writing the solution
-    idx = t.find("def ")
-    if idx > 0:
-        t = t[idx:]
+    def_match = re.search(r"^def\s+", t, re.M)
+    if def_match is not None:
+        prefix_lines = t[: def_match.start()].splitlines()
+        imports = [
+            line
+            for line in prefix_lines
+            if re.match(r"^(?:import\s+|from\s+\S+\s+import\s+)", line)
+        ]
+        body = t[def_match.start() :]
+        t = ("\n".join(imports) + "\n" + body) if imports else body
     return t.strip()
 
 
@@ -158,10 +166,12 @@ def generate_all(engine, problems: Sequence[Dict], cfg: EvalConfig) -> List[Dict
             cfg.top_p,
             cfg.top_k,
         )
-        bodies = [c for c in (clean_completion(r) for r in raw) if c]
+        # Preserve every sample, including empty extractions, in the denominator.
+        bodies = [clean_completion(r) for r in raw]
+        task_id = problem.get("task_id", problem.get("request_id"))
         results.append(
             dict(
-                request_id=problem["request_id"],
+                task_id=task_id,
                 text=problem["text"],
                 test_list=problem["test_list"],
                 test_setup_code=problem.get("test_setup_code", ""),
@@ -172,12 +182,21 @@ def generate_all(engine, problems: Sequence[Dict], cfg: EvalConfig) -> List[Dict
 
 
 def mbpp_codes(item: Dict, test_timeout: float):
-    """(request_id, [(full_code, timeout), ...]) — completion + assert block."""
+    """(task_id, [(full_code, timeout), ...]) — completion + assert block."""
     tests = "\n".join(item["test_list"])
-    setup = item["test_setup_code"]
+    setup = item.get("test_setup_code", "")
     prefix = setup + "\n" if setup else ""
-    codes = [(prefix + c + "\n" + tests, test_timeout) for c in item["completions"]]
-    return item["request_id"], codes
+    codes = [
+        (
+            (prefix + c + "\n" + tests)
+            if c.strip()
+            else "raise ValueError('empty completion')",
+            test_timeout,
+        )
+        for c in item["completions"]
+    ]
+    task_id = item.get("task_id", item.get("request_id"))
+    return task_id, codes
 
 
 def run_pipeline(cfg: EvalConfig) -> Dict:
@@ -186,7 +205,7 @@ def run_pipeline(cfg: EvalConfig) -> Dict:
         with open(cfg.test_only, encoding="utf-8") as f:
             generated = json.load(f)
     else:
-        download(os.path.dirname(cfg.data_path) or ".")
+        download(cfg.data_path)
 
         problems = load_jsonl(cfg.data_path)
         if cfg.problem_indices:

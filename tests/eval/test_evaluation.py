@@ -155,3 +155,134 @@ def test_validation_on_save_and_unit_conflicts(tmp_path):
                 },
             }
         )
+
+
+def test_loglikelihood_batched_maps_unscorable_to_neg_inf():
+    from astrai.evaluation.utils import loglikelihood_batched
+
+    class StubEngine:
+        _max_seq_len = 8
+
+        def __init__(self):
+            self.calls = []
+
+        def score(self, prompts, conts):
+            self.calls.append((prompts, conts))
+            return [-1.5 if len(p) == 2 else None for p in prompts]
+
+    engine = StubEngine()
+    scores = loglikelihood_batched(
+        engine,
+        [
+            ([1, 2], [3, 4]),  # scorable -> -1.5
+            ([1, 2, 3], [4]),  # engine returns None (e.g. KV full) -> -inf
+            ([1, 2], []),  # empty continuation -> -inf
+            ([], [5]),  # single token with no context -> -inf
+        ],
+        device="cpu",
+        max_model_len=8,
+    )
+    assert scores[0] == pytest.approx(-1.5)
+    assert scores[1] == -math.inf
+    assert scores[2] == -math.inf
+    assert scores[3] == -math.inf
+    assert max(range(len(scores)), key=scores.__getitem__) == 0
+
+
+def test_generate_batch_preserves_multiplicity_and_test_all_dedups_execution(
+    monkeypatch,
+):
+    from astrai.evaluation import score_results
+    from astrai.evaluation.utils import generate_batch, test_all
+
+    class StubEngine:
+        def generate(self, prompt, **kwargs):
+            return ["wrong"] * (len(prompt) - 1) + ["right"]
+
+    samples = generate_batch(
+        StubEngine(),
+        "p",
+        n=10,
+        batch_size=10,
+        max_tokens=16,
+        temperature=0.8,
+        top_p=0.95,
+        top_k=50,
+    )
+    assert len(samples) == 10
+    assert samples.count("wrong") == 9 and samples.count("right") == 1
+
+    executed = []
+
+    class InlinePool:
+        def __init__(self, max_workers):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def map(self, fn, items):
+            items = list(items)
+            executed.extend(items)
+            return [code == "right" for code, _ in items]
+
+    monkeypatch.setattr("astrai.evaluation.utils.ProcessPoolExecutor", InlinePool)
+    results = test_all(
+        [{"id": "t1", "samples": samples}],
+        lambda it: (it["id"], [(c, 1.0) for c in it["samples"]]),
+        test_workers=2,
+    )
+    assert len(executed) == 2
+    assert results == [("t1", 10, 1)]
+    scored = score_results(results, (1, 10))
+    assert scored["t1"]["pass@1"] == pytest.approx(0.1)
+    assert scored["t1"]["pass@10"] == pytest.approx(1.0)
+
+
+def test_mbpp_task_id_import_preservation_and_unbiased_denominator():
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "evaluate_mbpp_mod", Path("scripts/eval/evaluate_mbpp.py")
+    )
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["evaluate_mbpp_mod"] = mod
+    spec.loader.exec_module(mod)
+
+    cleaned = mod.clean_completion(
+        "Here is the solution:\n```python\nimport math\nassert f(4) == 2\n"
+        "def f(x):\n    return math.sqrt(x)\n```"
+    )
+    assert cleaned.startswith("import math\ndef f(x):")
+    assert "assert f(4)" not in cleaned
+
+    class StubTokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            return messages[0]["content"]
+
+    class StubEngine:
+        tokenizer = StubTokenizer()
+
+        def generate(self, prompt, **kwargs):
+            return ["", "def f(x): return x", "def f(x): return x"]
+
+    cfg = mod.EvalConfig(num_samples=3, batch_size=3)
+    problem = {
+        "task_id": 11,
+        "text": "Return x",
+        "code": "def f(x):\n    return x",
+        "test_list": ["assert f(1) == 1"],
+    }
+    generated = mod.generate_all(StubEngine(), [problem], cfg)
+    assert generated[0]["task_id"] == 11
+    assert len(generated[0]["completions"]) == 3
+
+    task_id, codes = mod.mbpp_codes(generated[0], 3.0)
+    assert task_id == 11
+    assert len(codes) == 3
+    assert "raise ValueError" in codes[0][0]

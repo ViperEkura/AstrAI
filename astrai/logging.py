@@ -19,7 +19,7 @@ def setup_logging(level: str = "INFO"):
 
     Level names: ``DEBUG``, ``INFO``, ``WARNING``, ``ERROR``, ``CRITICAL``.
     ``DEBUG`` enables per-step prefill/decode timing logs
-    (:func:`astrai.inference.worker.model_runner.timed`).
+    (:func:`astrai.inference.worker.batch.timed`).
     """
     logger = logging.getLogger("astrai")
     if logger.handlers:

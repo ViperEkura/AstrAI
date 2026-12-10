@@ -47,15 +47,15 @@ The default contiguous cache reserves `max_batch_size × max_seq_len` slots.
 Sequence limits apply to prompt plus output. Chunked prefill is disabled by
 default.
 
-`kv_tokens`, `page_size` and `token_budget` are `EngineCore` constructor
+`kv_tokens`, `page_size` and `token_budget` are `EngineLoop` constructor
 options, not direct `build_engine()` or server CLI flags. With an already
 loaded and placed model/tokenizer, inject a configured core:
 
 ```python
-from astrai.inference.core.engine import EngineCore
-from astrai.inference.frontend.engine import InferenceEngine
+from astrai.inference.core.loop import EngineLoop
+from astrai.inference.engine.engine import InferenceEngine
 
-core = EngineCore(
+core = EngineLoop(
     model,
     tokenizer,
     max_batch_size=1,

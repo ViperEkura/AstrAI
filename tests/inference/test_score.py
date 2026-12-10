@@ -108,3 +108,20 @@ def test_rejects_bad_arguments(engine):
 
 def test_unscorable_pair_returns_none(engine):
     assert engine.score(list(range(3, 70)), [2]) is None
+
+
+def test_loglikelihood_batched_engine_matches_raw_model(engine):
+    from astrai.evaluation.utils import loglikelihood_batched
+
+    pairs = [
+        ([3, 5, 7, 11], [13, 17]),
+        ([2, 4, 6], [8]),
+        ([1, 2, 3, 4, 5, 6, 7, 8], [9, 10]),
+    ]
+    device = str(next(engine.model.parameters()).device)
+    max_len = 8  # exercises left-truncation on the third pair
+    raw_scores = loglikelihood_batched(engine.model, pairs, device, max_len)
+    eng_scores = loglikelihood_batched(engine, pairs, device, max_len)
+    assert len(eng_scores) == len(raw_scores)
+    for got, expected in zip(eng_scores, raw_scores):
+        assert got == pytest.approx(expected, abs=2e-3)

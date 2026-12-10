@@ -12,7 +12,7 @@ Scheduling and KV management belong to Core; workspace and graph execution
 belong to Runner. Runner is implemented in the `worker/` package.
 
 Network adapters are entrypoints around Frontend. Model/cache tensor layouts
-are dependencies used by Runner, and `contracts.py` carries shared data.
+are dependencies used by Runner, and `types.py` / `interface.py` carries shared data.
 These are not additional inference-engine layers.
 
 ```mermaid
@@ -25,9 +25,9 @@ classDiagram
         class RequestTracker
     }
     namespace Core {
-        class EngineCore
+        class EngineLoop
         class Scheduler
-        class KVCacheManager
+        class CacheManager
         class PolicyVersionGuard
     }
     namespace Runner {
@@ -40,16 +40,16 @@ classDiagram
     InferenceEngine --> InputProcessor : prepare inputs
     InferenceEngine --> OutputProcessor : decode events
     InferenceEngine *-- RequestTracker : track consumers
-    InferenceEngine --> EngineCore : submit and cancel
-    EngineCore *-- Scheduler : schedule and apply results
-    EngineCore *-- PolicyVersionGuard : serialize operations
-    Scheduler *-- KVCacheManager : allocate and release KV
-    EngineCore *-- GPUModelRunner : execute plans
-    EngineCore --> PendingExecution : materialize results
+    InferenceEngine --> EngineLoop : submit and cancel
+    EngineLoop *-- Scheduler : schedule and apply results
+    EngineLoop *-- PolicyVersionGuard : serialize operations
+    Scheduler *-- CacheManager : allocate and release KV
+    EngineLoop *-- GPUModelRunner : execute plans
+    EngineLoop --> PendingExecution : materialize results
     GPUModelRunner --> PendingExecution : return handles
     GPUModelRunner *-- InferenceWorkspace : device buffers
     GPUModelRunner *-- CUDAGraphRunner : capture and replay
-    KVCacheManager --> BlockPool : reserve physical pages
+    CacheManager --> BlockPool : reserve physical pages
     InferenceWorkspace --> BlockPool : gather execution rows
 ```
 
@@ -60,7 +60,7 @@ classDiagram
 | Runner | Input tensors, model execution, sampling, workspace, graphs and deferred results | Device optimizations do not decide request completion or logical KV release |
 
 The source import direction is **frontend → core → worker → model/cache ABI**;
-all layers can use `contracts.py`. `tests/inference/test_layering.py` rejects
+all layers can use `types.py` / `interface.py`. `tests/inference/test_layering.py` rejects
 reverse runtime imports. Execution snapshots carry cache slots. The workspace
 binds them to model tensors using the shared pool. See [cache binding](core.md#cache-binding-boundary).
 
@@ -78,7 +78,7 @@ base classes, registries or forwarding layers.
 | Deferred result | `PendingExecution` | Submission and host materialization are separate; `commit()` resolves data, while the scheduler applies request state |
 | Resource reuse | `InferenceWorkspace`, `ResultRing`, `CUDAGraphRunner` | Stable buffers reduce allocation and copying; their reuse must wait for the relevant execution to retire |
 
-`EngineCore` coordinates these collaborators directly. There is no need for a
+`EngineLoop` coordinates these collaborators directly. There is no need for a
 second executor facade while execution remains local. Window planning lives directly in `Scheduler._plan_step`, not a scheduler
 plugin hierarchy. Sampling is a function,
 and is not represented as a class in the diagrams.
@@ -89,7 +89,7 @@ and is not represented as a class in the diagrams.
 sequenceDiagram
     participant F as Frontend
     participant T as RequestTracker
-    participant C as EngineCore
+    participant C as EngineLoop
     participant S as Scheduler
     participant W as GPUModelRunner
     participant P as PendingExecution
@@ -127,8 +127,8 @@ before materializing the previous result. The distinction between **planned**,
 | --- | --- | --- |
 | Consumer queues and completion notifications | RequestTracker | Unregister after collection or early exit |
 | Live requests and accepted tokens | Scheduler | Terminal state plus retirement of in-flight executions |
-| Request-to-KV allocation and prefix index | KVCacheManager / BlockPool | Free after retirement; publish only completed prefix pages |
-| Outstanding execution queue | EngineCore | Drain or safely retire every submitted handle |
+| Request-to-KV allocation and prefix index | CacheManager / BlockPool | Free after retirement; publish only completed prefix pages |
+| Outstanding execution queue | EngineLoop | Drain or safely retire every submitted handle |
 | Latest decode relay and sampling state | GPUModelRunner | Reuse only for the same ordered request identities and valid KV binding |
 | Host copy slots and device buffers | ResultRing / InferenceWorkspace | Completion and consumption before overwrite |
 | Model version and mutation lock | PolicyVersionGuard | Stopped/drained engine, successful mutation and KV invalidation |
@@ -143,7 +143,7 @@ erase required lifetime boundaries.
 
 The useful vLLM-style separation is scheduling versus execution, with explicit
 plan/result messages. AstrAI keeps direct in-process calls for shared-model
-training; it has no EngineCore/worker RPC or process executor.
+training; it has no EngineLoop/worker RPC or process executor.
 
 All prefill start-offset groups share one token budget per scheduler step.
 Decode tokens are scheduled separately. The runner submits separate forwards

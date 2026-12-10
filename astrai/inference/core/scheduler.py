@@ -12,31 +12,40 @@ from astrai.config.inference_config import (
     normalize_eos_token_ids,
     resolve_generation_parameters,
 )
-from astrai.inference.contracts import (
+from astrai.inference.cache import BlockPool
+from astrai.inference.core.cache_manager import CacheManager
+from astrai.inference.core.metrics import MetricsCollector
+from astrai.inference.core.request import (
+    Request,
+    RequestStatus,
+    encode_one,
+    validate_prompt_ids,
+)
+from astrai.inference.interface import (
+    ExecutionRequest,
+    ModelRunnerOutput,
+    SchedulerOutput,
+)
+from astrai.inference.types import (
     FINISH_ABORTED,
     FINISH_CANCELLED,
     FINISH_LENGTH,
     FINISH_REJECTED,
     FINISH_STOP_TOKEN,
-    ExecutionRequest,
-    ModelRunnerOutput,
     OutputEvent,
     OutputEventSink,
     RequestError,
     RequestFinished,
-    SchedulerOutput,
+    SamplingParams,
     TokenDelta,
 )
-from astrai.inference.core.cache import BlockPool, KVCacheManager
-from astrai.inference.core.metrics import MetricsCollector
-from astrai.inference.core.request import Request, RequestStatus
 
 logger = logging.getLogger(__name__)
 _config = InferenceConfig()
 
 
 class Scheduler:
-    """Own request lifecycle and KV state; mutations run under EngineCore's lock."""
+    """Own request lifecycle and KV state; mutations run under EngineLoop's lock."""
 
     def __init__(
         self,
@@ -51,7 +60,7 @@ class Scheduler:
         self.max_seq_len = max_seq_len
         self._cache = cache
         self._metrics = MetricsCollector()
-        self._kv_manager = KVCacheManager(cache)
+        self._kv_manager = CacheManager(cache)
         self.tokenizer = tokenizer
         self.max_batch_size = max_batch_size
         self.waiting = deque()
@@ -148,6 +157,7 @@ class Scheduler:
         request_id: Optional[str] = None,
         prompt_ids: Optional[List[int]] = None,
         *,
+        sampling: Optional[SamplingParams] = None,
         generation_config: Optional[Dict] = None,
         max_new_tokens: Optional[int] = None,
         max_length: Optional[int] = None,
@@ -156,15 +166,8 @@ class Scheduler:
     ) -> str:
         request_id = request_id or f"req_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         if prompt_ids is None:
-            prompt_ids = self.tokenizer.encode(prompt)
-            # Some tokenizers answer a bare string with the batched shape
-            # ([[ids]]); unwrap so one prompt is always a flat id list.
-            if prompt_ids and isinstance(prompt_ids[0], list):
-                prompt_ids = prompt_ids[0]
+            prompt_ids = encode_one(self.tokenizer, prompt)
         if not prompt_ids:
-            # An empty prompt never completes prefill (``prefill_complete`` stays
-            # False) and would crash the decode path on ``prompt_ids[-1]``;
-            # rejecting it here keeps the scheduling loop alive.
             raise ValueError("prompt encoded to zero tokens; refusing to schedule")
         return self.add_requests(
             [prompt],
@@ -176,6 +179,7 @@ class Scheduler:
             rep_window=rep_window,
             request_ids=[request_id],
             prompts_ids=[prompt_ids],
+            sampling=sampling,
             generation_config=generation_config,
             max_new_tokens=max_new_tokens,
             max_length=max_length,
@@ -195,6 +199,7 @@ class Scheduler:
         request_ids: Optional[List[str]] = None,
         prompts_ids: Optional[List[List[int]]] = None,
         *,
+        sampling: Optional[SamplingParams] = None,
         generation_config: Optional[Dict] = None,
         max_new_tokens: Optional[int] = None,
         max_length: Optional[int] = None,
@@ -239,6 +244,13 @@ class Scheduler:
             if hasattr(generation_config, "to_dict")
             else dict(generation_config or {})
         )
+        if sampling is not None:
+            overrides.setdefault("temperature", sampling.temperature)
+            overrides.setdefault("top_p", sampling.top_p)
+            overrides.setdefault("top_k", sampling.top_k)
+            frequency_penalty = sampling.frequency_penalty
+            rep_window = sampling.rep_window
+        seed = sampling.seed if sampling is not None else None
         for name, value in (
             ("temperature", temperature),
             ("top_p", top_p),
@@ -258,8 +270,11 @@ class Scheduler:
         request_ids_out: List[str] = []
         requests: List[Request] = []
         stamp = time.time()
-        for i, prompt_ids in enumerate(encoded):
-            if not prompt_ids:
+        for i, raw_ids in enumerate(encoded):
+            prompt_ids, _, error = validate_prompt_ids(
+                raw_ids, self.max_seq_len, truncate=True
+            )
+            if error is not None or prompt_ids is None:
                 raise ValueError(
                     f"prompt {i} encoded to zero tokens; refusing to schedule"
                 )
@@ -268,17 +283,22 @@ class Scheduler:
                 if request_ids is not None
                 else f"req_{int(stamp)}_{uuid.uuid4().hex[:8]}"
             )
-            if len(prompt_ids) > self.max_seq_len:
-                prompt_ids = prompt_ids[-self.max_seq_len :]
             params = resolve_generation_parameters(
                 defaults, overrides, len(prompt_ids), self.max_seq_len
             )
             request = Request(
                 request_id=request_id,
                 prompt_ids=prompt_ids,
-                frequency_penalty=frequency_penalty,
-                rep_window=rep_window,
-                **params,
+                max_tokens=params["max_tokens"],
+                sampling=SamplingParams(
+                    temperature=params["temperature"],
+                    top_p=params["top_p"],
+                    top_k=params["top_k"],
+                    frequency_penalty=frequency_penalty,
+                    rep_window=rep_window,
+                    seed=seed,
+                ),
+                eos_token_ids=params["eos_token_ids"],
             )
             requests.append(request)
             request_ids_out.append(request_id)

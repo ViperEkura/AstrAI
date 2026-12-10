@@ -1,23 +1,91 @@
-"""Frontend-side output processing (vLLM: output_processor.py).
+"""Frontend-side input and output processing.
 
-Consumes :mod:`astrai.inference.contracts` output events for one request and
-produces the user-visible stream: incremental detokenization, text-level
-stop-sequence matching with truncation, and token usage accounting.
-
-The scheduler loop never runs this code — it runs in the consumer's thread
-/ task, which is what keeps tokenizer work off the GPU-submit path.
+Input processing tokenizes and validates generation inputs on the caller's
+thread, minting the request id before anything is handed to the scheduler.
+Output processing consumes :mod:`astrai.inference.types` output events for one
+request and produces the user-visible stream (detokenization, stop matching,
+and token usage accounting) off the GPU-submit path.
 """
 
+import time
+import uuid
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
-from astrai.inference.contracts import (
+from astrai.inference.core.request import encode_one, validate_prompt_ids
+from astrai.inference.types import (
     FINISH_STOP_TOKEN,
     RequestError,
     RequestFinished,
     TokenDelta,
 )
 from astrai.tokenize.tokenizer import AutoTokenizer, StreamDecoder
+
+
+@dataclass(frozen=True)
+class ProcessedInput:
+    """Normalized input for one generation request."""
+
+    request_id: str
+    prompt_ids: List[int]
+    # Text form kept for callbacks that render the prompt side.
+    prompt_text: Optional[str] = None
+
+
+class InputProcessor:
+    """Tokenize prompts and mint request ids (frontend side)."""
+
+    def __init__(self, tokenizer: AutoTokenizer, max_seq_len: int):
+        self._tokenizer = tokenizer
+        self._max_seq_len = max_seq_len
+
+    def new_request_id(self) -> str:
+        return f"req_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+
+    def process(
+        self,
+        prompt: str,
+        *,
+        add_special_tokens: bool = True,
+    ) -> ProcessedInput:
+        """Tokenize one prompt into a :class:`ProcessedInput`.
+
+        Empty encodes
+        are refused (a zero-token prompt never completes prefill), and
+        over-length prompts are truncated to the model window from the
+        left (keep the tail).
+        """
+        ids = encode_one(self._tokenizer, prompt, add_special_tokens=add_special_tokens)
+        return self._make_processed_input(prompt, ids)
+
+    def _make_processed_input(self, prompt: str, ids: List[int]) -> ProcessedInput:
+        validated, _, error = validate_prompt_ids(ids, self._max_seq_len, truncate=True)
+        if error is not None or validated is None:
+            raise ValueError("prompt encoded to zero tokens; refusing to schedule")
+        return ProcessedInput(
+            request_id=self.new_request_id(),
+            prompt_ids=validated,
+            prompt_text=prompt,
+        )
+
+    def process_batch(self, prompts: List[str]) -> List[ProcessedInput]:
+        """Batched variant: one ``encode`` call for the whole list."""
+        if not prompts:
+            return []
+        encoded = self._tokenizer.encode(list(prompts))
+        if not isinstance(encoded, list):
+            raise ValueError("batch tokenizer returned unexpected shape")
+        # Tokenizers return either [[ids], ...] (batched) or a flat [ids]
+        # when they do not distinguish single from batch input; accept both
+        # by re-encoding per-prompt in the flat case.
+        if len(encoded) != len(prompts) or not all(
+            isinstance(ids, list) for ids in encoded
+        ):
+            encoded = [encode_one(self._tokenizer, p) for p in prompts]
+        return [
+            self._make_processed_input(prompt, ids)
+            for prompt, ids in zip(prompts, encoded)
+        ]
 
 
 class StopSequenceChecker:

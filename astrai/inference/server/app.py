@@ -1,7 +1,7 @@
 """
 OpenAI / Anthropic-compatible chat completion server backed by continuous-batching inference.
 
-Protocol-specific formatting is delegated to ``astrai.inference.protocol``.
+Protocol-specific formatting is delegated to ``astrai.inference.server.sse``.
 This module owns the FastAPI app, request/response schemas, and dependency wiring.
 
 ``app`` is lazily constructed — importing this module does NOT create a FastAPI instance.
@@ -11,81 +11,30 @@ Use :func:`get_app` to access the singleton.
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Optional
 
 import torch
 import uvicorn
 from fastapi import APIRouter, FastAPI, HTTPException
-from pydantic import BaseModel, Field, StrictBool
 
-from astrai.inference.frontend.engine import InferenceEngine, build_engine
-from astrai.inference.network.anthropic import AnthropicResponseBuilder
-from astrai.inference.network.openai import OpenAIResponseBuilder
-from astrai.inference.network.protocol import ProtocolHandler
+from astrai.inference.engine.engine import InferenceEngine, build_engine
+from astrai.inference.server.anthropic import (
+    AnthropicMessage,
+    AnthropicResponseBuilder,
+    MessagesRequest,
+)
+from astrai.inference.server.openai import (
+    ChatCompletionRequest,
+    ChatMessage,
+    FunctionDef,
+    OpenAIResponseBuilder,
+    ToolDef,
+)
+from astrai.inference.server.sse import ProtocolHandler
 
 logger = logging.getLogger(__name__)
 
 _app_instance: Optional[FastAPI] = None
-
-
-class ChatMessage(BaseModel):
-    role: str
-    content: Optional[str] = None
-    tool_calls: Optional[List[Dict[str, Any]]] = None
-    tool_call_id: Optional[str] = None
-
-
-class FunctionDef(BaseModel):
-    name: str
-    description: Optional[str] = None
-    parameters: Optional[Dict[str, Any]] = None
-
-
-class ToolDef(BaseModel):
-    type: str = "function"
-    function: FunctionDef
-
-
-class ChatCompletionRequest(BaseModel):
-    """OpenAI Chat Completion API request body."""
-
-    model: str = "astrai"
-    messages: List[ChatMessage]
-    chat_template_kwargs: Optional[
-        Dict[Literal["enable_thinking"], Optional[StrictBool]]
-    ] = None
-    temperature: Optional[float] = Field(default=1.0, ge=0.0, le=2.0)
-    top_p: Optional[float] = Field(default=1.0, ge=0.0, le=1.0)
-    top_k: Optional[int] = Field(default=50, ge=1)
-    stream: Optional[bool] = False
-    stop: Optional[Union[str, List[str]]] = None
-    max_tokens: Optional[int] = Field(default=2048, ge=1)
-    n: Optional[int] = Field(default=1, ge=1)
-    presence_penalty: Optional[float] = Field(default=0.0, ge=-2.0, le=2.0)
-    frequency_penalty: Optional[float] = Field(default=0.0, ge=-2.0, le=2.0)
-    logit_bias: Optional[Dict[int, float]] = None
-    user: Optional[str] = None
-    tools: Optional[List[ToolDef]] = None
-    tool_choice: Optional[Union[str, Dict[str, Any]]] = "auto"
-
-
-class AnthropicMessage(BaseModel):
-    role: str
-    content: Union[str, List[Dict[str, Any]]]
-
-
-class MessagesRequest(BaseModel):
-    """Anthropic Messages API request body."""
-
-    model: str = "astrai"
-    max_tokens: int = Field(default=1024, ge=1)
-    messages: List[AnthropicMessage]
-    system: Optional[str] = None
-    temperature: Optional[float] = Field(default=1.0, ge=0.0, le=2.0)
-    top_p: Optional[float] = Field(default=1.0, ge=0.0, le=1.0)
-    top_k: Optional[int] = Field(default=50, ge=1)
-    stream: Optional[bool] = False
-    stop_sequences: Optional[List[str]] = None
 
 
 @asynccontextmanager

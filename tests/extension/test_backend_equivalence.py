@@ -9,20 +9,20 @@ import torch
 
 from astrai.extension import attention, op_backend
 from astrai.extension.runtime import is_available
-from astrai.inference.core.cache import BlockPool, KVCacheManager
-from astrai.inference.core.engine import EngineCore
+from astrai.inference.cache import BlockPool
+from astrai.inference.cache.workspace import InferenceWorkspace
+from astrai.inference.core.cache_manager import CacheManager
+from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import Request
 from astrai.inference.worker.graph import CUDAGraphRunner
-from astrai.inference.worker.workspace import InferenceWorkspace
-from astrai.trainer.backend import run_batch
 from tests.support.cache import appended_slots, bind_cache
 from tests.support.capabilities import skip_no_cuda
 from tests.support.models import D
 from tests.support.tokenizers import FakeTokenizer
 
 
-def _mk_task_cache(pool: BlockPool) -> KVCacheManager:
-    return KVCacheManager(pool)
+def _mk_task_cache(pool: BlockPool) -> CacheManager:
+    return CacheManager(pool)
 
 
 def _ws(pool: BlockPool) -> InferenceWorkspace:
@@ -396,7 +396,7 @@ def test_run_batch_cuda_matches_torch_greedy(cuda_model):
 
     prompts = [[1, 2, 3, 4, 5], [10, 11, 12, 13, 14, 15, 16]]
 
-    sched = EngineCore(
+    sched = EngineLoop(
         model=model,
         tokenizer=tokenizer,
         max_batch_size=4,
@@ -404,7 +404,7 @@ def test_run_batch_cuda_matches_torch_greedy(cuda_model):
         device="cuda",
         dtype=torch.bfloat16,
     )
-    out_torch = run_batch(sched, prompts, max_tokens=5, temperature=0.0)
+    out_torch = sched.run_batch(prompts, max_tokens=5, temperature=0.0)
     sched.stop()
 
     cache_cuda = BlockPool(
@@ -416,7 +416,7 @@ def test_run_batch_cuda_matches_torch_greedy(cuda_model):
         device="cuda",
         dtype=torch.bfloat16,
     )
-    sched2 = EngineCore(
+    sched2 = EngineLoop(
         model=model,
         tokenizer=tokenizer,
         max_batch_size=4,
@@ -426,7 +426,7 @@ def test_run_batch_cuda_matches_torch_greedy(cuda_model):
         cache=cache_cuda,
     )
     with op_backend(attention="cuda"):
-        out_cuda = run_batch(sched2, prompts, max_tokens=5, temperature=0.0)
+        out_cuda = sched2.run_batch(prompts, max_tokens=5, temperature=0.0)
     sched2.stop()
 
     assert out_torch == out_cuda, f"Torch={out_torch} != CUDA={out_cuda}"
@@ -456,7 +456,7 @@ def test_mla_chunk_and_decode_match_dense():
     device = torch.device("cuda")
     model = AutoRegressiveLM(cfg).to(device=device, dtype=torch.bfloat16).eval()
     pool = BlockPool(2, 2, 64, 1, 16, device, torch.bfloat16, page_size=4, n_tokens=16)
-    manager, workspace = KVCacheManager(pool), _ws(pool)
+    manager, workspace = CacheManager(pool), _ws(pool)
     ids = torch.arange(1, 7, device=device)
     pos = torch.arange(6, device=device)
     req_request = Request("request", ids[:5].tolist())

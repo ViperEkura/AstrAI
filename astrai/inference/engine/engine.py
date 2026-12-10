@@ -20,6 +20,7 @@ from typing import (
     Generator,
     List,
     Optional,
+    Tuple,
     Union,
 )
 
@@ -27,14 +28,22 @@ import torch
 import torch.nn as nn
 
 from astrai.extension.runtime import OpSelection
-from astrai.inference.contracts import RequestError, TokenDelta
-from astrai.inference.core.cache import BlockPool
-from astrai.inference.core.engine import EngineCore
-from astrai.inference.frontend.input_processor import InputProcessor, ProcessedInput
-from astrai.inference.frontend.output_processor import OutputProcessor
-from astrai.inference.frontend.tracking import (
+from astrai.inference.cache import BlockPool
+from astrai.inference.core.loop import EngineLoop
+from astrai.inference.core.request import encode_one
+from astrai.inference.engine.processor import (
+    InputProcessor,
+    OutputProcessor,
+    ProcessedInput,
+)
+from astrai.inference.engine.tracker import (
     RequestTracker,
     StreamChunk,
+)
+from astrai.inference.types import (
+    RequestError,
+    SamplingParams,
+    TokenDelta,
     map_finish_reason,
 )
 from astrai.model import AutoModel
@@ -58,13 +67,13 @@ class InferenceEngine:
         cache: Optional[BlockPool] = None,
         enable_cuda_graph: bool = True,
         enable_overlap: bool = True,
-        core: Optional[EngineCore] = None,
+        core: Optional[EngineLoop] = None,
         generation_config=None,
     ):
         self.model = model
         self.tokenizer = tokenizer
         if core is None:
-            core = EngineCore(
+            core = EngineLoop(
                 model=self.model,
                 tokenizer=self.tokenizer,
                 max_batch_size=max_batch_size,
@@ -97,11 +106,12 @@ class InferenceEngine:
         submit,
         *,
         max_tokens: Optional[int],
-        temperature: float,
-        top_p: float,
-        top_k: int,
-        frequency_penalty: float,
-        rep_window: int,
+        sampling: Optional[SamplingParams] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        top_k: Optional[int] = None,
+        frequency_penalty: float = 0.0,
+        rep_window: int = 64,
         **generation_kwargs,
     ):
         """Register every consumer before admitting the prepared requests."""
@@ -111,6 +121,7 @@ class InferenceEngine:
         try:
             return submit(
                 max_tokens=max_tokens,
+                sampling=sampling,
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
@@ -226,20 +237,16 @@ class InferenceEngine:
         if not is_batch:
             prompt, continuation = [prompt], [continuation]
 
-        def _encode(side: str, **kwargs) -> List[int]:
-            out = self.tokenizer.encode(side, **kwargs)
-            # Tokenizers in this repo return a flat list for a bare string;
-            # accept the batched shape too rather than depending on that.
-            if out and isinstance(out[0], list):
-                out = out[0]
-            return list(out)
-
         def _ids(side) -> List[int]:
-            return _encode(side) if isinstance(side, str) else list(side)
+            return (
+                encode_one(self.tokenizer, side)
+                if isinstance(side, str)
+                else list(side)
+            )
 
         def _cont_ids(side) -> List[int]:
             return (
-                _encode(side, add_special_tokens=False)
+                encode_one(self.tokenizer, side, add_special_tokens=False)
                 if isinstance(side, str)
                 else list(side)
             )
@@ -352,9 +359,8 @@ class InferenceEngine:
                 while not processor.finished:
                     events = pending if pending else await queue.get()
                     pending = []
-                    for event in events:
-                        text, stopped = processor.push(event)
-                        if text or stopped or processor.finished:
+                    for text, stopped, done in self._fold_events(processor, events):
+                        if text or stopped or done:
                             chunk = StreamChunk(
                                 text=text,
                                 delta_token_ids=processor.state.token_ids[
@@ -363,7 +369,7 @@ class InferenceEngine:
                                 stopped=stopped,
                             )
                             token_offset = len(processor.state.token_ids)
-                            if processor.finished:
+                            if done:
                                 self._set_terminal_chunk(chunk, processor)
                                 terminal_chunk = chunk
                                 break
@@ -434,21 +440,33 @@ class InferenceEngine:
         finally:
             self._release_requests(request_ids)
 
-    def _fold_events_incrementally(self, request_id: str, events: List[Any]) -> str:
-        proc = OutputProcessor(request_id, self.tokenizer)
-        parts = []
+    @staticmethod
+    def _fold_events(
+        processor: OutputProcessor,
+        events: List[Any],
+        *,
+        log_errors: bool = False,
+    ) -> Generator[Tuple[str, bool, bool], None, None]:
+        """Push a batch of core events through an OutputProcessor until terminal."""
         for event in events:
-            if isinstance(event, RequestError):
+            if log_errors and isinstance(event, RequestError):
                 logger.error(
                     "request %s failed (%s): %s",
-                    request_id,
+                    event.request_id,
                     event.error_code,
                     event.message,
                 )
                 break
-            text, _ = proc.push(event)
-            parts.append(text)
-        return "".join(parts)
+            text, stopped = processor.push(event)
+            yield text, stopped, processor.finished
+            if processor.finished:
+                break
+
+    def _fold_events_incrementally(self, request_id: str, events: List[Any]) -> str:
+        proc = OutputProcessor(request_id, self.tokenizer)
+        return "".join(
+            text for text, _, _ in self._fold_events(proc, events, log_errors=True)
+        )
 
     def _generate(
         self,
@@ -504,15 +522,15 @@ class InferenceEngine:
                         if finished[idx_of[rid]]:
                             continue
                         proc = processors[rid]
-                        for event in self._tracker.drain(rid):
+                        for text, _, done in self._fold_events(
+                            proc, self._tracker.drain(rid)
+                        ):
                             progressed = True
-                            text, _ = proc.push(event)
                             if text:
                                 yield (idx_of[rid], text) if is_batch else text
-                            if proc.finished:
+                            if done:
                                 finished[idx_of[rid]] = True
                                 remaining -= 1
-                                break
                     if remaining > 0 and not progressed:
                         self._tracker.wait_for_events(
                             [rid for rid in request_ids if not finished[idx_of[rid]]]

@@ -4,17 +4,59 @@ from typing import (
     List,
     Optional,
     Sequence,
+    Tuple,
 )
 
 from astrai.config.inference_config import (
     InferenceConfig,
     normalize_eos_token_ids,
 )
-from astrai.inference.contracts import ExecutionRequest, RequestIdentity, SamplingParams
-from astrai.inference.contracts import GenerationResult as GenerationResult
+from astrai.inference.interface import ExecutionRequest, RequestIdentity
+from astrai.inference.types import GenerationResult as GenerationResult
+from astrai.inference.types import SamplingParams
 from astrai.tokenize.tokenizer import StreamDecoder as StreamDecoder
 
 _config = InferenceConfig()
+
+
+def encode_one(tokenizer, text: str, **kwargs) -> List[int]:
+    """Encode a single string, unwrapping batched ``[[ids]]`` tokenizer outputs."""
+    ids = tokenizer.encode(text, **kwargs)
+    if ids and isinstance(ids[0], list):
+        ids = ids[0]
+    return list(ids)
+
+
+def validate_prompt_ids(
+    prompt_ids: Sequence[int],
+    max_seq_len: int,
+    *,
+    truncate: bool = False,
+    max_tokens: Optional[int] = None,
+) -> Tuple[Optional[List[int]], Optional[int], Optional[str]]:
+    """Validate prompt length and effective generation budget.
+
+    Returns ``(ids, limit, error)``.  When ``truncate=True``, prompts longer
+    than ``max_seq_len`` are left-truncated to the tail window; otherwise
+    over-length prompts are rejected with ``error="prompt_too_long"``.
+    """
+    ids = list(prompt_ids)
+    if not ids:
+        return None, None, "prompt_empty"
+    if truncate:
+        if len(ids) > max_seq_len:
+            ids = ids[-max_seq_len:]
+        return ids, max_tokens, None
+    if len(ids) >= max_seq_len:
+        return None, None, "prompt_too_long"
+    limit = (
+        max_seq_len - len(ids)
+        if max_tokens is None
+        else min(max_tokens, max_seq_len - len(ids))
+    )
+    if limit <= 0:
+        return None, None, "max_tokens_non_positive"
+    return ids, limit, None
 
 
 class RequestStatus(Enum):
@@ -34,13 +76,8 @@ class Request:
         request_id: str,
         prompt_ids: List[int],
         max_tokens: Optional[int] = None,
-        temperature: float = 1.0,
-        top_p: float = 1.0,
-        top_k: int = 50,
-        frequency_penalty: float = 0.0,
-        rep_window: int = _config.default_rep_window,
+        sampling: Optional[SamplingParams] = None,
         *,
-        seed: Optional[int] = None,
         eos_token_ids: Optional[Sequence[int]] = None,
     ):
         self.request_id = request_id
@@ -53,8 +90,10 @@ class Request:
             if eos_token_ids is None
             else frozenset(normalize_eos_token_ids(eos_token_ids))
         )
-        self.sampling = SamplingParams(
-            temperature, top_p, top_k, frequency_penalty, rep_window, seed
+        self.sampling = (
+            sampling
+            if sampling is not None
+            else SamplingParams(rep_window=_config.default_rep_window)
         )
 
         # Scoring only: how many trailing tokens of ``prompt_ids`` form the

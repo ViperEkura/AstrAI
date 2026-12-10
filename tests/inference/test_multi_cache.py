@@ -14,9 +14,10 @@ from astrai.config.model_config import (
     MLAConfig,
     ModelConfig,
 )
-from astrai.inference.core.cache.pool import BlockPool
-from astrai.inference.core.engine import EngineCore
+from astrai.inference.cache.pool import BlockPool
+from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import Request
+from astrai.inference.types import SamplingParams
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.model.kv_cache import cache_layout_from_config
 
@@ -127,7 +128,7 @@ def test_pure_mla_engine_matches_stateless_and_prefix_cache(kv_tokens):
     expected_a = _greedy_stateless(model, prompt_a, steps)
     expected_b = _greedy_stateless(model, prompt_b, steps)
 
-    core = EngineCore(
+    core = EngineLoop(
         model=model,
         tokenizer=SimpleNamespace(eos_token_id=0),
         max_batch_size=4,
@@ -143,7 +144,7 @@ def test_pure_mla_engine_matches_stateless_and_prefix_cache(kv_tokens):
             request_id="mla-a",
             prompt_ids=prompt_a,
             max_tokens=steps,
-            temperature=0.0,
+            sampling=SamplingParams(temperature=0.0),
         )
         core.execute_requests([req_a])
         # Second request exercises radix prefix cache hit when kv_tokens is finite.
@@ -151,7 +152,7 @@ def test_pure_mla_engine_matches_stateless_and_prefix_cache(kv_tokens):
             request_id="mla-b",
             prompt_ids=prompt_b,
             max_tokens=steps,
-            temperature=0.0,
+            sampling=SamplingParams(temperature=0.0),
         )
         core.execute_requests([req_b])
     finally:
@@ -173,7 +174,7 @@ def test_three_way_hybrid_gqa_mla_gdn_matches_stateless_batched():
     steps = 5
     expected = [_greedy_stateless(model, p, steps) for p in prompts]
 
-    core = EngineCore(
+    core = EngineLoop(
         model=model,
         tokenizer=SimpleNamespace(eos_token_id=0),
         max_batch_size=4,
@@ -194,7 +195,7 @@ def test_three_way_hybrid_gqa_mla_gdn_matches_stateless_batched():
                 request_id=f"hyb-{i}",
                 prompt_ids=p,
                 max_tokens=steps,
-                temperature=0.0,
+                sampling=SamplingParams(temperature=0.0),
             )
             for i, p in enumerate(prompts)
         ]

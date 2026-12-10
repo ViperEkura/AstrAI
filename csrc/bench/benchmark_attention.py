@@ -23,7 +23,7 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from astrai.extension import is_available
-from astrai.inference.worker.workspace import MAX_SPLITS
+from astrai.inference.cache.workspace import MAX_SPLITS
 from astrai.performance import measure_operations, summarize
 
 

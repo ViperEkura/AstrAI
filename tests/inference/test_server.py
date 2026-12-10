@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from astrai.inference import build_engine, get_app
-from astrai.inference.frontend.tracking import StreamChunk
+from astrai.inference.engine.tracker import StreamChunk
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.serialization import save_model
 from tests.support.models import make_tiny_config

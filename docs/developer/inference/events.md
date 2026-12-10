@@ -1,6 +1,6 @@
 # Event Flow and Request Lifecycle
 
-`astrai/inference/contracts.py` defines the events that core emits to the frontend
+`astrai/inference/types.py` defines the events that core emits to the frontend
 and the execution plans and results exchanged with the worker. These messages
 carry request identifiers and snapshots. The scheduler owns mutable requests.
 
@@ -12,7 +12,7 @@ sequenceDiagram
     participant C as Caller / HTTP
     participant E as InferenceEngine
     participant T as RequestTracker
-    participant D as EngineCore
+    participant D as EngineLoop
     participant S as Scheduler
     participant W as GPUModelRunner
     participant O as OutputProcessor

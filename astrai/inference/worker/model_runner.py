@@ -1,8 +1,6 @@
 import logging
-import time
-from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, List, Optional
+from contextlib import nullcontext
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -17,18 +15,24 @@ from astrai.extension.runtime import (
 )
 
 if TYPE_CHECKING:
-    from astrai.inference.core.cache import BlockPool
-from astrai.inference.contracts import ExecutionRequest, SchedulerOutput
+    from astrai.inference.cache import BlockPool
+from astrai.inference.cache.workspace import InferenceWorkspace
+from astrai.inference.interface import ExecutionRequest, SchedulerOutput
+from astrai.inference.worker.batch import (
+    DecodeSteadyState,
+    SamplingBatchInfo,
+    _build_sampling_batch_info,
+    timed,
+)
 from astrai.inference.worker.graph import CUDAGraphRunner
 from astrai.inference.worker.pending import (
     PendingExecution,
     ResultRing,
 )
-from astrai.inference.worker.sample import (
+from astrai.inference.worker.sampler import (
     SamplingMeta,
     sample,
 )
-from astrai.inference.worker.workspace import InferenceWorkspace
 from astrai.model.automodel import AutoModel
 from astrai.model.kv_cache import cache_layout_from_config
 
@@ -78,107 +82,6 @@ def _attention_supports_graph(head_dim: int, dtype: torch.dtype) -> bool:
 _config = InferenceConfig()
 
 
-@contextmanager
-def timed(label: str, log: Optional[logging.Logger] = None):
-    """GPU-precise timer via CUDA events; falls back to perf_counter on CPU."""
-    log = log or logger
-    if not log.isEnabledFor(logging.DEBUG):
-        yield
-        return
-    use_cuda = torch.cuda.is_available()
-    if use_cuda:
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        start.record()
-    else:
-        tic = time.perf_counter()
-    yield
-    if use_cuda:
-        end.record()
-        torch.cuda.synchronize()
-        elapsed_ms = start.elapsed_time(end)
-    else:
-        elapsed_ms = (time.perf_counter() - tic) * 1000
-    log.debug("%s %.2fms", label, elapsed_ms)
-
-
-@dataclass
-class SamplingBatchInfo:
-    """Per-batch sampling parameters, cached across decode steps.
-
-    Sampling params are constant for a given ordered request set, so they are
-    built once (pinned-memory async H2D) and reused until the request set
-    changes.  ``top_ks`` is int32 to match the native consumers.
-
-    ``meta`` holds the host-resolved facts (greedy, active filters) derived
-    from the same request attributes, so steady-state decode avoids
-    re-probing device tensors every step.
-    """
-
-    temperatures: Tensor  # float32 [B]
-    top_ks: Tensor  # int32  [B]
-    top_ps: Tensor  # float32 [B]
-    freq_penalties: Tensor  # float32 [B]
-    meta: SamplingMeta
-
-
-@dataclass
-class DecodeSteadyState:
-    """Cached decode metadata for the steady-state case.
-
-    When the same ordered request set decodes one token per step, sampling
-    params and request signature are reused; only positions advance by 1.
-    ``last_tokens`` keeps that step's sampled ids on-device so the next
-    step with an unchanged signature can fill ``input_ids`` via a
-    device-to-device copy.
-    """
-
-    task_sig: Any
-    sampling_info: SamplingBatchInfo
-    last_tokens: Optional[Tensor] = None
-
-
-def _build_sampling_batch_info(
-    requests: List[ExecutionRequest], device
-) -> SamplingBatchInfo:
-    pin = str(device).startswith("cuda")
-    freq_list = [t.sampling.frequency_penalty for t in requests]
-    temps = [t.sampling.temperature for t in requests]
-    top_ks = [t.sampling.top_k for t in requests]
-    top_ps = [t.sampling.top_p for t in requests]
-    freq_penalties = torch.tensor(freq_list, dtype=torch.float32, pin_memory=pin).to(
-        device, non_blocking=True
-    )
-    # Host-side any()/all(): the values came from the request list, so checking
-    # them on device would force a synchronize right after the non-blocking
-    # H2D copies — draining whatever prefill work is still queued
-    # (measured 0.6 s stall at batch 128).
-    meta = SamplingMeta(
-        greedy=all(t == 0.0 for t in temps),
-        has_greedy=0.0 in temps,
-        any_temp_not_one=any(t != 1.0 for t in temps),
-        max_top_k=max(top_ks, default=0),
-        any_topp_lt1=any(tp < 1.0 for tp in top_ps),
-        has_freq=any(f != 0.0 for f in freq_list),
-    )
-    temperatures = torch.tensor(temps, dtype=torch.float32, pin_memory=pin).to(
-        device, non_blocking=True
-    )
-    top_ks_t = torch.tensor(top_ks, dtype=torch.int32, pin_memory=pin).to(
-        device, non_blocking=True
-    )
-    top_ps_t = torch.tensor(top_ps, dtype=torch.float32, pin_memory=pin).to(
-        device, non_blocking=True
-    )
-    return SamplingBatchInfo(
-        temperatures=temperatures,
-        top_ks=top_ks_t,
-        top_ps=top_ps_t,
-        freq_penalties=freq_penalties,
-        meta=meta,
-    )
-
-
 class GPUModelRunner:
     """Model forward passes for prefill and decode phases (vLLM GPUModelRunner counterpart)."""
 
@@ -203,7 +106,7 @@ class GPUModelRunner:
         # The most recent submitted-but-not-necessarily-committed decode
         # step.  ``submit_decode`` consults it to refuse the one unsafe
         # overlap (frequency penalty reading stale host histories); the
-        # EngineCore's commit phase clears it.  Synchronous callers commit
+        # EngineLoop's commit phase clears it.  Synchronous callers commit
         # immediately, so it is usually already consumed.
         self._pending: Optional[PendingExecution] = None
 
@@ -258,6 +161,46 @@ class GPUModelRunner:
             position_ids=kv.cache_seqlens,
         )
 
+    def _pack_and_forward(
+        self,
+        requests: List[ExecutionRequest],
+        windows: List[Tuple[int, int]],
+        logits_positions: Tensor,
+        *,
+        timer_label: Optional[str] = None,
+    ) -> Tensor:
+        """Pack ragged token windows, bind cache workspace, and run model forward."""
+        batch_sz = len(requests)
+        if batch_sz > self._workspace.max_batch_size:
+            raise ValueError(
+                f"Batch size {batch_sz} exceeds max_batch_size "
+                f"{self._workspace.max_batch_size}"
+            )
+        input_ids = torch.tensor(
+            [
+                token
+                for request, (start, end) in zip(requests, windows)
+                for token in request.prompt_ids[start:end]
+            ],
+            dtype=torch.long,
+            device=self.device,
+        )
+        position_ids = torch.cat(
+            [
+                torch.arange(start, end, dtype=torch.long, device=self.device)
+                for start, end in windows
+            ]
+        )
+        timer = timed(timer_label, logger) if timer_label is not None else nullcontext()
+        with torch.inference_mode(), timer:
+            outputs = self.model(
+                input_ids,
+                position_ids=position_ids,
+                kv_cache=self._workspace.bind(self.pool, requests),
+                logits_positions=logits_positions,
+            )
+            return outputs["logits"]
+
     def execute_prefill(
         self,
         requests: List[ExecutionRequest],
@@ -270,13 +213,6 @@ class GPUModelRunner:
         num_tokens = [entry.num_tokens for entry in requests]
         batch_sz = len(requests)
 
-        # Validate batch size bounds
-        if batch_sz > self._workspace.max_batch_size:
-            raise ValueError(
-                f"Batch size {batch_sz} exceeds max_batch_size "
-                f"{self._workspace.max_batch_size}"
-            )
-
         if any(
             r.position < 0
             or r.num_tokens <= 0
@@ -285,24 +221,6 @@ class GPUModelRunner:
         ):
             raise ValueError("prefill window must fit the prompt")
         sample_mask = [r.samples for r in requests]
-        input_ids = torch.tensor(
-            [
-                token
-                for r in requests
-                for token in r.prompt_ids[r.position : r.materialized_end]
-            ],
-            dtype=torch.long,
-            device=self.device,
-        )
-
-        position_ids = torch.cat(
-            [
-                torch.arange(
-                    r.position, r.materialized_end, dtype=torch.long, device=self.device
-                )
-                for r in requests
-            ]
-        )
 
         # Last packed position per SAMPLING request; the model projects
         # only these rows.  ``logits_positions`` indexes the PACKED rows,
@@ -317,21 +235,15 @@ class GPUModelRunner:
         else:
             last_token_indices = torch.empty(0, dtype=torch.long, device=self.device)
 
-        with (
-            torch.inference_mode(),
-            timed(
+        logits = self._pack_and_forward(
+            requests,
+            [(r.position, r.materialized_end) for r in requests],
+            last_token_indices,
+            timer_label=(
                 f"execute_prefill b={batch_sz} tokens={sum(num_tokens)} "
-                f"q_len={min(num_tokens)}..{max(num_tokens)}",
-                logger,
+                f"q_len={min(num_tokens)}..{max(num_tokens)}"
             ),
-        ):
-            outputs = self.model(
-                input_ids,
-                position_ids=position_ids,
-                kv_cache=self._workspace.bind(self.pool, requests),
-                logits_positions=last_token_indices,
-            )
-            logits = outputs["logits"]
+        )
 
         sampling_requests = [t for t, m in zip(requests, sample_mask) if m]
         if sampling_requests:
@@ -365,12 +277,6 @@ class GPUModelRunner:
         """
         if not requests:
             return []
-        batch_sz = len(requests)
-        if batch_sz > self._workspace.max_batch_size:
-            raise ValueError(
-                f"Batch size {batch_sz} exceeds max_batch_size "
-                f"{self._workspace.max_batch_size}"
-            )
 
         prompt_lens = [len(t.prompt_ids) for t in requests]
         cont_lens = [t.cont_len for t in requests]
@@ -394,26 +300,11 @@ class GPUModelRunner:
             flat_targets.extend(request.prompt_ids[-cont_len:])
 
         logits_positions = torch.tensor(positions, dtype=torch.long, device=self.device)
-        input_ids = torch.tensor(
-            [token for t in requests for token in t.prompt_ids],
-            dtype=torch.long,
-            device=self.device,
+        logits = self._pack_and_forward(
+            requests,
+            [(0, prompt_len) for prompt_len in prompt_lens],
+            logits_positions,
         )
-        position_ids = torch.cat(
-            [
-                torch.arange(prompt_len, dtype=torch.long, device=self.device)
-                for prompt_len in prompt_lens
-            ]
-        )
-
-        with torch.inference_mode():
-            outputs = self.model(
-                input_ids,
-                position_ids=position_ids,
-                kv_cache=self._workspace.bind(self.pool, requests),
-                logits_positions=logits_positions,
-            )
-            logits = outputs["logits"]
 
         tgt = torch.tensor(flat_targets, dtype=torch.long, device=self.device)
         logprobs = (
@@ -444,7 +335,7 @@ class GPUModelRunner:
         :class:`PendingExecution` carrying the device-resident tokens (and
         optional logprobs).  Nothing here touches host copies of the
         sampled values or mutates request output state — that is exclusively
-        :meth:`PendingExecution.commit`'s job, invoked by the EngineCore's commit
+        :meth:`PendingExecution.commit`'s job, invoked by the EngineLoop's commit
         phase.
 
         Frequency penalty needs each request's host-side output history at
@@ -638,7 +529,7 @@ class GPUModelRunner:
     def execute_model(self, plan: SchedulerOutput):
         """Yield every launched group's handle, including KV-only prefills.
 
-        Yielding immediately transfers resource ownership to EngineCore even
+        Yielding immediately transfers resource ownership to EngineLoop even
         when a later execution group fails. The runner never commits core state.
         """
         groups = {}

@@ -2,7 +2,7 @@ import threading
 
 import torch
 
-from astrai.inference.core.engine import EngineCore
+from astrai.inference.core.loop import EngineLoop
 from astrai.trainer.backend import ColocatedBackend
 from astrai.trainer.rollout import (
     BaseRewardModel,
@@ -52,7 +52,7 @@ def make_generator(
 ):
     model, _ = make_model(device, max_position_embeddings=max_seq_len)
     tokenizer = FakeTokenizer(with_chat_template=True)
-    engine = EngineCore(
+    engine = EngineLoop(
         model=model,
         tokenizer=tokenizer,
         max_batch_size=max_batch_size,

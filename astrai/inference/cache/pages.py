@@ -6,7 +6,7 @@ from typing import Callable, Dict, List, Optional, OrderedDict, Tuple
 
 import torch
 
-from astrai.inference.contracts import RequestIdentity
+from astrai.inference.interface import RequestIdentity
 
 
 class RequestPageTable:
@@ -65,7 +65,7 @@ class RequestCacheState:
     """Per-request cache allocation state.
 
     Co-locates all request-owned cache metadata so the alloc/free/extend
-    lifecycle is atomic.  Owned by ``KVCacheManager``.
+    lifecycle is atomic.  Owned by ``CacheManager``.
 
     ``pages`` holds logical-to-physical page IDs; extensions flush only new IDs.
     """

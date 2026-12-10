@@ -5,7 +5,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 
-from astrai.inference.contracts import GenerationResult
+from astrai.inference.types import GenerationResult
 from astrai.trainer.backend import RolloutBackend
 from astrai.trainer.rollout.types import _PAD, RawRollout, SamplingParams, T
 
@@ -123,11 +123,7 @@ class RolloutGenerator:
         results = self.backend.generate(
             expanded_prompt_ids,
             max_tokens=params.max_tokens,
-            temperature=params.temperature,
-            top_k=params.top_k,
-            top_p=params.top_p,
-            frequency_penalty=params.frequency_penalty,
-            rep_window=params.rep_window,
+            sampling=params.to_inference_params(),
             return_logprobs=True,
             return_details=True,
             **({"seeds": seeds} if seeds is not None else {}),

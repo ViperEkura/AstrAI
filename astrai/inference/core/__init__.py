@@ -1,22 +1,20 @@
-"""Core layer (vLLM: EngineCore process — scheduler + KV accounting).
+"""Core scheduling and execution loop.
 
-Single-writer request lifecycle: waiting/running queues, the busy loop,
-step scheduling, KV cache management and the policy-version protocol for
-weights shared with the trainer.  The core emits output events; it never
-detokenizes and never runs consumer callbacks.
+Single-writer request lifecycle: waiting/running queues, the execution loop,
+step scheduling, cache lifecycle management, and policy versioning for weights
+shared with the trainer.
 """
 
-from astrai.inference.contracts import GenerationResult, OutputEventSink
-from astrai.inference.core.engine import EngineCore
-from astrai.inference.core.request import (
-    Request,
-    RequestStatus,
-)
+from astrai.inference.core.cache_manager import CacheManager
+from astrai.inference.core.loop import EngineLoop
+from astrai.inference.core.request import Request, RequestStatus
 from astrai.inference.core.scheduler import Scheduler
+from astrai.inference.types import GenerationResult, OutputEventSink
 from astrai.tokenize.tokenizer import StreamDecoder
 
 __all__ = [
-    "EngineCore",
+    "CacheManager",
+    "EngineLoop",
     "GenerationResult",
     "OutputEventSink",
     "Request",

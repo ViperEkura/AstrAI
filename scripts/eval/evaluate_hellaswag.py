@@ -34,6 +34,7 @@ from astrai.evaluation import (
     save_json,
     save_result,
 )
+from astrai.inference import build_engine
 
 HELLASWAG_HF_DATASET = "Rowan/hellaswag"
 
@@ -69,7 +70,9 @@ def build_item(row: Dict):
 
 
 def evaluate(model, tokenizer, items, device, batch_size, details=None):
-    max_model_len = model.config.max_position_embeddings
+    max_model_len = (
+        getattr(model, "_max_seq_len", None) or model.config.max_position_embeddings
+    )
     encoded = []
     for it in items:
         ctx_ids = tokenizer.encode(it["query"])
@@ -171,11 +174,17 @@ def main():
     if args.limit:
         items = items[: args.limit]
 
-    model, tokenizer = load_score_model(args.param_path, args.device, args.dtype)
     details = []
-    correct, correct_norm, total = evaluate(
-        model, tokenizer, items, args.device, args.batch_size, details
-    )
+    with build_engine(
+        param_path=args.param_path,
+        device=args.device,
+        dtype=args.dtype,
+        max_batch_size=max(1, args.batch_size * 4),
+        enable_cuda_graph=False,
+    ) as engine:
+        correct, correct_norm, total = evaluate(
+            engine, engine.tokenizer, items, args.device, args.batch_size, details
+        )
 
     print(f"\n{'=' * 60}")
     print(f"  acc:      {correct / total:.2%}  ({correct}/{total})")

@@ -213,7 +213,7 @@ Scheduling and KV management belong to Core; workspace and graph execution
 belong to Runner. Runner is implemented in the `worker/` package.
 
 Network adapters are entrypoints around Frontend. Model/cache tensor layouts
-are dependencies used by Runner, and `contracts.py` carries shared data.
+are dependencies used by Runner, and `types.py` / `interface.py` carries shared data.
 These are not additional inference-engine layers.
 
 ```mermaid
@@ -226,9 +226,9 @@ classDiagram
         class RequestTracker
     }
     namespace Core {
-        class EngineCore
+        class EngineLoop
         class Scheduler
-        class KVCacheManager
+        class CacheManager
         class PolicyVersionGuard
     }
     namespace Runner {
@@ -241,16 +241,16 @@ classDiagram
     InferenceEngine --> InputProcessor : prepare inputs
     InferenceEngine --> OutputProcessor : decode events
     InferenceEngine *-- RequestTracker : track consumers
-    InferenceEngine --> EngineCore : submit and cancel
-    EngineCore *-- Scheduler : schedule and apply results
-    EngineCore *-- PolicyVersionGuard : serialize operations
-    Scheduler *-- KVCacheManager : allocate and release KV
-    EngineCore *-- GPUModelRunner : execute plans
-    EngineCore --> PendingExecution : materialize results
+    InferenceEngine --> EngineLoop : submit and cancel
+    EngineLoop *-- Scheduler : schedule and apply results
+    EngineLoop *-- PolicyVersionGuard : serialize operations
+    Scheduler *-- CacheManager : allocate and release KV
+    EngineLoop *-- GPUModelRunner : execute plans
+    EngineLoop --> PendingExecution : materialize results
     GPUModelRunner --> PendingExecution : return handles
     GPUModelRunner *-- InferenceWorkspace : device buffers
     GPUModelRunner *-- CUDAGraphRunner : capture and replay
-    GPUModelRunner ..> KVCacheManager : shared cache binding
+    GPUModelRunner ..> CacheManager : shared cache binding
 ```
 
 | Layer | Owns | Why it is separate |
@@ -261,7 +261,7 @@ classDiagram
 
 Source imports point **frontend → core → worker → model/cache layout**.
 The worker does not retain mutable scheduler requests, but it still calls
-`KVCacheManager.bind()` to turn core allocation state into device cache views.
+`CacheManager.bind()` to turn core allocation state into device cache views.
 This shared object is a remaining coupling, not eliminated by type-only imports.
 The model itself consumes tensors and cache layouts without request queues.
 

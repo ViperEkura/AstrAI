@@ -161,15 +161,10 @@ def test_mla_prefill_returns_the_latent_it_caches():
     assert latent.shape == (1, 3, 1, attn.kv_lora_rank + attn.qk_rope_head_dim)
 
 
-def test_mla_absorbed_decode_honours_sliding_window_and_rejects_qk_norm():
-    attn = _tiny_mla(sliding_window=2)
+def test_mla_absorbed_decode_rejects_qk_norm():
     x = torch.randn(1, 5, 16)
-    rotary = RotaryEmbedding(attn.qk_rope_head_dim, 32)
-    materialized = attn(x, rotary(x, torch.arange(5)[None]), is_causal=True)
-    decoded = _decode_all(attn, x)
-    assert torch.allclose(decoded, materialized, atol=1e-4)
-
     qkn = _tiny_mla(use_qk_norm=True)
+    rotary = RotaryEmbedding(qkn.qk_rope_head_dim, 32)
     with pytest.raises(NotImplementedError, match="use_qk_norm"):
         qkn.decode_step(x[:, :1], rotary(x[:, :1], torch.tensor([[0]])))
 
@@ -374,60 +369,17 @@ def test_gdn_decode_continues_the_packed_prefill_state():
     assert torch.allclose(step[0][:, 0], full[:, 4], atol=1e-5)
 
 
-def test_window_matches_an_explicit_band_mask():
-    torch.manual_seed(31)
-    batch, seq, heads, dim = 1, 5, 2, 4
-    q, k, v = (torch.randn(batch, seq, heads, dim) for _ in range(3))
-    out = torch_backend.forward(q, k, v, is_causal=True, window=(2, 0))
-
-    scores = torch.einsum("bqhd,bkhd->bhqk", q, k) * dim**-0.5
-    index = torch.arange(seq)
-    band = (index[None, :] <= index[:, None]) & (index[None, :] >= index[:, None] - 2)
-    weights = scores.masked_fill(~band, float("-inf")).softmax(-1)
-    expected = torch.einsum("bhqk,bkhd->bqhd", weights, v)
-    assert torch.allclose(out, expected, atol=1e-5)
-
-
-def test_causal_window_is_plain_causality():
-    torch.manual_seed(37)
-    q, k, v = (torch.randn(1, 5, 2, 4) for _ in range(3))
-    assert torch.allclose(
-        torch_backend.forward(q, k, v, is_causal=True, window=(-1, 0)),
-        torch_backend.forward(q, k, v, is_causal=True),
-        atol=1e-6,
-    )
-
-
-def test_window_unbounded_right_and_non_causal_masks():
-    """-1 means unbounded (never -1 offset), and non-causal + mask stays non-causal."""
-    from astrai.extension import attention, mla_attention, op_backend
+def test_non_causal_masks_stay_non_causal():
+    """Non-causal attention with an all-True mask must stay non-causal."""
+    from astrai.extension import mla_attention
 
     torch.manual_seed(39)
     q, k, v = (torch.randn(1, 5, 2, 8) for _ in range(3))
-
-    # (2, -1) with is_causal=True must equal (2, 0).
-    torch.testing.assert_close(
-        torch_backend.forward(q, k, v, is_causal=True, window=(2, -1)),
-        torch_backend.forward(q, k, v, is_causal=True, window=(2, 0)),
-    )
-    # (-1, -1) with is_causal=True must equal plain causality.
-    torch.testing.assert_close(
-        torch_backend.forward(q, k, v, is_causal=True, window=(-1, -1)),
-        torch_backend.forward(q, k, v, is_causal=True),
-    )
-    # (2, -1) with is_causal=False sees all future tokens and up to 2 past tokens.
-    vis = torch_backend.window_visibility(5, 5, (2, -1), False, torch.device("cpu"))
-    idx = torch.arange(5)
-    assert torch.equal(vis, idx[None, :] >= idx[:, None] - 2)
-
-    # Non-causal MLA with an all-True mask must remain non-causal.
     all_true = torch.ones(1, 1, 5, 5, dtype=torch.bool)
     torch.testing.assert_close(
         mla_attention(q, k, v, is_causal=False, mask=all_true),
         mla_attention(q, k, v, is_causal=False),
     )
-
-    # Non-causal forward_cache with an all-True mask must remain non-causal.
     kc = torch.zeros(2, 4, 2, 8)
     vc = torch.zeros(2, 4, 2, 8)
     past = torch.zeros(1, dtype=torch.int32)
@@ -440,18 +392,6 @@ def test_window_unbounded_right_and_non_causal_masks():
             q, kc.clone(), vc.clone(), k, v, past, pages, None, None, False
         ),
     )
-
-    # is_causal=False with window=(-1, 0) must still apply causal visibility,
-    # even under auto/CUDA dispatch.
-    if torch.cuda.is_available():
-        qc, kc_d, vc_d = (
-            torch.randn(1, 5, 2, 64, device="cuda", dtype=torch.bfloat16)
-            for _ in range(3)
-        )
-        out_auto = attention(qc, kc_d, vc_d, is_causal=False, window=(-1, 0))
-        with op_backend(attention="torch"):
-            out_ref = attention(qc, kc_d, vc_d, is_causal=False, window=(-1, 0))
-        torch.testing.assert_close(out_auto, out_ref, rtol=1e-2, atol=1e-2)
 
 
 def test_yarn_scaling_matches_hf_pair_ramp_and_mscale():

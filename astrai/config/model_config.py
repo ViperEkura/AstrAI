@@ -161,7 +161,6 @@ class AttentionConfig:
     num_kv_heads: Optional[int] = None
     qk_norm: Optional[bool] = None
     output_gate: Optional[bool] = None
-    sliding_window: Optional[int] = None
     gqa: GQAConfig = field(default_factory=GQAConfig)
     gdn: GDNConfig = field(default_factory=GDNConfig)
     mla: MLAConfig = field(default_factory=MLAConfig)
@@ -190,8 +189,6 @@ class AttentionConfig:
             and self.num_heads % self.num_kv_heads
         ):
             raise ValueError("attention.num_heads must divide by num_kv_heads")
-        if self.sliding_window is not None and self.sliding_window < 1:
-            raise ValueError("attention.sliding_window must be positive")
         return self
 
     def type_for_layer(self, layer_id: int) -> str:
@@ -203,7 +200,6 @@ class AttentionConfig:
             "n_kv_heads": self.num_kv_heads,
             "use_qk_norm": self.qk_norm,
             "use_gated_attention": self.output_gate,
-            "sliding_window": self.sliding_window,
             "head_dim": self.gqa.head_dim,
             "rotary_dim": self.gqa.rotary_dim,
             "gdn_num_key_heads": self.gdn.num_key_heads,

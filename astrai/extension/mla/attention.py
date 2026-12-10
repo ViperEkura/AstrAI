@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional, Sequence, Tuple
+from typing import Optional, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -10,10 +10,9 @@ from torch import Tensor
 
 from astrai.extension.attention.common import repeat_kv
 from astrai.extension.attention.native import (
+    _causal_mask,
     _combine_mask,
     _mask_view,
-    _window_is_causal_only,
-    window_visibility,
 )
 from astrai.extension.runtime import Backend, Dispatcher
 
@@ -25,21 +24,17 @@ def _torch_dense(
     *,
     is_causal: bool,
     scale: Optional[float],
-    window: Optional[Tuple[int, int]],
     mask: Optional[Tensor],
 ) -> Tensor:
     n_rep = q.size(2) // k.size(2)
     if n_rep != 1:
         k, v = repeat_kv(k, n_rep), repeat_kv(v, n_rep)
     causal_flag = is_causal
-    attn_mask: Optional[Tensor] = None
-    if (
-        mask is not None
-        or not _window_is_causal_only(q.size(1), k.size(1), window, is_causal)
-        or (is_causal and q.size(1) != k.size(1))
-    ):
-        allowed = window_visibility(q.size(1), k.size(1), window, is_causal, q.device)
-        attn_mask = _combine_mask(allowed, _mask_view(mask))
+    attn_mask = _mask_view(mask)
+    if is_causal and (attn_mask is not None or q.size(1) != k.size(1)):
+        attn_mask = _combine_mask(
+            _causal_mask(q.size(1), k.size(1), q.device), attn_mask
+        )
         causal_flag = False
     out = F.scaled_dot_product_attention(
         q.transpose(1, 2),
@@ -68,7 +63,6 @@ def _torch_segments(
             v[:, start:end],
             is_causal=is_causal,
             scale=scale,
-            window=None,
             mask=None,
         )
         for start, end in zip(offsets, offsets[1:])
@@ -86,14 +80,11 @@ def _torch_mla(
     *,
     is_causal: bool = False,
     scale: Optional[float] = None,
-    window: Optional[Tuple[int, int]] = None,
     mask: Optional[Tensor] = None,
     cu_seqlens: Optional[Sequence[int]] = None,
 ) -> Tensor:
     if cu_seqlens is None:
-        return _torch_dense(
-            q, k, v, is_causal=is_causal, scale=scale, window=window, mask=mask
-        )
+        return _torch_dense(q, k, v, is_causal=is_causal, scale=scale, mask=mask)
     return _torch_segments(
         q, k, v, [int(o) for o in cu_seqlens], is_causal=is_causal, scale=scale
     )
@@ -113,7 +104,6 @@ def mla_attention(
     *,
     is_causal: bool = False,
     scale: Optional[float] = None,
-    window: Optional[Tuple[int, int]] = None,
     mask: Optional[Tensor] = None,
     cu_seqlens: Optional[Sequence[int]] = None,
 ) -> Tensor:
@@ -131,8 +121,8 @@ def mla_attention(
     if q.size(2) % k.size(2):
         raise ValueError("MLA query heads must be a multiple of KV heads")
     if cu_seqlens is not None:
-        if window is not None or mask is not None:
-            raise ValueError("ragged MLA attention takes neither window nor mask")
+        if mask is not None:
+            raise ValueError("ragged MLA attention does not accept an explicit mask")
         offsets = [int(o) for o in cu_seqlens]
         if len(offsets) < 2 or offsets[0] != 0 or offsets[-1] != q.size(1):
             raise ValueError("cu_seqlens must start at zero and end at the token count")
@@ -142,7 +132,6 @@ def mla_attention(
     options = dict(
         is_causal=is_causal,
         scale=scale,
-        window=window,
         mask=mask,
         cu_seqlens=cu_seqlens,
     )

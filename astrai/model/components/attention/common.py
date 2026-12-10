@@ -1,6 +1,6 @@
 """Shared attention factory and KV-cache binding helper."""
 
-from typing import Optional, Tuple
+from typing import Optional
 
 import torch.nn as nn
 from torch import Tensor
@@ -20,7 +20,6 @@ def scaled_dot_product_attention(
     mask: Optional[Tensor],
     is_causal: bool,
     cu_seqlens: Optional[Tensor] = None,
-    window: Optional[Tuple[int, int]] = None,
 ) -> Tensor:
     """Bind the model layer's cache metadata to the tensor-only attention call."""
     if kv_cache is None:
@@ -32,13 +31,9 @@ def scaled_dot_product_attention(
                 v.reshape(-1, v.size(-2), v.size(-1)),
                 cu_seqlens_q=cu_seqlens,
                 is_causal=is_causal,
-                # Forwarded, not dropped: the packed operator has no windowed
-                # path yet and raises, which beats silently attending globally
-                # in a model that was configured with a sliding window.
-                window=window,
             )
             return out.view(shape)
-        return attention(q, k, v, mask=mask, is_causal=is_causal, window=window)
+        return attention(q, k, v, mask=mask, is_causal=is_causal)
     shape = q.shape
     k_cache, v_cache = kv_cache.layer(layer_id)
     cu_seqlens_q, workspace = None, (None, None, None)
@@ -65,7 +60,6 @@ def scaled_dot_product_attention(
         mask=mask,
         is_causal=is_causal,
         workspace=workspace,
-        window=window,
     )
     return out.view(shape) if out.ndim != len(shape) else out
 

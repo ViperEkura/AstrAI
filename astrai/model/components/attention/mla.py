@@ -61,8 +61,7 @@ class MLA(nn.Module):
         n_layers: int = 1,
         v_head_dim: Optional[int] = None,
         q_lora_rank: Optional[int] = None,
-        sliding_window: Optional[int] = None,
-        **_,
+        **kwargs,
     ):
         super().__init__()
         for name, value in (
@@ -89,11 +88,6 @@ class MLA(nn.Module):
         self.layer_id = layer_id
         self.use_qk_norm = use_qk_norm
         self.use_gated_attention = use_gated_attention
-        self.window = (
-            None
-            if not sliding_window or sliding_window <= 0
-            else (sliding_window - 1, 0)
-        )
 
         self.q_proj = None
         self.q_a_proj = None
@@ -174,7 +168,6 @@ class MLA(nn.Module):
             lat_hist,
             lat_hist[..., : self.kv_lora_rank],
             scale=self.head_dim**-0.5,
-            window=self.window,
             mask=mask,
         )
         values = torch.einsum("bshk,hvk->bshv", out.float(), w_uv.float()).to(out.dtype)
@@ -210,7 +203,6 @@ class MLA(nn.Module):
                 mask=attn_mask,
                 is_causal=is_causal,
                 cu_seqlens=cu_seqlens,
-                window=self.window,
             )
         else:
             out = mla_attention(
@@ -219,7 +211,6 @@ class MLA(nn.Module):
                 v,
                 is_causal=is_causal,
                 scale=self.head_dim**-0.5,
-                window=self.window,
                 mask=attn_mask,
                 cu_seqlens=None if cu_seqlens is None else cu_seqlens.tolist(),
             )
@@ -269,7 +260,6 @@ class MLA(nn.Module):
                     v.unsqueeze(0),
                     is_causal=is_causal,
                     scale=self.head_dim**-0.5,
-                    window=self.window,
                     mask=attn_mask,
                     cu_seqlens=offsets_q.tolist(),
                 ).squeeze(0)
@@ -280,7 +270,6 @@ class MLA(nn.Module):
                     v,
                     is_causal=is_causal,
                     scale=self.head_dim**-0.5,
-                    window=self.window,
                     mask=attn_mask,
                     cu_seqlens=None if offsets_q is None else offsets_q.tolist(),
                 )
@@ -312,7 +301,6 @@ class MLA(nn.Module):
                     v_b,
                     is_causal=is_causal,
                     scale=self.head_dim**-0.5,
-                    window=self.window,
                 )
                 pieces.append(out_b if bounds is None else out_b.squeeze(0))
             out = torch.cat(pieces, dim=0)
@@ -384,7 +372,6 @@ class MLA(nn.Module):
                 k_hist,
                 v_hist,
                 scale=self.head_dim**-0.5,
-                window=self.window,
                 mask=mask,
             )
             out = self._project_output(attn_out, x3)

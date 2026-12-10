@@ -31,7 +31,6 @@ class GQA(nn.Module):
         n_layers: int = 1,
         head_dim: Optional[int] = None,
         rotary_dim: Optional[int] = None,
-        sliding_window: Optional[int] = None,
         **kwargs,
     ):
         super().__init__()
@@ -49,13 +48,6 @@ class GQA(nn.Module):
         self.n_rep = n_heads // n_kv_heads
         self.use_qk_norm = use_qk_norm
         self.use_gated_attention = use_gated_attention
-        # A window counts the tokens a query may see, itself included; the
-        # operator wants the (left, right) distance form.
-        self.window = (
-            None
-            if not sliding_window or sliding_window <= 0
-            else (sliding_window - 1, 0)
-        )
 
         self.q_proj = Linear(dim, n_heads * self.head_dim)
         self.k_proj = Linear(dim, n_kv_heads * self.head_dim)
@@ -110,7 +102,6 @@ class GQA(nn.Module):
             mask=attn_mask,
             is_causal=is_causal,
             cu_seqlens=cu_seqlens,
-            window=self.window,
         )
         sdqa_out = sdqa_out.reshape(*x.shape[:-1], self.n_heads * self.head_dim)
 

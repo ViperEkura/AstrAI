@@ -58,7 +58,7 @@ class GDN(nn.Module):
         norm_eps: float = 1e-6,
         n_layers: int = 1,
         layer_id: int = 0,
-        **_,
+        **kwargs,
     ):
         super().__init__()
         self.layer_id = layer_id

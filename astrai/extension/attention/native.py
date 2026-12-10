@@ -32,50 +32,6 @@ def _causal_mask(q_len: int, kv_len: int, device: torch.device) -> Tensor:
     return q_pos[:, None] >= k_pos[None, :]
 
 
-def window_visibility(
-    q_len: int,
-    kv_len: int,
-    window: Optional[Tuple[int, int]],
-    is_causal: bool,
-    device: torch.device,
-) -> Tensor:
-    """Boolean rows a query may attend to, aligned bottom-right like causality.
-
-    ``window`` is ``(left, right)`` in tokens with ``-1`` meaning unbounded,
-    matching FlashAttention's ``window_size`` convention: query ``i`` sees keys
-    ``i - left .. i + right``.
-    """
-    if window is None:
-        left, right = (-1, 0) if is_causal else (-1, -1)
-    else:
-        left, right = window
-    if is_causal:
-        right = 0 if right < 0 else min(right, 0)
-    q_pos = torch.arange(q_len, device=device) + kv_len - q_len
-    k_pos = torch.arange(kv_len, device=device)
-    allowed = torch.ones((q_len, kv_len), dtype=torch.bool, device=device)
-    if right >= 0:
-        allowed = allowed & (k_pos[None, :] <= q_pos[:, None] + right)
-    if left >= 0:
-        allowed = allowed & (k_pos[None, :] >= q_pos[:, None] - left)
-    return allowed
-
-
-def _window_is_causal_only(
-    q_len: int, kv_len: int, window: Optional[Tuple[int, int]], is_causal: bool
-) -> bool:
-    """Whether a window adds no restriction beyond ``is_causal``."""
-    if window is None:
-        return True
-    left, right = window
-    limit = max(kv_len - 1, 0)
-    left_unbounded = left < 0 or left >= limit
-    if is_causal:
-        return left_unbounded
-    right_unbounded = right < 0 or right >= limit
-    return left_unbounded and right_unbounded
-
-
 def _combine_mask(allowed: Tensor, mask: Optional[Tensor]) -> Tensor:
     if mask is None:
         return allowed
@@ -107,7 +63,6 @@ def forward(
     is_causal: bool = False,
     *,
     scale: Optional[float] = None,
-    window: Optional[Tuple[int, int]] = None,
 ) -> Tensor:
     # Reference execution can run without the CUDA extension.
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
@@ -124,12 +79,7 @@ def forward(
     if scale is not None and not math.isfinite(scale):
         raise ValueError("attention scale must be finite")
     n_rep = q.size(2) // k.size(2)
-    if (
-        q.size(1) == 1
-        and k.size(1) > 1
-        and attn_mask is None
-        and _window_is_causal_only(1, k.size(1), window, is_causal)
-    ):
+    if q.size(1) == 1 and k.size(1) > 1 and attn_mask is None:
         # A rectangular last query sees every key. Keep square causal calls
         # intact: a single local token may be part of a context-parallel shard.
         # Use the queries sharing a KV head as SDPA rows instead of copying KV.
@@ -141,11 +91,8 @@ def forward(
     k, v = repeat_kv(k, n_rep), repeat_kv(v, n_rep)
     mask = _mask_view(attn_mask)
     sdpa_causal = is_causal
-    if not _window_is_causal_only(q.size(1), k.size(1), window, is_causal) or (
-        is_causal and (mask is not None or q.size(1) != k.size(1))
-    ):
-        allowed = window_visibility(q.size(1), k.size(1), window, is_causal, q.device)
-        mask = _combine_mask(allowed, mask)
+    if is_causal and (mask is not None or q.size(1) != k.size(1)):
+        mask = _combine_mask(_causal_mask(q.size(1), k.size(1), q.device), mask)
         sdpa_causal = False
     return (
         F.scaled_dot_product_attention(
@@ -444,7 +391,6 @@ def forward_cache(
     mask,
     causal,
     workspace=(None, None, None),
-    window=None,
     *,
     dense=forward,
 ):
@@ -508,7 +454,6 @@ def forward_cache(
     can_try_batched_decode = (
         qs is None
         and mask is None
-        and window is None
         and dense is forward
         and not torch.is_grad_enabled()
         and q.device.type in ("cpu", "cuda")
@@ -580,19 +525,21 @@ def forward_cache(
             continue
         row_causal = causal
         local = None
-        if mask is not None or not _window_is_causal_only(
-            end - start, sl.numel(), window, causal
-        ):
-            item = None
-            if mask is not None:
-                item = mask[:1] if mask.size(0) == 1 else mask[i : i + 1]
-            allowed = window_visibility(
-                end - start, sl.numel(), window, causal, q.device
-            )[None, None]
+        if mask is not None:
+            item = mask[:1] if mask.size(0) == 1 else mask[i : i + 1]
+            allowed = (
+                _causal_mask(end - start, sl.numel(), q.device)[None, None]
+                if causal
+                else torch.ones(
+                    (1, 1, end - start, sl.numel()),
+                    dtype=torch.bool,
+                    device=q.device,
+                )
+            )
             local = _packed_mask(item, allowed, end - start)
             row_causal = False
-        # Any materialized mask (explicit or sliding window) needs the
-        # reference entry: the optional accelerated dense call cannot take it.
+        # Any explicit mask needs the reference entry: the optional
+        # accelerated dense call cannot take it.
         impl = forward if local is not None else dense
         output.append(
             impl(

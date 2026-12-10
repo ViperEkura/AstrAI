@@ -7,7 +7,6 @@ from torch import Tensor
 from torch.autograd.function import once_differentiable
 
 from astrai.extension.attention import native as torch_attention
-from astrai.extension.attention.common import is_causal_window
 from astrai.extension.runtime import is_available, require_op
 
 _attention_op = require_op("attention", "attention")
@@ -62,7 +61,6 @@ def supports(
     mask: Optional[Tensor] = None,
     is_causal: bool = False,
     scale: Optional[float] = None,
-    window: Optional[Tuple[int, int]] = None,
 ) -> bool:
     head_dim = q.size(-1) if q.ndim else 0
     return (
@@ -70,7 +68,6 @@ def supports(
         and q.dtype in (torch.bfloat16, torch.float16)
         and head_dim in HEAD_DIMS
         and (scale is None or scale > 0)
-        and is_causal_window(window, is_causal)
         and (
             mask is None
             or (mask.dtype == torch.bool and mask.ndim > 0 and mask.stride(-1) == 1)
@@ -79,16 +76,7 @@ def supports(
     )
 
 
-def _reject_window(window, is_causal=True):
-    if not is_causal_window(window, is_causal):
-        raise ValueError(
-            "the native attention kernel has no sliding-window path; select the "
-            "flash or torch implementation for windowed attention"
-        )
-
-
-def forward(q, k, v, mask=None, is_causal=False, *, scale=None, window=None):
-    _reject_window(window, is_causal)
+def forward(q, k, v, mask=None, is_causal=False, *, scale=None):
     return _attention_op(q, k, v, mask, scale, is_causal, 0)
 
 
@@ -113,8 +101,7 @@ class _ConsistentPrefill(torch.autograd.Function):
         return *grads, None, None, None
 
 
-def forward_consistent(q, k, v, mask=None, is_causal=False, *, scale=None, window=None):
-    _reject_window(window, is_causal)
+def forward_consistent(q, k, v, mask=None, is_causal=False, *, scale=None):
     if torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
         return _ConsistentPrefill.apply(q, k, v, mask, is_causal, scale)
     return _attention_op(q, k, v, mask, scale, is_causal, ROLLOUT_KV_SPLIT_SIZE)
@@ -136,11 +123,9 @@ def forward_cache(
     mask,
     causal,
     workspace=(None, None, None),
-    window=None,
     *,
     kv_split_size: int = 0,
 ):
-    _reject_window(window, causal)
     return attention_with_kvcache(
         q,
         kc,
@@ -169,7 +154,6 @@ def forward_cache_consistent(
     mask,
     causal,
     workspace=(None, None, None),
-    window=None,
 ):
     return forward_cache(
         q,
@@ -183,6 +167,5 @@ def forward_cache_consistent(
         mask,
         causal,
         workspace=workspace,
-        window=window,
         kv_split_size=ROLLOUT_KV_SPLIT_SIZE,
     )

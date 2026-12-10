@@ -1,9 +1,8 @@
-"""Shared attention helpers (Flash availability, KV repeat, window checks)."""
+"""Shared attention helpers (Flash availability, KV repeat, cache view)."""
 
 from __future__ import annotations
 
 import functools
-from typing import Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -43,16 +42,6 @@ def repeat_kv(x: Tensor, n_rep: int) -> Tensor:
         .expand(*x.shape[:-2], n_heads, n_rep, head_dim)
         .reshape(*x.shape[:-2], n_heads * n_rep, head_dim)
     )
-
-
-def is_causal_window(window: Optional[Tuple[int, int]], is_causal: bool = True) -> bool:
-    """Whether a window adds no restriction beyond ``is_causal``."""
-    if window is None:
-        return True
-    left, right = window
-    if is_causal:
-        return left < 0
-    return left < 0 and right < 0
 
 
 def _cache_view(q, k, v, qs):

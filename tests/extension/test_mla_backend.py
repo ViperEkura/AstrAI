@@ -52,10 +52,12 @@ def test_ragged_segments_match_running_them_alone():
     torch.testing.assert_close(packed, torch.cat(pieces, dim=1))
 
 
-def test_ragged_rejects_a_window_and_inconsistent_offsets():
+def test_ragged_rejects_a_mask_and_inconsistent_offsets():
     q, k, v = _inputs(batch=1, seq=7)
-    with pytest.raises(ValueError, match="neither window nor mask"):
-        mla_attention(q, k, v, cu_seqlens=[0, 7], window=(2, 0))
+    with pytest.raises(ValueError, match="explicit mask"):
+        mla_attention(
+            q, k, v, cu_seqlens=[0, 7], mask=torch.ones(1, 7, dtype=torch.bool)
+        )
     with pytest.raises(ValueError, match="start at zero"):
         mla_attention(q, k, v, cu_seqlens=[1, 7])
     with pytest.raises(ValueError, match="non-decreasing"):

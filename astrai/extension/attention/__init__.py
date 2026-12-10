@@ -8,7 +8,6 @@ import torch
 from torch import Tensor
 
 from astrai.extension.attention import cuda, flash, native
-from astrai.extension.attention.common import is_causal_window
 from astrai.extension.runtime import (
     Backend,
     Dispatcher,
@@ -28,7 +27,6 @@ def _select_attention(
     scale=None,
     *,
     k_cache=None,
-    window=None,
 ):
     mode = "cache" if k_cache is not None else "varlen" if q.ndim == 3 else "dense"
     need_bwd = needs_backward(q, k, v)
@@ -41,15 +39,14 @@ def _select_attention(
     if choice in ("torch", "torch_native"):
         return getattr(native, name)
     if choice == "cuda":
-        if not need_bwd and cuda.supports(q, mask, is_causal, scale, window):
+        if not need_bwd and cuda.supports(q, mask, is_causal, scale):
             return getattr(cuda, name)
     elif choice == "cuda_consistent":
         if (
             mode != "varlen"
             and (mode == "dense" or not need_bwd)
             and q.dtype == torch.bfloat16
-            and is_causal_window(window, is_causal)
-            and cuda.supports(q, mask, is_causal, scale, window)
+            and cuda.supports(q, mask, is_causal, scale)
         ):
             return (
                 cuda.forward_consistent
@@ -71,11 +68,7 @@ def _select_attention(
             f"Explicitly-set attention implementation {choice!r} cannot handle this {mode} call"
         )
 
-    if (
-        mode != "dense"
-        and not need_bwd
-        and cuda.supports(q, mask, is_causal, scale, window)
-    ):
+    if mode != "dense" and not need_bwd and cuda.supports(q, mask, is_causal, scale):
         return getattr(cuda, name)
     if mode == "dense" and flash.supports(q, mask):
         return flash.forward
@@ -113,7 +106,6 @@ def attention(
         None,
         None,
     ),
-    window: Optional[Tuple[int, int]] = None,
 ) -> Tensor:
     """Attend over dense or packed inputs, optionally appending K/V to a cache."""
     if any(t is not None for t in (k_cache, v_cache, cache_seqlens, page_table)):
@@ -135,14 +127,8 @@ def attention(
                 raise ValueError("3D attention requires cu_seqlens_q without a cache")
             if mask is not None:
                 raise ValueError("varlen attention does not accept an explicit mask")
-            if window is not None:
-                raise ValueError("varlen attention has no sliding-window path yet")
-    if window is not None:
-        window = (int(window[0]), int(window[1]))
-        if window[0] < -1 or window[1] < -1:
-            raise ValueError("window bounds must be -1 or non-negative")
     selected = attention_dispatcher.select(
-        q, k, v, mask, is_causal, scale=scale, k_cache=k_cache, window=window
+        q, k, v, mask, is_causal, scale=scale, k_cache=k_cache
     )
     if k_cache is not None:
         return selected(
@@ -157,11 +143,10 @@ def attention(
             mask,
             is_causal,
             workspace,
-            window,
         )
     if q.ndim == 3:
         return selected(q, k, v, cu_seqlens_q, cu_seqlens_k, is_causal, scale)
-    return selected(q, k, v, mask, is_causal, scale=scale, window=window)
+    return selected(q, k, v, mask, is_causal, scale=scale)
 
 
 __all__ = ["attention", "attention_dispatcher"]

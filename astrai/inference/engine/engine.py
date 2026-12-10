@@ -35,6 +35,7 @@ from astrai.inference.caps import (
     LogitCap,
     build_closure_caps,
     discover_tag_pairs,
+    lookup_added_token_id,
 )
 from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import encode_one
@@ -96,7 +97,7 @@ class InferenceEngine:
         self._max_seq_len = int(core.max_seq_len)
         self._input_processor = InputProcessor(tokenizer, self._max_seq_len)
         self._tag_pairs = discover_tag_pairs(tokenizer)
-        self._im_start_id = self._encode_single_tag("<|im_start|>", required=False)
+        self._im_start_id = lookup_added_token_id(tokenizer, "<|im_start|>")
 
         self._core.start()
 

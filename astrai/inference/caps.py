@@ -127,6 +127,11 @@ def _added_token_map(tokenizer) -> Dict[str, int]:
     return {}
 
 
+def lookup_added_token_id(tokenizer, token: str) -> Optional[int]:
+    """Return the id of ``token`` from added-token metadata without calling ``encode``."""
+    return _added_token_map(tokenizer).get(token)
+
+
 def discover_tag_pairs(tokenizer) -> Dict[str, Tuple[int, int]]:
     """Discover all single-token ``<name>`` / ``</name>`` pairs in ``tokenizer``."""
     added = _added_token_map(tokenizer)

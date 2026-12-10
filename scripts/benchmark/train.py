@@ -31,10 +31,12 @@ from astrai.extension.cross_entropy import linear_cross_entropy
 from astrai.model import AutoRegressiveLM
 from astrai.optimization.optimizer.muon import MuonAdamW
 from astrai.parallel.executor import FSDPExecutor
-from astrai.trainer.callbacks.metric_util import GradSNRTracker
+from astrai.trainer.callbacks.metric_util import (
+    GradSNRTracker,
+    collect_moe_diagnostics,
+)
 from astrai.trainer.callbacks.metrics import MetricCallback
 from astrai.trainer.context.metric import MetricHistory
-from astrai.trainer.strategy.ops import _collect_moe_diagnostics
 
 SMOKE_CASES = [
     {
@@ -247,7 +249,7 @@ def _run_case(case, torch):
                 phase_times["forward_loss"].append((time.perf_counter() - start) * 1000)
             start = time.perf_counter()
             if case["moe_diagnostics"] and "router_stats" in output:
-                _collect_moe_diagnostics(output["router_stats"])
+                collect_moe_diagnostics(output["router_stats"])
             if phase_times is not None:
                 torch.cuda.synchronize()
                 phase_times["diagnostics"].append((time.perf_counter() - start) * 1000)
@@ -527,7 +529,7 @@ def _run_stats(args, torch):
         )
         torch.cuda.synchronize()
         t1 = time.perf_counter()
-        _collect_moe_diagnostics(output["router_stats"])
+        collect_moe_diagnostics(output["router_stats"])
         torch.cuda.synchronize()
         t2 = time.perf_counter()
         loss.backward()

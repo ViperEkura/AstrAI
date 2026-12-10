@@ -10,10 +10,10 @@ from astrai.inference.cache.workspace import InferenceWorkspace
 from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.request import Request
 from astrai.model.autoregressive_lm import AutoRegressiveLM
+from astrai.trainer.callbacks.metric_util import collect_moe_diagnostics
 from astrai.trainer.strategy import (
     SEQStrategy,
     SFTStrategy,
-    _collect_moe_diagnostics,
 )
 from tests.support.cache import bind_cache
 from tests.support.models import TINY_CONFIG
@@ -201,7 +201,7 @@ def test_collect_moe_diagnostics_uniform_routing():
     """
     probs = torch.ones(128, 4) / 4.0
     topk = torch.tensor([[0, 1]] * 128)
-    diag = _collect_moe_diagnostics([{"probs": probs, "topk_indices": topk}])
+    diag = collect_moe_diagnostics([{"probs": probs, "topk_indices": topk}])
 
     assert diag["router_entropy"] == pytest.approx(
         float(torch.log(torch.tensor(4.0))), abs=1e-5

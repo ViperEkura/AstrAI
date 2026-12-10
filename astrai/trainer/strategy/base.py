@@ -16,11 +16,9 @@ from torch import Tensor
 
 from astrai.model.components.mlp import RouterStats
 from astrai.parallel.cp import LossReduction
+from astrai.trainer.callbacks.metric_util import collect_moe_diagnostics
 from astrai.trainer.rollout import RolloutResult
-from astrai.trainer.strategy.ops import (
-    LossOutput,
-    _collect_moe_diagnostics,
-)
+from astrai.trainer.strategy.ops import LossOutput
 
 
 class BaseStrategy(ABC):
@@ -88,7 +86,7 @@ class BaseStrategy(ABC):
         router_stats: Optional[List[RouterStats]] = None,
     ) -> None:
         """Collect MoE routing diagnostics from the latest forward pass."""
-        self._moe_metrics = _collect_moe_diagnostics(router_stats or [])
+        self._moe_metrics = collect_moe_diagnostics(router_stats or [])
         self._moe_metrics["aux_loss"] = float(aux_loss.detach().cpu().item())
 
     def supports_online(self) -> bool:

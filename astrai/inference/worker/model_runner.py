@@ -30,7 +30,7 @@ from astrai.inference.worker.pending import (
     ResultRing,
 )
 from astrai.inference.worker.sampler import (
-    apply_thinking_constraints,
+    apply_logit_caps,
     sample,
 )
 from astrai.model.automodel import AutoModel
@@ -382,7 +382,7 @@ class GPUModelRunner:
             if cache_valid
             else _build_sampling_batch_info(requests, self.device)
         )
-        if (info.meta.has_freq or info.meta.has_thinking) and pending_same_batch:
+        if (info.meta.has_freq or info.meta.has_caps) and pending_same_batch:
             # Frequency penalty subtracts per-token counts computed from the
             # host history (prompt tail + full output). With a pending step
             # in flight the histories are one step behind the device relay,
@@ -492,8 +492,8 @@ class GPUModelRunner:
         seed_kwargs = (
             {"seeds": seeds} if any(seed is not None for seed in seeds) else {}
         )
-        if info.meta.has_thinking:
-            logits = apply_thinking_constraints(logits, requests)
+        if info.meta.has_caps:
+            logits = apply_logit_caps(logits, requests)
         result = sample(
             logits,
             temperature=info.temperatures,

@@ -5,7 +5,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from astrai.config.inference_config import (
     InferenceConfig,
@@ -13,6 +13,7 @@ from astrai.config.inference_config import (
     resolve_generation_parameters,
 )
 from astrai.inference.cache import BlockPool
+from astrai.inference.caps import LogitCap
 from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.metrics import MetricsCollector
 from astrai.inference.core.request import (
@@ -37,7 +38,6 @@ from astrai.inference.types import (
     RequestError,
     RequestFinished,
     SamplingParams,
-    ThinkingConstraint,
     TokenDelta,
 )
 
@@ -159,7 +159,7 @@ class Scheduler:
         prompt_ids: Optional[List[int]] = None,
         *,
         sampling: Optional[SamplingParams] = None,
-        thinking: Optional[ThinkingConstraint] = None,
+        caps: Optional[Sequence[LogitCap]] = None,
         generation_config: Optional[Dict] = None,
         max_new_tokens: Optional[int] = None,
         max_length: Optional[int] = None,
@@ -182,6 +182,7 @@ class Scheduler:
             request_ids=[request_id],
             prompts_ids=[prompt_ids],
             sampling=sampling,
+            caps=caps,
             generation_config=generation_config,
             max_new_tokens=max_new_tokens,
             max_length=max_length,
@@ -202,7 +203,7 @@ class Scheduler:
         prompts_ids: Optional[List[List[int]]] = None,
         *,
         sampling: Optional[SamplingParams] = None,
-        thinking: Optional[ThinkingConstraint] = None,
+        caps: Optional[Sequence[LogitCap]] = None,
         generation_config: Optional[Dict] = None,
         max_new_tokens: Optional[int] = None,
         max_length: Optional[int] = None,
@@ -254,8 +255,11 @@ class Scheduler:
             frequency_penalty = sampling.frequency_penalty
             rep_window = sampling.rep_window
         seed = sampling.seed if sampling is not None else None
-        if thinking is None and sampling is not None:
-            thinking = sampling.thinking
+        resolved_caps: Tuple[LogitCap, ...] = ()
+        if caps is not None:
+            resolved_caps = tuple(caps)
+        elif sampling is not None and sampling.caps:
+            resolved_caps = tuple(sampling.caps)
         for name, value in (
             ("temperature", temperature),
             ("top_p", top_p),
@@ -302,19 +306,9 @@ class Scheduler:
                     frequency_penalty=frequency_penalty,
                     rep_window=rep_window,
                     seed=seed,
-                    thinking=(
-                        ThinkingConstraint(
-                            think_end_id=thinking.think_end_id,
-                            think_start_id=thinking.think_start_id,
-                            eos_token_ids=(
-                                thinking.eos_token_ids
-                                if thinking.eos_token_ids
-                                else tuple(sorted(params["eos_token_ids"]))
-                            ),
-                            max_thinking_tokens=thinking.max_thinking_tokens,
-                        )
-                        if thinking is not None
-                        else None
+                    caps=tuple(
+                        cap.with_eos(tuple(sorted(params["eos_token_ids"])))
+                        for cap in resolved_caps
                     ),
                 ),
                 eos_token_ids=params["eos_token_ids"],

@@ -20,6 +20,7 @@ from typing import (
     Generator,
     List,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -29,6 +30,7 @@ import torch.nn as nn
 
 from astrai.extension.runtime import OpSelection
 from astrai.inference.cache import BlockPool
+from astrai.inference.caps import BlockCap, LogitCap
 from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import encode_one
 from astrai.inference.engine.processor import (
@@ -43,7 +45,6 @@ from astrai.inference.engine.tracker import (
 from astrai.inference.types import (
     RequestError,
     SamplingParams,
-    ThinkingConstraint,
     TokenDelta,
     map_finish_reason,
 )
@@ -99,29 +100,72 @@ class InferenceEngine:
         self.shutdown()
         return False
 
-    def build_thinking_constraint(
+    def _encode_single_tag(self, tag: str, *, required: bool = True) -> Optional[int]:
+        ids = self.tokenizer.encode(tag, add_special_tokens=False)
+        if ids and isinstance(ids[0], list):
+            ids = ids[0]
+        if len(ids) == 1:
+            return int(ids[0])
+        if required:
+            raise ValueError(f"tag {tag!r} must map to a single token id, got {ids}")
+        return None
+
+    def build_block_cap(
+        self,
+        open_tag: Optional[str],
+        close_tag: str,
+        *,
+        starts_open: bool = False,
+        max_tokens: Optional[int] = None,
+        max_blocks: Optional[int] = None,
+    ) -> BlockCap:
+        """Build a :class:`BlockCap` from this engine's tokenizer."""
+        close_id = self._encode_single_tag(close_tag, required=True)
+        assert close_id is not None
+        open_id = (
+            self._encode_single_tag(open_tag, required=False)
+            if open_tag is not None
+            else None
+        )
+        return BlockCap(
+            close_id=close_id,
+            open_id=open_id,
+            starts_open=starts_open,
+            max_tokens=max_tokens,
+            max_blocks=max_blocks,
+        )
+
+    def build_thinking_cap(
         self,
         *,
         max_thinking_tokens: Optional[int] = None,
         think_start_tag: str = "<think>",
         think_end_tag: str = "</think>",
-    ) -> ThinkingConstraint:
-        """Build a :class:`ThinkingConstraint` from this engine's tokenizer."""
-        end_ids = self.tokenizer.encode(think_end_tag, add_special_tokens=False)
-        if end_ids and isinstance(end_ids[0], list):
-            end_ids = end_ids[0]
-        if len(end_ids) != 1:
-            raise ValueError(
-                f"think_end_tag {think_end_tag!r} must map to a single token id, got {end_ids}"
-            )
-        start_ids = self.tokenizer.encode(think_start_tag, add_special_tokens=False)
-        if start_ids and isinstance(start_ids[0], list):
-            start_ids = start_ids[0]
-        start_id = int(start_ids[0]) if len(start_ids) == 1 else None
-        return ThinkingConstraint(
-            think_end_id=int(end_ids[0]),
-            think_start_id=start_id,
-            max_thinking_tokens=max_thinking_tokens,
+    ) -> BlockCap:
+        """Build a :class:`BlockCap` for ``<think>...</think>`` closure and budget."""
+        return self.build_block_cap(
+            think_start_tag,
+            think_end_tag,
+            starts_open=True,
+            max_tokens=max_thinking_tokens,
+            max_blocks=1,
+        )
+
+    def build_tool_call_cap(
+        self,
+        *,
+        max_tool_call_tokens: Optional[int] = None,
+        tool_start_tag: str = "<tool_call>",
+        tool_end_tag: str = "</tool_call>",
+        max_blocks: Optional[int] = None,
+    ) -> BlockCap:
+        """Build a :class:`BlockCap` for ``<tool_call>...</tool_call>`` closure."""
+        return self.build_block_cap(
+            tool_start_tag,
+            tool_end_tag,
+            starts_open=False,
+            max_tokens=max_tool_call_tokens,
+            max_blocks=max_blocks,
         )
 
     def _submit_processed(
@@ -136,18 +180,27 @@ class InferenceEngine:
         top_k: Optional[int] = None,
         frequency_penalty: float = 0.0,
         rep_window: int = 64,
-        thinking: Optional[ThinkingConstraint] = None,
+        caps: Optional[Sequence[LogitCap]] = None,
         thinking_budget: Optional[int] = None,
         enforce_thinking_closure: bool = False,
+        tool_call_budget: Optional[int] = None,
+        enforce_tool_call_closure: bool = False,
         **generation_kwargs,
     ):
-        if thinking is None and (
-            enforce_thinking_closure or thinking_budget is not None
-        ):
-            thinking = self.build_thinking_constraint(
-                max_thinking_tokens=thinking_budget
-            )
         """Register every consumer before admitting the prepared requests."""
+        resolved_caps: List[LogitCap] = list(
+            caps
+            if caps is not None
+            else (sampling.caps if sampling is not None else ())
+        )
+        if enforce_thinking_closure or thinking_budget is not None:
+            resolved_caps.append(
+                self.build_thinking_cap(max_thinking_tokens=thinking_budget)
+            )
+        if enforce_tool_call_closure or tool_call_budget is not None:
+            resolved_caps.append(
+                self.build_tool_call_cap(max_tool_call_tokens=tool_call_budget)
+            )
         request_ids = [item.request_id for item in processed]
         for request_id in request_ids:
             self._tracker.register(request_id, event_capacity=self._max_seq_len + 1)
@@ -160,7 +213,7 @@ class InferenceEngine:
                 top_k=top_k,
                 frequency_penalty=frequency_penalty,
                 rep_window=rep_window,
-                thinking=thinking,
+                caps=tuple(resolved_caps) if resolved_caps else None,
                 **generation_kwargs,
                 request_ids=request_ids,
                 prompts_ids=[item.prompt_ids for item in processed],

@@ -97,7 +97,7 @@ def _build_sampling_batch_info(
         max_top_k=max(top_ks, default=0),
         any_topp_lt1=any(tp < 1.0 for tp in top_ps),
         has_freq=any(f != 0.0 for f in freq_list),
-        has_thinking=any(t.sampling.thinking is not None for t in requests),
+        has_caps=any(bool(t.sampling.caps) for t in requests),
     )
     temperatures = torch.tensor(temps, dtype=torch.float32, pin_memory=pin).to(
         device, non_blocking=True

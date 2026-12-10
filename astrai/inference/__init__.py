@@ -5,6 +5,7 @@ Shared public contracts live in ``types.py``; internal scheduling/worker
 contracts live in ``interface.py``.
 """
 
+from astrai.inference.caps import BlockCap, LogitCap
 from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import Request, RequestStatus
@@ -18,19 +19,20 @@ from astrai.inference.types import (
     RequestError,
     RequestFinished,
     SamplingParams,
-    ThinkingConstraint,
     TokenDelta,
 )
 from astrai.inference.worker.model_runner import GPUModelRunner
 from astrai.inference.worker.sampler import sample
 
 __all__ = [
+    "BlockCap",
     "CacheManager",
     "EngineLoop",
     "GPUModelRunner",
     "GenerationResult",
     "InferenceEngine",
     "InputProcessor",
+    "LogitCap",
     "ModelRunnerOutput",
     "OutputProcessor",
     "Request",
@@ -40,7 +42,6 @@ __all__ = [
     "SamplingParams",
     "Scheduler",
     "SchedulerOutput",
-    "ThinkingConstraint",
     "TokenDelta",
     "build_engine",
     "get_app",

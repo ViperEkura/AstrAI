@@ -1,0 +1,230 @@
+"""Tests for unified LogitCap / BlockCap decoding-time constraints."""
+
+import pytest
+import torch
+
+from astrai.inference.caps import BlockCap, LogitCap
+from astrai.inference.core.request import Request
+from astrai.inference.interface import ExecutionRequest, RequestIdentity
+from astrai.inference.types import SamplingParams
+from astrai.inference.worker.batch import _build_sampling_batch_info
+from astrai.inference.worker.sampler import apply_logit_caps, sample
+
+VOCAB = 32
+EOS = 2
+THINK_START = 10
+THINK_END = 11
+TOOL_START = 12
+TOOL_END = 13
+
+
+def _make_exec_req(
+    caps: tuple[LogitCap, ...] = (),
+    output_ids: tuple[int, ...] = (),
+) -> ExecutionRequest:
+    return ExecutionRequest(
+        identity=RequestIdentity("req-1", "tok-1"),
+        prompt_ids=(1, 3, 4),
+        input_token_id=4,
+        position=3,
+        num_tokens=1,
+        phase="decode",
+        sampling=SamplingParams(temperature=0.0, caps=caps),
+        output_ids=output_ids,
+    )
+
+
+def test_block_cap_validation():
+    with pytest.raises(ValueError, match="max_tokens"):
+        BlockCap(close_id=THINK_END, max_tokens=-1)
+    with pytest.raises(ValueError, match="max_blocks"):
+        BlockCap(close_id=THINK_END, max_blocks=-1)
+
+
+def test_thinking_cap_blocks_eos_and_nested_start_while_open():
+    cap = BlockCap(
+        open_id=THINK_START,
+        close_id=THINK_END,
+        starts_open=True,
+        max_blocks=1,
+        eos_token_ids=(EOS,),
+    )
+    req = _make_exec_req(caps=(cap,), output_ids=(5, 6, 7))
+    logits = torch.zeros(1, VOCAB)
+    logits[0, EOS] = 10.0
+    logits[0, THINK_START] = 9.0
+    logits[0, 5] = 2.0
+
+    masked = apply_logit_caps(logits, [req])
+    assert masked[0, EOS] == -float("inf")
+    assert masked[0, THINK_START] == -float("inf")
+    assert masked[0, THINK_END] == 0.0
+    assert sample(masked, temperature=0.0).item() == 5
+
+
+def test_thinking_cap_forces_close_at_budget():
+    cap = BlockCap(
+        open_id=THINK_START,
+        close_id=THINK_END,
+        starts_open=True,
+        max_tokens=4,
+        max_blocks=1,
+        eos_token_ids=(EOS,),
+    )
+    req = _make_exec_req(caps=(cap,), output_ids=(5, 6, 7, 8))
+    logits = torch.arange(VOCAB, dtype=torch.float32).unsqueeze(0)
+    logits[0, THINK_END] = -3.0
+
+    masked = apply_logit_caps(logits, [req])
+    assert sample(masked, temperature=0.0).item() == THINK_END
+    assert sample(masked, temperature=1.0, top_k=0, top_p=1.0).item() == THINK_END
+
+
+def test_thinking_cap_blocks_reopen_after_max_blocks():
+    cap = BlockCap(
+        open_id=THINK_START,
+        close_id=THINK_END,
+        starts_open=True,
+        max_blocks=1,
+        eos_token_ids=(EOS,),
+    )
+    req = _make_exec_req(caps=(cap,), output_ids=(5, THINK_END, 6))
+    logits = torch.zeros(1, VOCAB)
+    logits[0, THINK_START] = 10.0
+    logits[0, THINK_END] = 9.0
+    logits[0, EOS] = 3.0
+
+    masked = apply_logit_caps(logits, [req])
+    assert masked[0, THINK_START] == -float("inf")
+    assert masked[0, THINK_END] == -float("inf")
+    assert masked[0, EOS] == 3.0
+    assert sample(masked, temperature=0.0).item() == EOS
+
+
+def test_tool_call_cap_lifecycle_and_multiple_blocks():
+    cap = BlockCap(
+        open_id=TOOL_START,
+        close_id=TOOL_END,
+        starts_open=False,
+        max_tokens=3,
+        max_blocks=None,
+        eos_token_ids=(EOS,),
+    )
+
+    # Before any <tool_call>: stray </tool_call> is masked, EOS and <tool_call> allowed.
+    r0 = _make_exec_req(caps=(cap,), output_ids=(5, 6))
+    logits = torch.zeros(1, VOCAB)
+    m0 = apply_logit_caps(logits, [r0])
+    assert m0[0, TOOL_END] == -float("inf")
+    assert m0[0, TOOL_START] == 0.0
+    assert m0[0, EOS] == 0.0
+
+    # Inside <tool_call>: EOS and nested <tool_call> masked.
+    r1 = _make_exec_req(caps=(cap,), output_ids=(5, TOOL_START, 7))
+    m1 = apply_logit_caps(logits, [r1])
+    assert m1[0, EOS] == -float("inf")
+    assert m1[0, TOOL_START] == -float("inf")
+    assert m1[0, TOOL_END] == 0.0
+
+    # Budget reached inside <tool_call>: forces </tool_call>.
+    r2 = _make_exec_req(caps=(cap,), output_ids=(5, TOOL_START, 7, 8, 9))
+    m2 = apply_logit_caps(logits, [r2])
+    assert sample(m2, temperature=0.0).item() == TOOL_END
+
+    # After </tool_call>: stray </tool_call> masked again, but second <tool_call> allowed.
+    r3 = _make_exec_req(caps=(cap,), output_ids=(5, TOOL_START, 7, TOOL_END))
+    m3 = apply_logit_caps(logits, [r3])
+    assert m3[0, TOOL_END] == -float("inf")
+    assert m3[0, TOOL_START] == 0.0
+    assert m3[0, EOS] == 0.0
+
+
+def test_chained_thinking_and_tool_call_caps():
+    think_cap = BlockCap(
+        open_id=THINK_START,
+        close_id=THINK_END,
+        starts_open=True,
+        max_tokens=16,
+        max_blocks=1,
+        eos_token_ids=(EOS,),
+    )
+    tool_cap = BlockCap(
+        open_id=TOOL_START,
+        close_id=TOOL_END,
+        starts_open=False,
+        max_blocks=None,
+        eos_token_ids=(EOS,),
+    )
+    caps = (think_cap, tool_cap)
+    logits = torch.zeros(1, VOCAB)
+
+    # During thinking: EOS, <think>, and stray </tool_call> are masked.
+    m0 = apply_logit_caps(logits, [_make_exec_req(caps=caps, output_ids=(5,))])
+    assert m0[0, EOS] == -float("inf")
+    assert m0[0, THINK_START] == -float("inf")
+    assert m0[0, TOOL_END] == -float("inf")
+    assert m0[0, THINK_END] == 0.0
+
+    # After </think> and inside <tool_call>: <think>, </think>, <tool_call>, EOS masked.
+    m1 = apply_logit_caps(
+        logits,
+        [_make_exec_req(caps=caps, output_ids=(5, THINK_END, 6, TOOL_START, 7))],
+    )
+    assert m1[0, THINK_START] == -float("inf")
+    assert m1[0, THINK_END] == -float("inf")
+    assert m1[0, TOOL_START] == -float("inf")
+    assert m1[0, EOS] == -float("inf")
+    assert m1[0, TOOL_END] == 0.0
+
+
+def test_custom_logit_cap_protocol():
+    class BanTokenCap:
+        def __init__(self, banned: int):
+            self.banned = banned
+
+        def with_eos(self, eos_token_ids):
+            return self
+
+        def apply(self, logits_row, output_ids, filter_value=-float("inf")):
+            logits_row[self.banned] = filter_value
+
+    custom = BanTokenCap(7)
+    assert isinstance(custom, LogitCap)
+    req = _make_exec_req(caps=(custom,))
+    logits = torch.zeros(1, VOCAB)
+    logits[0, 7] = 10.0
+    logits[0, 8] = 1.0
+    masked = apply_logit_caps(logits, [req])
+    assert sample(masked, temperature=0.0).item() == 8
+
+
+def test_request_execution_and_batch_meta_for_caps():
+    cap = BlockCap(
+        open_id=THINK_START, close_id=THINK_END, starts_open=True, max_blocks=1
+    )
+    req = Request(
+        request_id="r1",
+        prompt_ids=[1, 2, 3],
+        max_tokens=32,
+        sampling=SamplingParams(caps=(cap,)),
+    )
+    req.output_ids.extend([5, 6])
+    ex = req.execution(phase="decode", position=5, num_tokens=1)
+    assert ex.output_ids == (5, 6)
+
+    plain = Request(request_id="r2", prompt_ids=[1, 2, 3], max_tokens=32)
+    plain.output_ids.extend([5, 6])
+    ex_plain = plain.execution(phase="decode", position=5, num_tokens=1)
+    assert ex_plain.output_ids == ()
+
+    info_plain = _build_sampling_batch_info([ex_plain], "cpu")
+    assert info_plain.meta.has_caps is False
+    info_mixed = _build_sampling_batch_info([ex_plain, ex], "cpu")
+    assert info_mixed.meta.has_caps is True
+
+
+def test_block_cap_with_eos_preserves_explicit_and_fills_empty():
+    cap = BlockCap(close_id=THINK_END)
+    bound = cap.with_eos((EOS,))
+    assert bound.eos_token_ids == (EOS,)
+    assert bound.with_eos((99,)).eos_token_ids == (EOS,)

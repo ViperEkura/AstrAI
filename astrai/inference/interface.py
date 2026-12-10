@@ -31,10 +31,8 @@ class ExecutionRequest:
     num_tokens: int
     phase: Literal["prefill", "decode", "score"]
     sampling: SamplingParams = SamplingParams()
-    # Only frequency-penalty execution needs a host output-history snapshot.
+    # Populated when frequency penalty or logit caps need host output history.
     output_ids: Tuple[int, ...] = ()
-    in_thinking: bool = False
-    thinking_steps: int = 0
     cont_len: int = 0
     cache_slot: int = -1
 

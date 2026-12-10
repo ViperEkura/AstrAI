@@ -1,6 +1,7 @@
 """Model scoring, code sampling and resource-limited execution helpers."""
 
 import contextlib
+import math
 import multiprocessing
 import os
 import signal
@@ -93,29 +94,51 @@ def loglikelihood_batched(
     if not requests:
         return []
 
+    if max_model_len <= 1:
+        return [-math.inf] * len(requests)
+
     if hasattr(model, "score") and not isinstance(model, torch.nn.Module):
+        effective_max = min(
+            max_model_len, getattr(model, "_max_seq_len", None) or max_model_len
+        )
+        scores = [-math.inf] * len(requests)
+        scorable_indices: List[int] = []
         prompts: List[List[int]] = []
         conts: List[List[int]] = []
-        for ctx_ids, cont_ids in requests:
-            keep_ctx = max(0, max_model_len - len(cont_ids))
-            trimmed_ctx = ctx_ids[-keep_ctx:] if keep_ctx > 0 else []
-            prompts.append(list(trimmed_ctx))
-            conts.append(list(cont_ids))
-        raw_scores = model.score(prompts, conts)
-        return [0.0 if s is None else float(s) for s in raw_scores]
+        for idx, (ctx_ids, cont_ids) in enumerate(requests):
+            if not cont_ids:
+                continue
+            full = list(ctx_ids) + list(cont_ids)
+            if len(full) > effective_max:
+                full = full[len(full) - effective_max :]
+            split = max(len(full) - len(cont_ids), 1)
+            if split >= len(full):
+                continue
+            scorable_indices.append(idx)
+            prompts.append(full[:split])
+            conts.append(full[split:])
+        if scorable_indices:
+            raw_scores = model.score(prompts, conts)
+            for idx, score in zip(scorable_indices, raw_scores):
+                if score is not None:
+                    scores[idx] = float(score)
+        return scores
 
     rows: List[List[int]] = []
     starts: List[int] = []
     for ctx_ids, cont_ids in requests:
-        input_ids = ctx_ids + cont_ids
+        input_ids = list(ctx_ids) + list(cont_ids)
         if len(input_ids) > max_model_len:
             input_ids = input_ids[len(input_ids) - max_model_len :]
         rows.append(input_ids)
         starts.append(len(input_ids) - len(cont_ids))
 
+    if not any(rows):
+        return [-math.inf] * len(requests)
+
     logits, _ = causal_sequence_logits(model, rows, device)
 
-    scores = [0.0] * len(requests)
+    scores = [-math.inf] * len(requests)
     for i, (ids, start) in enumerate(zip(rows, starts)):
         end = min(len(ids), logits.size(1) + 1)
         valid_start = max(start, 1)
@@ -148,7 +171,7 @@ def generate_batch(
     top_p: float,
     top_k: int,
 ) -> List[str]:
-    """Draw n completions for one prompt, deduplicated."""
+    """Draw n completions for one prompt, preserving sample multiplicity."""
     completions: List[str] = []
     remaining = n
     while remaining > 0:
@@ -164,7 +187,7 @@ def generate_batch(
         )
         completions.extend(outputs if isinstance(outputs, list) else [outputs])
         remaining -= current
-    return deduplicate(completions)
+    return completions
 
 
 def _execute_worker(code: str, timeout: float, directory: str, passed: c_byte) -> None:
@@ -231,6 +254,8 @@ def test_all(
     with ProcessPoolExecutor(max_workers=test_workers) as pool:
         for item in tqdm.tqdm(items, desc=desc, unit="problem"):
             task_id, codes = codes_for(item)
-            passed = sum(1 for ok in pool.map(execute_one, codes) if ok)
+            unique = list(dict.fromkeys(codes))
+            outcomes = dict(zip(unique, pool.map(execute_one, unique)))
+            passed = sum(1 for code in codes if outcomes[code])
             results.append((task_id, len(codes), passed))
     return results

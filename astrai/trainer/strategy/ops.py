@@ -655,66 +655,72 @@ def make_cu_seqlens(position_ids: Tensor) -> Tensor:
     return torch.cat([doc_starts, end]).to(torch.int32).contiguous()
 
 
-def _collect_moe_diagnostics(
-    router_stats_list: List[RouterStats],
-) -> Dict[str, float]:
-    """Collect MoE routing diagnostic metrics from per-layer router stats.
-
-    Args:
-        router_stats_list: One :class:`RouterStats` dict per MoE layer with
-            keys ``probs`` (N, E) and ``topk_indices`` (N, K), both detached.
-
-    Returns:
-        Dict with keys: router_entropy, dead_expert_fraction,
-        load_imbalance_mean, load_imbalance_max.  Values are averaged
-        across layers.
-    """
-    layer_entropies: List[Tensor] = []
-    layer_dead_fractions: List[Tensor] = []
-    layer_imbalance_means: List[Tensor] = []
-    layer_imbalance_maxs: List[Tensor] = []
-
-    for stats in router_stats_list:
-        probs = stats["probs"].float()
-        topk_indices = stats["topk_indices"]
-        num_experts = probs.shape[-1]
-        if num_experts == 0:
-            continue
-        probs = probs.reshape(-1, num_experts)
-        if probs.numel() == 0:
-            continue
-
-        # Router entropy
-        entropy = -(probs * torch.log(probs.clamp_min(1e-8))).sum(dim=-1).mean()
-
-        # Load from the actual dispatch without a [tokens, top_k, experts] tensor.
-        flat_experts = topk_indices.reshape(-1)
-        expert_counts = probs.new_zeros(num_experts).scatter_add_(
-            0, flat_experts, probs.new_ones(flat_experts.numel())
-        )
-        ideal_load = expert_counts.mean()  # N*K / E
-        load_ratios = expert_counts / max(float(ideal_load), 1.0)
-        imbalance_mean = (load_ratios - 1.0).abs().mean()
-        imbalance_max = load_ratios.max()
-        dead_fraction = (expert_counts == 0).float().mean()
-
-        layer_entropies.append(entropy)
-        layer_dead_fractions.append(dead_fraction)
-        layer_imbalance_means.append(imbalance_mean)
-        layer_imbalance_maxs.append(imbalance_max)
-
-    if not layer_entropies:
-        return {}
-
-    return {
-        "router_entropy": float(torch.stack(layer_entropies).mean().cpu().item()),
-        "dead_expert_fraction": float(
-            torch.stack(layer_dead_fractions).mean().cpu().item()
-        ),
-        "load_imbalance_mean": float(
-            torch.stack(layer_imbalance_means).mean().cpu().item()
-        ),
-        "load_imbalance_max": float(
-            torch.stack(layer_imbalance_maxs).mean().cpu().item()
-        ),
+def rollout_result_to_batch(result, **extra) -> Dict[str, Tensor]:
+    """Assemble the common rollout batch mapping shared by GRPO and PPO."""
+    batch: Dict[str, Tensor] = {
+        "prompts": result.prompts,
+        "prompt_mask": result.prompt_mask,
+        "responses": result.responses,
+        "masks": result.response_mask,
+        "rewards": result.rewards,
+        "logprobs_old": result.logprobs_old,
+        "finish_reasons": result.finish_reasons,
     }
+    batch.update(extra)
+    return batch
+
+
+def prepare_rollout_batch(
+    batch: Dict[str, Tensor],
+    device: str,
+    *,
+    require_logprobs_old: bool = True,
+    missing_msg: str = "Batch must provide logprobs_old captured at rollout",
+) -> Tuple[Dict[str, Tensor], Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]:
+    """Move a rollout batch to ``device`` and validate ``prompt_mask`` / ``logprobs_old``."""
+    batch = move_to_device(batch, device)
+    prompts = batch["prompts"]
+    responses = batch["responses"]
+    masks = batch["masks"]
+
+    behavior_logprobs = batch.get("logprobs_old")
+    if behavior_logprobs is not None:
+        _validate_behavior_logprobs(behavior_logprobs, responses)
+        behavior_logprobs = behavior_logprobs.detach().float()
+    elif require_logprobs_old:
+        raise ValueError(missing_msg)
+
+    prompt_mask = batch.get("prompt_mask")
+    if prompt_mask is None:
+        prompt_mask = prompts.ne(0)
+    return batch, prompts, prompt_mask, responses, masks, behavior_logprobs
+
+
+def clipped_policy_objective(
+    policy_logprobs: Tensor,
+    behavior_logprobs: Tensor,
+    advantages: Tensor,
+    token_masks: Tensor,
+    clip_eps_low: float,
+    clip_eps_high: float,
+) -> Tuple[Tensor, Dict[str, Tensor]]:
+    """Compute per-token PPO clipped surrogate loss and importance-ratio metrics."""
+    ratio = torch.exp(policy_logprobs - behavior_logprobs)
+    surr1 = ratio * advantages
+    surr2 = torch.clamp(ratio, 1 - clip_eps_low, 1 + clip_eps_high) * advantages
+    per_token_loss = -torch.min(surr1, surr2)
+    metrics = _importance_ratio_metrics(ratio, token_masks, clip_eps_low, clip_eps_high)
+    return per_token_loss, metrics
+
+
+def reduce_masked_loss(
+    loss: Tensor, mask: Tensor, aggregation: str = "token"
+) -> Tensor:
+    """Reduce masked per-token losses with token or per-sequence weighting."""
+    mask = mask.float()
+    if aggregation == "token":
+        return (loss * mask).sum() / mask.sum().clamp(min=1.0)
+    lengths = mask.sum(dim=-1)
+    valid_sequences = lengths > 0
+    per_sequence = (loss * mask).sum(dim=-1) / lengths.clamp(min=1.0)
+    return (per_sequence * valid_sequences).sum() / valid_sequences.sum().clamp(min=1)

@@ -1,17 +1,4 @@
-"""Storage backends for binary mmap and JSONL datasets.
-
-``Store`` owns both data layout and sample-id indexing:
-
-- **Stream mode** (``window_size > 0``): ``len(store)`` returns the number of
-  ``(window_size, stride)`` windows; ``store[i]`` slices every flat key;
-  ``store.sample_window(i)`` exposes ``(begin, end)`` for shifted targets.
-- **Record mode** (``num_records > 0``): ``len(store)`` returns ``num_records``;
-  ``store[i]`` returns the *i*-th record dict.
-
-Subclasses (:class:`MmapStore`, :class:`JsonlStore`) only implement format
-loading and any format-specific indexing (lazy JSONL processor, binary record
-offset validation).
-"""
+"""Storage backends for binary mmap and JSONL datasets."""
 
 import bisect
 import glob
@@ -25,10 +12,7 @@ import torch
 from torch import Tensor
 
 from astrai.factory import BaseFactory
-from astrai.serialization import (
-    load_bin,
-    load_bin_offsets,
-)
+from astrai.serialization import load_bin, load_bin_offsets
 
 logger = logging.getLogger(__name__)
 
@@ -81,10 +65,9 @@ class Store(ABC):
         window_size: int = 0,
         stride: Optional[int] = None,
     ):
+        self._load_path: Optional[str] = None
         self._data: Dict[str, List[Tensor]] = {}
         self._cum: Dict[str, List[int]] = {}
-        self._offsets: Dict[str, List[List[int]]] = {}
-        self._record_cum: List[int] = []
         self._length: int = 0
         self._num_records: int = 0
         self._window_size: int = int(window_size)
@@ -93,6 +76,9 @@ class Store(ABC):
     @abstractmethod
     def load(self, path: str, **kwargs) -> None:
         raise NotImplementedError
+
+    def validate_record_alignment(self, keys: List[str]) -> None:
+        """Validate per-record alignment when backed by sharded offset files."""
 
     @property
     def keys(self) -> List[str]:
@@ -130,25 +116,22 @@ class Store(ABC):
     def __len__(self) -> int:
         return self.num_samples
 
-    def __getitem__(self, index: int) -> Dict[str, Tensor]:
+    def _resolve_sample_index(self, index: int) -> int:
+        n = self.num_samples
         if index < 0:
-            index += self.num_samples
-        if not 0 <= index < self.num_samples:
-            raise IndexError(
-                f"Store index out of range: {index}, num_samples={self.num_samples}"
-            )
+            index += n
+        if not 0 <= index < n:
+            raise IndexError(f"Store index out of range: {index}, num_samples={n}")
+        return index
+
+    def __getitem__(self, index: int) -> Dict[str, Tensor]:
+        index = self._resolve_sample_index(index)
         if self._window_size > 0 and self._length > 0:
             begin, end = self.sample_window(index)
-            keys = self._stream_keys()
-            return {k: self.fetch(begin, end, k) for k in keys}
-        return self.fetch_record(index, self._record_keys())
+            return {k: self.fetch(begin, end, k) for k in self._stream_keys()}
+        return self.fetch_record(index, self.keys)
 
-    def fetch(
-        self,
-        begin: int,
-        end: int,
-        keys: Union[str, List[str]],
-    ):
+    def fetch(self, begin: int, end: int, keys: Union[str, List[str]]):
         """Slice raw token stream in ``[begin, end)``."""
         if not self._data:
             raise RuntimeError("Store not loaded")
@@ -165,21 +148,15 @@ class Store(ABC):
         cum = self._cum[key]
         seg_start = bisect.bisect_right(cum, begin)
         seg_end = bisect.bisect_left(cum, end)
-
         results = []
         for i in range(seg_start, seg_end + 1):
             prev = cum[i - 1] if i > 0 else 0
             s = max(begin - prev, 0)
             e = min(end - prev, segments[i].shape[0])
             results.append(segments[i][s:e])
-
         return results[0] if len(results) == 1 else torch.cat(results, dim=0)
 
-    def fetch_record(
-        self,
-        index: int,
-        keys: Union[str, List[str]],
-    ):
+    def fetch_record(self, index: int, keys: Union[str, List[str]]):
         """Fetch raw per-record tensor(s) by record index."""
         num_records = self.num_records
         if not self._data and num_records == 0:
@@ -193,16 +170,6 @@ class Store(ABC):
         return {k: self._fetch_record_key(k, index) for k in keys}
 
     def _fetch_record_key(self, key: str, index: int):
-        offsets = self._offsets.get(key)
-        if offsets:
-            shard_index = bisect.bisect_right(self._record_cum, index)
-            local_index = index - (
-                self._record_cum[shard_index - 1] if shard_index else 0
-            )
-            start, end = offsets[shard_index][local_index : local_index + 2]
-            return self._data[key][shard_index][start:end]
-        if self._offsets:
-            raise ValueError(f"Record field '{key}' requires offsets")
         return self._data[key][index]
 
     def sample_window(self, index: int) -> Tuple[int, int]:
@@ -230,15 +197,10 @@ class Store(ABC):
             if not (tensors and isinstance(tensors[0], list))
         ]
 
-    def _record_keys(self) -> List[str]:
-        return self.keys
-
     def _normalize(self, raw: Dict[str, List]) -> None:
         """Register segments and pre-compute cumulative indices."""
         self._data = {}
         self._cum = {}
-        self._offsets = {}
-        self._record_cum = []
         self._num_records = 0
         flat_lengths = []
         for key, tensors in raw.items():
@@ -267,8 +229,40 @@ class Store(ABC):
                 if not (tensors and isinstance(tensors[0], list))
             ]
             self._num_records = min(per_record_counts) if per_record_counts else 0
-        else:
-            self._num_records = 0
+
+
+class StoreFactory(BaseFactory["Store"]):
+    """Factory for creating Store instances by type name."""
+
+
+@StoreFactory.register("bin")
+class MmapStore(Store):
+    """Memory-mapped binary storage backend backed by ``np.memmap(mode="r")``."""
+
+    segments_are_records = False
+
+    def __init__(
+        self,
+        window_size: int = 0,
+        stride: Optional[int] = None,
+    ):
+        super().__init__(window_size=window_size, stride=stride)
+        self._offsets: Dict[str, List[List[int]]] = {}
+        self._record_cum: List[int] = []
+        self._record_shards: List[Dict[str, List[int]]] = []
+        self._record_index_ready = False
+
+    @property
+    def num_records(self) -> int:
+        self._ensure_record_index()
+        return self._num_records
+
+    def _ensure_record_index(self) -> None:
+        if self._record_index_ready:
+            return
+        if any(self._record_shards):
+            self._build_record_index(self._record_shards)
+        self._record_index_ready = True
 
     def _build_record_index(self, shards: List[Dict[str, List[int]]]) -> None:
         keys = {key for shard in shards for key in shard}
@@ -307,41 +301,23 @@ class Store(ABC):
         self._record_cum = cumulative
         self._num_records = total
 
-
-class StoreFactory(BaseFactory["Store"]):
-    """Factory for creating Store instances by type name."""
-
-
-@StoreFactory.register("bin")
-class MmapStore(Store):
-    """Memory-mapped binary storage backend backed by ``np.memmap(mode="r")``."""
-
-    segments_are_records = False
-
-    def __init__(
-        self,
-        window_size: int = 0,
-        stride: Optional[int] = None,
-    ):
-        super().__init__(window_size=window_size, stride=stride)
-        self._mmap_refs: List[Tensor] = []
-        self._record_shards: List[Dict[str, List[int]]] = []
-        self._record_index_ready = False
-
-    @property
-    def num_records(self) -> int:
-        self._ensure_record_index()
-        return self._num_records
-
-    def _ensure_record_index(self) -> None:
-        if self._record_index_ready:
-            return
-        if any(self._record_shards):
-            self._build_record_index(self._record_shards)
-        self._record_index_ready = True
+    def _fetch_record_key(self, key: str, index: int):
+        offsets = self._offsets.get(key)
+        if offsets:
+            shard_index = bisect.bisect_right(self._record_cum, index)
+            local_index = index - (
+                self._record_cum[shard_index - 1] if shard_index else 0
+            )
+            start, end = offsets[shard_index][local_index : local_index + 2]
+            return self._data[key][shard_index][start:end]
+        if self._offsets:
+            raise ValueError(f"Record field '{key}' requires offsets")
+        return super()._fetch_record_key(key, index)
 
     def load(self, path: str, **kwargs):
-        self._mmap_refs = []
+        self._load_path = path
+        self._offsets = {}
+        self._record_cum = []
         root = Path(path)
         all_raw: Dict[str, List[Tensor]] = {}
         all_offsets: List[Dict[str, List[int]]] = []
@@ -359,8 +335,6 @@ class MmapStore(Store):
         self._normalize(all_raw)
         self._record_shards = all_offsets
         self._record_index_ready = False
-        for tensors in self._data.values():
-            self._mmap_refs.extend(tensors)
 
     def validate_record_alignment(self, keys: List[str]) -> None:
         self._ensure_record_index()
@@ -391,10 +365,12 @@ class JsonlStore(Store):
         self._keys_cache: Optional[List[str]] = None
 
     def load(self, path: str, transform=None, processor=None, **kwargs):
+        self._load_path = path
         self._records = _read_jsonl(Path(path))
 
         if processor is not None:
             self._processor = processor
+            self._keys_cache = None
             self._num_records = len(self._records)
             return
 
@@ -404,15 +380,14 @@ class JsonlStore(Store):
                 "Use DatasetFactory.load() which auto-constructs it."
             )
 
-        transformed = transform.apply(self._records)
-        self._normalize(transformed)
+        self._processor = None
+        self._normalize(transform.apply(self._records))
 
     @property
     def keys(self) -> List[str]:
         if self._processor is not None:
             if self._keys_cache is None and self._num_records > 0:
-                sample = self._processor(self._records[0])
-                self._keys_cache = list(sample.keys())
+                self._keys_cache = list(self._processor(self._records[0]).keys())
             return self._keys_cache or []
         return list(self._data.keys())
 
@@ -439,11 +414,5 @@ class JsonlStore(Store):
 
     def __getitem__(self, index: int) -> Dict[str, Tensor]:
         if self._processor is not None:
-            if index < 0:
-                index += self.num_samples
-            if not 0 <= index < self.num_samples:
-                raise IndexError(
-                    f"Store index out of range: {index}, num_samples={self.num_samples}"
-                )
-            return self.fetch_record(index, self.keys)
+            return self.fetch_record(self._resolve_sample_index(index), self.keys)
         return super().__getitem__(index)

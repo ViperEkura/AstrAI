@@ -2,12 +2,7 @@
 
 import math
 from numbers import Real
-from typing import (
-    Dict,
-    Iterator,
-    Optional,
-    Tuple,
-)
+from typing import Dict, Iterator, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -20,12 +15,46 @@ from astrai.trainer.strategy.base import BaseStrategy
 from astrai.trainer.strategy.factory import StrategyCapabilities, StrategyFactory
 from astrai.trainer.strategy.ops import (
     LossOutput,
-    _importance_ratio_metrics,
     _truncation_metric,
-    _validate_behavior_logprobs,
-    move_to_device,
+    clipped_policy_objective,
+    prepare_rollout_batch,
+    reduce_masked_loss,
+    rollout_result_to_batch,
     rollout_token_logprobs,
 )
+
+
+def _validate_real(value: float, name: str, *, upper_lt_one: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise TypeError(f"{name} must be a real number")
+    value = float(value)
+    if not math.isfinite(value) or value < 0 or (upper_lt_one and value >= 1):
+        if upper_lt_one:
+            raise ValueError(f"{name} must be finite and in [0, 1)")
+        raise ValueError(f"{name} must be finite and non-negative")
+    return value
+
+
+def _validate_overlong_window(
+    max_len: Optional[int], buffer_len: int
+) -> Tuple[Optional[int], int]:
+    if max_len is None:
+        if buffer_len != 0:
+            raise ValueError("overlong_buffer_len requires overlong_max_len to be set")
+        return None, 0
+    if isinstance(max_len, bool) or not isinstance(max_len, int) or max_len <= 0:
+        raise ValueError("overlong_max_len must be a positive integer or None")
+    if (
+        isinstance(buffer_len, bool)
+        or not isinstance(buffer_len, int)
+        or buffer_len <= 0
+        or buffer_len > max_len
+    ):
+        raise ValueError(
+            "overlong_buffer_len must be a positive integer no greater "
+            "than overlong_max_len"
+        )
+    return max_len, buffer_len
 
 
 @StrategyFactory.register(
@@ -35,23 +64,7 @@ from astrai.trainer.strategy.ops import (
     ),
 )
 class GRPOStrategy(BaseStrategy):
-    """Group Relative Policy Optimization strategy.
-
-    Implements GRPO following DeepSeek-R1 with token-level PPO clipping.
-    Advantages are group-normalized from scalar per-response rewards and
-    broadcast across all response tokens.  The loss is computed **only on
-    response tokens** — prompt tokens are masked out.
-
-    Three policy roles are distinguished:
-
-    * **Policy** ``self.model`` — the model being trained.
-    * **Behaviour policy** — represented by per-token ``logprobs_old`` captured
-      during online rollout.  Offline batches may instead use ``self.old_model``
-      as a compatibility fallback.
-    * **Reference model** ``self.ref_model`` — a frozen copy of the initial
-      policy (typically the SFT checkpoint) used **only** for the KL
-      regularisation term.  It is never updated during training.
-    """
+    """Group Relative Policy Optimization strategy with token-level PPO clipping."""
 
     def __init__(
         self,
@@ -73,13 +86,13 @@ class GRPOStrategy(BaseStrategy):
         super().__init__(model, device, **kwargs)
         self.old_model = old_model
         self.ref_model = ref_model
-        self.clip_eps = self._validate_clip_epsilon(clip_eps, "clip_eps", upper=True)
-        self.clip_eps_low = self._validate_clip_epsilon(
+        self.clip_eps = _validate_real(clip_eps, "clip_eps", upper_lt_one=True)
+        self.clip_eps_low = _validate_real(
             self.clip_eps if clip_eps_low is None else clip_eps_low,
             "clip_eps_low",
-            upper=True,
+            upper_lt_one=True,
         )
-        self.clip_eps_high = self._validate_clip_epsilon(
+        self.clip_eps_high = _validate_real(
             self.clip_eps if clip_eps_high is None else clip_eps_high,
             "clip_eps_high",
         )
@@ -90,77 +103,20 @@ class GRPOStrategy(BaseStrategy):
         if loss_aggregation not in {"token", "sequence"}:
             raise ValueError("loss_aggregation must be 'token' or 'sequence'")
         self.loss_aggregation = loss_aggregation
-        self.overlong_max_len, self.overlong_buffer_len = (
-            self._validate_overlong_window(overlong_max_len, overlong_buffer_len)
+        self.overlong_max_len, self.overlong_buffer_len = _validate_overlong_window(
+            overlong_max_len, overlong_buffer_len
         )
-        self.overlong_penalty_scale = self._validate_non_negative_real(
+        self.overlong_penalty_scale = _validate_real(
             overlong_penalty_scale, "overlong_penalty_scale"
         )
         self.kl_coef = kl_coef
         self.group_size = group_size
-
-    @staticmethod
-    def _validate_clip_epsilon(value: float, name: str, upper: bool = False) -> float:
-        if isinstance(value, bool) or not isinstance(value, Real):
-            raise TypeError(f"{name} must be a real number")
-        value = float(value)
-        if not math.isfinite(value) or value < 0 or (upper and value >= 1):
-            interval = "[0, 1)" if upper else "[0, infinity)"
-            raise ValueError(f"{name} must be finite and in {interval}")
-        return value
-
-    @staticmethod
-    def _validate_non_negative_real(value: float, name: str) -> float:
-        if isinstance(value, bool) or not isinstance(value, Real):
-            raise TypeError(f"{name} must be a real number")
-        value = float(value)
-        if not math.isfinite(value) or value < 0:
-            raise ValueError(f"{name} must be finite and non-negative")
-        return value
-
-    @staticmethod
-    def _validate_overlong_window(
-        max_len: Optional[int], buffer_len: int
-    ) -> Tuple[Optional[int], int]:
-        if max_len is None:
-            if buffer_len != 0:
-                raise ValueError(
-                    "overlong_buffer_len requires overlong_max_len to be set"
-                )
-            return None, 0
-        if isinstance(max_len, bool) or not isinstance(max_len, int) or max_len <= 0:
-            raise ValueError("overlong_max_len must be a positive integer or None")
-        if (
-            isinstance(buffer_len, bool)
-            or not isinstance(buffer_len, int)
-            or buffer_len <= 0
-            or buffer_len > max_len
-        ):
-            raise ValueError(
-                "overlong_buffer_len must be a positive integer no greater "
-                "than overlong_max_len"
-            )
-        return max_len, buffer_len
-
-    def _reduce_token_loss(self, loss: Tensor, mask: Tensor) -> Tensor:
-        """Reduce response-token losses with GRPO or DAPO weighting."""
-        mask = mask.float()
-        if self.loss_aggregation == "token":
-            return (loss * mask).sum() / mask.sum().clamp(min=1.0)
-
-        lengths = mask.sum(dim=-1)
-        valid_sequences = lengths > 0
-        per_sequence = (loss * mask).sum(dim=-1) / lengths.clamp(min=1.0)
-        return (per_sequence * valid_sequences).sum() / valid_sequences.sum().clamp(
-            min=1
-        )
 
     def _shape_overlong_rewards(
         self, rewards: Tensor, token_masks: Tensor
     ) -> Tuple[Tensor, Optional[Tensor]]:
         if self.overlong_max_len is None:
             return rewards, None
-
         lengths = token_masks.sum(dim=-1)
         penalty_start = self.overlong_max_len - self.overlong_buffer_len
         penalty = ((penalty_start - lengths) / self.overlong_buffer_len).clamp(
@@ -184,25 +140,14 @@ class GRPOStrategy(BaseStrategy):
             self.sync_old_model()
 
     def compute_loss_output(self, batch: Dict[str, Tensor]) -> LossOutput:
-        batch = move_to_device(batch, self.device)
-        prompts = batch["prompts"]
-        responses = batch["responses"]
-        masks = batch["masks"]
-        rewards = batch["rewards"]
-
-        behavior_logprobs = batch.get("logprobs_old")
-        if behavior_logprobs is not None:
-            _validate_behavior_logprobs(behavior_logprobs, responses)
-            behavior_logprobs = behavior_logprobs.detach().float()
-        elif self.old_model is None:
-            raise ValueError(
-                "GRPO batches must provide logprobs_old when no old_model is configured"
+        batch, prompts, prompt_mask, responses, masks, behavior_logprobs = (
+            prepare_rollout_batch(
+                batch,
+                self.device,
+                require_logprobs_old=self.old_model is None,
+                missing_msg="GRPO batches must provide logprobs_old when no old_model is configured",
             )
-
-        prompt_mask = batch.get("prompt_mask")
-        if prompt_mask is None:
-            prompt_mask = prompts.ne(0)
-
+        )
         inputs = prompts, prompt_mask, responses, masks
         policy_output = rollout_token_logprobs(
             self.model,
@@ -210,75 +155,55 @@ class GRPOStrategy(BaseStrategy):
             grad_chunked=self.gradient_chunked_logprobs,
             temperature=self.rollout_temperature,
         )
-        token_log_probs_policy = policy_output["logprobs"]
-        aux_loss = policy_output["aux_loss"]
+        policy_logprobs = policy_output["logprobs"]
         with torch.no_grad():
-            if behavior_logprobs is None:
-                token_log_probs_old = rollout_token_logprobs(
-                    self.old_model,
-                    *inputs,
-                    temperature=self.rollout_temperature,
+            old_logprobs = (
+                rollout_token_logprobs(
+                    self.old_model, *inputs, temperature=self.rollout_temperature
                 )["logprobs"]
-            else:
-                token_log_probs_old = behavior_logprobs
-            token_log_probs_ref = rollout_token_logprobs(
-                self.ref_model,
-                *inputs,
-                temperature=self.rollout_temperature,
+                if behavior_logprobs is None
+                else behavior_logprobs
+            )
+            ref_logprobs = rollout_token_logprobs(
+                self.ref_model, *inputs, temperature=self.rollout_temperature
             )["logprobs"]
 
-        token_masks = masks.float()
-
-        # Group-normalized advantages from scalar per-response rewards.
         eps = 1e-8
-        rewards, overlong_penalty = self._shape_overlong_rewards(rewards, token_masks)
+        token_masks = masks.float()
+        rewards, overlong_penalty = self._shape_overlong_rewards(
+            batch["rewards"], token_masks
+        )
         mean = rewards.mean(dim=-1, keepdim=True)
         std = rewards.std(dim=-1, keepdim=True, unbiased=False)
-        advantages = (rewards - mean) / (std + eps)
-        # Broadcast scalar advantage to every response token: [B, G, 1]
-        advantages = advantages.unsqueeze(-1)
+        advantages = ((rewards - mean) / (std + eps)).unsqueeze(-1)
 
-        # Token-level ratio (π_θ / π_old) and PPO clipping.
-        log_ratio = token_log_probs_policy - token_log_probs_old
-        ratio = torch.exp(log_ratio)
-
-        surr1 = ratio * advantages
-        surr2 = (
-            torch.clamp(
-                ratio,
-                1 - self.clip_eps_low,
-                1 + self.clip_eps_high,
-            )
-            * advantages
+        per_token_policy_loss, ratio_metrics = clipped_policy_objective(
+            policy_logprobs,
+            old_logprobs,
+            advantages,
+            token_masks,
+            self.clip_eps_low,
+            self.clip_eps_high,
         )
-        per_token_policy_loss = -torch.min(surr1, surr2)
         policy_loss = self._reduce_token_loss(per_token_policy_loss, token_masks)
 
-        # KL penalty to frozen reference model with k1 estimator (non-negative):
-        # k1 = π_ref / π_θ - log(π_ref / π_θ) - 1, where π_ref / π_θ = exp(log_ref - log_policy).
-        log_ref_ratio = token_log_probs_ref - token_log_probs_policy
-        r = torch.exp(log_ref_ratio)
+        r = torch.exp(ref_logprobs - policy_logprobs)
         kl_per_token = r - torch.log(r + eps) - 1.0
         kl_penalty = self.kl_coef * self._reduce_token_loss(kl_per_token, token_masks)
 
-        task_loss = policy_loss + kl_penalty
         metrics = {
             "policy_loss": policy_loss,
             "kl_loss": kl_penalty,
+            **ratio_metrics,
+            **_truncation_metric(batch.get("finish_reasons") or []),
         }
-        metrics.update(
-            _importance_ratio_metrics(
-                ratio, token_masks, self.clip_eps_low, self.clip_eps_high
-            )
-        )
         if overlong_penalty is not None:
             metrics["overlong_penalty_mean"] = overlong_penalty.mean()
             metrics["overlong_fraction"] = (overlong_penalty < 0).float().mean()
-        metrics.update(_truncation_metric(batch.get("finish_reasons") or []))
         return self._loss_output(
-            task_loss,
+            policy_loss + kl_penalty,
             metrics,
-            aux_loss,
+            policy_output["aux_loss"],
             policy_output.get("router_stats"),
             normalizer=float(self._response_count(masks)),
         )
@@ -314,21 +239,16 @@ class GRPOStrategy(BaseStrategy):
                 },
             }
 
+    def _reduce_token_loss(self, loss: Tensor, mask: Tensor) -> Tensor:
+        return reduce_masked_loss(loss, mask, self.loss_aggregation)
+
     def _response_count(self, masks: Tensor) -> int:
         if self.loss_aggregation == "sequence":
             return int(masks.any(dim=-1).sum().item())
         return int(masks.sum().item())
 
     def prepare_from_rollout(self, result: RolloutResult) -> Dict[str, Tensor]:
-        return {
-            "prompts": result.prompts,
-            "prompt_mask": result.prompt_mask,
-            "responses": result.responses,
-            "masks": result.response_mask,
-            "rewards": result.rewards,
-            "logprobs_old": result.logprobs_old,
-            "finish_reasons": result.finish_reasons,
-        }
+        return rollout_result_to_batch(result)
 
 
 # Online GRPO uses the same objective with a rollout runner.

@@ -126,7 +126,11 @@ class RDSampler(Sampler[int]):
         offset = 0 if drop_last else self.num_replicas - 1
         self.num_samples_per_replica = (self.num_samples + offset) // self.num_replicas
         self.total_size = self.num_samples_per_replica * self.num_replicas
-        self.iter = self.iter % self.num_samples_per_replica
+        self.iter = (
+            self.iter % self.num_samples_per_replica
+            if self.num_samples_per_replica > 0
+            else 0
+        )
 
         self._indices = None
 
@@ -144,7 +148,11 @@ class RDSampler(Sampler[int]):
 
         local_indices = indices[self.rank : self.total_size : self.num_replicas]
 
-        self.iter = self.iter % self.num_samples_per_replica
+        self.iter = (
+            self.iter % self.num_samples_per_replica
+            if self.num_samples_per_replica > 0
+            else 0
+        )
         self._indices = local_indices[self.iter :]
 
     def __iter__(self):
@@ -157,7 +165,11 @@ class RDSampler(Sampler[int]):
 
         self.epoch += 1
         self._indices = None
-        self.iter = self.iter % self.num_samples_per_replica
+        self.iter = (
+            self.iter % self.num_samples_per_replica
+            if self.num_samples_per_replica > 0
+            else 0
+        )
 
     def set_epoch(self, epoch: int) -> None:
         """Start the next epoch without loading batches the trainer discarded."""

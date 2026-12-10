@@ -1,9 +1,11 @@
 import math
-from typing import Dict, Optional, Union
+from typing import Dict, List, Optional, Union
 
 import torch
 import torch.nn as nn
+from torch import Tensor
 
+from astrai.model.components.mlp import RouterStats
 from astrai.parallel.executor.gradients import parameter_gradient
 
 
@@ -54,6 +56,73 @@ def ctx_get_grad_snr(ctx):
 
 def ctx_get_moe_metric(ctx, key):
     return ctx.strategy._moe_metrics.get(key)
+
+
+def collect_moe_diagnostics(
+    router_stats_list: List[RouterStats],
+) -> Dict[str, float]:
+    """Collect MoE routing diagnostic metrics from per-layer router stats.
+
+    Args:
+        router_stats_list: One :class:`RouterStats` dict per MoE layer with
+            keys ``probs`` (N, E) and ``topk_indices`` (N, K), both detached.
+
+    Returns:
+        Dict with keys: router_entropy, dead_expert_fraction,
+        load_imbalance_mean, load_imbalance_max. Values are averaged
+        across layers.
+    """
+    layer_entropies: List[Tensor] = []
+    layer_dead_fractions: List[Tensor] = []
+    layer_imbalance_means: List[Tensor] = []
+    layer_imbalance_maxs: List[Tensor] = []
+
+    for stats in router_stats_list:
+        probs = stats["probs"].float()
+        topk_indices = stats["topk_indices"]
+        num_experts = probs.shape[-1]
+        if num_experts == 0:
+            continue
+        probs = probs.reshape(-1, num_experts)
+        if probs.numel() == 0:
+            continue
+
+        entropy = -(probs * torch.log(probs.clamp_min(1e-8))).sum(dim=-1).mean()
+
+        flat_experts = topk_indices.reshape(-1)
+        expert_counts = probs.new_zeros(num_experts).scatter_add_(
+            0, flat_experts, probs.new_ones(flat_experts.numel())
+        )
+        ideal_load = expert_counts.mean().clamp_min(1.0)
+        load_ratios = expert_counts / ideal_load
+        imbalance_mean = (load_ratios - 1.0).abs().mean()
+        imbalance_max = load_ratios.max()
+        dead_fraction = (expert_counts == 0).float().mean()
+
+        layer_entropies.append(entropy)
+        layer_dead_fractions.append(dead_fraction)
+        layer_imbalance_means.append(imbalance_mean)
+        layer_imbalance_maxs.append(imbalance_max)
+
+    if not layer_entropies:
+        return {}
+
+    router_entropy, dead_expert_fraction, load_imbalance_mean, load_imbalance_max = (
+        torch.stack(
+            [
+                torch.stack(layer_entropies).mean(),
+                torch.stack(layer_dead_fractions).mean(),
+                torch.stack(layer_imbalance_means).mean(),
+                torch.stack(layer_imbalance_maxs).mean(),
+            ]
+        ).tolist()
+    )
+    return {
+        "router_entropy": float(router_entropy),
+        "dead_expert_fraction": float(dead_expert_fraction),
+        "load_imbalance_mean": float(load_imbalance_mean),
+        "load_imbalance_max": float(load_imbalance_max),
+    }
 
 
 class GradSNRTracker:

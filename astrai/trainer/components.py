@@ -18,9 +18,6 @@ from astrai.dataset import (
     DatasetFactory,
     GlobalBatchSampler,
     RDSampler,
-    dpo_collate_fn,
-    grpo_collate_fn,
-    sft_collate_fn,
 )
 from astrai.model.automodel import ModelFactory
 from astrai.optimization.optimizer import OptimizerFactory
@@ -284,12 +281,8 @@ def resolve_collate(spec: ComponentSpec):
         return resolve_component(collate)
     if spec.type == "packed":
         train_type = spec.params.get("train_type")
-        if train_type == "sft":
-            return sft_collate_fn
-        if train_type == "dpo":
-            return dpo_collate_fn
-        if train_type == "grpo":
-            return grpo_collate_fn
+        if train_type and DatasetFactory.is_registered(train_type):
+            return DatasetFactory.get_component_class(train_type).collate_fn
     return None
 
 

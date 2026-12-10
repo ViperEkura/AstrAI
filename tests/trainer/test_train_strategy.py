@@ -152,3 +152,34 @@ def test_sgdr_full_warmup_clamps_cycle_length():
     assert scheduler.cycle_length >= 1
     lrs = _stepped_lrs(scheduler, optimizer, n_steps=6)
     assert all(math.isfinite(lr) for lr in lrs)
+
+
+def test_strategy_hierarchy_keeps_cp_hooks_off_base_and_rl():
+    from astrai.trainer.strategy import (
+        BaseStrategy,
+        DPOStrategy,
+        GRPOStrategy,
+        PPOStrategy,
+        SEQStrategy,
+        SFTStrategy,
+        StrategyFactory,
+    )
+
+    cp_hooks = (
+        "prepare_batch",
+        "shard_spec",
+        "forward_tokens",
+        "reduce_loss",
+        "token_loss_output",
+    )
+    assert "compute_loss_output" in BaseStrategy.__abstractmethods__
+    for cls in (BaseStrategy, DPOStrategy, GRPOStrategy, PPOStrategy):
+        for hook in cp_hooks:
+            assert not hasattr(cls, hook), f"{cls.__name__} should not expose {hook}"
+    for cls in (SEQStrategy, SFTStrategy):
+        for hook in cp_hooks:
+            assert callable(getattr(cls, hook)), f"{cls.__name__} missing {hook}"
+
+    expected = {"seq", "sft", "dpo", "online_dpo", "grpo", "online_grpo", "online_ppo"}
+    for name in expected:
+        assert StrategyFactory.get_component_class(name) is not None

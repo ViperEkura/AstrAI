@@ -299,3 +299,29 @@ def test_grpo_single_reward(chat_tokenizer, builder):
     }
     result = builder.build(item, config, chat_tokenizer)
     assert result["rewards"] == [0.9]
+
+
+def test_accumulate_record_pairs_multi_output_masks():
+    from astrai.preprocessing.core import accumulate_record, primary_ids
+
+    bucket = {}
+    rec0 = {"chosen": [1, 2, 3], "rejected": [4, 5, 6, 7, 8]}
+    rec1 = {
+        "chosen": [9, 10],
+        "chosen_mask": [0, 1],
+        "rejected": [11, 12, 13, 14],
+    }
+    rec2 = {
+        "chosen": [15, 16, 17, 18],
+        "rejected": [19, 20],
+        "rejected_mask": [0, 1],
+    }
+    for rec in (rec0, rec1, rec2):
+        accumulate_record(bucket, rec, primary_ids(rec))
+
+    assert [len(m) for m in bucket["chosen_mask"]] == [len(s) for s in bucket["chosen"]]
+    assert [len(m) for m in bucket["rejected_mask"]] == [
+        len(s) for s in bucket["rejected"]
+    ]
+    assert bucket["chosen_mask"] == [[1, 1, 1], [0, 1], [1, 1, 1, 1]]
+    assert bucket["rejected_mask"] == [[1, 1, 1, 1, 1], [1, 1, 1, 1], [0, 1]]

@@ -12,7 +12,6 @@ from astrai.model.components.attention.common import (
     AttnFactory,
     scaled_dot_product_attention,
 )
-from astrai.model.components.initialization import should_initialize
 from astrai.model.components.linear import Linear
 from astrai.model.components.norm import RMSNorm
 from astrai.model.kv_cache import KVCache

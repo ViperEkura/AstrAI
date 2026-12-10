@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from astrai.config.model_config import AutoRegressiveLMConfig
+from astrai.config.model_config import ModelConfig
 from astrai.inference.core.cache import BlockPool, KVCacheManager
 from astrai.inference.core.request import Request
 from astrai.inference.worker.workspace import InferenceWorkspace
@@ -18,8 +18,8 @@ from tests.support.cache import bind_cache
 from tests.support.models import TINY_CONFIG
 
 
-def _make_tiny_moe_config(**overrides) -> AutoRegressiveLMConfig:
-    return AutoRegressiveLMConfig(
+def _make_tiny_moe_config(**overrides) -> ModelConfig:
+    return ModelConfig(
         **{
             **TINY_CONFIG,
             "ffn_type": "moe",
@@ -54,7 +54,7 @@ def _make_moe_fixture(device):
 
 
 def test_model_forward_contract_uses_dense_training_and_packed_inference():
-    config = AutoRegressiveLMConfig(**TINY_CONFIG)
+    config = ModelConfig(**TINY_CONFIG)
     model = AutoRegressiveLM(config).eval()
     dense = model(torch.tensor([[1, 2, 3]]))
     assert dense["logits"].shape == (1, 3, config.vocab_size)
@@ -96,7 +96,7 @@ def test_model_forward_contract_uses_dense_training_and_packed_inference():
 
 def test_cached_prefill_key_mask_matches_dense_attention():
     torch.manual_seed(13)
-    config = AutoRegressiveLMConfig(**TINY_CONFIG)
+    config = ModelConfig(**TINY_CONFIG)
     model = AutoRegressiveLM(config).eval()
     ids = torch.tensor([[1, 2, 3, 4]])
     key_mask = torch.tensor([[True, False, True, True]])
@@ -141,7 +141,7 @@ def test_cached_prefill_key_mask_matches_dense_attention():
 
 def test_forward_logits_positions_projects_only_requested_rows():
     requests_by_id = {}
-    config = AutoRegressiveLMConfig(**TINY_CONFIG)
+    config = ModelConfig(**TINY_CONFIG)
     model = AutoRegressiveLM(config).eval()
     prompts = [[1, 2, 3], [4, 5]]
     last_rows = torch.tensor([len(prompts[0]) - 1, len(prompts) - 1 + len(prompts[1])])
@@ -239,7 +239,7 @@ def test_moe_metrics_flow_through_wrapped_model(cpu_device):
 
 
 def test_seq_no_aux_loss_for_mlp_model(cpu_device):
-    config = AutoRegressiveLMConfig(**TINY_CONFIG)
+    config = ModelConfig(**TINY_CONFIG)
     mlp_config = config
     mlp_model = AutoRegressiveLM(mlp_config).to(cpu_device)
     mlp_model.train()

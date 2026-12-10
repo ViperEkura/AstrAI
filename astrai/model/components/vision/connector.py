@@ -8,7 +8,7 @@ from torch import Tensor
 
 from astrai.model.components.linear import Linear
 from astrai.model.components.norm import RMSNorm
-from astrai.model.components.vision.patch import SpatialMerge, activation
+from astrai.model.components.vision.patch import activation
 
 
 class Projector(nn.Module):

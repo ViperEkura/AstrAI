@@ -10,7 +10,7 @@ import torch
 from torch import nn
 
 from astrai.config import ComponentSpec, PrecisionConfig, TrainConfig
-from astrai.optimization.optimizer.muon.optimizer import MuonAdamW
+from astrai.optimization.optimizer import MuonAdamW
 from astrai.optimization.optimizer.precision import (
     PrecisionOptimizer,
     _parameter_owners,
@@ -290,3 +290,28 @@ def test_oversized_adam_states_balance_without_splitting_muon_matrices():
         else:
             loads[owners[p]] += p.numel() * 8
     assert loads == [327680] * 8
+
+
+@pytest.mark.parametrize("name", ["mano_adamw", "nora_nadamw"])
+def test_precision_optimizer_unpacks_composite_optimizers(name):
+    from astrai.model.components.linear import Linear
+    from astrai.optimization.optimizer import OptimizerFactory
+
+    model = nn.Sequential(Linear(16, 16), Linear(16, 8))
+    base = OptimizerFactory.create(name, model, lr=1e-3)
+    opt = PrecisionOptimizer(base, state_dtype=torch.bfloat16)
+    assert opt._optimizers == base.sub_optimizers
+    loss = model(torch.randn(2, 16)).square().mean()
+    loss.backward()
+    opt.step()
+    tensor_states = [
+        value
+        for child in opt._optimizers
+        for state in child.state.values()
+        for key, value in state.items()
+        if isinstance(value, torch.Tensor)
+        and value.is_floating_point()
+        and key != "step"
+    ]
+    assert tensor_states
+    assert all(tensor.dtype == torch.bfloat16 for tensor in tensor_states)

@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from astrai.config.model_config import EncoderConfig
+from astrai.config.model_config import ModelConfig
 from astrai.model.automodel import AutoModel, ModelFactory
 from astrai.model.components.decoder_block import DecoderBlock
 from astrai.model.components.embedding import Embedding
@@ -16,7 +16,7 @@ from astrai.model.masking import process_attention_mask
 
 @ModelFactory.register("embedding")
 class EmbeddingEncoder(AutoModel):
-    def __init__(self, config: EncoderConfig):
+    def __init__(self, config: ModelConfig):
         super().__init__(config)
         self.config = config
         rope_dim = config.hidden_size // config.num_attention_heads

@@ -2,12 +2,12 @@ __version__ = "1.4.1"
 __author__ = "ViperEkura"
 
 from astrai.config import (
-    AutoRegressiveLMConfig,
-    BaseModelConfig,
-    ConfigFactory,
-    EncoderConfig,
+    EmbeddingHeadConfig,
+    LMHeadConfig,
+    ModelConfig,
     PipelineConfig,
     TrainConfig,
+    TransformerConfig,
 )
 from astrai.dataset import (
     BaseDataset,
@@ -54,21 +54,21 @@ from astrai.trainer import (
 __all__ = [
     "AutoModel",
     "AutoRegressiveLM",
-    "AutoRegressiveLMConfig",
     "AutoTokenizer",
     "BaseDataset",
     "BaseFactory",
-    "BaseModelConfig",
     "BaseStrategy",
     "ChatTemplate",
     "Checkpoint",
-    "ConfigFactory",
     "DatasetFactory",
     "EmbeddingEncoder",
-    "EncoderConfig",
     "ExecutorFactory",
     "InferenceEngine",
+    "EmbeddingHeadConfig",
+    "LMHeadConfig",
     "LoRAConfig",
+    "ModelConfig",
+    "TransformerConfig",
     "Pipeline",
     "PipelineConfig",
     "ProtocolHandler",

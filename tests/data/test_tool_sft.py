@@ -13,7 +13,7 @@ from astrai.dataset import DatasetFactory, sft_collate_fn
 from astrai.inference.network.app import ChatCompletionRequest
 from astrai.inference.network.openai import OpenAIResponseBuilder
 from astrai.inference.network.tool_parser import SimpleJsonToolParser
-from astrai.preprocessing.builder import SingleOutputMaskBuilder
+from astrai.preprocessing.builder import render_batch, render_item
 from astrai.preprocessing.pipeline import Pipeline
 from astrai.tokenize import AutoTokenizer, ChatTemplate
 from tests.support.tokenizers import build_test_tokenizer
@@ -247,9 +247,8 @@ def test_pipeline_packing_preserves_supervision(tokenizer, record, config, tmp_p
             ]
         },
     ]
-    builder = SingleOutputMaskBuilder()
-    expected = [builder.build(item, config, tokenizer) for item in records]
-    assert builder.build_batch(records, config, tokenizer) == expected
+    expected = [render_item(item, config, tokenizer) for item in records]
+    assert render_batch(records, config, tokenizer) == expected
     tokenizer.save_pretrained(tmp_path / "tokenizer")
     source = tmp_path / "data.jsonl"
     source.write_text("".join(json.dumps(item) + "\n" for item in records))
@@ -333,7 +332,7 @@ def test_reject_token_crossing_mask_boundary():
 def test_no_generation_supervision_fails(tokenizer, record, config):
     tokenizer.set_chat_template("{{ messages | tojson }}")
     with pytest.raises(ValueError, match="no supervised tokens"):
-        SingleOutputMaskBuilder().build(record, config, tokenizer)
+        render_item(record, config, tokenizer)
     with pytest.raises(ValueError, match="tokenize=True"):
         tokenizer.apply_chat_template(
             record["messages"], tokenize=False, return_assistant_tokens_mask=True

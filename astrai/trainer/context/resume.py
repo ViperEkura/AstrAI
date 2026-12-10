@@ -13,7 +13,7 @@ from typing import Callable, Dict, Optional
 
 from torch import nn
 
-from astrai.config.model_config import ConfigFactory
+from astrai.config.model_config import ModelConfig
 from astrai.config.train_config import TrainConfig
 from astrai.parallel.executor import strip_compile_prefix
 from astrai.parallel.topology import ParallelTopology
@@ -152,7 +152,7 @@ class ResumeLoader:
         if checkpoint.state_dict and looks_like_hf_state_dict(checkpoint.state_dict):
             checkpoint.state_dict = convert_hf_weights(
                 checkpoint.state_dict,
-                ConfigFactory.load(checkpoint.config or state.model_config),
+                ModelConfig.from_dict(checkpoint.config or state.model_config),
                 mapping=mapping,
                 strict=True,
             )

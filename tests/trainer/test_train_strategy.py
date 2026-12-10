@@ -118,3 +118,37 @@ def test_schedule_factory_state_persistence(name, params):
     assert _stepped_lrs(resumed, new_optimizer, 8) == pytest.approx(
         _stepped_lrs(scheduler, optimizer, 8)
     )
+
+
+def test_sgdr_rejects_nonpositive_cycle_or_t_mult():
+    model = torch.nn.Linear(4, 2)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    with pytest.raises(ValueError, match="cycle_length"):
+        SGDRScheduler(optimizer, warmup_steps=2, cycle_length=0)
+    with pytest.raises(ValueError, match="t_mult"):
+        SGDRScheduler(optimizer, warmup_steps=2, cycle_length=4, t_mult=0)
+
+
+def test_sgdr_full_warmup_clamps_cycle_length():
+    from astrai.config import ComponentSpec, TrainConfig
+    from astrai.trainer.components import build_scheduler_component
+
+    model = torch.nn.Linear(4, 2)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    cfg = TrainConfig(
+        strategy="seq",
+        model=ComponentSpec(type="autoregressive_lm"),
+        dataset=ComponentSpec(type="packed"),
+        optimizer=ComponentSpec(type="muon_adamw"),
+        n_epoch=1,
+        batch_per_device=2,
+        grad_accum_steps=1,
+        scheduler=ComponentSpec(type="sgdr", params={"warmup_ratio": 1.0}),
+    )
+    scheduler = build_scheduler_component(
+        cfg.scheduler, optimizer, dataset_len=8, cfg=cfg
+    )
+    assert isinstance(scheduler, SGDRScheduler)
+    assert scheduler.cycle_length >= 1
+    lrs = _stepped_lrs(scheduler, optimizer, n_steps=6)
+    assert all(math.isfinite(lr) for lr in lrs)

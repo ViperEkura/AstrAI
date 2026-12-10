@@ -9,7 +9,7 @@ from tokenizers import decoders
 from astrai.config.preprocess_config import PipelineConfig
 from astrai.dataset import DatasetFactory
 from astrai.dataset.dataset import dpo_tokenize
-from astrai.preprocessing.builder import SingleOutputMaskBuilder
+from astrai.preprocessing.builder import render_batch
 from astrai.preprocessing.pipeline import Pipeline
 from astrai.tokenize.chat_template import strip_history_thinking_messages
 from tests.support.tokenizers import build_test_tokenizer
@@ -139,8 +139,7 @@ def test_hybrid_thinking_sft_and_history_stripping(thinking_tokenizer, tmp_path)
         },
     ]
 
-    builder = SingleOutputMaskBuilder()
-    built = builder.build_batch(records, config, thinking_tokenizer)
+    built = render_batch(records, config, thinking_tokenizer)
 
     text0 = thinking_tokenizer.decode(built[0]["sequence"], skip_special_tokens=False)
     assert "old-thought" not in text0

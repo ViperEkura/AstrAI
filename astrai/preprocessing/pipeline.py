@@ -21,13 +21,14 @@ import torch
 import tqdm
 
 from astrai.config.preprocess_config import PipelineConfig
+from astrai.preprocessing.builder import render_batch, render_item
 from astrai.preprocessing.core import (
     accumulate_record,
-    build_preprocessing_components,
     prepare_sequences,
     primary_ids,
+    save_shard,
 )
-from astrai.preprocessing.writer import BinWriter
+from astrai.tokenize import AutoTokenizer
 
 logger = logging.getLogger(__name__)
 
@@ -72,16 +73,13 @@ class Pipeline:
         self.output_dir = output_dir
         self.tokenizer_path = tokenizer_path
 
-        self.tokenizer, self.mask_builder = build_preprocessing_components(
-            tokenizer_path
-        )
-        self._writer = BinWriter()
+        self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
 
     def transform(self, item: Dict) -> Optional[Dict]:
-        return self.mask_builder.build(item, self.config, self.tokenizer)
+        return render_item(item, self.config, self.tokenizer)
 
     def transform_batch(self, items: List[Dict]) -> List[Optional[Dict]]:
-        return self.mask_builder.build_batch(items, self.config, self.tokenizer)
+        return render_batch(items, self.config, self.tokenizer)
 
     def run(self):
         domains: Dict = defaultdict(lambda: defaultdict(list))
@@ -219,7 +217,7 @@ class Pipeline:
                 if self.config.output.record_keys
                 else {}
             )
-            self._writer.save(self.output_dir, domain, idx, tensors, **writer_kwargs)
+            save_shard(self.output_dir, domain, idx, tensors, **writer_kwargs)
             shard_idx[domain] = idx + 1
 
             first_key = "sequence" if "sequence" in tensors else next(iter(tensors))

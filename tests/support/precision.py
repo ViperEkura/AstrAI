@@ -5,7 +5,7 @@ import copy
 import torch
 from torch import nn
 
-from astrai.optimization.optimizer.muon.optimizer import MuonAdamW
+from astrai.optimization.optimizer import MuonAdamW
 from astrai.optimization.optimizer.precision import PrecisionOptimizer
 
 

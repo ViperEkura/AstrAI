@@ -1,5 +1,5 @@
-"""Muon and AdamW composite optimizer."""
+"""Muon matrix optimizer."""
 
-from astrai.optimization.optimizer.muon.optimizer import MuonAdamW
+from astrai.optimization.optimizer.muon.sharded_update import ShardedMuon
 
-__all__ = ["MuonAdamW"]
+__all__ = ["ShardedMuon"]

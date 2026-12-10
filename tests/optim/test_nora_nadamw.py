@@ -13,7 +13,7 @@ from astrai.optimization.optimizer import (
     Nora,
     NoraNAdamW,
     nora_lr_scale,
-    partition_optimizer_parameters,
+    partition_parameters,
 )
 from astrai.optimization.scheduler import SchedulerFactory
 from tests.support.models import make_tiny_config
@@ -83,19 +83,17 @@ def test_parameter_partition_is_complete_disjoint_and_role_based(
     model = AutoRegressiveLM(make_tiny_config(tie_word_embeddings=tie_word_embeddings))
     inject_lora(model, r=2, alpha=4, target_modules={"q_proj"})
 
-    groups = partition_optimizer_parameters(model)
-    all_grouped = [*groups.nora, *groups.nadamw_decay, *groups.nadamw_no_decay]
+    groups = partition_parameters(model)
+    all_grouped = [*groups.matrix, *groups.decay, *groups.no_decay]
     trainable = [param for param in model.parameters() if param.requires_grad]
 
     assert len({id(param) for param in all_grouped}) == len(all_grouped)
     assert {id(param) for param in all_grouped} == {id(param) for param in trainable}
-    assert id(model.model.embed_tokens.weight) in {
-        id(p) for p in groups.nadamw_no_decay
-    }
-    assert id(model.lm_head.weight) in {id(p) for p in groups.nadamw_no_decay}
+    assert id(model.model.embed_tokens.weight) in {id(p) for p in groups.no_decay}
+    assert id(model.lm_head.weight) in {id(p) for p in groups.no_decay}
 
-    nora_ids = {id(param) for param in groups.nora}
-    no_decay_ids = {id(param) for param in groups.nadamw_no_decay}
+    nora_ids = {id(param) for param in groups.matrix}
+    no_decay_ids = {id(param) for param in groups.no_decay}
     for name, module in model.named_modules():
         if isinstance(module, LoRALinear):
             assert id(module.lora_A) in no_decay_ids
@@ -139,9 +137,9 @@ def test_parameter_partition_is_complete_disjoint_and_role_based(
 )
 def test_parameter_partition_covers_all_model_structures(model_overrides):
     model = AutoRegressiveLM(make_tiny_config(**model_overrides))
-    groups = partition_optimizer_parameters(model)
+    groups = partition_parameters(model)
 
-    grouped = [*groups.nora, *groups.nadamw_decay, *groups.nadamw_no_decay]
+    grouped = [*groups.matrix, *groups.decay, *groups.no_decay]
     trainable = [param for param in model.parameters() if param.requires_grad]
     assert {id(param) for param in grouped} == {id(param) for param in trainable}
     assert len(grouped) == len({id(param) for param in grouped})

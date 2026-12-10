@@ -23,8 +23,6 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, Literal, Optional, Tuple
 
-import torch
-
 from astrai.extension.policy.quantization import autocast
 from astrai.trainer.components import load_optimizer_state_dict
 

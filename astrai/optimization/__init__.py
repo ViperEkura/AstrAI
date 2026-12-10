@@ -1,6 +1,9 @@
 """Training optimizers and learning-rate schedulers."""
 
 from astrai.optimization.optimizer import (
+    MATRIX_OPTIMIZERS,
+    SCALAR_OPTIMIZERS,
+    CompositeOptimizer,
     Mano,
     ManoAdamW,
     MuonAdamW,
@@ -8,13 +11,14 @@ from astrai.optimization.optimizer import (
     Nora,
     NoraNAdamW,
     OptimizerFactory,
-    OptimizerParameterGroups,
+    ParameterGroups,
+    ShardedMuon,
     composite_state_dict,
     composite_step,
     composite_zero_grad,
     nora_direction,
     nora_lr_scale,
-    partition_optimizer_parameters,
+    partition_parameters,
     refresh_param_groups,
 )
 from astrai.optimization.scheduler import (
@@ -27,7 +31,9 @@ from astrai.optimization.scheduler import (
 
 __all__ = [
     "BaseScheduler",
+    "CompositeOptimizer",
     "CosineScheduler",
+    "MATRIX_OPTIMIZERS",
     "Mano",
     "ManoAdamW",
     "MuonAdamW",
@@ -35,15 +41,17 @@ __all__ = [
     "Nora",
     "NoraNAdamW",
     "OptimizerFactory",
-    "OptimizerParameterGroups",
+    "ParameterGroups",
+    "SCALAR_OPTIMIZERS",
     "SGDRScheduler",
     "SchedulerFactory",
+    "ShardedMuon",
     "WSDScheduler",
     "composite_state_dict",
     "composite_step",
     "composite_zero_grad",
     "nora_direction",
     "nora_lr_scale",
-    "partition_optimizer_parameters",
+    "partition_parameters",
     "refresh_param_groups",
 ]

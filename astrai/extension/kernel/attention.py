@@ -2,8 +2,6 @@
 
 from typing import Optional, Tuple
 
-import torch
-
 from astrai.extension.runtime.loader import require_op
 
 _attention_op = require_op("attention", "attention")

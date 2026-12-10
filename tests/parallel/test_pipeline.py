@@ -8,7 +8,7 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 
-from astrai.config import AutoRegressiveLMConfig, ComponentSpec
+from astrai.config import ComponentSpec, ModelConfig
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.parallel.pipeline import DecoderStage, PipelineExecutor, PipelineUpdate
 from astrai.parallel.setup import find_free_port
@@ -30,7 +30,7 @@ def _compare(rank, rendezvous, device_type):
     try:
         mesh = init_device_mesh(device_type, (2, 2), mesh_dim_names=("dp", "pp"))
         torch.manual_seed(82)
-        cfg = AutoRegressiveLMConfig.from_dict(
+        cfg = ModelConfig.from_dict(
             dict(
                 vocab_size=64,
                 hidden_size=32,
@@ -127,7 +127,7 @@ def test_train_cli_resumes_pipeline_window(tmp_path, device_type):
     from safetensors.torch import load_file
     from torch.utils._pytree import tree_flatten
 
-    cfg = AutoRegressiveLMConfig.from_dict(
+    cfg = ModelConfig.from_dict(
         dict(
             vocab_size=64,
             hidden_size=32,

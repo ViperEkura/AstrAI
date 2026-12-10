@@ -58,3 +58,37 @@ def test_mano_rejects_non_2d_parameters():
     param = torch.nn.Parameter(torch.randn(3, 4, 5))
     with pytest.raises(ValueError, match="2D"):
         Mano([param])
+
+
+@pytest.mark.parametrize(
+    "matrix,scalar",
+    [("mano", "nadamw"), ("nora", "adamw"), ("muon", "nadamw")],
+)
+def test_composite_optimizer_from_model_pairs_any_matrix_and_scalar(matrix, scalar):
+    from copy import deepcopy
+
+    from astrai.model import AutoRegressiveLM
+    from astrai.optimization.optimizer import CompositeOptimizer
+    from tests.support.models import make_tiny_config
+
+    model = AutoRegressiveLM(make_tiny_config())
+    opt = CompositeOptimizer.from_model(
+        model, matrix=matrix, scalar=scalar, lr=1e-3, weight_decay=0.05
+    )
+    assert opt.optimizer_name == f"{matrix}_{scalar}"
+    assert set(opt.state_dict()) == {matrix, scalar}
+
+    loss = model(torch.randint(0, 64, (2, 4)))["logits"].square().mean()
+    loss.backward()
+    opt.step()
+
+    saved = deepcopy(opt.state_dict())
+    opt2 = CompositeOptimizer.from_model(
+        AutoRegressiveLM(make_tiny_config()),
+        matrix=matrix,
+        scalar=scalar,
+        lr=1e-3,
+        weight_decay=0.05,
+    )
+    opt2.load_state_dict(saved)
+    assert set(opt2.state_dict()) == {matrix, scalar}

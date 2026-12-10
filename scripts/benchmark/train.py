@@ -26,7 +26,7 @@ import torch.nn.functional as F
 from torch.distributed.fsdp import FSDPModule
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from astrai.config.model_config import AutoRegressiveLMConfig
+from astrai.config.model_config import ModelConfig
 from astrai.extension.kernel.cross_entropy import linear_cross_entropy
 from astrai.model import AutoRegressiveLM
 from astrai.optimization.optimizer.muon import MuonAdamW
@@ -204,7 +204,7 @@ def _case_config(case):
 
 
 def _run_case(case, torch):
-    config = AutoRegressiveLMConfig(
+    config = ModelConfig(
         vocab_size=case["vocab_size"],
         hidden_size=case["hidden_size"],
         num_hidden_layers=case["num_hidden_layers"],
@@ -490,7 +490,7 @@ def _run_stats(args, torch):
     torch.cuda.empty_cache()
 
     # Real AstrAI MoE forward/backward with conservative model and tokens.
-    cfg = AutoRegressiveLMConfig(
+    cfg = ModelConfig(
         vocab_size=4096,
         hidden_size=256,
         num_hidden_layers=2,

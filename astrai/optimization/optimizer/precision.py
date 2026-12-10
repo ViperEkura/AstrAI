@@ -10,7 +10,7 @@ from torch.distributed.tensor import DTensor
 from torch.optim import SGD, AdamW, Optimizer
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
-from astrai.optimization.optimizer.muon.optimizer import MuonAdamW
+from astrai.optimization.optimizer.composite import CompositeOptimizer
 from astrai.optimization.optimizer.muon.sharded_update import ShardedMuon
 from astrai.optimization.optimizer.offload import (
     CPUStateOffload,
@@ -126,7 +126,8 @@ def _gather_tensor_tree(value, source, device, group):
 
 def _merge_optimizer_state(destination, source, model_groups, ranges):
     if "state" not in source:
-        for name, groups in zip(source, model_groups):
+        active = [name for name, value in source.items() if value is not None]
+        for name, groups in zip(active, model_groups):
             _merge_optimizer_state(destination[name], source[name], groups, ranges)
         return
     parameters = [p for group in model_groups for p in group]
@@ -245,8 +246,8 @@ class PrecisionOptimizer(Optimizer):
                 "PrecisionOptimizer supports FP32 and BF16 compute parameters"
             )
         self._optimizers = (
-            (optimizer.muon, optimizer.adamw)
-            if isinstance(optimizer, MuonAdamW)
+            optimizer.sub_optimizers
+            if isinstance(optimizer, CompositeOptimizer)
             else (optimizer,)
         )
         if any(child.state for child in self._optimizers):
@@ -527,10 +528,16 @@ class PrecisionOptimizer(Optimizer):
             _global_optimizer_state(child, groups, masters)
             for child, groups in zip(self._optimizers, self._model_groups)
         ]
+        composite = isinstance(self.optimizer, CompositeOptimizer)
+        if composite:
+            active_states = dict(zip(self.optimizer.active_sub_optimizer_names, states))
+            local_opt = {
+                name: active_states.get(name) for name in self.optimizer._sub_optimizers
+            }
+        else:
+            local_opt = states[0]
         local = {
-            "optimizer": dict(zip(("muon", "adamw"), states))
-            if isinstance(self.optimizer, MuonAdamW)
-            else states[0],
+            "optimizer": local_opt,
             "master_params": {
                 index: masters[parameter].detach()
                 for index, parameter in enumerate(self._all_model_params)
@@ -542,7 +549,6 @@ class PrecisionOptimizer(Optimizer):
             },
         }
         full = None
-        composite = isinstance(self.optimizer, MuonAdamW)
         groups = self._model_groups if composite else self._model_groups[0]
         world_size = dist.get_world_size(self.process_group)
         for source in range(world_size):
@@ -554,7 +560,7 @@ class PrecisionOptimizer(Optimizer):
             if full is None:
                 empty = (
                     {
-                        name: {**state, "state": {}}
+                        name: ({**state, "state": {}} if state is not None else None)
                         for name, state in part["optimizer"].items()
                     }
                     if composite
@@ -629,12 +635,23 @@ class PrecisionOptimizer(Optimizer):
                 p: _shard_range(p, rank, dist.get_world_size(self.process_group))
                 for p in self._model_shards
             }
-            if isinstance(self.optimizer, MuonAdamW):
+            if isinstance(self.optimizer, CompositeOptimizer):
+                active_groups = dict(
+                    zip(self.optimizer.active_sub_optimizer_names, self._model_groups)
+                )
                 optimizer_state = {
-                    name: _local_optimizer_state(
-                        optimizer_state[name], groups, self._owners, rank, ranges
+                    name: (
+                        _local_optimizer_state(
+                            optimizer_state[name],
+                            active_groups[name],
+                            self._owners,
+                            rank,
+                            ranges,
+                        )
+                        if name in active_groups
+                        else None
                     )
-                    for name, groups in zip(("muon", "adamw"), self._model_groups)
+                    for name in self.optimizer._sub_optimizers
                 }
             else:
                 optimizer_state = _local_optimizer_state(

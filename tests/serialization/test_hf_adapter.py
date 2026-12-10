@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from astrai.config import ComponentSpec, TrainConfig
-from astrai.config.model_config import ConfigFactory
+from astrai.config.model_config import ModelConfig
 from astrai.model import AutoModel, AutoRegressiveLM
 from astrai.model.components.attention import GQA
 from astrai.model.components.lora import LoRAConfig
@@ -298,7 +298,7 @@ def test_convert_hf_weights_moe_roundtrip():
     hf_raw = convert_hf_config(
         MOE_RAW, {**TEST_MAPPING, "constants": {"ffn_type": "moe"}}
     )
-    hf_cfg = ConfigFactory.load(hf_raw)
+    hf_cfg = ModelConfig.from_dict(hf_raw)
     _assert_hf_roundtrip(cfg, convert_cfg=hf_cfg)
 
 
@@ -610,7 +610,7 @@ def test_from_pretrained_hf_directory_with_moe(tmp_path):
 
 
 def test_hybrid_weight_layout_converts_fused_gates_and_gdn_parameters():
-    cfg = ConfigFactory.load(
+    cfg = ModelConfig.from_dict(
         {
             "model_type": "autoregressive_lm",
             "vocab_size": 32,
@@ -1092,3 +1092,94 @@ def test_model_validation_rejects_bad_keys_before_mutation():
     torch.testing.assert_close(model.state_dict(), before, rtol=0, atol=0)
     missing, unexpected = validate_model_state_dict(model, supplied, strict=False)
     assert missing == [] and unexpected == ["unknown.weight"]
+
+
+def test_auto_model_loads_native_embedding_and_value_models(tmp_path):
+    from astrai.config import ModelConfig
+    from astrai.model.encoder import EmbeddingEncoder
+    from astrai.model.value import ValueModel
+    from tests.support.models import make_tiny_config
+
+    enc_cfg = ModelConfig(
+        model_type="embedding",
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=64,
+        max_position_embeddings=32,
+    )
+    enc = EmbeddingEncoder(enc_cfg).eval()
+    enc_dir = tmp_path / "embedding"
+    enc.save_pretrained(enc_dir)
+    loaded_enc = AutoModel.from_pretrained(enc_dir).eval()
+    assert isinstance(loaded_enc, EmbeddingEncoder)
+
+    val_cfg = make_tiny_config(vocab_size=64, model_type="value_model")
+    val = ValueModel(val_cfg).eval()
+    val_dir = tmp_path / "value_model"
+    val.save_pretrained(val_dir)
+    loaded_val = AutoModel.from_pretrained(val_dir).eval()
+    assert isinstance(loaded_val, ValueModel)
+
+
+def test_composable_model_config_roundtrips_nested_and_legacy_flat():
+    from astrai.config import (
+        EmbeddingHeadConfig,
+        LMHeadConfig,
+        ModelConfig,
+        TransformerConfig,
+    )
+
+    backbone = TransformerConfig(
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=64,
+        max_position_embeddings=32,
+        rms_norm_eps=1e-5,
+    )
+    lm_cfg = ModelConfig(
+        model_type="autoregressive_lm",
+        backbone=backbone,
+        lm=LMHeadConfig(tie_word_embeddings=True),
+    )
+    lm_dict = lm_cfg.to_dict()
+    assert "backbone" in lm_dict and "lm" in lm_dict and "embedding" not in lm_dict
+    assert ModelConfig.from_dict(lm_dict).tie_word_embeddings is True
+
+    val_cfg = ModelConfig(model_type="value_model", backbone=backbone)
+    val_dict = val_cfg.to_dict()
+    assert (
+        "backbone" in val_dict and "lm" not in val_dict and "embedding" not in val_dict
+    )
+    assert ModelConfig.from_dict(val_dict).model_type == "value_model"
+
+    emb_cfg = ModelConfig(
+        model_type="embedding",
+        backbone=backbone,
+        embedding=EmbeddingHeadConfig(pooling_type="cls", normalize_embeddings=True),
+    )
+    emb_dict = emb_cfg.to_dict()
+    assert "embedding" in emb_dict and "lm" not in emb_dict
+    restored_emb = ModelConfig.from_dict(emb_dict)
+    assert restored_emb.pooling_type == "cls"
+    assert restored_emb.normalize_embeddings is True
+
+    # Legacy flat config.json remains fully loadable
+    legacy = {
+        "vocab_size": 64,
+        "hidden_size": 32,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "intermediate_size": 64,
+        "max_position_embeddings": 32,
+        "tie_word_embeddings": False,
+    }
+    loaded_legacy = ModelConfig.from_dict(legacy)
+    assert loaded_legacy.hidden_size == 32
+    assert loaded_legacy.tie_word_embeddings is False

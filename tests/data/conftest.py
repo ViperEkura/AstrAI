@@ -1,11 +1,10 @@
 import json
 import os
+from types import SimpleNamespace
 
 import pytest
 
-from astrai.preprocessing.builder import (
-    SectionedMaskBuilder,
-)
+from astrai.preprocessing.builder import render_batch, render_item
 from tests.support.tokenizers import build_test_tokenizer
 
 _SPECIAL_TOKENS_CONFIG = {
@@ -78,7 +77,7 @@ def _write_tokenizer_dir(dir_path, tokenizer, tokenizer_config):
 
 @pytest.fixture
 def builder():
-    return SectionedMaskBuilder()
+    return SimpleNamespace(build=render_item, build_batch=render_batch)
 
 
 @pytest.fixture

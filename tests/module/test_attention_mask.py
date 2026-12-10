@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from astrai.config.model_config import AutoRegressiveLMConfig, EncoderConfig
+from astrai.config.model_config import ModelConfig
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.model.encoder import EmbeddingEncoder
 from astrai.model.masking import prepare_decoder_masks, process_attention_mask
@@ -9,7 +9,7 @@ from astrai.model.value import ValueModel
 from tests.support.models import TINY_CONFIG
 
 
-def _decoder_config(attn_type: str) -> AutoRegressiveLMConfig:
+def _decoder_config(attn_type: str) -> ModelConfig:
     extra = {}
     if attn_type == "mla":
         extra = {
@@ -17,7 +17,7 @@ def _decoder_config(attn_type: str) -> AutoRegressiveLMConfig:
             "qk_nope_head_dim": 2,
             "qk_rope_head_dim": 2,
         }
-    return AutoRegressiveLMConfig(**TINY_CONFIG, attn_type=attn_type, **extra)
+    return ModelConfig(**TINY_CONFIG, attn_type=attn_type, **extra)
 
 
 def _decoder_output(model, input_ids, input_mask=None):
@@ -80,7 +80,7 @@ def test_explicit_attention_masks_keep_their_existing_layout(shape):
 
 
 def test_hybrid_decoder_uses_layer_specific_padding_masks(cpu_device):
-    config = AutoRegressiveLMConfig(
+    config = ModelConfig(
         **TINY_CONFIG,
         layer_types=["gqa", "gdn"],
     )
@@ -93,7 +93,7 @@ def test_hybrid_decoder_uses_layer_specific_padding_masks(cpu_device):
 
 
 def test_hybrid_decoder_rejects_additive_mask_for_gdn(cpu_device):
-    config = AutoRegressiveLMConfig(
+    config = ModelConfig(
         **TINY_CONFIG,
         layer_types=["gqa", "gdn"],
     )
@@ -115,7 +115,7 @@ def test_hybrid_mask_plan_keeps_recurrent_padding_2d(cpu_device):
 
 
 def test_hybrid_gqa_mla_use_their_own_rope_dimensions(cpu_device):
-    config = AutoRegressiveLMConfig(
+    config = ModelConfig(
         **TINY_CONFIG,
         layer_types=["gqa", "mla"],
         kv_lora_rank=4,
@@ -132,7 +132,7 @@ def test_hybrid_gqa_mla_use_their_own_rope_dimensions(cpu_device):
 
 def test_encoder_2d_padding_mask_remains_bidirectional(cpu_device):
     torch.manual_seed(2718)
-    config = EncoderConfig(**TINY_CONFIG, pooling_type="cls")
+    config = ModelConfig(model_type="embedding", **TINY_CONFIG, pooling_type="cls")
     model = EmbeddingEncoder(config).to(cpu_device).eval()
     ids = torch.tensor([[1, 2, 3, 4]], device=cpu_device)
     changed = torch.tensor([[1, 2, 8, 9]], device=cpu_device)
@@ -143,3 +143,36 @@ def test_encoder_2d_padding_mask_remains_bidirectional(cpu_device):
         changed_output = model(changed, input_mask=mask)
 
     assert not torch.allclose(original, changed_output)
+
+
+def test_embedding_encoder_warm_starts_from_lm_and_supports_mla(cpu_device):
+    from astrai.config import EmbeddingHeadConfig, ModelConfig, TransformerConfig
+
+    backbone = TransformerConfig(
+        **TINY_CONFIG,
+        attn_type="mla",
+        kv_lora_rank=4,
+        qk_nope_head_dim=2,
+        qk_rope_head_dim=2,
+    )
+    lm = AutoRegressiveLM(ModelConfig(backbone=backbone)).to(cpu_device).eval()
+    enc = (
+        EmbeddingEncoder(
+            ModelConfig(
+                model_type="embedding",
+                backbone=backbone,
+                embedding=EmbeddingHeadConfig(
+                    pooling_type="mean", normalize_embeddings=True
+                ),
+            )
+        )
+        .to(cpu_device)
+        .eval()
+    )
+
+    enc.load_state_dict(lm.state_dict(), strict=True)
+    ids = torch.tensor([[1, 2, 3, 4]], device=cpu_device)
+    with torch.no_grad():
+        emb = enc(ids)
+    assert emb.shape == (1, backbone.hidden_size)
+    torch.testing.assert_close(emb.norm(dim=-1), torch.ones(1, device=cpu_device))

@@ -12,7 +12,7 @@ from torch.distributed.tensor import DTensor
 from torch.optim import Optimizer
 from torch.utils.data import DataLoader, Dataset, random_split
 
-from astrai.config.model_config import ConfigFactory
+from astrai.config.model_config import ModelConfig
 from astrai.config.train_config import ComponentSpec, PrecisionConfig, TrainConfig
 from astrai.dataset import (
     DatasetFactory,
@@ -59,7 +59,7 @@ def build_model_component(
         if not model_config:
             raise ValueError("Registered model requires model config")
         model = ModelFactory.create(
-            spec.type, ConfigFactory.load(model_config), **params
+            spec.type, ModelConfig.from_dict(model_config), **params
         )
     else:
         target = resolve_component(spec.type)
@@ -190,7 +190,7 @@ def build_scheduler_component(
         if spec.type == "cosine":
             params.setdefault("lr_decay_steps", remaining)
         elif spec.type == "sgdr":
-            params.setdefault("cycle_length", remaining)
+            params.setdefault("cycle_length", max(1, remaining))
         elif spec.type == "wsd":
             stable_steps = max(1, int(remaining * 0.8))
             params.setdefault("stable_steps", stable_steps)

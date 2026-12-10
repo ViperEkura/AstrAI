@@ -1,47 +1,16 @@
-"""Storage backends for different data formats.
+"""Storage backends for binary mmap and JSONL datasets.
 
-Architecture (composition over inheritance):
+``Store`` owns both data layout and sample-id indexing:
 
-    Store (ABC)               — owns _data/_cum/_offsets bookkeeping
-                                  + window_size/stride for sample-id
-                                  indexing.  __getitem__/__len__ produce
-                                  the smallest iterable unit so Dataset
-                                  classes are pure delegators.
-    Streamable (mixin)        — raw token slice  fetch(begin, end, keys)
-    Recordable (mixin)        — raw record slice fetch_record(idx, keys)
+- **Stream mode** (``window_size > 0``): ``len(store)`` returns the number of
+  ``(window_size, stride)`` windows; ``store[i]`` slices every flat key;
+  ``store.sample_window(i)`` exposes ``(begin, end)`` for shifted targets.
+- **Record mode** (``num_records > 0``): ``len(store)`` returns ``num_records``;
+  ``store[i]`` returns the *i*-th record dict.
 
-    MmapStore(Store, Streamable, Recordable)
-    JsonlStore(Store, Streamable, Recordable)
-
-Each mixin is a stateless trait that relies on ``self._data`` etc.
-provided by :class:`Store`.  Concrete stores mix in whichever access
-primitives they support — ``Store`` is the sole base class, so there is
-no diamond inheritance or MRO ambiguity.
-
-Sample-id indexing lives on :class:`Store`, not on the dataset:
-
-- **Stream mode** (``window_size > 0``):  ``len(store)`` returns the number
-  of ``(window_size, stride)`` windows that fit in the token river;
-  ``store[i]`` returns the *i*-th window as a dict of per-key tensors;
-  ``store.sample_window(i)`` exposes the underlying ``(begin, end)``
-  token slice for callers (e.g. next-token trainers) that need a +1
-  shifted companion window.
-- **Record mode** (``num_records > 0``):  ``len(store)`` returns the
-  record count; ``store[i]`` returns the *i*-th record dict.
-
-Raw token/record access via :meth:`fetch` / :meth:`fetch_record`
-remains available for low-level callers that want explicit index
-control.  ``store.token_count`` is the total stream token count (what
-``len(store)`` used to mean in the legacy stream-only API).
-
-``segments_are_records`` (class attribute on each Store subclass)
-tells ``_normalize`` whether segments are inherently per-record (JSONL)
-or opaque shards (bin).  Record access for bin relies on ``_offsets``
-instead.
-
-:class:`JsonlStore` supports a lazy mode (``processor=fn``) that keeps
-raw records and defers tokenisation to ``fetch_record`` — used by DPO
-to train directly from a ``.jsonl`` file without a pre-tokenised copy.
+Subclasses (:class:`MmapStore`, :class:`JsonlStore`) only implement format
+loading and any format-specific indexing (lazy JSONL processor, binary record
+offset validation).
 """
 
 import bisect
@@ -65,17 +34,7 @@ logger = logging.getLogger(__name__)
 
 
 def detect_format(load_path: str) -> str:
-    """Auto-detect storage format from files in the directory.
-
-    Args:
-        load_path: Directory or file path
-
-    Returns:
-        Format string ("h5", "bin", "jsonl", or "processed")
-
-    Raises:
-        FileNotFoundError: If no supported data files are found
-    """
+    """Auto-detect storage format ("bin" or "jsonl") from a file or directory."""
     root = Path(load_path)
     if root.is_file():
         suffix = root.suffix.lower()
@@ -83,76 +42,20 @@ def detect_format(load_path: str) -> str:
             return "jsonl"
         raise ValueError(f"Unsupported file format: {suffix}")
 
-    bin_files = [Path(p) for p in glob.glob(str(root / "**" / "*.bin"), recursive=True)]
+    bin_files = glob.glob(str(root / "**" / "*.bin"), recursive=True)
     if bin_files:
-        has_meta = (root / "meta.json").exists() or len(
-            [Path(p) for p in glob.glob(str(root / "**" / "meta.json"), recursive=True)]
-        ) > 0
+        has_meta = (root / "meta.json").exists() or bool(
+            glob.glob(str(root / "**" / "meta.json"), recursive=True)
+        )
         if has_meta:
             return "bin"
-    jsonl_files = [
-        Path(p) for p in glob.glob(str(root / "**" / "*.jsonl"), recursive=True)
-    ]
-    if jsonl_files:
+    if glob.glob(str(root / "**" / "*.jsonl"), recursive=True):
         return "jsonl"
     raise FileNotFoundError(f"No supported data files found at {load_path}")
 
 
-def _stream_fetch(self, begin: int, end: int, keys: Union[str, List[str]]):
-    if not getattr(self, "_data", None):
-        raise RuntimeError("Store not loaded")
-    if not (0 <= begin < self._length and 0 <= end <= self._length):
-        raise ValueError(
-            f"Index out of bounds: begin={begin}, end={end}, length={self._length}"
-        )
-    if isinstance(keys, str):
-        return _fetch_stream_key(self, keys, begin, end)
-    return {k: _fetch_stream_key(self, k, begin, end) for k in keys}
-
-
-def _fetch_stream_key(self, key: str, begin: int, end: int) -> Tensor:
-    segments = self._data[key]
-    cum = self._cum[key]
-    seg_start = bisect.bisect_right(cum, begin)
-    seg_end = bisect.bisect_left(cum, end)
-
-    results = []
-    for i in range(seg_start, seg_end + 1):
-        prev = cum[i - 1] if i > 0 else 0
-        s = max(begin - prev, 0)
-        e = min(end - prev, segments[i].shape[0])
-        results.append(segments[i][s:e])
-
-    return results[0] if len(results) == 1 else torch.cat(results, dim=0)
-
-
-def _record_fetch(self, index: int, keys: Union[str, List[str]]):
-    num_records = self.num_records
-    if not getattr(self, "_data", None) and num_records == 0:
-        raise RuntimeError("Store not loaded")
-    if not 0 <= index < num_records:
-        raise ValueError(
-            f"Record index out of bounds: {index}, num_records={num_records}"
-        )
-    if isinstance(keys, str):
-        return _fetch_record_key(self, keys, index)
-    return {k: _fetch_record_key(self, k, index) for k in keys}
-
-
-def _fetch_record_key(self, key: str, index: int):
-    offsets = self._offsets.get(key)
-    if offsets:
-        shard_index = bisect.bisect_right(self._record_cum, index)
-        local_index = index - (self._record_cum[shard_index - 1] if shard_index else 0)
-        start, end = offsets[shard_index][local_index : local_index + 2]
-        return self._data[key][shard_index][start:end]
-    if self._offsets:
-        raise ValueError(f"Record field '{key}' requires offsets")
-    return self._data[key][index]
-
-
 def _read_jsonl(root: Path) -> List[Dict]:
-    """Read raw records in file order, skipping empty or malformed lines."""
+    """Read raw records in sorted file order, skipping empty or malformed lines."""
     records: List[Dict] = []
     paths = [root] if root.is_file() else sorted(root.glob("*.jsonl"))
     for path in paths:
@@ -169,33 +72,7 @@ def _read_jsonl(root: Path) -> List[Dict]:
 
 
 class Store(ABC):
-    """Common base for all storage backends.
-
-    A Store owns both its data layout AND its sample-id → token/record
-    index translation.  Datasets are thin wrappers that bind a Store
-    to a particular train-type's key mapping; they never know about
-    window/stride math.
-
-    Two iteration modes:
-
-    - **Stream** (``window_size > 0``): data is treated as one long
-      token river.  ``len(store)`` returns the number of windows;
-      ``store[i]`` slices every stream-compatible key to window ``i``;
-      ``store.sample_window(i)`` returns the ``(begin, end)`` token
-      slice for callers needing a +1 shifted companion window.
-    - **Record** (``num_records > 0``): data is per-record.
-      ``len(store)`` returns ``num_records``; ``store[i]`` returns
-      the *i*-th record as a dict.
-
-    Raw token slicing is still available via :meth:`fetch` (mixed in
-    by :class:`Streamable`) when a store has stream support configured.
-    Raw record slicing via :meth:`fetch_record` (mixed in by
-    :class:`Recordable`) when a store has record support.
-
-    ``token_count`` exposes the raw total stream length — this is what
-    ``len(store)`` returned in the legacy stream-only API and what
-    stream-bound ``fetch`` uses for its bounds check.
-    """
+    """Common base for storage backends with stream and record access."""
 
     segments_are_records: bool = False
 
@@ -231,29 +108,17 @@ class Store(ABC):
 
     @property
     def token_count(self) -> int:
-        """Total tokens across all stream segments.
-
-        Useful for the bounds-checked raw :meth:`fetch` and as the
-        legacy ``len(store)`` value.
-        """
+        """Total tokens across all stream segments."""
         return self._length
 
     @property
     def num_records(self) -> int:
-        """Number of records available via :meth:`fetch_record`.
-
-        Non-zero only when the backing layout provides per-record
-        indexing (JSONL segments or bin ``_offsets``).
-        """
+        """Number of records available via :meth:`fetch_record`."""
         return self._num_records
 
     @property
     def num_samples(self) -> int:
-        """Number of items produced by ``__getitem__``.
-
-        Stream-mode wins when ``window_size > 0`` and there are tokens
-        to slice; otherwise falls back to ``num_records``.
-        """
+        """Number of items produced by ``__getitem__``."""
         if self._window_size > 0 and self._length > 0:
             total = self._length
             w = self._window_size
@@ -278,14 +143,70 @@ class Store(ABC):
             return {k: self.fetch(begin, end, k) for k in keys}
         return self.fetch_record(index, self._record_keys())
 
-    def sample_window(self, index: int) -> Tuple[int, int]:
-        """Return ``(begin, end)`` token positions for stream sample *index*.
+    def fetch(
+        self,
+        begin: int,
+        end: int,
+        keys: Union[str, List[str]],
+    ):
+        """Slice raw token stream in ``[begin, end)``."""
+        if not self._data:
+            raise RuntimeError("Store not loaded")
+        if not (0 <= begin < self._length and 0 <= end <= self._length):
+            raise ValueError(
+                f"Index out of bounds: begin={begin}, end={end}, length={self._length}"
+            )
+        if isinstance(keys, str):
+            return self._fetch_stream_key(keys, begin, end)
+        return {k: self._fetch_stream_key(k, begin, end) for k in keys}
 
-        The clipped tail keeps the last reachable window inside the
-        token river instead of overshooting.  Caller is responsible
-        for staying within :attr:`num_samples`: an out-of-range index
-        raises ``IndexError``.
-        """
+    def _fetch_stream_key(self, key: str, begin: int, end: int) -> Tensor:
+        segments = self._data[key]
+        cum = self._cum[key]
+        seg_start = bisect.bisect_right(cum, begin)
+        seg_end = bisect.bisect_left(cum, end)
+
+        results = []
+        for i in range(seg_start, seg_end + 1):
+            prev = cum[i - 1] if i > 0 else 0
+            s = max(begin - prev, 0)
+            e = min(end - prev, segments[i].shape[0])
+            results.append(segments[i][s:e])
+
+        return results[0] if len(results) == 1 else torch.cat(results, dim=0)
+
+    def fetch_record(
+        self,
+        index: int,
+        keys: Union[str, List[str]],
+    ):
+        """Fetch raw per-record tensor(s) by record index."""
+        num_records = self.num_records
+        if not self._data and num_records == 0:
+            raise RuntimeError("Store not loaded")
+        if not 0 <= index < num_records:
+            raise ValueError(
+                f"Record index out of bounds: {index}, num_records={num_records}"
+            )
+        if isinstance(keys, str):
+            return self._fetch_record_key(keys, index)
+        return {k: self._fetch_record_key(k, index) for k in keys}
+
+    def _fetch_record_key(self, key: str, index: int):
+        offsets = self._offsets.get(key)
+        if offsets:
+            shard_index = bisect.bisect_right(self._record_cum, index)
+            local_index = index - (
+                self._record_cum[shard_index - 1] if shard_index else 0
+            )
+            start, end = offsets[shard_index][local_index : local_index + 2]
+            return self._data[key][shard_index][start:end]
+        if self._offsets:
+            raise ValueError(f"Record field '{key}' requires offsets")
+        return self._data[key][index]
+
+    def sample_window(self, index: int) -> Tuple[int, int]:
+        """Return ``(begin, end)`` token positions for stream sample *index*."""
         if self._window_size <= 0:
             raise RuntimeError("sample_window() requires window_size > 0 (stream mode)")
         if self._length <= self._window_size:
@@ -303,34 +224,17 @@ class Store(ABC):
         return begin, end
 
     def _stream_keys(self) -> List[str]:
-        out: List[str] = []
-        for k, tensors in self._data.items():
-            if tensors and isinstance(tensors[0], list):
-                continue
-            out.append(k)
-        return out
+        return [
+            k
+            for k, tensors in self._data.items()
+            if not (tensors and isinstance(tensors[0], list))
+        ]
 
     def _record_keys(self) -> List[str]:
-        return list(self._data.keys())
+        return self.keys
 
-    def _normalize(
-        self,
-        raw: Dict[str, List],
-    ):
-        """Register segments and pre-compute indices for both access modes.
-
-        Stream mode: ``_cum[key]`` accumulates per-segment lengths so
-        ``Streamable._fetch_stream_key`` can bisect across segments
-        without concatenation.
-
-        Record mode: when ``segments_are_records`` is True (JSONL),
-        ``_data[key]`` is a per-record list and ``fetch_record`` indexes
-        it directly. Binary offsets are indexed lazily by MmapStore.
-
-        Nested keys (GRPO ``responses``/``masks`` as
-        ``List[List[Tensor]]``) are stored as-is and excluded from both
-        cumulative bookkeepings — they are only accessed record-by-record.
-        """
+    def _normalize(self, raw: Dict[str, List]) -> None:
+        """Register segments and pre-compute cumulative indices."""
         self._data = {}
         self._cum = {}
         self._offsets = {}
@@ -357,11 +261,11 @@ class Store(ABC):
         self._length = min(flat_lengths) if flat_lengths else 0
 
         if self.segments_are_records:
-            per_record_counts = []
-            for key, tensors in self._data.items():
-                if tensors and isinstance(tensors[0], list):
-                    continue
-                per_record_counts.append(len(tensors))
+            per_record_counts = [
+                len(tensors)
+                for tensors in self._data.values()
+                if not (tensors and isinstance(tensors[0], list))
+            ]
             self._num_records = min(per_record_counts) if per_record_counts else 0
         else:
             self._num_records = 0
@@ -404,68 +308,13 @@ class Store(ABC):
         self._num_records = total
 
 
-class Streamable:
-    """Mixin granting raw token-stream access via :meth:`fetch`.
-
-    Stateless trait relying on ``self._data``, ``self._cum``,
-    ``self._length`` maintained by :class:`Store`.  Stream mode is
-    active when the owning store has ``window_size > 0``; for stores
-    that can also serve record access (JSONL/bin+offsets), the
-    ``fetch_record`` API from :class:`Recordable` is used instead.
-    """
-
-    def fetch(
-        self,
-        begin: int,
-        end: int,
-        keys: Union[str, List[str]],
-    ):
-        return _stream_fetch(self, begin, end, keys)
-
-
-class Recordable:
-    """Mixin granting raw record access via :meth:`fetch_record`.
-
-    Stateless trait relying on ``self._data``, ``self._offsets``,
-    ``self._num_records`` maintained by :class:`Store`.
-    """
-
-    def fetch_record(
-        self,
-        index: int,
-        keys: Union[str, List[str]],
-    ):
-        return _record_fetch(self, index, keys)
-
-
 class StoreFactory(BaseFactory["Store"]):
     """Factory for creating Store instances by type name."""
 
 
 @StoreFactory.register("bin")
-class MmapStore(Store, Streamable, Recordable):
-    """Memory-mapped binary storage backend.
-
-    Each key is a single .bin file backed by ``np.memmap(mode="r")``.
-    No per-process memory duplication — all DataLoader workers share the
-    same OS page-cache pages.
-
-    Supports both access modes:
-
-    - **Stream**: always available via :meth:`fetch`.
-    - **Record** (``fetch_record(i, key)``): only when ``meta.json``
-      contains per-record ``offsets`` (written via
-      ``save_bin(..., record_keys=...)``).  Legacy bin files without
-      offsets have ``num_records == 0`` and ``len(store)`` reflects the
-      windowed sample count when ``window_size > 0``.
-
-    Record offsets are validated lazily on record access or count queries.
-    Token-stream access does not depend on the validity of record metadata.
-
-    ``segments_are_records`` is ``False`` here (bin segments are
-    contiguous streams, not per-record) — record access is driven
-    purely by ``_offsets``.
-    """
+class MmapStore(Store):
+    """Memory-mapped binary storage backend backed by ``np.memmap(mode="r")``."""
 
     segments_are_records = False
 
@@ -503,9 +352,7 @@ class MmapStore(Store, Streamable, Recordable):
             raw = load_bin(str(meta_path.parent))
             off = load_bin_offsets(str(meta_path.parent))
             for key, tensors in raw.items():
-                if key not in all_raw:
-                    all_raw[key] = []
-                all_raw[key].extend(tensors)
+                all_raw.setdefault(key, []).extend(tensors)
             all_offsets.append(off)
         if not meta_paths:
             raise FileNotFoundError(f"No meta.json found under {path}")
@@ -528,34 +375,8 @@ class MmapStore(Store, Streamable, Recordable):
 
 
 @StoreFactory.register("jsonl")
-class JsonlStore(Store, Streamable, Recordable):
-    """JSONL reader with eager/lazy tokenisation modes.
-
-    A JSONL dataset is a ``.jsonl`` file or a directory of ``*.jsonl``
-    files plus (optionally) a ``dataset_config.json`` describing the
-    tokenization pipeline.
-
-    Three ways to supply an eager transform (first match wins):
-
-    - **Explicit** (``transform=``): caller-built
-      :class:`TokenizeTransform` applied eagerly.
-    - **Config file**: ``dataset_config.json`` alongside the ``*.jsonl``
-      files — loaded via :meth:`TokenizeTransform.from_config_file`.
-    - **Default messages** (``tokenizer_path=`` given, no config file):
-      a built-in chatml config that tokenises the ``messages`` field,
-      masking every role except ``assistant`` (loss on assistant only).
-      Lets SFT/SEQ train straight from a chat-style JSONL directory
-      without a hand-written config.
-
-    Two tokenisation modes, selected at :meth:`load` time:
-
-    - **Eager** (default): applies the transform to every record at load
-      time and registers per-key tensors via ``_normalize``.  Both
-      ``fetch`` (stream) and ``fetch_record`` (record) work.
-    - **Lazy** (``processor=fn`` passed): keeps raw records and defers
-      tokenisation to ``fetch_record``.  Only record access works —
-      ``len(store)`` returns ``num_records``; stream primitives raise.
-    """
+class JsonlStore(Store):
+    """JSONL reader supporting eager tokenization (transform) and lazy processor mode."""
 
     segments_are_records = True
 
@@ -602,12 +423,11 @@ class JsonlStore(Store, Streamable, Recordable):
                     f"Record index out of bounds: {index}, "
                     f"num_records={self._num_records}"
                 )
-            record = self._records[index]
-            data = self._processor(record)
+            data = self._processor(self._records[index])
             if isinstance(keys, str):
                 return data[keys]
             return {k: data[k] for k in keys}
-        return _record_fetch(self, index, keys)
+        return super().fetch_record(index, keys)
 
     def fetch(self, begin: int, end: int, keys: Union[str, List[str]]):
         if self._processor is not None:
@@ -615,9 +435,15 @@ class JsonlStore(Store, Streamable, Recordable):
                 "JsonlStore in lazy (processor) mode does not support "
                 "stream fetch(); use fetch_record() instead."
             )
-        return _stream_fetch(self, begin, end, keys)
+        return super().fetch(begin, end, keys)
 
     def __getitem__(self, index: int) -> Dict[str, Tensor]:
         if self._processor is not None:
-            return self.fetch_record(index, self._record_keys())
+            if index < 0:
+                index += self.num_samples
+            if not 0 <= index < self.num_samples:
+                raise IndexError(
+                    f"Store index out of range: {index}, num_samples={self.num_samples}"
+                )
+            return self.fetch_record(index, self.keys)
         return super().__getitem__(index)

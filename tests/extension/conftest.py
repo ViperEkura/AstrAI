@@ -4,7 +4,7 @@ import pytest
 import torch
 
 import astrai.extension.runtime.context as context
-from astrai.config.model_config import AutoRegressiveLMConfig
+from astrai.config.model_config import ModelConfig
 from astrai.extension import kernel
 from astrai.extension.runtime.loader import is_available
 from astrai.model.autoregressive_lm import AutoRegressiveLM
@@ -49,7 +49,7 @@ CFG = dict(
 
 @pytest.fixture
 def cuda_model():
-    config = AutoRegressiveLMConfig(**CFG)
+    config = ModelConfig(**CFG)
     model = AutoRegressiveLM(config).to(device="cuda", dtype=torch.bfloat16)
     model.eval()
     return model, config

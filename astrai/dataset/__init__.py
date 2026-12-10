@@ -9,10 +9,8 @@ from astrai.dataset.sampler import GlobalBatchSampler, RDSampler
 from astrai.dataset.storage import (
     JsonlStore,
     MmapStore,
-    Recordable,
     Store,
     StoreFactory,
-    Streamable,
     detect_format,
 )
 from astrai.serialization import (
@@ -27,8 +25,6 @@ __all__ = [
     "grpo_collate_fn",
     "sft_collate_fn",
     "Store",
-    "Streamable",
-    "Recordable",
     "StoreFactory",
     "MmapStore",
     "JsonlStore",

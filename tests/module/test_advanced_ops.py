@@ -10,7 +10,7 @@ unscaled.
 import pytest
 import torch
 
-from astrai.config.model_config import AutoRegressiveLMConfig
+from astrai.config.model_config import ModelConfig
 from astrai.extension.backend.attention import torch as torch_backend
 from astrai.extension.backend.gdn import (
     chunk_gated_delta_rule_varlen,
@@ -205,7 +205,7 @@ def _mla_hf_config(**overrides):
         num_hidden_layers=1,
     )
     kwargs.update(overrides)
-    return AutoRegressiveLMConfig(**kwargs)
+    return ModelConfig(**kwargs)
 
 
 def test_mla_conversion_renames_and_permutes_only_the_rope_rows():
@@ -572,7 +572,7 @@ def _tiny_multimodal_config(**overrides):
         },
     )
     kwargs.update(overrides)
-    return AutoRegressiveLMConfig(**kwargs)
+    return ModelConfig(**kwargs)
 
 
 def test_multimodal_forward_reaches_the_decoder_through_the_placeholders():

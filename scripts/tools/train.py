@@ -10,8 +10,8 @@ import torch
 from click.core import ParameterSource
 
 from astrai.config import (
-    AutoRegressiveLMConfig,
     ComponentSpec,
+    ModelConfig,
     PrecisionConfig,
     TrainConfig,
 )
@@ -797,7 +797,7 @@ def build_train_config(
 
     # Load config
     config_path = os.path.join(param_path, "config.json")
-    config = AutoRegressiveLMConfig.from_file(config_path)
+    config = ModelConfig.from_file(config_path)
     config.neftune_alpha = neftune_alpha
 
     if window_size is None:

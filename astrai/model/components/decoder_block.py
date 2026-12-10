@@ -19,17 +19,11 @@ class DecoderOutput(TypedDict):
 class DecoderBlock(nn.Module):
     def __init__(self, config, layer_id: int, attention_type: Optional[str] = None):
         super().__init__()
-        cfg = asdict(config)
-        attention_config = getattr(config, "attention", None)
-        if attention_config is None:
-            cfg.update(
-                n_heads=config.num_attention_heads,
-                n_kv_heads=config.num_key_value_heads,
-            )
-            attn_type = attention_type or config.attn_type
-        else:
-            cfg.update(attention_config.module_kwargs())
-            attn_type = attention_type or attention_config.type_for_layer(layer_id)
+        backbone = getattr(config, "backbone", config)
+        cfg = asdict(backbone)
+        attention_config = backbone.attention
+        cfg.update(attention_config.module_kwargs())
+        attn_type = attention_type or attention_config.type_for_layer(layer_id)
         cfg.update(
             dim=config.hidden_size,
             dim_ffn=config.intermediate_size,

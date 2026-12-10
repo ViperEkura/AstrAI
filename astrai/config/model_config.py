@@ -1,4 +1,6 @@
-from dataclasses import asdict, field
+"""Composable model configuration: TransformerConfig backbone + task head configs."""
+
+from dataclasses import asdict, field, fields
 from typing import Any, Dict, List, Optional
 
 from pydantic import ConfigDict, field_validator, model_validator
@@ -6,7 +8,6 @@ from pydantic.dataclasses import dataclass
 from pydantic_core import ArgsKwargs
 
 from astrai.config.base import BaseConfig
-from astrai.factory import BaseFactory
 
 ATTENTION_TYPES = frozenset({"gqa", "mla", "gdn"})
 FFN_TYPES = frozenset({"mlp", "moe"})
@@ -58,13 +59,7 @@ class GDNConfig:
 
 @dataclass(config=ConfigDict(extra="forbid"))
 class MLAConfig:
-    """Latent-attention shapes.
-
-    ``v_head_dim`` is independent of ``qk_nope_head_dim + qk_rope_head_dim`` on
-    the architectures that made MLA known (DeepSeek-V2/V3 use 128 against a
-    192-wide key); ``q_lora_rank`` enables the low-rank query path
-    (``q_a_proj`` → norm → ``q_b_proj``).
-    """
+    """Latent-attention shapes (DeepSeek-V2/V3 style MLA)."""
 
     kv_lora_rank: Optional[int] = None
     qk_nope_head_dim: Optional[int] = None
@@ -104,9 +99,6 @@ class VisionConfig:
     spatial_merge_size: int = 2
     window_size: Optional[int] = None
     fullatt_layers: Optional[List[int]] = None
-    #: Block indices whose output the decoder also receives (deep stacking).
-    #: Level ``i`` lands on decoder layer ``i``, so the list must not be longer
-    #: than the decoder is deep.
     deepstack_layers: Optional[List[int]] = None
 
     @field_validator("activation")
@@ -248,79 +240,38 @@ _LEGACY_ATTENTION_PATHS = {
     "mla_q_lora_rank": ("mla", "q_lora_rank"),
 }
 
-
-class ConfigFactory(BaseFactory[BaseConfig]):
-    """Factory that dispatches config classes by ``model_type``."""
-
-    @classmethod
-    def load(cls, raw: Dict[str, Any]) -> BaseConfig:
-        model_type = raw.get("model_type") or "autoregressive_lm"
-        config_cls = cls.get_component_class(model_type)
-        return config_cls.from_dict(raw)
-
-
-@dataclass
-class BaseModelConfig(BaseConfig):
-    """Base config with ``model_type`` dispatch and file I/O.
-
-    Args:
-        model_type (Optional[str]): Model type identifier for AutoModel dispatch. Defaults to None.
-        neftune_alpha (float): NEFTune noise alpha, 0=disabled, typical: 5.0. Defaults to 0.0.
-    """
-
-    model_type: Optional[str] = None
-    neftune_alpha: float = 0.0
+_MOE_FIELDS = (
+    "n_routed_experts",
+    "n_shared_experts",
+    "n_activated_experts",
+    "topk_method",
+    "moe_intermediate_size",
+    "shared_expert_intermediate_size",
+    "norm_topk_prob",
+    "decoder_sparse_step",
+    "mlp_only_layers",
+    "moe_aux_loss_coef",
+)
 
 
-@dataclass
-@ConfigFactory.register("autoregressive_lm")
-class AutoRegressiveLMConfig(BaseModelConfig):
-    """Configuration for autoregressive language model.
-
-    Args:
-        model_type (Optional[str]): Model type identifier for AutoModel dispatch. Defaults to None.
-        neftune_alpha (float): NEFTune noise alpha, 0=disabled, typical: 5.0. Defaults to 0.0.
-        vocab_size (Optional[int]): Vocabulary size. Defaults to None.
-        hidden_size (Optional[int]): Hidden dimension size. Defaults to None.
-        num_hidden_layers (Optional[int]): Number of transformer layers. Defaults to None.
-        rms_norm_eps (Optional[float]): Epsilon for RMSNorm. Defaults to None.
-        intermediate_size (Optional[int]): Intermediate size in FFN. Defaults to None.
-        tie_word_embeddings (Optional[bool]): Whether to tie embedding and lm_head weights. Defaults to None.
-        max_position_embeddings (Optional[int]): Maximum sequence length the model was trained with. Defaults to None.
-        rope_theta (Optional[float]): Base frequency for RoPE. Defaults to None.
-        rope_scaling (Optional[dict]): RoPE scaling config, e.g. {"type": "linear", "factor": 4.0}. Defaults to None.
-        attention (AttentionConfig): Per-layer attention topology and GQA/GDN/MLA settings.
-        source_model_type (Optional[str]): Original HF model type when imported.
-        ffn_type (str): FFN type: 'mlp' or 'moe'. Defaults to "mlp".
-        n_routed_experts (Optional[int]): Number of routed experts, MoE only. Defaults to None.
-        n_shared_experts (Optional[int]): Number of shared experts, MoE only. Defaults to None.
-        n_activated_experts (Optional[int]): Number of activated experts per token, MoE only. Defaults to None.
-        topk_method (Optional[str]): Top-k routing method, MoE only. Defaults to None.
-        moe_intermediate_size (Optional[int]): Expert hidden dim, defaults to intermediate_size if None. MoE only.
-        shared_expert_intermediate_size (Optional[int]): Shared expert hidden dim, defaults to intermediate_size if None. MoE only.
-        norm_topk_prob (bool): Normalize top-k routing probabilities. Defaults to True.
-        decoder_sparse_step (int): Frequency of MoE layers, 1=every layer. Defaults to 1.
-        mlp_only_layers (Optional[list[int]]): Layer indices using dense MLP instead of MoE. Defaults to None.
-    """
+@dataclass(config=ConfigDict(extra="forbid"))
+class TransformerConfig(BaseConfig):
+    """Shared Transformer backbone configuration (attention, FFN/MoE, RoPE, vision)."""
 
     vocab_size: Optional[int] = None
     hidden_size: Optional[int] = None
     num_hidden_layers: Optional[int] = None
     rms_norm_eps: Optional[float] = None
     intermediate_size: Optional[int] = None
-    tie_word_embeddings: Optional[bool] = None
     max_position_embeddings: Optional[int] = None
     rope_theta: Optional[float] = None
     rope_scaling: Optional[Dict] = None
+    neftune_alpha: float = 0.0
     attention: AttentionConfig = field(default_factory=AttentionConfig)
     mrope_section: Optional[List[int]] = None
     mrope_interleaved: bool = False
     vision: Optional[VisionConfig] = None
-    #: Token id the tokenizer uses for an image placeholder. When set, a
-    #: ``pixel_values`` forward derives its image mask from the token ids, so
-    #: callers do not have to build the mask themselves.
     image_token_id: Optional[int] = None
-    source_model_type: Optional[str] = None
     ffn_type: str = "mlp"
     n_routed_experts: Optional[int] = None
     n_shared_experts: Optional[int] = None
@@ -334,34 +285,23 @@ class AutoRegressiveLMConfig(BaseModelConfig):
     moe_aux_loss_coef: float = 0.01
 
     def to_dict(self) -> Dict[str, Any]:
-        """Serialize active model settings, omitting unset dataclass fields."""
+        """Serialize active backbone settings, omitting unset fields."""
         result = asdict(
             self,
             dict_factory=lambda items: {k: v for k, v in items if v is not None},
         )
         if self.neftune_alpha == 0:
-            result.pop("neftune_alpha")
+            result.pop("neftune_alpha", None)
         active = set(
             self.attention.layers
             if self.attention.layers is not None
             else [self.attention.default_type]
         )
         for name in ATTENTION_TYPES:
-            if name not in active or not result["attention"][name]:
-                result["attention"].pop(name)
+            if name not in active or not result["attention"].get(name):
+                result["attention"].pop(name, None)
         if self.ffn_type != "moe":
-            for name in (
-                "n_routed_experts",
-                "n_shared_experts",
-                "n_activated_experts",
-                "topk_method",
-                "moe_intermediate_size",
-                "shared_expert_intermediate_size",
-                "norm_topk_prob",
-                "decoder_sparse_step",
-                "mlp_only_layers",
-                "moe_aux_loss_coef",
-            ):
+            for name in _MOE_FIELDS:
                 result.pop(name, None)
         return result
 
@@ -427,7 +367,7 @@ class AutoRegressiveLMConfig(BaseModelConfig):
         return v
 
     @model_validator(mode="after")
-    def _validate_layer_topology(self) -> "AutoRegressiveLMConfig":
+    def _validate_layer_topology(self) -> "TransformerConfig":
         attention = self.attention
         layers = attention.layers
         if layers is not None and self.num_hidden_layers is not None:
@@ -466,10 +406,9 @@ class AutoRegressiveLMConfig(BaseModelConfig):
         return self
 
     @model_validator(mode="after")
-    def _validate_moe_topology(self) -> "AutoRegressiveLMConfig":
+    def _validate_moe_topology(self) -> "TransformerConfig":
         if self.ffn_type != "moe":
             return self
-
         if self.n_routed_experts is None or self.n_routed_experts <= 0:
             raise ValueError("n_routed_experts must be positive for MoE")
         if self.n_shared_experts is None or self.n_shared_experts < 0:
@@ -482,7 +421,7 @@ class AutoRegressiveLMConfig(BaseModelConfig):
             raise ValueError(f"unsupported topk_method: {self.topk_method!r}")
         return self
 
-    # Read-only aliases for callers using the previous flat schema.
+    # Read-only aliases for callers expecting the previous flat attention schema.
     @property
     def attn_type(self):
         return self.attention.default_type
@@ -548,58 +487,168 @@ class AutoRegressiveLMConfig(BaseModelConfig):
         return self.attention.mla.qk_rope_head_dim
 
 
-@dataclass
-@ConfigFactory.register("embedding")
-class EncoderConfig(BaseModelConfig):
-    """Configuration for embedding encoder model.
+@dataclass(config=ConfigDict(extra="forbid"))
+class LMHeadConfig:
+    """Head settings for autoregressive language modeling."""
 
-    Args:
-        model_type (Optional[str]): Model type identifier for AutoModel dispatch. Defaults to None.
-        neftune_alpha (float): NEFTune noise alpha, 0=disabled, typical: 5.0. Defaults to 0.0.
-        vocab_size (Optional[int]): Vocabulary size. Defaults to None.
-        hidden_size (Optional[int]): Hidden dimension size. Defaults to None.
-        num_hidden_layers (Optional[int]): Number of transformer layers. Defaults to None.
-        rms_norm_eps (Optional[float]): Epsilon for RMSNorm. Defaults to None.
-        intermediate_size (Optional[int]): Intermediate size in FFN. Defaults to None.
-        max_position_embeddings (Optional[int]): Maximum sequence length the model was trained with. Defaults to None.
-        rope_theta (Optional[float]): Base frequency for RoPE. Defaults to None.
-        rope_scaling (Optional[dict]): RoPE scaling config, e.g. {"type": "linear", "factor": 4.0}. Defaults to None.
-        attn_type (str): Attention type: 'gqa' or 'mla'. Defaults to "gqa".
-        num_attention_heads (Optional[int]): Number of query attention heads. Defaults to None.
-        num_key_value_heads (Optional[int]): Number of key/value heads for GQA. Defaults to None.
-        use_qk_norm (Optional[bool]): Whether to apply RMSNorm to Q/K. Defaults to None.
-        use_gated_attention (Optional[bool]): Whether to use gated attention. Defaults to None.
-        ffn_type (str): FFN type: 'mlp' or 'moe'. Defaults to "mlp".
-        pooling_type (Optional[str]): Pooling strategy for embedding, e.g. 'mean', 'cls'. Defaults to None.
-        normalize_embeddings (Optional[bool]): Whether to L2-normalize output embeddings. Defaults to None.
-    """
+    tie_word_embeddings: Optional[bool] = None
 
-    vocab_size: Optional[int] = None
-    hidden_size: Optional[int] = None
-    num_hidden_layers: Optional[int] = None
-    rms_norm_eps: Optional[float] = None
-    intermediate_size: Optional[int] = None
-    max_position_embeddings: Optional[int] = None
-    rope_theta: Optional[float] = None
-    rope_scaling: Optional[Dict] = None
-    attn_type: str = "gqa"
-    num_attention_heads: Optional[int] = None
-    num_key_value_heads: Optional[int] = None
-    use_qk_norm: Optional[bool] = None
-    use_gated_attention: Optional[bool] = None
-    ffn_type: str = "mlp"
+
+@dataclass(config=ConfigDict(extra="forbid"))
+class EmbeddingHeadConfig:
+    """Head settings for pooled embedding encoders."""
+
     pooling_type: Optional[str] = None
     normalize_embeddings: Optional[bool] = None
 
-    @field_validator("attn_type")
-    def _validate_attn_type(cls, v: str) -> str:
-        allowed = ATTENTION_TYPES - {"gdn"}
-        if v not in allowed:
-            raise ValueError(f"attn_type must be one of {sorted(allowed)}, got {v!r}")
-        return v
 
-    @field_validator("ffn_type")
-    def _validate_ffn_type(cls, v: str) -> str:
-        if v not in FFN_TYPES:
-            raise ValueError(f"ffn_type must be one of {sorted(FFN_TYPES)}, got {v!r}")
-        return v
+_BACKBONE_INPUT_KEYS = frozenset(f.name for f in fields(TransformerConfig)) | frozenset(
+    _LEGACY_ATTENTION_PATHS
+)
+_LM_INPUT_KEYS = frozenset(f.name for f in fields(LMHeadConfig))
+_EMBEDDING_INPUT_KEYS = frozenset(f.name for f in fields(EmbeddingHeadConfig))
+
+
+def _merge_nested_section(
+    values: Dict[str, Any],
+    section_name: str,
+    section_cls,
+    flat_keys: frozenset,
+    *,
+    always_create: bool = False,
+) -> None:
+    present = [key for key in flat_keys if key in values]
+    if not present:
+        return
+    section = values.get(section_name)
+    if isinstance(section, section_cls):
+        section = asdict(section)
+    elif isinstance(section, dict):
+        section = dict(section)
+    elif section is None:
+        section = {}
+    else:
+        return
+
+    has_non_none = False
+    for key in present:
+        val = values.pop(key)
+        existing = section.get(key)
+        if val is not None and existing is not None and existing != val:
+            raise ValueError(f"{section_name}.{key} conflicts with {key}")
+        if val is not None or key not in section:
+            section[key] = val
+        if val is not None:
+            has_non_none = True
+
+    if always_create or section_name in values or has_non_none:
+        values[section_name] = section
+
+
+@dataclass(config=ConfigDict(extra="forbid"))
+class ModelConfig(BaseConfig):
+    """Unified composable model config: Transformer backbone + optional task head.
+
+    Supports both explicit nested construction::
+
+        ModelConfig(
+            model_type="autoregressive_lm",
+            backbone=TransformerConfig(vocab_size=32000, hidden_size=512, ...),
+            lm=LMHeadConfig(tie_word_embeddings=True),
+        )
+        ModelConfig(
+            model_type="value_model",
+            backbone=TransformerConfig(...),
+        )
+        ModelConfig(
+            model_type="embedding",
+            backbone=TransformerConfig(...),
+            embedding=EmbeddingHeadConfig(pooling_type="cls"),
+        )
+
+    and flat kwargs / legacy flat ``config.json`` files (automatically folded
+    into ``backbone``, ``lm``, and ``embedding``).
+    """
+
+    model_type: Optional[str] = None
+    backbone: TransformerConfig = field(default_factory=TransformerConfig)
+    lm: Optional[LMHeadConfig] = None
+    embedding: Optional[EmbeddingHeadConfig] = None
+    source_model_type: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _compose_flat_inputs(cls, data):
+        if isinstance(data, ArgsKwargs):
+            values = dict(data.kwargs or {})
+            args = data.args
+        elif isinstance(data, dict):
+            values = dict(data)
+            args = None
+        else:
+            return data
+
+        _merge_nested_section(
+            values,
+            "backbone",
+            TransformerConfig,
+            _BACKBONE_INPUT_KEYS,
+            always_create=True,
+        )
+        _merge_nested_section(values, "lm", LMHeadConfig, _LM_INPUT_KEYS)
+        _merge_nested_section(
+            values, "embedding", EmbeddingHeadConfig, _EMBEDDING_INPUT_KEYS
+        )
+        if args is not None:
+            return ArgsKwargs(args, values)
+        return values
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize active model settings in composable backbone + head layout."""
+        result: Dict[str, Any] = {}
+        if self.model_type is not None:
+            result["model_type"] = self.model_type
+        result["backbone"] = self.backbone.to_dict()
+        if self.lm is not None:
+            lm = {k: v for k, v in asdict(self.lm).items() if v is not None}
+            if lm:
+                result["lm"] = lm
+        if self.embedding is not None:
+            emb = {k: v for k, v in asdict(self.embedding).items() if v is not None}
+            if emb:
+                result["embedding"] = emb
+        if self.source_model_type is not None:
+            result["source_model_type"] = self.source_model_type
+        return result
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name == "tie_word_embeddings":
+            lm = self.__dict__.get("lm")
+            return lm.tie_word_embeddings if lm is not None else None
+        if name in ("pooling_type", "normalize_embeddings"):
+            emb = self.__dict__.get("embedding")
+            return getattr(emb, name) if emb is not None else None
+        backbone = self.__dict__.get("backbone")
+        if backbone is not None and hasattr(backbone, name):
+            return getattr(backbone, name)
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
+
+
+__all__ = [
+    "ATTENTION_TYPES",
+    "AttentionConfig",
+    "EmbeddingHeadConfig",
+    "FFN_TYPES",
+    "GDNConfig",
+    "GQAConfig",
+    "LMHeadConfig",
+    "MLAConfig",
+    "ModelConfig",
+    "TransformerConfig",
+    "VISION_ACTIVATIONS",
+    "VisionConfig",
+]

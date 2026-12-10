@@ -11,8 +11,8 @@ from astrai.config.preprocess_config import PipelineConfig
 from astrai.dataset import DatasetFactory, dpo_collate_fn
 from astrai.dataset.storage import MmapStore
 from astrai.model import AutoRegressiveLM
+from astrai.preprocessing.core import save_shard
 from astrai.preprocessing.pipeline import Pipeline
-from astrai.preprocessing.writer import BinWriter
 from astrai.serialization import save_bin
 from astrai.trainer.strategy import DPOStrategy
 from tests.support.data import make_dpo_chat_config
@@ -247,7 +247,7 @@ def test_record_writer_rejects_invalid_fields(tmp_path, failure):
     else:
         group["rejected_mask"][0] = torch.ones(1, 2)
     with pytest.raises(ValueError, match="Record|rejected"):
-        BinWriter().save(
+        save_shard(
             str(tmp_path / "out"), "default", 0, group, record_keys=list(records[0])
         )
     assert not (tmp_path / "out" / "default" / "shard_0000").exists()
@@ -255,7 +255,7 @@ def test_record_writer_rejects_invalid_fields(tmp_path, failure):
 
 @pytest.mark.parametrize("key", ["chosen", "rejected", "chosen_mask", "rejected_mask"])
 def test_writer_does_not_infer_dpo(tmp_path, key):
-    BinWriter().save(str(tmp_path), "default", 0, {key: [torch.arange(6)]})
+    save_shard(str(tmp_path), "default", 0, {key: [torch.arange(6)]})
     meta = json.loads((tmp_path / "default" / "shard_0000" / "meta.json").read_text())
     assert set(meta) == {key}
     assert "offsets" not in meta[key]

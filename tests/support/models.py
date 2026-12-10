@@ -1,6 +1,6 @@
 import torch
 
-from astrai.config.model_config import AutoRegressiveLMConfig
+from astrai.config.model_config import ModelConfig
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 
 TINY_CONFIG = dict(
@@ -16,11 +16,11 @@ TINY_CONFIG = dict(
 
 
 def make_tiny_config(**overrides):
-    """Create a tiny ``AutoRegressiveLMConfig`` for tests.
+    """Create a tiny ``ModelConfig`` for tests.
 
     All keyword arguments override ``TINY_CONFIG`` defaults.
     """
-    return AutoRegressiveLMConfig(**{**TINY_CONFIG, **overrides})
+    return ModelConfig(**{**TINY_CONFIG, **overrides})
 
 
 def make_rollout_config(vocab_size=200, max_position_embeddings=64, **kwargs):

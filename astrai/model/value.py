@@ -5,7 +5,7 @@ from typing import Any, Dict, Mapping, Optional
 import torch.nn as nn
 from torch import Tensor
 
-from astrai.config.model_config import AutoRegressiveLMConfig
+from astrai.config.model_config import ModelConfig
 from astrai.model.automodel import AutoModel, ModelFactory
 from astrai.model.components.initialization import should_initialize
 from astrai.model.components.linear import Linear
@@ -27,7 +27,7 @@ class ValueModel(AutoModel):
     (``tests/trainer/test_ppo_strategy.py`` pins them).
     """
 
-    def __init__(self, config: AutoRegressiveLMConfig):
+    def __init__(self, config: ModelConfig):
         super().__init__(config)
         self.model = TransformerModel(config)
         self.value_head = Linear(config.hidden_size, 1, bias=True)

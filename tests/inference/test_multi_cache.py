@@ -9,10 +9,10 @@ import torch
 
 from astrai.config.model_config import (
     AttentionConfig,
-    AutoRegressiveLMConfig,
     GDNConfig,
     GQAConfig,
     MLAConfig,
+    ModelConfig,
 )
 from astrai.inference.core.cache.pool import BlockPool
 from astrai.inference.core.engine import EngineCore
@@ -21,8 +21,8 @@ from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.model.kv_cache import cache_layout_from_config
 
 
-def _mla_config(layers=("mla", "mla")) -> AutoRegressiveLMConfig:
-    return AutoRegressiveLMConfig(
+def _mla_config(layers=("mla", "mla")) -> ModelConfig:
+    return ModelConfig(
         vocab_size=64,
         hidden_size=32,
         num_hidden_layers=len(layers),

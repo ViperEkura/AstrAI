@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from astrai.config import AutoRegressiveLMConfig
+from astrai.config import ModelConfig
 from astrai.inference.core.cache import BlockPool, KVCacheManager
 from astrai.inference.core.engine import EngineCore
 from astrai.inference.core.request import Request
@@ -29,7 +29,7 @@ class _DummyTokenizer:
 
 
 def _hybrid_config():
-    return AutoRegressiveLMConfig(
+    return ModelConfig(
         vocab_size=64,
         hidden_size=32,
         intermediate_size=64,
@@ -51,7 +51,7 @@ def _hybrid_config():
 
 
 def _pure_gdn_config():
-    return AutoRegressiveLMConfig(
+    return ModelConfig(
         vocab_size=64,
         hidden_size=32,
         intermediate_size=64,
@@ -233,7 +233,7 @@ def test_inference_engine_greedy_generate_matches_stateless_hybrid():
 @pytest.mark.parametrize("enable_cuda_graph", [False, True])
 def test_inference_engine_hybrid_cuda_matches_stateless(enable_cuda_graph):
     torch.manual_seed(13)
-    cfg = AutoRegressiveLMConfig(
+    cfg = ModelConfig(
         vocab_size=64,
         hidden_size=64,
         intermediate_size=128,

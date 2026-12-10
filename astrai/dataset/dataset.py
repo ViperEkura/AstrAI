@@ -26,7 +26,7 @@ function (pure ``record -> Dict[str, Tensor]``) is forwarded to
 from abc import ABC, abstractmethod
 from functools import partial
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -334,7 +334,7 @@ class BaseDataset(Dataset, ABC):
     training-only index arithmetic (e.g. the next-token ``+1`` shift).
     """
 
-    required_keys: List[str] = []
+    required_keys: Tuple[str, ...] = ()
 
     def __init__(self, store: Store):
         super().__init__()
@@ -489,7 +489,7 @@ class SEQDataset(BaseDataset):
     input window; the +1 shifted call returns the next-token target.
     """
 
-    required_keys = ["sequence"]
+    required_keys = ("sequence",)
 
     def __getitem__(self, index: int):
         begin, end = self.store.sample_window(index)
@@ -510,12 +510,12 @@ class SFTDataset(BaseDataset):
     the fixed-window reader and its shifted target/mask slices.
     """
 
-    required_keys = ["sequence", "loss_mask", "position_ids"]
+    required_keys = ("sequence", "loss_mask", "position_ids")
 
     def __init__(self, store: Store):
         self.record_mode = "seq_lengths" in store.keys
         if self.record_mode:
-            self.required_keys = ["sequence", "loss_mask", "seq_lengths"]
+            self.required_keys = ("sequence", "loss_mask", "seq_lengths")
         super().__init__(store)
         if self.record_mode and isinstance(store, MmapStore):
             store.validate_record_alignment(["sequence", "loss_mask"])
@@ -570,7 +570,7 @@ class DPODataset(BaseDataset):
       no ``position_ids``.
     """
 
-    required_keys = ["chosen", "rejected", "chosen_mask", "rejected_mask"]
+    required_keys = ("chosen", "rejected", "chosen_mask", "rejected_mask")
 
     def __init__(self, store: Store):
         super().__init__(store)
@@ -606,7 +606,7 @@ class GRPODataset(BaseDataset):
     - ``rewards``:   List[Tensor]  — one 1-D float tensor (len G) per record
     """
 
-    required_keys = ["prompts", "responses", "masks", "rewards"]
+    required_keys = ("prompts", "responses", "masks", "rewards")
 
     def __getitem__(self, index: int) -> Dict[str, Tensor]:
         prompts = self.store.fetch_record(index, "prompts")

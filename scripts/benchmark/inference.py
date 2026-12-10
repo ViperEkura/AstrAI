@@ -6,7 +6,7 @@ from typing import Dict, List, Optional
 import click
 import torch
 
-from astrai.config import BaseModelConfig, ConfigFactory
+from astrai.config import ModelConfig
 from astrai.extension.runtime.context import op_backend
 from astrai.inference.core.cache import BlockPool, KVCacheManager
 from astrai.inference.core.request import Request
@@ -72,7 +72,7 @@ class GenerationBenchmark:
     def __init__(
         self,
         model: AutoModel,
-        config: BaseModelConfig,
+        config: ModelConfig,
         device: str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
         cache_type: str = "contiguous",
@@ -112,7 +112,7 @@ class GenerationBenchmark:
         )
 
     @staticmethod
-    def _make_workspace(pool: BlockPool, config: BaseModelConfig) -> InferenceWorkspace:
+    def _make_workspace(pool: BlockPool, config: ModelConfig) -> InferenceWorkspace:
         return InferenceWorkspace(
             pool.max_batch_size,
             max_q_heads=config.num_attention_heads,
@@ -649,7 +649,7 @@ def benchmark_command(
 
     if ckpt is not None:
         click.echo(f"Loading model from {ckpt} ...")
-        config = ConfigFactory.load(
+        config = ModelConfig.from_dict(
             adapt_config(
                 json.loads((Path(ckpt) / "config.json").read_text(encoding="utf-8-sig"))
             )
@@ -659,7 +659,7 @@ def benchmark_command(
         raw = dict(_DEFAULT_CONFIG)
         if config_path is not None:
             raw.update(json.loads(config_path.read_text(encoding="utf-8-sig")))
-        config = ConfigFactory.load(raw)
+        config = ModelConfig.from_dict(raw)
         model = AutoRegressiveLM(config)
         click.echo(
             f"Using randomly-initialized model "

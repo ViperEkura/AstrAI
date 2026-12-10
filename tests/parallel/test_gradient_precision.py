@@ -13,7 +13,7 @@ import torch.multiprocessing as mp
 from torch import nn
 
 from astrai.config import ComponentSpec, PrecisionConfig
-from astrai.optimization.optimizer.muon.optimizer import MuonAdamW
+from astrai.optimization.optimizer import MuonAdamW
 from astrai.optimization.optimizer.precision import PrecisionOptimizer
 from astrai.parallel.executor import DDPExecutor, NoneExecutor
 from astrai.parallel.executor.gradients import parameter_gradient

@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch import nn
 
-from astrai.optimization.optimizer.muon.optimizer import MuonAdamW
+from astrai.optimization.optimizer import MuonAdamW
 from astrai.optimization.optimizer.precision import PrecisionOptimizer
 from tests.support.capabilities import skip_no_cuda
 from tests.support.precision import check_precision_storage

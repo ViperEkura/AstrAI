@@ -4,7 +4,6 @@ from copy import deepcopy
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
-import torch
 from torch import Tensor
 
 from astrai.extension.runtime.loader import is_available as _available

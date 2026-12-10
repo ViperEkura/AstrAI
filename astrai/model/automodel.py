@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 
 from astrai.config.inference_config import load_generation_config
-from astrai.config.model_config import BaseModelConfig, ConfigFactory
+from astrai.config.model_config import ModelConfig
 from astrai.factory import BaseFactory
 from astrai.model.components.initialization import skip_parameter_init
 from astrai.serialization import (
@@ -66,7 +66,7 @@ class ModelFactory(BaseFactory[nn.Module]):
 class AutoModel(nn.Module):
     """Model base class with loading/saving and generation."""
 
-    def __init__(self, config: BaseModelConfig):
+    def __init__(self, config: ModelConfig):
         super().__init__()
         self.config = config
         self.generation_config = {}
@@ -113,12 +113,14 @@ class AutoModel(nn.Module):
             )
         if is_hf_config:
             raw = adapt_config(raw, str(model_path))
-        elif raw.get("model_type") not in (None, "autoregressive_lm"):
+        elif raw.get("model_type") is not None and not ModelFactory.is_registered(
+            raw["model_type"]
+        ):
             raise FileNotFoundError(
                 f"HF config mapping not found: {model_path / 'hf_mapping.json'}"
             )
 
-        config = ConfigFactory.load(raw)
+        config = ModelConfig.from_dict(raw)
         model_type = config.model_type or "autoregressive_lm"
 
         actual_cls = ModelFactory.get_component_class(model_type)

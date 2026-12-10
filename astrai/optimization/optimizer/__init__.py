@@ -1,25 +1,30 @@
-"""Training optimizer implementations and factory registration."""
+"""Training optimizers: standalone algorithms, parameter partitioning, and composition."""
 
 from astrai.optimization.optimizer.composite import (
+    MATRIX_OPTIMIZERS,
+    SCALAR_OPTIMIZERS,
+    CompositeOptimizer,
+    ManoAdamW,
+    MuonAdamW,
+    NoraNAdamW,
     composite_state_dict,
     composite_step,
     composite_zero_grad,
     refresh_param_groups,
 )
 from astrai.optimization.optimizer.factory import OptimizerFactory
-from astrai.optimization.optimizer.mano_adamw import Mano, ManoAdamW
-from astrai.optimization.optimizer.muon import MuonAdamW
-from astrai.optimization.optimizer.nora_nadamw import (
-    NAdamW,
-    Nora,
-    NoraNAdamW,
-    OptimizerParameterGroups,
-    nora_direction,
-    nora_lr_scale,
-    partition_optimizer_parameters,
+from astrai.optimization.optimizer.mano import Mano
+from astrai.optimization.optimizer.muon import ShardedMuon
+from astrai.optimization.optimizer.nadamw import NAdamW
+from astrai.optimization.optimizer.nora import Nora, nora_direction, nora_lr_scale
+from astrai.optimization.optimizer.partition import (
+    ParameterGroups,
+    partition_parameters,
 )
 
 __all__ = [
+    "CompositeOptimizer",
+    "MATRIX_OPTIMIZERS",
     "Mano",
     "ManoAdamW",
     "MuonAdamW",
@@ -27,12 +32,14 @@ __all__ = [
     "Nora",
     "NoraNAdamW",
     "OptimizerFactory",
-    "OptimizerParameterGroups",
+    "ParameterGroups",
+    "SCALAR_OPTIMIZERS",
+    "ShardedMuon",
     "composite_state_dict",
     "composite_step",
     "composite_zero_grad",
     "nora_direction",
     "nora_lr_scale",
-    "partition_optimizer_parameters",
+    "partition_parameters",
     "refresh_param_groups",
 ]

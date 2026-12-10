@@ -1,6 +1,6 @@
 """Vision transformer encoder blocks and VisionTower."""
 
-from typing import List, Optional, Sequence
+from typing import List, Optional
 
 import torch
 import torch.nn as nn
@@ -8,10 +8,8 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from astrai.extension.backend import apply_rotary_emb, attention
-from astrai.factory import BaseFactory
 from astrai.model.components.linear import Linear
 from astrai.model.components.norm import RMSNorm
-from astrai.model.components.vision.connector import DeepStack, Projector
 from astrai.model.components.vision.patch import (
     PatchEmbed,
     SpatialMerge,
@@ -221,14 +219,9 @@ class VisionTower(nn.Module):
         return self.merge(hidden, grid_thw), collected
 
 
-class VisionFactory(BaseFactory[nn.Module]):
-    """Registry for alternate vision towers."""
-
-
 __all__ = [
     "MLP",
     "VisionAttention",
     "VisionBlock",
-    "VisionFactory",
     "VisionTower",
 ]

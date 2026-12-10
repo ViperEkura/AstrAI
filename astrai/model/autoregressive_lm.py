@@ -5,7 +5,7 @@ from typing import Any, Dict, Mapping, Optional
 import torch
 from torch import Tensor
 
-from astrai.config.model_config import AutoRegressiveLMConfig
+from astrai.config.model_config import ModelConfig
 from astrai.model.automodel import AutoModel, ModelFactory
 from astrai.model.components.linear import LinearCrossEntropyHead
 from astrai.model.components.vision import (
@@ -30,7 +30,7 @@ class AutoRegressiveLM(AutoModel):
     because a text RoPE cannot tell two patches of the same image apart.
     """
 
-    def __init__(self, config: AutoRegressiveLMConfig):
+    def __init__(self, config: ModelConfig):
         super().__init__(config)
         self.model = TransformerModel(config)
         self.lm_head = LinearCrossEntropyHead(config.hidden_size, config.vocab_size)

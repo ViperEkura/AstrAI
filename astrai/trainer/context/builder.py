@@ -119,7 +119,13 @@ class TrainContextBuilder:
         preloaded_state = self._load_preloaded_state()
         if (
             self._topology.tp_size > 1
-            and str(preloaded_state.model_config.get("ffn_type", "mlp")) == "moe"
+            and str(
+                (
+                    preloaded_state.model_config.get("backbone")
+                    or preloaded_state.model_config
+                ).get("ffn_type", "mlp")
+            )
+            == "moe"
         ):
             raise NotImplementedError(
                 "tp_size > 1 does not support MoE yet: expert dispatch and "
@@ -444,7 +450,14 @@ class TrainContextBuilder:
                 "cp_size > 1 requires --dp_mode ddp or fsdp: unsynced "
                 "cp peers hold gradients of different sequence slices"
             )
-        if str(context.model_config.get("ffn_type", "mlp")) == "moe":
+        if (
+            str(
+                (context.model_config.get("backbone") or context.model_config).get(
+                    "ffn_type", "mlp"
+                )
+            )
+            == "moe"
+        ):
             raise NotImplementedError(
                 "cp_size > 1 does not support MoE yet: the load-balance aux "
                 "loss would be computed per sequence slice instead of per token"

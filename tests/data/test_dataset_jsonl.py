@@ -151,3 +151,15 @@ def test_sft_jsonl_config_priority_and_tokenizer_fallback(
     assert mask.any()
     assert not mask[0]  # BOS is never a supervised token.
     assert mask[1:].bool().all().item() == (configuration != "default")
+
+
+def test_jsonl_store_lazy_getitem_returns_record(tmp_path):
+    from astrai.dataset.storage import JsonlStore
+
+    path = tmp_path / "data.jsonl"
+    path.write_text('{"x": [1, 2, 3]}\n{"x": [4, 5]}\n', encoding="utf-8")
+    store = JsonlStore()
+    store.load(str(path), processor=lambda rec: {"x": torch.tensor(rec["x"])})
+    assert len(store) == 2
+    torch.testing.assert_close(store[0]["x"], torch.tensor([1, 2, 3]))
+    torch.testing.assert_close(store[-1]["x"], torch.tensor([4, 5]))

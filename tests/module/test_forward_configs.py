@@ -2,7 +2,7 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from astrai.config.model_config import AutoRegressiveLMConfig
+from astrai.config.model_config import ModelConfig
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.model.components.mlp import MLP, DeepSeekMoE
 from astrai.trainer.callbacks import GradientCheckpointingCallback
@@ -18,7 +18,7 @@ MOE_CONFIG = {
 
 
 def test_gated_deltanet_forward_backward_and_causal_prefix():
-    config = AutoRegressiveLMConfig(
+    config = ModelConfig(
         **TINY_CONFIG,
         attn_type="gdn",
         gdn_num_key_heads=2,
@@ -49,7 +49,7 @@ def test_gated_deltanet_forward_backward_and_causal_prefix():
 
 
 def test_gated_deltanet_rejects_packed_document_mask():
-    config = AutoRegressiveLMConfig(**TINY_CONFIG, attn_type="gdn")
+    config = ModelConfig(**TINY_CONFIG, attn_type="gdn")
     model = AutoRegressiveLM(config)
     input_ids = torch.randint(0, config.vocab_size, (1, 4))
     mask = torch.ones(1, 1, 4, 4, dtype=torch.bool).tril()
@@ -60,7 +60,7 @@ def test_gated_deltanet_rejects_packed_document_mask():
 
 
 def test_gated_deltanet_rejects_cache_without_recurrent_storage():
-    config = AutoRegressiveLMConfig(**TINY_CONFIG, attn_type="gdn")
+    config = ModelConfig(**TINY_CONFIG, attn_type="gdn")
     model = AutoRegressiveLM(config)
     with pytest.raises(ValueError, match="recurrent state storage"):
         model(torch.tensor([1, 2]), kv_cache=object())
@@ -70,9 +70,9 @@ def test_gated_deltanet_rejects_invalid_configuration():
     with pytest.raises(
         ValidationError, match="gated deltanet dimensions must be positive"
     ):
-        AutoRegressiveLMConfig(**TINY_CONFIG, attn_type="gdn", gdn_key_head_dim=0)
+        ModelConfig(**TINY_CONFIG, attn_type="gdn", gdn_key_head_dim=0)
 
-    config = AutoRegressiveLMConfig(
+    config = ModelConfig(
         **TINY_CONFIG,
         attn_type="gdn",
         gdn_num_key_heads=2,
@@ -92,14 +92,14 @@ def test_gated_deltanet_rejects_invalid_configuration():
     ids=["dense-first", "sparse-step", "all-moe"],
 )
 def test_moe_per_layer_ffn_resolution(overrides, expected):
-    model = AutoRegressiveLM(AutoRegressiveLMConfig(**{**MOE_CONFIG, **overrides}))
+    model = AutoRegressiveLM(ModelConfig(**{**MOE_CONFIG, **overrides}))
     for layer, kind in zip(model.model.layers, expected, strict=True):
         assert isinstance(layer.mlp, kind)
         assert isinstance(layer.mlp, DeepSeekMoE) == (kind is DeepSeekMoE)
 
 
 def test_moe_aux_loss_only_emitted_during_training():
-    config = AutoRegressiveLMConfig(**MOE_CONFIG, topk_method="greedy")
+    config = ModelConfig(**MOE_CONFIG, topk_method="greedy")
     model = AutoRegressiveLM(config)
     input_ids = torch.randint(0, config.vocab_size, (2, 8))
 
@@ -233,7 +233,7 @@ def test_moe_routing_replays_across_forward_recompute_and_reload(tmp_path):
 @pytest.mark.parametrize("decoder_sparse_step", [0, -1])
 def test_moe_rejects_invalid_decoder_sparse_step(decoder_sparse_step):
     with pytest.raises(ValidationError, match="decoder_sparse_step must be at least 1"):
-        AutoRegressiveLMConfig(
+        ModelConfig(
             **TINY_CONFIG,
             ffn_type="moe",
             n_routed_experts=4,
@@ -248,7 +248,7 @@ def test_moe_rejects_invalid_decoder_sparse_step(decoder_sparse_step):
     ids=["moe-training", "moe-eval", "dense-training"],
 )
 def test_router_diagnostics_follow_model_mode(moe, training):
-    config = AutoRegressiveLMConfig(**(MOE_CONFIG if moe else TINY_CONFIG))
+    config = ModelConfig(**(MOE_CONFIG if moe else TINY_CONFIG))
     model = AutoRegressiveLM(config).train(training)
     with torch.set_grad_enabled(training):
         output = model(torch.randint(0, config.vocab_size, (2, 8)))
@@ -265,7 +265,7 @@ def test_router_diagnostics_follow_model_mode(moe, training):
 @pytest.mark.parametrize(
     "factory,base,error",
     [
-        (AutoRegressiveLMConfig, {**TINY_CONFIG, "ffn_type": "moe"}, ValidationError),
+        (ModelConfig, {**TINY_CONFIG, "ffn_type": "moe"}, ValidationError),
         (DeepSeekMoE, {"dim": 8, "dim_ffn": 16}, ValueError),
     ],
     ids=["config", "component"],

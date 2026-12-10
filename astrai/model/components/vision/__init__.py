@@ -10,7 +10,6 @@ from astrai.model.components.vision.encoder import (
     MLP,
     VisionAttention,
     VisionBlock,
-    VisionFactory,
     VisionTower,
 )
 from astrai.model.components.vision.patch import (
@@ -30,7 +29,6 @@ __all__ = [
     "SpatialMerge",
     "VisionAttention",
     "VisionBlock",
-    "VisionFactory",
     "VisionRotaryEmbedding",
     "VisionTower",
     "activation",

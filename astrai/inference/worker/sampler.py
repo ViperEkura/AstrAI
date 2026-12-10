@@ -17,7 +17,7 @@ class SamplingMeta:
     any_topp_lt1: bool
     has_freq: bool
     has_greedy: bool
-    has_thinking: bool = False
+    has_caps: bool = False
 
 
 _MASK64 = (1 << 64) - 1
@@ -205,49 +205,19 @@ def _sample_impl(
     return tokens
 
 
-def apply_thinking_constraints(
+def apply_logit_caps(
     logits: Tensor,
     requests,
     filter_value: float = -float("inf"),
 ) -> Tensor:
-    """Apply per-request ThinkingConstraint masks to ``logits`` (returns a copy if modified).
-
-    - While ``req.in_thinking`` is True:
-      - If ``max_thinking_tokens`` is reached, force ``think_end_id`` by masking
-        all other tokens to ``filter_value``.
-      - Otherwise mask ``eos_token_ids`` and ``think_start_id`` to ``filter_value``.
-    - After closure (``req.in_thinking`` is False):
-      - Mask ``think_start_id`` and ``think_end_id`` to ``filter_value``.
-    """
-    vocab = logits.size(-1)
+    """Apply per-request ``sampling.caps`` in order and return a masked copy."""
     out = logits.clone()
     for row, req in enumerate(requests):
-        tc = req.sampling.thinking
-        if tc is None:
+        caps = req.sampling.caps
+        if not caps:
             continue
-        end_id = tc.think_end_id
-        if not (0 <= end_id < vocab):
-            continue
-        if req.in_thinking:
-            if (
-                tc.max_thinking_tokens is not None
-                and req.thinking_steps >= tc.max_thinking_tokens
-            ):
-                saved = out[row, end_id].clone()
-                out[row].fill_(filter_value)
-                out[row, end_id] = saved
-            else:
-                for eid in tc.eos_token_ids:
-                    if 0 <= eid < vocab and eid != end_id:
-                        out[row, eid] = filter_value
-                if (
-                    tc.think_start_id is not None
-                    and 0 <= tc.think_start_id < vocab
-                    and tc.think_start_id != end_id
-                ):
-                    out[row, tc.think_start_id] = filter_value
-        else:
-            out[row, end_id] = filter_value
-            if tc.think_start_id is not None and 0 <= tc.think_start_id < vocab:
-                out[row, tc.think_start_id] = filter_value
+        row_logits = out[row]
+        output_ids = req.output_ids
+        for cap in caps:
+            cap.apply(row_logits, output_ids, filter_value=filter_value)
     return out

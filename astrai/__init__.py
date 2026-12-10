@@ -9,12 +9,14 @@ from astrai.config import (
     TrainConfig,
     TransformerConfig,
 )
-from astrai.dataset import (
+from astrai.data import (
     BaseDataset,
     DatasetFactory,
+    Pipeline,
     RDSampler,
     Store,
     StoreFactory,
+    filter_by_length,
 )
 from astrai.factory import BaseFactory
 from astrai.inference import (
@@ -40,7 +42,6 @@ from astrai.parallel import (
     only_on_rank,
     spawn_parallel_fn,
 )
-from astrai.preprocessing import Pipeline, filter_by_length
 from astrai.serialization import Checkpoint
 from astrai.tokenize import AutoTokenizer, ChatTemplate
 from astrai.trainer import (

@@ -33,6 +33,7 @@ import torch
 import torch.nn.functional as F
 import tqdm
 
+from astrai.data.preprocess.packing import plan_bfd
 from astrai.evaluation import (
     EvaluationResult,
     Metric,
@@ -42,7 +43,6 @@ from astrai.evaluation import (
     save_result,
 )
 from astrai.model import AutoModel
-from astrai.preprocessing.packing import plan_bfd
 from astrai.tokenize import AutoTokenizer
 
 

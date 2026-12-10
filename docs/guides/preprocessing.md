@@ -496,7 +496,7 @@ arguments; otherwise pass the files explicitly.
 ## Python API
 
 ```python
-from astrai.preprocessing.pipeline import Pipeline
+from astrai.data.preprocess.pipeline import Pipeline
 from astrai.config.preprocess_config import PipelineConfig
 
 config = PipelineConfig.from_file("sft.json")
@@ -516,7 +516,7 @@ Construct `SectionedMaskBuilder()`, `SingleOutputMaskBuilder()` or
 Their `build` / `build_batch` methods and renderer injection remain available.
 
 Position generation is now the pure function
-`generate_position_ids(sequences, mode)` from `astrai.preprocessing`.
+`generate_position_ids(sequences, mode)` from `astrai.data`.
 It returns `[]` for `none`, resets numbering for each document in `doc_reset`,
 and returns one continuous range for `continuous`. Empty sequences produce no
 positions; an unsupported mode raises `ValueError`. The position strategy
@@ -530,7 +530,7 @@ Configuration names and stored data formats are unchanged.
 
 The pipeline constructs `BinWriter()` directly. `StoreWriter` and
 `StoreWriterFactory` have been removed; direct callers can import `BinWriter`
-from `astrai.preprocessing`. Record validation and partial-shard cleanup remain
+from `astrai.data`. Record validation and partial-shard cleanup remain
 part of the writer. `output.storage_format` accepts only `"bin"`, including
 when loading a configuration file. This restriction concerns output;
 `JsonlStore` and JSONL input tokenization remain available.

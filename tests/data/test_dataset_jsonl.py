@@ -5,7 +5,7 @@ import tempfile
 import pytest
 import torch
 
-from astrai.dataset import DatasetFactory, grpo_collate_fn
+from astrai.data import DatasetFactory, grpo_collate_fn
 from tests.support.data import make_grpo_config
 
 
@@ -151,7 +151,7 @@ def test_sft_jsonl_config_priority_and_tokenizer_fallback(
 
 
 def test_jsonl_store_lazy_getitem_returns_record(tmp_path):
-    from astrai.dataset.storage import JsonlStore
+    from astrai.data.dataset.storage import JsonlStore
 
     path = tmp_path / "data.jsonl"
     path.write_text('{"x": [1, 2, 3]}\n{"x": [4, 5]}\n', encoding="utf-8")
@@ -164,7 +164,7 @@ def test_jsonl_store_lazy_getitem_returns_record(tmp_path):
 
 def test_lazy_dpo_dataset_invokes_processor_once_per_item(tmp_path):
     """Regression: DPODataset.__getitem__ must batch keys instead of 4x tokenizing."""
-    from astrai.dataset import JsonlStore
+    from astrai.data import JsonlStore
 
     data_file = tmp_path / "dpo.jsonl"
     data_file.write_text('{"prompt": "hi", "chosen": "ok", "rejected": "no"}\n')
@@ -193,7 +193,7 @@ def test_lazy_dpo_dataset_invokes_processor_once_per_item(tmp_path):
 
 def test_validate_keys_reports_actual_store_load_path(tmp_path):
     """Regression: missing-key KeyError must show the loaded path instead of '?'."""
-    from astrai.dataset import JsonlStore
+    from astrai.data import JsonlStore
 
     data_file = tmp_path / "empty_schema.jsonl"
     data_file.write_text('{"x": 1}\n')
@@ -206,7 +206,7 @@ def test_validate_keys_reports_actual_store_load_path(tmp_path):
 
 def test_resolve_collate_uses_dataset_class_metadata():
     from astrai.config.train_config import ComponentSpec
-    from astrai.dataset import dpo_collate_fn, sft_collate_fn
+    from astrai.data import dpo_collate_fn, sft_collate_fn
     from astrai.trainer.components import resolve_collate
 
     assert (
@@ -230,7 +230,7 @@ def test_resolve_collate_uses_dataset_class_metadata():
 def test_rdsampler_handles_zero_samples_per_replica():
     from torch.utils.data import TensorDataset
 
-    from astrai.dataset import RDSampler
+    from astrai.data import RDSampler
 
     ds = TensorDataset(torch.arange(2))
     sampler = RDSampler(ds, drop_last=True, shuffle=False)

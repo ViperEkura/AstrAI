@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from astrai.preprocessing.builder import render_batch, render_item
+from astrai.data.preprocess.builder import render_batch, render_item
 from tests.support.tokenizers import build_test_tokenizer
 
 _SPECIAL_TOKENS_CONFIG = {

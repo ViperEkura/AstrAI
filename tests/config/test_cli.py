@@ -14,7 +14,7 @@ from astrai.config.cli import (
     OptSpec,
     apply_specs,
 )
-from astrai.dataset import DatasetFactory
+from astrai.data import DatasetFactory
 from astrai.serialization import save_bin
 from astrai.trainer.components import build_dataset_component
 from scripts.tools import train as train_module

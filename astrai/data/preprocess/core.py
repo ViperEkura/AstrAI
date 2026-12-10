@@ -1,18 +1,25 @@
 """Shared preprocessing kernel used by :class:`Pipeline` and :class:`TokenizeTransform`."""
 
-import logging
-import os
-import shutil
 from itertools import chain
 from typing import Dict, List, Optional
 
 import torch
 
 from astrai.config.preprocess_config import PipelineConfig
-from astrai.preprocessing.packing import pack_sequences
-from astrai.serialization import save_bin
+from astrai.data.io import save_shard
+from astrai.data.preprocess.packing import pack_sequences
 
-logger = logging.getLogger(__name__)
+_STR_TO_DTYPE: Dict[str, torch.dtype] = {
+    "bool": torch.bool,
+    "uint8": torch.uint8,
+    "int8": torch.int8,
+    "int16": torch.int16,
+    "int32": torch.int32,
+    "int64": torch.int64,
+    "float16": torch.float16,
+    "float32": torch.float32,
+    "float64": torch.float64,
+}
 
 
 def primary_ids(result: Dict) -> List[int]:
@@ -32,20 +39,49 @@ def infer_dtype(ids: List) -> torch.dtype:
 
 def to_per_record_tensors(
     raw: Dict[str, List],
+    *,
+    dtypes: Optional[Dict[str, str]] = None,
+    flatten_nested: bool = False,
 ) -> Dict[str, List[torch.Tensor]]:
     """Convert an accumulated ``{key: [per-record ids]}`` dict to tensors."""
     tensors: Dict[str, List[torch.Tensor]] = {}
     for key, ids_list in raw.items():
+        dt = (
+            _STR_TO_DTYPE.get(dtypes.get(key, "int32"), torch.int32)
+            if dtypes is not None
+            else None
+        )
         if ids_list and isinstance(ids_list[0], list):
-            tensors[key] = [
-                [torch.tensor(sub, dtype=infer_dtype(sub)) for sub in ids]
-                if ids and isinstance(ids[0], list)
-                else torch.tensor(ids, dtype=infer_dtype(ids))
-                for ids in ids_list
-            ]
+            if flatten_nested:
+                tensors[key] = [
+                    torch.tensor(
+                        list(chain.from_iterable(ids))
+                        if ids and isinstance(ids[0], list)
+                        else ids,
+                        dtype=dt if dt is not None else infer_dtype(ids),
+                    )
+                    for ids in ids_list
+                ]
+            else:
+                tensors[key] = [
+                    [
+                        torch.tensor(
+                            sub, dtype=dt if dt is not None else infer_dtype(sub)
+                        )
+                        for sub in ids
+                    ]
+                    if ids and isinstance(ids[0], list)
+                    else torch.tensor(
+                        ids, dtype=dt if dt is not None else infer_dtype(ids)
+                    )
+                    for ids in ids_list
+                ]
         else:
             tensors[key] = [
-                torch.tensor(list(chain.from_iterable(ids_list)), dtype=torch.int32)
+                torch.tensor(
+                    list(chain.from_iterable(ids_list)),
+                    dtype=dt if dt is not None else torch.int32,
+                )
             ]
     return tensors
 
@@ -120,48 +156,11 @@ def prepare_sequences(keys: Dict, config: PipelineConfig) -> Dict:
     return packed
 
 
-def _resolve_record_keys(
-    tensors: Dict[str, List[torch.Tensor]], record_keys: Optional[List[str]]
-) -> List[str]:
-    keys = list(record_keys or [])
-    if not keys:
-        return []
-    missing = set(keys).difference(tensors)
-    if missing:
-        raise ValueError(f"Record output is missing fields: {sorted(missing)}")
-    count = len(tensors[keys[0]])
-    for key in keys:
-        if not count or len(tensors[key]) != count:
-            raise ValueError(f"Record field '{key}' has an inconsistent record count")
-        if any(
-            not isinstance(tensor, torch.Tensor) or tensor.ndim != 1
-            for tensor in tensors[key]
-        ):
-            raise ValueError(
-                f"Record field '{key}' must contain one-dimensional records"
-            )
-    return keys
-
-
-def save_shard(
-    output_dir: str,
-    domain: str,
-    shard_idx: int,
-    tensors: Dict[str, List[torch.Tensor]],
-    record_keys: Optional[List[str]] = None,
-) -> None:
-    """Validate record tensors and write one binary shard, cleaning up on failure."""
-    shard_path = os.path.join(output_dir, domain, f"shard_{shard_idx:04d}")
-    try:
-        resolved = _resolve_record_keys(tensors, record_keys)
-        save_bin(shard_path, tensors, record_keys=resolved)
-    except Exception:
-        if os.path.exists(shard_path):
-            shutil.rmtree(shard_path, ignore_errors=True)
-        logger.error(
-            "Failed to write shard %s/shard_%04d, cleaned up partial output",
-            domain,
-            shard_idx,
-            exc_info=True,
-        )
-        raise
+__all__ = [
+    "accumulate_record",
+    "infer_dtype",
+    "prepare_sequences",
+    "primary_ids",
+    "save_shard",
+    "to_per_record_tensors",
+]

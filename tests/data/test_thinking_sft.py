@@ -7,9 +7,9 @@ import pytest
 from tokenizers import decoders
 
 from astrai.config.preprocess_config import PipelineConfig
-from astrai.dataset import DatasetFactory, dpo_tokenize
-from astrai.preprocessing.builder import render_batch
-from astrai.preprocessing.pipeline import Pipeline
+from astrai.data import DatasetFactory, dpo_tokenize
+from astrai.data.preprocess.builder import render_batch
+from astrai.data.preprocess.pipeline import Pipeline
 from astrai.tokenize.chat_template import strip_history_thinking_messages
 from tests.support.tokenizers import build_test_tokenizer
 

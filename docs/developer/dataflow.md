@@ -94,7 +94,7 @@ access methods.
 
 **JsonlStore**: Reads a `.jsonl` file or the sorted top-level `*.jsonl` files in
 a directory. `DatasetFactory.load()` calls the module-level
-`build_jsonl_transform()` in `dataset/transforms.py`, selecting:
+`build_jsonl_transform()` in `data/transform.py`, selecting:
 
 1. `dataset_config.json` in the JSONL directory. It follows `PipelineConfig` and may add `tokenizer_path`; when omitted, the config directory is used.
 2. The built-in `messages` transform when `tokenizer_path=` is supplied. It masks system/user turns, trains assistant turns, and emits document-reset position IDs.

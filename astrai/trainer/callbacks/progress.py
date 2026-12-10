@@ -27,7 +27,7 @@ class ProgressBarCallback(TrainCallback):
 
     @only_on_rank(0)
     def on_epoch_begin(self, context: TrainContext):
-        if context.config.rollout_mode != "async_round":
+        if context.config.rollout.mode != "async_round":
             config = context.config
             total_steps = global_epoch_steps(
                 context.dataset_len,
@@ -35,8 +35,8 @@ class ProgressBarCallback(TrainCallback):
                 context.samples_per_step,
                 config.epoch_tail_policy,
                 online=context.rollout is not None,
-                rl_update_epochs=config.rl_update_epochs,
-                rl_minibatch_prompts=config.rl_minibatch_prompts,
+                rl_update_epochs=config.rollout.rl_update_epochs,
+                rl_minibatch_prompts=config.rollout.rl_minibatch_prompts,
             )
         else:
             total_steps = (

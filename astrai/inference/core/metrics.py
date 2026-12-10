@@ -7,9 +7,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Deque, Dict, Generator, List, Literal, Optional
 
-from astrai.config.inference_config import InferenceConfig
+from astrai.config.inference_config import DEFAULT_INFERENCE_CONFIG
 
-_config = InferenceConfig()
+_config = DEFAULT_INFERENCE_CONFIG
 
 
 @dataclass

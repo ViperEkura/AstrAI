@@ -6,7 +6,7 @@ import torch
 from torch import Tensor
 
 from astrai import envs
-from astrai.config.inference_config import InferenceConfig
+from astrai.config.inference_config import DEFAULT_INFERENCE_CONFIG
 from astrai.extension.attention import cuda as attention_cuda
 from astrai.extension.runtime import (
     OpSelection,
@@ -79,7 +79,7 @@ def _attention_supports_graph(head_dim: int, dtype: torch.dtype) -> bool:
     )
 
 
-_config = InferenceConfig()
+_config = DEFAULT_INFERENCE_CONFIG
 
 
 class GPUModelRunner:

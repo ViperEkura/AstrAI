@@ -147,20 +147,22 @@ def build_scheduler_component(
     warmup_ratio = params.pop("warmup_ratio", 0.0)
     online = StrategyFactory.capabilities(cfg.strategy).online
 
-    if cfg.rollout_mode == "async_round":
-        samples_per_replica = ceil_div(dataset_len, cfg.dp_size)
+    if cfg.rollout.mode == "async_round":
+        samples_per_replica = ceil_div(dataset_len, cfg.parallel.dp_size)
         batches_per_replica = ceil_div(samples_per_replica, cfg.batch_per_device)
         steps_per_epoch = ceil_div(batches_per_replica, cfg.grad_accum_steps)
     else:
-        global_batch = cfg.dp_size * cfg.batch_per_device * cfg.grad_accum_steps
+        global_batch = (
+            cfg.parallel.dp_size * cfg.batch_per_device * cfg.grad_accum_steps
+        )
         steps_per_epoch = global_epoch_steps(
             dataset_len,
             0,
             global_batch,
             cfg.epoch_tail_policy,
             online=online,
-            rl_update_epochs=cfg.rl_update_epochs,
-            rl_minibatch_prompts=cfg.rl_minibatch_prompts,
+            rl_update_epochs=cfg.rollout.rl_update_epochs,
+            rl_minibatch_prompts=cfg.rollout.rl_minibatch_prompts,
         )
     total_steps = steps_per_epoch * cfg.n_epoch
     warmup_steps = min(int(warmup_ratio * total_steps), total_steps)
@@ -316,11 +318,11 @@ def build_dataloader(
 ) -> DataLoader:
     kwargs = dict(
         dataset=dataset,
-        num_workers=config.num_workers,
-        pin_memory=config.pin_memory,
+        num_workers=config.dataloader.num_workers,
+        pin_memory=config.dataloader.pin_memory,
         collate_fn=resolve_collate(spec),
     )
-    if training and config.rollout_mode != "async_round":
+    if training and config.rollout.mode != "async_round":
         kwargs["batch_sampler"] = GlobalBatchSampler(
             dataset,
             dp_size=topology.dp_size,
@@ -348,8 +350,8 @@ def build_dataloader(
     loader_generator = torch.Generator()
     loader_generator.manual_seed(config.random_seed + epoch)
     kwargs["generator"] = loader_generator
-    if config.num_workers > 0:
+    if config.dataloader.num_workers > 0:
         kwargs["worker_init_fn"] = follow_parent
-        if config.prefetch_factor is not None:
-            kwargs["prefetch_factor"] = config.prefetch_factor
+        if config.dataloader.prefetch_factor is not None:
+            kwargs["prefetch_factor"] = config.dataloader.prefetch_factor
     return DataLoader(**kwargs)

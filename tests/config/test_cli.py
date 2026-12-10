@@ -183,7 +183,7 @@ def test_seq_cli_defers_dataset_construction(
     assert config.optimizer.params["lr"] == 0.003
     for key, value in expected.items():
         assert config.optimizer.params[key] == value
-    assert config.to_dict()["optimizer_hyperparameters"] == config.optimizer.params
+    assert config.to_dict()["optimizer"]["params"] == config.optimizer.params
 
 
 def test_cli_accepts_declarative_components(training_configs, tmp_path, monkeypatch):

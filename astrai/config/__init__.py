@@ -23,7 +23,13 @@ from astrai.config.preprocess_config import (
     PipelineConfig,
     ProcessingConfig,
 )
-from astrai.config.train_config import TrainConfig
+from astrai.config.train_config import (
+    CheckpointConfig,
+    DataLoaderConfig,
+    ParallelConfig,
+    RolloutConfig,
+    TrainConfig,
+)
 from astrai.config.types import (
     ComponentSpec,
     LoRAConfig,
@@ -50,6 +56,10 @@ __all__ = [
     "PrecisionConfig",
     "ProcessingConfig",
     "StrategyCapabilities",
+    "CheckpointConfig",
+    "DataLoaderConfig",
+    "ParallelConfig",
+    "RolloutConfig",
     "TrainConfig",
     "TransformerConfig",
     "VisionConfig",

@@ -136,7 +136,7 @@ class MetricCallback(TrainCallback):
 
         with torch.no_grad():
             for batch in context.val_dataloader:
-                if context.config.pp_size > 1:
+                if context.config.parallel.pp_size > 1:
                     loss = context.executor.validation_loss(context.model, batch)
                 else:
                     loss = context.strategy(batch)["loss"]
@@ -205,7 +205,7 @@ class MetricCallback(TrainCallback):
             # Async rollout observes the pre-update step; offline training
             # advances the counter before calling before_optimizer_step.
             self._next_val_step = next_slot + (
-                0 if context.config.rollout_mode == "async_round" else 1
+                0 if context.config.rollout.mode == "async_round" else 1
             )
 
     def before_optimizer_step(self, context):

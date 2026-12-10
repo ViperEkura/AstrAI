@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from astrai.config import ComponentSpec, TrainConfig
+from astrai.config import CheckpointConfig, ComponentSpec, ParallelConfig, TrainConfig
 from astrai.optimization.optimizer import OptimizerFactory
 from astrai.serialization import Checkpoint
 from astrai.serialization import checkpoint as checkpoint_module
@@ -15,7 +15,7 @@ from astrai.trainer.components import (
 )
 from astrai.trainer.context import TrainContextBuilder
 from tests.support.models import make_model
-from tests.support.trainer import make_resume_metadata
+from tests.support.trainer import _extract_group, make_resume_metadata
 
 
 def _config(**overrides):
@@ -34,13 +34,16 @@ def _config(**overrides):
             type="torch.optim.lr_scheduler:StepLR",
             params={"step_size": 1, "gamma": 0.8},
         ),
-        device_type="cpu",
-        dp_mode="none",
         batch_per_device=2,
-        ckpt_dir="unused",
     )
     values.update(overrides)
-    return TrainConfig(**values)
+    parallel = _extract_group(
+        values, ParallelConfig, defaults={"device_type": "cpu", "dp_mode": "none"}
+    )
+    checkpoint = _extract_group(
+        values, CheckpointConfig, defaults={"ckpt_dir": "unused"}
+    )
+    return TrainConfig(parallel=parallel, checkpoint=checkpoint, **values)
 
 
 def _save_checkpoint(path, *, with_optimizer=True):
@@ -108,7 +111,7 @@ def test_builder_loads_selected_state_dicts(tmp_path, monkeypatch, flags, resume
     monkeypatch.setattr(checkpoint_module, "load_model_weights", record_weights)
     kwargs = {} if flags is None else {"load_state_dict": flags}
     config = _config(**kwargs)
-    options = config.state_dict_load_options(resume)
+    options = config.checkpoint.state_dict_load_options(resume)
     context = TrainContextBuilder(config).with_param_path(str(tmp_path), resume).build()
 
     assert set(loaded_extras) == {

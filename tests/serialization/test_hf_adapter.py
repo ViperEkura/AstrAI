@@ -6,7 +6,13 @@ import safetensors.torch as st
 import torch
 import torch.nn.functional as F
 
-from astrai.config import ComponentSpec, TrainConfig
+from astrai.config import (
+    CheckpointConfig,
+    ComponentSpec,
+    DataLoaderConfig,
+    ParallelConfig,
+    TrainConfig,
+)
 from astrai.config.model_config import ModelConfig
 from astrai.model import AutoModel, AutoRegressiveLM
 from astrai.model.components.attention import GQA
@@ -25,7 +31,7 @@ from astrai.serialization.hf_adapter import _half_to_interleaved
 from astrai.trainer.callbacks.checkpoint import CheckpointCallback
 from astrai.trainer.context import TrainContextBuilder
 from tests.support.models import make_tiny_config
-from tests.support.trainer import make_resume_metadata
+from tests.support.trainer import _extract_group, make_resume_metadata
 
 LLAMA_RAW = {
     "architectures": ["LlamaForCausalLM"],
@@ -96,16 +102,27 @@ def _load_training_policy(path, cfg, monkeypatch, *, resume=False, **overrides):
             type="torch.optim.lr_scheduler:StepLR",
             params={"step_size": 1, "gamma": 1.0},
         ),
-        dp_mode="none",
-        num_workers=0,
-        pin_memory=False,
-        device_type="cpu",
         batch_per_device=1,
-        ckpt_dir=str(path / "checkpoints"),
     )
     options.update(overrides)
+    parallel = _extract_group(
+        options, ParallelConfig, defaults={"device_type": "cpu", "dp_mode": "none"}
+    )
+    dataloader = _extract_group(
+        options, DataLoaderConfig, defaults={"num_workers": 0, "pin_memory": False}
+    )
+    checkpoint = _extract_group(
+        options, CheckpointConfig, defaults={"ckpt_dir": str(path / "checkpoints")}
+    )
     return (
-        TrainContextBuilder(TrainConfig(**options))
+        TrainContextBuilder(
+            TrainConfig(
+                parallel=parallel,
+                dataloader=dataloader,
+                checkpoint=checkpoint,
+                **options,
+            )
+        )
         .with_param_path(str(path), resume=resume)
         .build()
     )
@@ -1011,13 +1028,11 @@ def test_qwen3_explicit_head_and_qk_norm_match_hf_masked_logits(
             params={"step_size": 1, "gamma": 1.0},
         ),
         strategy="seq",
-        device_type="cpu",
-        dp_mode="none",
-        num_workers=0,
-        pin_memory=False,
+        parallel=ParallelConfig(device_type="cpu", dp_mode="none"),
+        dataloader=DataLoaderConfig(num_workers=0, pin_memory=False),
+        checkpoint=CheckpointConfig(ckpt_dir=str(tmp_path / "unused-checkpoints")),
         batch_per_device=1,
         grad_accum_steps=1,
-        ckpt_dir=str(tmp_path / "unused-checkpoints"),
     )
     context = TrainContextBuilder(cfg).with_param_path(str(tmp_path)).build()
     context.model.eval()

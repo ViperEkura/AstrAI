@@ -259,7 +259,8 @@ def snapshot_component_extras(strategy, config: Any = None) -> Dict[str, Any]:
     """Collect every declared component extra the strategy currently owns."""
     extra: Dict[str, Any] = {}
     for entry in COMPONENT_EXTRAS:
-        if entry.save_flag is not None and not getattr(config, entry.save_flag, True):
+        ckpt = getattr(config, "checkpoint", config)
+        if entry.save_flag is not None and not getattr(ckpt, entry.save_flag, True):
             continue
         component = getattr(strategy, entry.attribute, None)
         if component is None:
@@ -308,7 +309,8 @@ def load_component_extra(
         return True
 
     allow_flag = entry.allow_missing_flag
-    if allow_flag is not None and getattr(config, allow_flag, False):
+    ckpt = getattr(config, "checkpoint", config)
+    if allow_flag is not None and getattr(ckpt, allow_flag, False):
         logger.warning(
             "resume checkpoint has no %r extra: keeping the reconstructed %s "
             "(%s=True) — %s",

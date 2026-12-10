@@ -2,7 +2,7 @@ import importlib
 import json
 import os
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from functools import partial
 
 import click
@@ -10,9 +10,13 @@ import torch
 from click.core import ParameterSource
 
 from astrai.config import (
+    CheckpointConfig,
     ComponentSpec,
+    DataLoaderConfig,
     ModelConfig,
+    ParallelConfig,
     PrecisionConfig,
+    RolloutConfig,
     TrainConfig,
 )
 from astrai.config.cli import (
@@ -699,27 +703,30 @@ def print_dry_run(config: TrainConfig, param_path: str, resume: bool) -> None:
         ("Optimizer", asdict(config.optimizer)),
         ("Scheduler", asdict(config.scheduler)),
         ("Precision", asdict(config.precision)),
-        ("DP mode", config.dp_mode),
-        ("DP / CP / TP", (config.dp_size, config.cp_size, config.tp_size)),
-        ("Learner GPUs", config.nprocs),
+        ("DP mode", config.parallel.dp_mode),
+        (
+            "DP / CP / TP",
+            (config.parallel.dp_size, config.parallel.cp_size, config.parallel.tp_size),
+        ),
+        ("Learner GPUs", config.parallel.nprocs),
         ("Batch/device", config.batch_per_device),
         ("Grad accum", config.grad_accum_steps),
         (
             "Global batch",
-            config.batch_per_device * config.grad_accum_steps * config.dp_size,
+            config.batch_per_device * config.grad_accum_steps * config.parallel.dp_size,
         ),
         ("Epochs", config.n_epoch),
-        ("Checkpoint dir", config.ckpt_dir),
-        ("Checkpoint interval", config.ckpt_interval),
-        ("Load state dict", config.state_dict_load_options(resume)),
+        ("Checkpoint dir", config.checkpoint.ckpt_dir),
+        ("Checkpoint interval", config.checkpoint.ckpt_interval),
+        ("Load state dict", config.checkpoint.state_dict_load_options(resume)),
         ("Resume", resume),
     ]
-    if config.pp_size > 1:
+    if config.parallel.pp_size > 1:
         rows.extend(
             [
-                ("PP stages", config.pp_size),
-                ("PP split points", config.pp_split_points),
-                ("PP checkpoint counts", config.pp_checkpoint_counts),
+                ("PP stages", config.parallel.pp_size),
+                ("PP split points", config.parallel.pp_split_points),
+                ("PP checkpoint counts", config.parallel.pp_checkpoint_counts),
             ]
         )
     if config.callbacks:
@@ -971,6 +978,24 @@ def build_train_config(
             "load_state_dict must be a mapping of component names to booleans"
         )
 
+    def _pop_group(cls, prefix: str = ""):
+        out = {}
+        for f in fields(cls):
+            for key in (f"{prefix}{f.name}", f.name):
+                if key in kwargs:
+                    out[f.name] = kwargs.pop(key)
+                    break
+        return cls(**out)
+
+    parallel_cfg = _pop_group(ParallelConfig)
+    dataloader_cfg = _pop_group(DataLoaderConfig)
+    ckpt_kwargs = {
+        f.name: kwargs.pop(f.name) for f in fields(CheckpointConfig) if f.name in kwargs
+    }
+    ckpt_kwargs["load_state_dict"] = load_state_dict
+    checkpoint_cfg = CheckpointConfig(**ckpt_kwargs)
+    rollout_cfg = _pop_group(RolloutConfig, prefix="rollout_")
+
     return TrainConfig(
         strategy=train_type,
         dataset=dataset_spec,
@@ -978,13 +1003,16 @@ def build_train_config(
         precision=precision,
         optimizer=optimizer_spec,
         scheduler=scheduler_spec,
+        parallel=parallel_cfg,
+        dataloader=dataloader_cfg,
+        checkpoint=checkpoint_cfg,
+        rollout=rollout_cfg,
         gradient_checkpointing_modules=grad_ckpt_modules,
         reward_model_fn=reward_model_fn,
         critic_model_fn=critic_model_fn,
         compile_mode=compile_mode,
         executor_kwargs=executor_kwargs,
         strategy_kwargs=strategy_kwargs,
-        load_state_dict=load_state_dict,
         **kwargs,
     )
 

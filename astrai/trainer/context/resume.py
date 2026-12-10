@@ -77,9 +77,9 @@ class ResumeLoader:
     def load(self) -> PreloadedState:
         cfg = self.config
         state = PreloadedState(
-            epoch=cfg.start_epoch,
-            consumed_samples=cfg.start_samples * self.topology.dp_size,
-            epoch_sample_offset=cfg.start_samples * self.topology.dp_size,
+            epoch=cfg.checkpoint.start_epoch,
+            consumed_samples=cfg.checkpoint.start_samples * self.topology.dp_size,
+            epoch_sample_offset=cfg.checkpoint.start_samples * self.topology.dp_size,
         )
         if self.param_path:
             self._load_from_param_path(state)
@@ -109,7 +109,7 @@ class ResumeLoader:
                 excluded_prefixes=mapping.get("weights", {}).get("skip_prefixes", []),
             )
 
-        options = cfg.state_dict_load_options(self.resume)
+        options = cfg.checkpoint.state_dict_load_options(self.resume)
         # The optional extras carry no resumable state, so a warm start
         # keeps its own RNG instead of inheriting a foreign one.
         extra_keys = [
@@ -202,7 +202,7 @@ class ResumeLoader:
             )
         state.epoch = checkpoint.epoch
         meta = checkpoint.meta
-        if meta.get("pp_size", 1) != self.config.pp_size:
+        if meta.get("pp_size", 1) != self.config.parallel.pp_size:
             raise ValueError("Cannot resume: pipeline size changed")
         if meta.get("resume_contract_version") != 1:
             raise ValueError(
@@ -235,12 +235,12 @@ class ResumeLoader:
             raise ValueError("Checkpoint has an invalid optimizer_step")
         for key, current in (
             ("random_seed", self.config.random_seed),
-            ("cp_size", self.config.cp_size),
-            ("tp_size", self.config.tp_size),
-            ("rollout_mode", self.config.rollout_mode),
+            ("cp_size", self.config.parallel.cp_size),
+            ("tp_size", self.config.parallel.tp_size),
+            ("rollout_mode", self.config.rollout.mode),
             ("strategy", self.config.strategy),
-            ("rl_update_epochs", self.config.rl_update_epochs),
-            ("rl_minibatch_prompts", self.config.rl_minibatch_prompts),
+            ("rl_update_epochs", self.config.rollout.rl_update_epochs),
+            ("rl_minibatch_prompts", self.config.rollout.rl_minibatch_prompts),
         ):
             if meta.get(key) != current:
                 raise ValueError(
@@ -258,15 +258,15 @@ class ResumeLoader:
                 f"{old_batch} to {new_batch}"
             )
         if saved_dp != self.topology.dp_size and (
-            meta.get("dp_mode") == "fsdp" or self.config.dp_mode == "fsdp"
+            meta.get("dp_mode") == "fsdp" or self.config.parallel.dp_mode == "fsdp"
         ):
             raise ValueError("FSDP optimizer state cannot resume across DP sizes")
         if saved_dp != self.topology.dp_size and (
             (saved_dp > 1 and meta.get("dp_mode") != "ddp")
-            or (self.topology.dp_size > 1 and self.config.dp_mode != "ddp")
+            or (self.topology.dp_size > 1 and self.config.parallel.dp_mode != "ddp")
         ):
             raise ValueError("DP resize requires DDP or single-device optimizer state")
-        asynchronous = self.config.rollout_mode == "async_round"
+        asynchronous = self.config.rollout.mode == "async_round"
         if asynchronous and any(
             meta[key] != current
             for key, current in (

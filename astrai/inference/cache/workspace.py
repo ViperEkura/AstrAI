@@ -11,14 +11,14 @@ from typing import TYPE_CHECKING, Sequence
 import torch
 from torch import Tensor
 
-from astrai.config.inference_config import InferenceConfig
+from astrai.config.inference_config import DEFAULT_INFERENCE_CONFIG
 from astrai.inference.interface import ExecutionRequest
 from astrai.model.kv_cache import DecodeKVCache, KVCache, PrefillKVCache
 
 if TYPE_CHECKING:
     from astrai.inference.cache import BlockPool
 
-_CONFIG = InferenceConfig()
+_CONFIG = DEFAULT_INFERENCE_CONFIG
 MAX_SPLITS = _CONFIG.max_splits
 
 

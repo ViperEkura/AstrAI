@@ -78,7 +78,7 @@ class Trainer:
                 val_step=cfg.val_step,
                 grad_snr_interval=cfg.grad_snr_interval,
             ),
-            CheckpointCallback(cfg.ckpt_dir, cfg.ckpt_interval),
+            CheckpointCallback(cfg.checkpoint.ckpt_dir, cfg.checkpoint.ckpt_interval),
             ProgressBarCallback(cfg.n_epoch),
         ]
 
@@ -231,7 +231,7 @@ class Trainer:
             update_loss = None
             update_metrics = {}
             for output in context.strategy.loss_outputs(
-                prepared, context.config.async_train_microbatch_prompts
+                prepared, context.config.rollout.async_train_microbatch_prompts
             ):
                 loss = output["loss"]
                 executor.backward(loss)
@@ -253,13 +253,13 @@ class Trainer:
 
     def _should_stop(self, context: TrainContext) -> bool:
         """Online training stops between rounds; sync training at an agreed step."""
-        if context.config.rollout_mode == "async_round":
+        if context.config.rollout.mode == "async_round":
             return context.stop_requested
         return context.stop_agreed
 
     def _agree_stop(self, context: TrainContext) -> bool:
         """Agree on a stop with every rank, so none leaves a peer mid-collective."""
-        if context.config.rollout_mode == "async_round":
+        if context.config.rollout.mode == "async_round":
             return context.stop_requested
         device = next(context.model.parameters()).device
         if agree_stop(context.stop_requested, device):
@@ -300,7 +300,7 @@ class Trainer:
         rollout_metrics: Optional[Dict[str, float]] = None,
     ) -> None:
         """Reduce true objective numerators before committing one update."""
-        if context.config.pp_size > 1:
+        if context.config.parallel.pp_size > 1:
             self._call_callbacks("on_batch_begin", context)
             context.loss = context.executor.backward_window(
                 context.model, chunks, window_samples
@@ -335,7 +335,7 @@ class Trainer:
                 context.executor.backward(output["loss"] * count)
                 local_count += count
                 reported_loss = float(output["loss"].detach().item())
-                if context.config.cp_size > 1:
+                if context.config.parallel.cp_size > 1:
                     reported_loss = output["metrics"]["task_loss"]
                 local_loss += reported_loss * count
                 for name, value in output["metrics"].items():
@@ -420,8 +420,8 @@ class Trainer:
 
             for selection, final_update in learner_update_slices(
                 window_samples,
-                context.config.rl_update_epochs if online else 1,
-                context.config.rl_minibatch_prompts if online else None,
+                context.config.rollout.rl_update_epochs if online else 1,
+                context.config.rollout.rl_minibatch_prompts if online else None,
             ):
                 chunks = []
                 for slot, (batch, real_count) in enumerate(batches):
@@ -468,7 +468,7 @@ class Trainer:
             context.epoch = epoch + 1
 
     def _train_epoch(self, context: TrainContext, epoch: int) -> None:
-        if context.config.rollout_mode != "async_round":
+        if context.config.rollout.mode != "async_round":
             self._train_global_epoch(context, epoch)
             return
         context.epoch = epoch
@@ -535,13 +535,13 @@ class Trainer:
         cfg = self.train_config
         spawn_parallel_fn(
             self._trainer_loop,
-            backend=cfg.backend,
-            world_size=cfg.nprocs,
-            master_addr=cfg.master_addr,
-            master_port=cfg.master_port,
-            device_type=cfg.device_type,
-            start_method=cfg.start_method,
-            process_group_timeout=cfg.process_group_timeout,
+            backend=cfg.parallel.backend,
+            world_size=cfg.parallel.nprocs,
+            master_addr=cfg.parallel.master_addr,
+            master_port=cfg.parallel.master_port,
+            device_type=cfg.parallel.device_type,
+            start_method=cfg.parallel.start_method,
+            process_group_timeout=cfg.parallel.process_group_timeout,
             param_path=param_path,
             resume=resume,
         )

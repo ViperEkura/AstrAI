@@ -42,7 +42,7 @@ def take_contract(config, checkpoint):
         config,
         "unused",
         True,
-        ParallelTopology(config.dp_size),
+        ParallelTopology(config.parallel.dp_size),
         lambda _: None,
     )
     loader._take_cursor(state, checkpoint, {"optimizer": False, "scheduler": False})
@@ -210,7 +210,11 @@ def test_async_contract_records_padded_extent_and_locks_layout(tmp_path):
     metadata = make_resume_metadata(config, 5, offset=6, step=2)
     checkpoint = Checkpoint(epoch=0, consumed_samples=6, meta=metadata)
     assert take_contract(config, checkpoint).epoch_sample_offset == 6
-    changed = replace(config, dp_size=1, dp_mode="none", batch_per_device=4)
+    changed = replace(
+        config,
+        parallel=replace(config.parallel, dp_size=1, dp_mode="none"),
+        batch_per_device=4,
+    )
     with pytest.raises(ValueError, match="saved learner layout"):
         take_contract(changed, checkpoint)
 
@@ -233,7 +237,7 @@ def test_async_epoch_cursor_ignores_prefetch_and_resets_at_epoch_end():
         dataloader=torch.utils.data.DataLoader(
             dataset, batch_size=2, sampler=RDSampler(dataset, seed=seed)
         ),
-        config=SimpleNamespace(rollout_mode="async_round"),
+        config=SimpleNamespace(rollout=SimpleNamespace(mode="async_round")),
         rollout=SimpleNamespace(iter_rounds=prefetch_rounds),
     )
     trainer = Trainer.__new__(Trainer)

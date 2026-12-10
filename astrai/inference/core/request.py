@@ -8,13 +8,13 @@ from typing import (
 )
 
 from astrai.config.inference_config import (
-    InferenceConfig,
+    DEFAULT_INFERENCE_CONFIG,
     normalize_eos_token_ids,
 )
 from astrai.inference.interface import ExecutionRequest, RequestIdentity
 from astrai.inference.types import SamplingParams
 
-_config = InferenceConfig()
+_config = DEFAULT_INFERENCE_CONFIG
 
 
 def encode_one(tokenizer, text: str, **kwargs) -> List[int]:

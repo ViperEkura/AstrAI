@@ -93,21 +93,21 @@ class TrainContextBuilder:
 
     def build(self) -> TrainContext:
         if (
-            self.config.rollout_mode == "async_round"
-            and get_world_size() != self.config.nprocs
+            self.config.rollout.mode == "async_round"
+            and get_world_size() != self.config.parallel.nprocs
         ):
             raise ValueError("async_round world_size must match configured nprocs")
         # Resolve the (dp, cp, tp) rank layout before anything consumes it.
         self._topology = build_topology(
-            cp_size=self.config.cp_size,
-            tp_size=self.config.tp_size,
-            device_type=self.config.device_type,
-            pp_size=self.config.pp_size,
+            cp_size=self.config.parallel.cp_size,
+            tp_size=self.config.parallel.tp_size,
+            device_type=self.config.parallel.device_type,
+            pp_size=self.config.parallel.pp_size,
         )
         if self.config.optimizer.params.get("shard_state", False) and (
             self._topology.cp_size > 1
             or self._topology.tp_size > 1
-            or self.config.dp_mode == "fsdp"
+            or self.config.parallel.dp_mode == "fsdp"
         ):
             raise NotImplementedError(
                 "Optimizer state ownership requires replicated none/DDP parameters"
@@ -165,12 +165,12 @@ class TrainContextBuilder:
 
     def _create_executor(self) -> BaseExecutor:
         cfg = self.config
-        if cfg.pp_size > 1:
+        if cfg.parallel.pp_size > 1:
             from astrai.parallel.pipeline import PipelineExecutor
 
             return PipelineExecutor(cfg, self._topology)
         kwargs = dict(cfg.executor_kwargs)
-        if cfg.dp_mode in ("none", "ddp"):
+        if cfg.parallel.dp_mode in ("none", "ddp"):
             kwargs["grad_accum_dtype"] = cfg.precision.gradient_dtype
         elif cfg.precision.gradient_dtype not in ("float32", "model"):
             raise NotImplementedError("Configurable gradient storage requires none/DDP")
@@ -178,12 +178,12 @@ class TrainContextBuilder:
             # Gradient sync must span the dp dimension only: tp peers hold
             # different weight shards, and a world-group default would
             # all-reduce unrelated shards together.
-            if cfg.dp_mode == "ddp":
+            if cfg.parallel.dp_mode == "ddp":
                 kwargs.setdefault("process_group", self._topology.dp_group)
-            elif cfg.dp_mode == "fsdp":
+            elif cfg.parallel.dp_mode == "fsdp":
                 kwargs.setdefault("mesh", self._topology.mesh["dp"])
         return ExecutorFactory.create(
-            cfg.dp_mode,
+            cfg.parallel.dp_mode,
             grad_accum_steps=cfg.grad_accum_steps,
             **kwargs,
         )
@@ -231,7 +231,7 @@ class TrainContextBuilder:
         device = get_current_device()
 
         def before_wrap(model):
-            if cfg.pp_size == 1:
+            if cfg.parallel.pp_size == 1:
                 model = model.to(device=device)
             if cfg.lora is not None:
                 inject_lora(
@@ -298,7 +298,7 @@ class TrainContextBuilder:
         self, context: TrainContext, train_dataset, val_dataset
     ) -> None:
         sampler_offset = context.epoch_sample_offset
-        if self.config.rollout_mode == "async_round":
+        if self.config.rollout.mode == "async_round":
             sampler_offset //= context.dp_size
             extent = self._topology.samples_per_replica(len(train_dataset))
             if sampler_offset == extent:
@@ -350,10 +350,12 @@ class TrainContextBuilder:
             cp_state = CPState(self._topology)
         kwargs = cfg._validate_strategy_kwargs(dict(cfg.strategy_kwargs))
         kwargs.setdefault("moe_aux_loss_coef", cfg.moe_aux_loss_coef)
-        kwargs.setdefault("gradient_chunked_logprobs", cfg.gradient_chunked_logprobs)
+        kwargs.setdefault(
+            "gradient_chunked_logprobs", cfg.rollout.gradient_chunked_logprobs
+        )
         capabilities = StrategyFactory.capabilities(cfg.strategy)
         if capabilities.online:
-            kwargs["rollout_temperature"] = cfg.rollout_temperature
+            kwargs["rollout_temperature"] = cfg.rollout.temperature
         if capabilities.reference_model:
             kwargs["ref_model"] = create_ref_model(
                 lambda: self._instantiate_model(context.model_config),
@@ -416,7 +418,7 @@ class TrainContextBuilder:
     def _validate_tp(self) -> None:
         """Guard the tensor-parallel support surface at build time."""
         cfg = self.config
-        if cfg.cp_size > 1:
+        if cfg.parallel.cp_size > 1:
             raise NotImplementedError(
                 "cp_size > 1 combined with tp_size > 1 is not verified yet: "
                 "the ring-attention patch and head-sharded projections "
@@ -445,7 +447,7 @@ class TrainContextBuilder:
                 f"cp_size > 1 supports token-mean strategies (seq, sft) only; "
                 f"'{cfg.strategy}' additionally needs: {reason}"
             )
-        if cfg.dp_mode not in ("ddp", "fsdp"):
+        if cfg.parallel.dp_mode not in ("ddp", "fsdp"):
             raise ValueError(
                 "cp_size > 1 requires --dp_mode ddp or fsdp: unsynced "
                 "cp peers hold gradients of different sequence slices"

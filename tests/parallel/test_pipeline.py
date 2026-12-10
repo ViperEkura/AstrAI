@@ -59,7 +59,7 @@ def _compare(rank, rendezvous, device_type):
             SimpleNamespace(
                 grad_accum_steps=2,
                 precision=SimpleNamespace(gradient_dtype="float32"),
-                pp_size=2,
+                parallel=SimpleNamespace(pp_size=2),
                 strategy_kwargs={},
             ),
             SimpleNamespace(dp_rank=rank // 2, pp_rank=rank % 2, mesh=mesh),

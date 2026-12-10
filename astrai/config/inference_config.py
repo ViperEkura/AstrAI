@@ -110,3 +110,6 @@ class InferenceConfig(BaseConfig):
     default_rep_window: int = 64
     max_recent_tasks: int = 128
     max_num_batched_tokens: int = 0
+
+
+DEFAULT_INFERENCE_CONFIG = InferenceConfig()

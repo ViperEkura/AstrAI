@@ -8,7 +8,7 @@ from collections import deque
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from astrai.config.inference_config import (
-    InferenceConfig,
+    DEFAULT_INFERENCE_CONFIG,
     normalize_eos_token_ids,
     resolve_generation_parameters,
 )
@@ -42,7 +42,7 @@ from astrai.inference.types import (
 )
 
 logger = logging.getLogger(__name__)
-_config = InferenceConfig()
+_config = DEFAULT_INFERENCE_CONFIG
 
 
 class Scheduler:

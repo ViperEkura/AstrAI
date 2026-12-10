@@ -41,7 +41,7 @@ def resolve_async_rollout(
 ) -> ResolvedAsyncRolloutConfig:
     if world_size < 1 or not 0 <= rank < world_size:
         raise ValueError("invalid async_round learner rank or world_size")
-    devices = resolve_rollout_devices(config.rollout_devices, world_size)
+    devices = resolve_rollout_devices(config.rollout.devices, world_size)
     available = torch.cuda.device_count()
     if any(torch.device(name).index >= available for name in devices):
         raise ValueError(f"rollout_devices exceed available CUDA devices ({available})")
@@ -62,10 +62,10 @@ def resolve_async_rollout(
         max_prompts_per_worker=max(
             1, (config.batch_per_device + len(assigned) - 1) // len(assigned)
         ),
-        startup_timeout_s=config.rollout_startup_timeout_s,
-        generation_timeout_s=config.rollout_worker_timeout_s,
-        weight_timeout_s=config.rollout_weight_timeout_s,
-        max_policy_lag=config.rollout_max_policy_lag,
+        startup_timeout_s=config.rollout.startup_timeout_s,
+        generation_timeout_s=config.rollout.worker_timeout_s,
+        weight_timeout_s=config.rollout.weight_timeout_s,
+        max_policy_lag=config.rollout.max_policy_lag,
         random_seed=config.random_seed,
         sample_cursor=sample_cursor // world_size,
         learner_rank=rank if world_size > 1 else None,
@@ -112,15 +112,15 @@ def configure_rollout(
         else context.optimizer_step
     )
     max_seq_len = getattr(inference_model.config, "max_position_embeddings", None)
-    if cfg.rollout_pool_seq_len is not None:
+    if cfg.rollout.pool_seq_len is not None:
         # Right-size the KV pool: the default is the model's full
         # context window, but a rollout never needs more than prompt +
         # rollout_max_tokens — the difference is GBs of idle pool
         # (see TrainConfig.rollout_pool_seq_len for the formula).
         max_seq_len = (
-            min(max_seq_len, cfg.rollout_pool_seq_len)
+            min(max_seq_len, cfg.rollout.pool_seq_len)
             if max_seq_len is not None
-            else cfg.rollout_pool_seq_len
+            else cfg.rollout.pool_seq_len
         )
     train_device = next(context.model.parameters()).device
 
@@ -137,8 +137,8 @@ def configure_rollout(
                 )
         return value
 
-    rollout_device = _resolve_device("rollout_device", cfg.rollout_device)
-    val_device = _resolve_device("rollout_val_device", cfg.rollout_val_device)
+    rollout_device = _resolve_device("rollout_device", cfg.rollout.device)
+    val_device = _resolve_device("rollout_val_device", cfg.rollout.val_device)
 
     def _colocated(max_batch_size: int) -> ColocatedBackend:
         return ColocatedBackend(
@@ -177,13 +177,13 @@ def configure_rollout(
         )
 
     params = SamplingParams(
-        max_tokens=cfg.rollout_max_tokens,
+        max_tokens=cfg.rollout.max_tokens,
         group_size=group_size,
-        temperature=cfg.rollout_temperature,
-        top_k=cfg.rollout_top_k,
-        top_p=cfg.rollout_top_p,
+        temperature=cfg.rollout.temperature,
+        top_k=cfg.rollout.top_k,
+        top_p=cfg.rollout.top_p,
     )
-    if getattr(cfg, "rollout_mode", "sync") == "async_round":
+    if cfg.rollout.mode == "async_round":
         if str(getattr(inference_model.config, "ffn_type", "mlp")) == "moe":
             raise ValueError(
                 "async_round currently supports dense models only: MoE auxiliary "
@@ -229,7 +229,7 @@ def configure_rollout(
     # decode, val-specific group size), inheriting every unset field
     # from the training rollout; with rollout_val_device set it runs
     # on a dedicated replica instead of the training backend.
-    val_params = replace(generator.params, **cfg.rollout_val_overrides())
+    val_params = replace(generator.params, **cfg.rollout.val_overrides())
     if val_device is None:
         val_generator = generator
     else:
@@ -251,7 +251,7 @@ def configure_rollout(
     context.rollout = RolloutRunner(
         generator=generator,
         reward_model=reward_model,
-        rollout_interval=cfg.rollout_interval,
-        max_policy_lag=cfg.rollout_max_policy_lag,
+        rollout_interval=cfg.rollout.interval,
+        max_policy_lag=cfg.rollout.max_policy_lag,
         publishers=publishers,
     )

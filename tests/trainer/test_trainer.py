@@ -6,7 +6,14 @@ import torch
 from torch.utils.data import Dataset
 
 import astrai.trainer.context.builder as builder_module
-from astrai.config import ComponentSpec, TrainConfig
+from astrai.config import (
+    CheckpointConfig,
+    ComponentSpec,
+    DataLoaderConfig,
+    ParallelConfig,
+    RolloutConfig,
+    TrainConfig,
+)
 from astrai.factory import BaseFactory
 from astrai.trainer import Trainer
 from astrai.trainer import components as dataset_component
@@ -14,6 +21,7 @@ from astrai.trainer.components import build_scheduler_component
 from astrai.trainer.context import TrainContext, TrainContextBuilder
 from tests.support.checkpoint import load_checkpoint_meta
 from tests.support.rollout import RandomTokenDataset
+from tests.support.trainer import _extract_group
 
 
 class NoCopyDataset(Dataset):
@@ -48,10 +56,27 @@ def _config(**overrides):
             type="torch.optim.lr_scheduler:StepLR",
             params={"step_size": 1, "gamma": 1.0},
         ),
-        device_type="cpu",
     )
     values.update(overrides)
-    return TrainConfig(**values)
+    parallel = values.pop("parallel", None) or _extract_group(
+        values, ParallelConfig, defaults={"device_type": "cpu"}
+    )
+    dataloader = values.pop("dataloader", None) or _extract_group(
+        values, DataLoaderConfig
+    )
+    checkpoint = values.pop("checkpoint", None) or _extract_group(
+        values, CheckpointConfig
+    )
+    rollout = values.pop("rollout", None) or _extract_group(
+        values, RolloutConfig, prefix="rollout_"
+    )
+    return TrainConfig(
+        parallel=parallel,
+        dataloader=dataloader,
+        checkpoint=checkpoint,
+        rollout=rollout,
+        **values,
+    )
 
 
 def test_checkpoint_snapshot_does_not_copy_runtime_objects():

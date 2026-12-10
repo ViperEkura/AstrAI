@@ -213,7 +213,9 @@ class PipelineExecutor(BaseExecutor):
         # Stage leaders exchange CPU checkpoint tensors without staging an entire model on CUDA.
         self.writers = (
             dist.new_group(
-                list(range(cfg.pp_size)), backend="gloo", use_local_synchronization=True
+                list(range(cfg.parallel.pp_size)),
+                backend="gloo",
+                use_local_synchronization=True,
             )
             if topology.dp_rank == 0
             else None
@@ -227,10 +229,10 @@ class PipelineExecutor(BaseExecutor):
         cfg = self.cfg
         index = self.topology.pp_rank
         depth = len(model.model.layers)
-        cuts = cfg.pp_split_points or [
-            i * depth // cfg.pp_size for i in range(1, cfg.pp_size)
+        cuts = cfg.parallel.pp_split_points or [
+            i * depth // cfg.parallel.pp_size for i in range(1, cfg.parallel.pp_size)
         ]
-        counts = cfg.pp_checkpoint_counts or [0] * cfg.pp_size
+        counts = cfg.parallel.pp_checkpoint_counts or [0] * cfg.parallel.pp_size
         self.boundaries = [0, *cuts, depth]
         stage = DecoderStage(model, self.boundaries, index, counts[index]).to(
             get_current_device()
@@ -294,7 +296,7 @@ class PipelineExecutor(BaseExecutor):
             inputs = param.new_empty((*targets.shape, model.model.config.hidden_size))
             dist.recv(inputs, group=pp, group_src=rank - 1)
         hidden = model(inputs)
-        last = self.cfg.pp_size - 1
+        last = self.cfg.parallel.pp_size - 1
         if rank == last:
             # Validation is valid before the first training schedule is built.
             loss = _sequence_loss_sum(model, hidden, targets, **self.loss_options)
@@ -320,7 +322,7 @@ class PipelineExecutor(BaseExecutor):
                 return
             merged, training, stages = {}, {}, []
             local = (weights, extras.get("training_model", {}), optimizer.state_dict())
-            for source in range(self.cfg.pp_size):
+            for source in range(self.cfg.parallel.pp_size):
                 part = _gather_tensor_tree(
                     local, source, torch.device("cpu"), self.writers
                 )

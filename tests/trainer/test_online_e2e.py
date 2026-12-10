@@ -9,7 +9,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from astrai.config import ComponentSpec, TrainConfig
+from astrai.config import (
+    CheckpointConfig,
+    ComponentSpec,
+    DataLoaderConfig,
+    ParallelConfig,
+    RolloutConfig,
+    TrainConfig,
+)
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.parallel.setup import find_free_port
 from astrai.serialization import Checkpoint
@@ -27,6 +34,7 @@ from tests.support.rollout import (
 )
 from tests.support.tokenizers import CHAT_TEMPLATE
 from tests.support.trainer import (
+    _extract_group,
     make_online_value_model,
 )
 
@@ -77,7 +85,25 @@ def _online_config(env, *, dataset_length=4, **overrides):
         reward_model_fn=LengthRewardModel,
     )
     defaults.update(overrides)
-    return TrainConfig(**defaults)
+    parallel = defaults.pop("parallel", None) or _extract_group(
+        defaults, ParallelConfig
+    )
+    dataloader = defaults.pop("dataloader", None) or _extract_group(
+        defaults, DataLoaderConfig
+    )
+    checkpoint = defaults.pop("checkpoint", None) or _extract_group(
+        defaults, CheckpointConfig
+    )
+    rollout = defaults.pop("rollout", None) or _extract_group(
+        defaults, RolloutConfig, prefix="rollout_"
+    )
+    return TrainConfig(
+        parallel=parallel,
+        dataloader=dataloader,
+        checkpoint=checkpoint,
+        rollout=rollout,
+        **defaults,
+    )
 
 
 _ONLINE_STRATEGIES = [
@@ -186,6 +212,7 @@ def test_configured_rollout_metrics_reduce_and_resume(online_env, tmp_path):
         backend="gloo",
         device_type="cpu",
         start_method="spawn",
+        master_port=str(find_free_port()),
         rl_update_epochs=2,
         reward_model_fn=ExperimentReward,
         callbacks=[
@@ -196,9 +223,9 @@ def test_configured_rollout_metrics_reduce_and_resume(online_env, tmp_path):
         ],
     )
     Trainer(config).train(param_path=online_env["test_dir"])
-    first = Path(config.ckpt_dir) / "epoch_0_step_2"
+    first = Path(config.checkpoint.ckpt_dir) / "epoch_0_step_2"
     Trainer(replace(config, n_epoch=2)).train(param_path=str(first), resume=True)
-    last = Path(config.ckpt_dir) / "epoch_1_step_4"
+    last = Path(config.checkpoint.ckpt_dir) / "epoch_1_step_4"
     published = [
         row
         for row in map(json.loads, (last / "metric.jsonl").read_text().splitlines())
@@ -217,21 +244,21 @@ def test_online_config_rejects_contradictory_policy_lag(online_env):
 
     # lag == interval - 1 (including the derived default) stays valid.
     config = _online_config(online_env, rollout_interval=3, rollout_max_policy_lag=2)
-    assert config.rollout_max_policy_lag == 2
+    assert config.rollout.max_policy_lag == 2
     config = _online_config(online_env, rollout_interval=3)
-    assert config.rollout_max_policy_lag is None
+    assert config.rollout.max_policy_lag is None
 
     # Offline strategies never consult the rollout window.
     config = _online_config(
         online_env, strategy="sft", rollout_interval=3, rollout_max_policy_lag=0
     )
-    assert config.rollout_max_policy_lag == 0
+    assert config.rollout.max_policy_lag == 0
 
 
 def test_rollout_val_overrides_drop_unset_fields(online_env):
     """Only explicitly set validation fields enter the replace() dict."""
     config = _online_config(online_env, rollout_val_temperature=0.0)
-    assert config.rollout_val_overrides() == {"temperature": 0.0}
+    assert config.rollout.val_overrides() == {"temperature": 0.0}
 
     config = _online_config(
         online_env,
@@ -241,7 +268,7 @@ def test_rollout_val_overrides_drop_unset_fields(online_env):
         rollout_val_max_tokens=256,
         rollout_val_group_size=1,
     )
-    assert config.rollout_val_overrides() == {
+    assert config.rollout.val_overrides() == {
         "temperature": 0.0,
         "top_p": 0.95,
         "top_k": 0,
@@ -251,9 +278,9 @@ def test_rollout_val_overrides_drop_unset_fields(online_env):
 
     # Unset fields stay legal (inherit) while out-of-range values are
     # rejected at config time; temperature=0 (greedy) is val-only legal.
-    with pytest.raises(ValueError, match="rollout_val_top_p"):
+    with pytest.raises(ValueError, match="val_top_p"):
         _online_config(online_env, rollout_val_top_p=0.0)
-    with pytest.raises(ValueError, match="rollout_val_group_size"):
+    with pytest.raises(ValueError, match="val_group_size"):
         _online_config(online_env, rollout_val_group_size=0)
 
 

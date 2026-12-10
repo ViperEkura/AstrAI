@@ -47,6 +47,8 @@ def process_attention_mask(
 def prepare_decoder_masks(
     input_mask: Optional[Tensor],
     layer_types: Tuple[str, ...],
+    *,
+    is_causal: bool = True,
 ) -> Dict[str, LayerAttentionMask]:
     """Prepare one mask per attention type, shared by all matching layers."""
     kinds = set(layer_types)
@@ -58,11 +60,15 @@ def prepare_decoder_masks(
         key_padding = input_mask is not None and input_mask.ndim == 2
         full = LayerAttentionMask(
             process_attention_mask(input_mask),
-            is_causal=input_mask is None or key_padding,
+            is_causal=is_causal and (input_mask is None or key_padding),
         )
         for kind in full_attention:
             result[kind] = full
     if "gdn" in kinds:
+        if not is_causal:
+            raise ValueError(
+                "Gated DeltaNet is causal-only and does not support bidirectional encoding"
+            )
         if input_mask is not None:
             if input_mask.ndim != 2:
                 raise ValueError(

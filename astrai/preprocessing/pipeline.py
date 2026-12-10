@@ -1,6 +1,6 @@
 """Config-driven JSONL preprocessing pipeline.
 
-Composes a :class:`BaseMaskBuilder` (selected by ``input.type``) with
+Composes :func:`render_batch` with
 sharding and flush to ``.bin`` storage.  Packing, position-id
 generation and storage writing are each delegated to pluggable strategies,
 dispatched by configuration keys.

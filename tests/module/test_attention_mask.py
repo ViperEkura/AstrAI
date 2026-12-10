@@ -143,3 +143,36 @@ def test_encoder_2d_padding_mask_remains_bidirectional(cpu_device):
         changed_output = model(changed, input_mask=mask)
 
     assert not torch.allclose(original, changed_output)
+
+
+def test_embedding_encoder_warm_starts_from_lm_and_supports_mla(cpu_device):
+    from astrai.config import EmbeddingHeadConfig, ModelConfig, TransformerConfig
+
+    backbone = TransformerConfig(
+        **TINY_CONFIG,
+        attn_type="mla",
+        kv_lora_rank=4,
+        qk_nope_head_dim=2,
+        qk_rope_head_dim=2,
+    )
+    lm = AutoRegressiveLM(ModelConfig(backbone=backbone)).to(cpu_device).eval()
+    enc = (
+        EmbeddingEncoder(
+            ModelConfig(
+                model_type="embedding",
+                backbone=backbone,
+                embedding=EmbeddingHeadConfig(
+                    pooling_type="mean", normalize_embeddings=True
+                ),
+            )
+        )
+        .to(cpu_device)
+        .eval()
+    )
+
+    enc.load_state_dict(lm.state_dict(), strict=True)
+    ids = torch.tensor([[1, 2, 3, 4]], device=cpu_device)
+    with torch.no_grad():
+        emb = enc(ids)
+    assert emb.shape == (1, backbone.hidden_size)
+    torch.testing.assert_close(emb.norm(dim=-1), torch.ones(1, device=cpu_device))

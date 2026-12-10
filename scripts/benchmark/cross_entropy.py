@@ -186,7 +186,8 @@ def main():
         parser.error("memory-fraction must be in (0, 1]")
     torch.cuda.set_per_process_memory_fraction(args.memory_fraction)
     torch.manual_seed(7)
-    config = json.loads((Path(args.model_path) / "config.json").read_text())
+    raw_config = json.loads((Path(args.model_path) / "config.json").read_text())
+    config = raw_config.get("backbone", raw_config)
     if args.mode == "capacity":
         capacity(args, config)
         return

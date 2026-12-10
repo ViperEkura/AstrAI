@@ -16,7 +16,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from astrai.config.model_config import AutoRegressiveLMConfig
+from astrai.config.model_config import ModelConfig
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.trainer.strategy import get_logprobs
 
@@ -24,7 +24,7 @@ DEV = "cuda:0"
 VOCAB = 100000
 torch.manual_seed(0)
 
-cfg = AutoRegressiveLMConfig(
+cfg = ModelConfig(
     rms_norm_eps=1e-5,
     vocab_size=VOCAB,
     hidden_size=1536,

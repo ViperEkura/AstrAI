@@ -96,6 +96,7 @@ class TransformerModel(nn.Module):
         cu_seqlens: Optional[Tensor] = None,
         inputs_embeds: Optional[Tensor] = None,
         deepstack: Optional[List[Optional[Tensor]]] = None,
+        is_causal: bool = True,
     ) -> Dict[str, Tensor]:
         if cu_seqlens is not None and input_mask is not None:
             raise ValueError("cu_seqlens cannot be combined with input_mask")
@@ -111,7 +112,7 @@ class TransformerModel(nn.Module):
             kind: embedding(x, position_ids)
             for kind, embedding in self.rotary_embeddings.items()
         }
-        masks = prepare_decoder_masks(input_mask, self.layer_types)
+        masks = prepare_decoder_masks(input_mask, self.layer_types, is_causal=is_causal)
         if deepstack is not None and len(deepstack) > len(self.layers):
             raise ValueError(
                 f"{len(deepstack)} deep-stack levels for {len(self.layers)} layers"

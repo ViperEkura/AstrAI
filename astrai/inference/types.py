@@ -15,6 +15,30 @@ class GenerationResult:
 
 
 @dataclass(frozen=True)
+class ThinkingConstraint:
+    """Decoding-time logit constraint for guaranteed </think> closure and budget.
+
+    - While in thinking (before ``think_end_id`` is emitted):
+      - ``eos_token_ids`` and ``think_start_id`` (if set) are masked to ``-inf``
+        so generation cannot terminate unclosed or nest ``<think>``.
+      - Once generated tokens reach ``max_thinking_tokens`` (if set), every
+        token except ``think_end_id`` is masked to ``-inf``, forcing closure.
+    - After ``think_end_id`` is emitted:
+      - ``think_start_id`` and ``think_end_id`` are masked to ``-inf`` so a
+        response contains at most one thinking block.
+    """
+
+    think_end_id: int
+    think_start_id: Optional[int] = None
+    eos_token_ids: Tuple[int, ...] = ()
+    max_thinking_tokens: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.max_thinking_tokens is not None and self.max_thinking_tokens < 0:
+            raise ValueError("max_thinking_tokens must be >= 0")
+
+
+@dataclass(frozen=True)
 class SamplingParams:
     temperature: float = 1.0
     top_p: float = 1.0
@@ -22,6 +46,7 @@ class SamplingParams:
     frequency_penalty: float = 0.0
     rep_window: int = 64
     seed: Optional[int] = None
+    thinking: Optional[ThinkingConstraint] = None
 
 
 # Finish reasons shared by every entry point.  Protocol adapters map these

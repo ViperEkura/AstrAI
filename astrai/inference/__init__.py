@@ -18,6 +18,7 @@ from astrai.inference.types import (
     RequestError,
     RequestFinished,
     SamplingParams,
+    ThinkingConstraint,
     TokenDelta,
 )
 from astrai.inference.worker.model_runner import GPUModelRunner
@@ -39,6 +40,7 @@ __all__ = [
     "SamplingParams",
     "Scheduler",
     "SchedulerOutput",
+    "ThinkingConstraint",
     "TokenDelta",
     "build_engine",
     "get_app",

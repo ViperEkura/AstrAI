@@ -33,6 +33,8 @@ class ExecutionRequest:
     sampling: SamplingParams = SamplingParams()
     # Only frequency-penalty execution needs a host output-history snapshot.
     output_ids: Tuple[int, ...] = ()
+    in_thinking: bool = False
+    thinking_steps: int = 0
     cont_len: int = 0
     cache_slot: int = -1
 

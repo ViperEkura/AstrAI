@@ -89,7 +89,7 @@ class ConstantRewardModel(BaseRewardModel):
     def __init__(self, value: float = 1.0):
         self.value = value
 
-    def score(self, prompts, responses):
-        B = len(prompts)
-        G = len(responses[0]) if B else 0
+    def score(self, messages, ground_truths=None, **kwargs):
+        B = len(messages)
+        G = len(messages[0]) if B else 0
         return torch.full((B, G), float(self.value))

@@ -163,9 +163,14 @@ def test_online_rollout_end_to_end(online_env, strategy, strategy_kwargs, with_c
 
 
 class ExperimentReward(LengthRewardModel):
-    def score(self, prompts, responses):
+    def score(self, messages, ground_truths=None, **kwargs):
         return torch.tensor(
-            [[0.0, 0.0] if "Summarize" in prompt else [0.0, 1.0] for prompt in prompts]
+            [
+                [0.0, 0.0]
+                if "Summarize" in str(group[0][0].get("content", ""))
+                else [0.0, 1.0]
+                for group in messages
+            ]
         )
 
 

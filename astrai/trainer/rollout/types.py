@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, fields
-from typing import List, Optional, Tuple, TypeVar
+from typing import Any, Dict, List, Optional, Tuple, TypeVar
 
 from torch import Tensor
 
@@ -48,6 +48,9 @@ class RawRollout:
     prompt_texts: List[str] = field(default_factory=list)
     response_texts: List[List[str]] = field(default_factory=list)
     finish_reasons: List[List[str]] = field(default_factory=list)
+    messages: List[List[List[Dict[str, Any]]]] = field(default_factory=list)
+    ground_truths: List[Any] = field(default_factory=list)
+    extra_info: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(kw_only=True)
@@ -90,12 +93,20 @@ class BaseRewardModel(ABC):
     """
 
     @abstractmethod
-    def score(self, prompts: List[str], responses: List[List[str]]) -> Tensor:
-        """Score each generated response.
+    def score(
+        self,
+        messages: List[List[List[Dict[str, Any]]]],
+        ground_truths: Optional[List[Any]] = None,
+        **kwargs: Any,
+    ) -> Tensor:
+        """Score each generated trajectory.
 
         Args:
-            prompts: Raw prompt strings, length ``B``.
-            responses: Generated response strings, shape ``[B, G]``.
+            messages: Conversation trajectories of shape ``[B][G]``, where each
+                trajectory is a list of chat messages (single-turn or multi-turn).
+            ground_truths: Optional reference answers / test specs of length ``B``.
+            **kwargs: Optional rollout metadata (``extra_info``, ``finish_reasons``)
+                or user-configured verifier parameters.
 
         Returns:
             Float tensor of shape ``[B, G]``.

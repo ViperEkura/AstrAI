@@ -112,7 +112,10 @@ class InstructionDataset(Dataset):
 
 
 class LengthRewardModel(BaseRewardModel):
-    def score(self, prompts, responses):
+    def score(self, messages, ground_truths=None, **kwargs):
         return torch.tensor(
-            [[float(len(response)) for response in group] for group in responses]
-        ).reshape(len(prompts), len(responses[0]) if prompts else 0)
+            [
+                [float(len(traj[-1].get("content", ""))) for traj in group]
+                for group in messages
+            ]
+        ).reshape(len(messages), len(messages[0]) if messages else 0)

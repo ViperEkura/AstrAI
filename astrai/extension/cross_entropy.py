@@ -1,4 +1,4 @@
-"""Opt-in CUDA linear cross entropy; no attention-dispatch registration.
+"""Opt-in CUDA linear cross entropy; autograd is implemented in C++/CUDA.
 
 The entry point returns a sum. The trainer owns token/global normalization.
 Only first-order gradients are supported. Chunked linear CE projects gradients
@@ -8,13 +8,11 @@ GEMM tiling and reduction order can change rounding.
 
 import torch
 from torch import Tensor
-from torch.autograd.function import once_differentiable
 
 from astrai.extension.runtime import is_available as _available
 from astrai.extension.runtime import require_op
 
-_linear_ce_forward_op = require_op("cross_entropy", "linear_ce_forward")
-_linear_ce_backward_op = require_op("cross_entropy", "linear_ce_backward")
+_linear_ce_op = require_op("cross_entropy", "linear_cross_entropy")
 
 
 def is_available() -> bool:
@@ -36,41 +34,6 @@ def _check(logits, targets, label_smoothing):
         raise ValueError("targets must be a matching CUDA int64 vector")
     if not 0.0 <= label_smoothing <= 1.0:
         raise ValueError("label_smoothing must be in [0, 1]")
-
-
-class _LinearCrossEntropy(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, hidden, weight, targets, ignore_index, smoothing, chunk_size):
-        loss, dx, dw = _linear_ce_forward_op(
-            hidden,
-            weight,
-            targets,
-            ignore_index,
-            smoothing,
-            chunk_size,
-            ctx.needs_input_grad[0],
-            ctx.needs_input_grad[1],
-        )
-        # Keep version checks on the source tensors and immutable FP32 gradients.
-        # Scaling after projection avoids overflow/underflow before normalization.
-        ctx.save_for_backward(dx, dw, hidden, weight)
-        return loss
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_loss):
-        dx_raw, dw_raw, hidden, weight = ctx.saved_tensors
-        dx, dw = _linear_ce_backward_op(
-            dx_raw, dw_raw, grad_loss.float().contiguous(), hidden, weight
-        )
-        return (
-            dx if ctx.needs_input_grad[0] else None,
-            dw if ctx.needs_input_grad[1] else None,
-            None,
-            None,
-            None,
-            None,
-        )
 
 
 def linear_cross_entropy(
@@ -105,18 +68,7 @@ def linear_cross_entropy(
         or chunk_size <= 0
     ):
         raise ValueError("chunk_size must be a positive integer")
-    if not torch.is_grad_enabled():
-        return _linear_ce_forward_op(
-            hidden.contiguous(),
-            weight.contiguous(),
-            targets.contiguous(),
-            int(ignore_index),
-            float(label_smoothing),
-            chunk_size,
-            False,
-            False,
-        )[0]
-    return _LinearCrossEntropy.apply(
+    return _linear_ce_op(
         hidden.contiguous(),
         weight.contiguous(),
         targets.contiguous(),

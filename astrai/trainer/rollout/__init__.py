@@ -7,6 +7,7 @@ remain stable for callers.
 from astrai.trainer.rollout.generator import RolloutGenerator
 from astrai.trainer.rollout.reward import (
     FunctionRewardModel,
+    OpenAIJudgeRewardModel,
     build_reward_factory,
     load_extern_object,
 )
@@ -27,6 +28,7 @@ from astrai.trainer.rollout.types import (
 __all__ = [
     "BaseRewardModel",
     "FunctionRewardModel",
+    "OpenAIJudgeRewardModel",
     "build_reward_factory",
     "load_extern_object",
     "RawRollout",

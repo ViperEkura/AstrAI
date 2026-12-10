@@ -8,6 +8,7 @@ import torch
 from astrai.trainer.rollout import (
     BaseRewardModel,
     FunctionRewardModel,
+    OpenAIJudgeRewardModel,
     RawRollout,
     _score_rewards,
     build_reward_factory,
@@ -117,3 +118,66 @@ class CustomRM(BaseRewardModel):
 def test_missing_script_raises(tmp_path: Path):
     with pytest.raises(FileNotFoundError):
         build_reward_factory(f"{tmp_path / 'nope.py'}:compute_score")
+
+
+def test_openai_judge_reward_model_with_mock_server():
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen_payloads = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_payloads.append(body)
+            user_msg = body["messages"][-1]["content"]
+            score = 0.9 if "[assistant]: 42" in user_msg else 0.1
+            resp = {"choices": [{"message": {"content": json.dumps({"score": score})}}]}
+            data = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        rm = build_reward_factory(
+            {
+                "module": "astrai.trainer.rollout.reward",
+                "name": "OpenAIJudgeRewardModel",
+                "kwargs": {
+                    "base_url": f"http://127.0.0.1:{port}/v1",
+                    "model": "judge-mock",
+                    "max_workers": 2,
+                },
+            }
+        )()
+        assert isinstance(rm, OpenAIJudgeRewardModel)
+        trajs = [
+            [
+                [
+                    {"role": "user", "content": "6*7?"},
+                    {"role": "assistant", "content": "42"},
+                ],
+                [
+                    {"role": "user", "content": "6*7?"},
+                    {"role": "assistant", "content": "99"},
+                ],
+            ]
+        ]
+        scores = rm.score(trajs, ground_truths=["42"])
+        assert scores.shape == (1, 2)
+        assert torch.allclose(scores, torch.tensor([[0.9, 0.1]]))
+        assert len(seen_payloads) == 2
+        assert seen_payloads[0]["model"] == "judge-mock"
+    finally:
+        server.shutdown()

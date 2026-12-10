@@ -358,8 +358,6 @@ class GPUModelRunner:
         ws = self._workspace
         task_sig = tuple(t.identity for t in requests)
 
-        # ---- pre-replay: update input buffers in-place ----
-
         # When the previous decode step ran this same ordered request set, its
         # sampled tokens are still on-device and map 1:1 onto the current
         # slots — fill input ids device-to-device.  inference_mode guards
@@ -418,7 +416,6 @@ class GPUModelRunner:
             kv_cache = ws.bind(self.pool, requests)
             self._decode_cache = DecodeSteadyState(task_sig, info)
 
-            # ---- forward (graph replay or live run + capture) ----
             with timer_ctx:
                 if use_graph:
                     outputs = self._graph_ctx.forward(

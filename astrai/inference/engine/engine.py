@@ -98,8 +98,6 @@ class InferenceEngine:
         self.shutdown()
         return False
 
-    # ---- frontend internals ----
-
     def _submit_processed(
         self,
         processed: List[ProcessedInput],
@@ -148,8 +146,6 @@ class InferenceEngine:
                 logger.exception("request cancellation failed for %s", request_id)
             finally:
                 self._tracker.unregister(request_id)
-
-    # ---- public API ----
 
     def generate(
         self,

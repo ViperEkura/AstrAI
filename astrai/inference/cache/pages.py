@@ -78,9 +78,6 @@ class RequestCacheState:
     _flushed: int = 0
 
 
-# ---- allocation primitives ----
-
-
 class Allocator:
     """Free-list page allocator with ref-counting and LRU eviction."""
 

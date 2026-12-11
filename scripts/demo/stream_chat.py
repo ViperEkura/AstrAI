@@ -7,9 +7,10 @@ import re
 import subprocess
 import time
 from argparse import ArgumentParser, BooleanOptionalAction
+from collections.abc import Callable
 from contextlib import aclosing
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 try:
     import readline  # noqa: F401
@@ -22,88 +23,82 @@ from astrai.tokenize.tokenizer import StreamDecoder
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TOOL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 DIM, RESET = "\033[90m", "\033[0m"
+ApproveFn = Callable[[str, dict[str, Any]], bool]
 
 
-def _tool(name: str, desc: str, props: Dict[str, Any], req: List[str]):
+def _spec(name: str, desc: str, props: dict[str, str], req: list[str]):
+    p = {k: {"type": v} for k, v in props.items()}
     return {
         "type": "function",
         "function": {
             "name": name,
             "description": desc,
-            "parameters": {"type": "object", "properties": props, "required": req},
+            "parameters": {"type": "object", "properties": p, "required": req},
         },
     }
 
 
 DEMO_TOOLS = [
-    _tool("list_dir", "List files in a directory.", {"path": {"type": "string"}}, []),
-    _tool(
+    _spec("list_dir", "List files in a directory.", {"path": "string"}, []),
+    _spec(
         "read_file",
         "Read lines from a text file.",
-        {
-            "path": {"type": "string"},
-            "start_line": {"type": "integer"},
-            "end_line": {"type": "integer"},
-        },
+        {"path": "string", "start_line": "integer", "end_line": "integer"},
         ["path"],
     ),
-    _tool(
+    _spec(
         "write_file",
         "Create or overwrite a text file.",
-        {"path": {"type": "string"}, "content": {"type": "string"}},
+        {"path": "string", "content": "string"},
         ["path", "content"],
     ),
-    _tool(
+    _spec(
         "run_command",
         "Run a shell command and return exit code, stdout, stderr.",
-        {"command": {"type": "string"}},
+        {"command": "string"},
         ["command"],
     ),
 ]
 
 
-def run_tool(name: str, args: Dict[str, Any], *, auto_approve: bool = False):
+def execute_tool(name: str, a: dict[str, Any], *, approve: ApproveFn | None = None):
+    if name in ("write_file", "run_command") and approve and not approve(name, a):
+        return {"error": "Rejected by user"}
     if name == "list_dir":
-        p = Path(str(args.get("path") or ".")).expanduser()
+        p = Path(str(a.get("path") or ".")).expanduser()
         if not p.is_dir():
             return {"error": f"Not a directory: {p}"}
-        entries = [
-            f"{x.name}/" if x.is_dir() else x.name for x in sorted(p.iterdir())[:80]
-        ]
-        return {"path": str(p.resolve()), "entries": entries}
+        out = [f"{x.name}/" if x.is_dir() else x.name for x in sorted(p.iterdir())[:80]]
+        return {"path": str(p.resolve()), "entries": out}
     if name == "read_file":
-        p = Path(str(args.get("path", ""))).expanduser()
+        p = Path(str(a.get("path", ""))).expanduser()
         if p.is_dir():
             return {
                 "error": f"Path is a directory, not a file: {p}. Use list_dir instead."
             }
         if not p.is_file():
             return {"error": f"File not found: {p}"}
-        s = max(1, int(args.get("start_line") or 1))
-        e = min(s + 199, max(s, int(args.get("end_line") or 120)))
+        s = max(1, int(a.get("start_line") or 1))
+        e = min(s + 199, max(s, int(a.get("end_line") or 120)))
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        body = "\n".join(lines[s - 1 : e])[:8000]
         return {
             "path": str(p.resolve()),
             "range": f"{s}-{min(e, len(lines))}",
-            "content": "\n".join(lines[s - 1 : e])[:8000],
+            "content": body,
         }
-    if name in ("write_file", "run_command") and not auto_approve:
-        ans = input("  allow? [y/N]: ").strip().lower()
-        if ans not in ("y", "yes"):
-            return {"error": "Rejected by user"}
     if name == "write_file":
-        p = Path(str(args.get("path", ""))).expanduser()
-        text = str(args.get("content", ""))
+        p, text = Path(str(a.get("path", ""))).expanduser(), str(a.get("content", ""))
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
         return {"path": str(p.resolve()), "bytes": len(text.encode("utf-8"))}
     if name == "run_command":
-        cmd = str(args.get("command", "")).strip()
+        cmd = str(a.get("command", "")).strip()
         if not cmd:
             return {"error": "Empty command"}
         try:
             r = subprocess.run(
-                cmd, shell=True, capture_output=True, text=True, timeout=30
+                cmd, check=False, shell=True, capture_output=True, text=True, timeout=30
             )
             return {
                 "returncode": r.returncode,
@@ -115,8 +110,8 @@ def run_tool(name: str, args: Dict[str, Any], *, auto_approve: bool = False):
     return {"error": f"Unknown tool: {name}"}
 
 
-def split_output(raw: str, think_on: bool) -> Tuple[str, str, List[Dict[str, Any]]]:
-    rc, rest = "", raw
+def split_output(raw: str, think_on: bool) -> tuple[str, str, list[dict[str, Any]]]:
+    rc, rest = ("", raw)
     if think_on and "</think>" in raw:
         rc, rest = raw.split("</think>", 1)
         rc, rest = rc.strip(), rest.lstrip("\n")
@@ -125,19 +120,167 @@ def split_output(raw: str, think_on: bool) -> Tuple[str, str, List[Dict[str, Any
         try:
             obj = json.loads(m.group(1))
             a = obj.get("arguments", {})
-            if isinstance(a, str):
-                a = json.loads(a)
+            a = json.loads(a) if isinstance(a, str) else a
             if isinstance(obj, dict) and obj.get("name"):
-                calls.append(
-                    {
-                        "id": f"call_{i}",
-                        "type": "function",
-                        "function": {"name": obj["name"], "arguments": a},
-                    }
-                )
-        except Exception:
-            pass
+                fn = {"name": obj["name"], "arguments": a}
+                calls.append({"id": f"call_{i}", "type": "function", "function": fn})
+        except (json.JSONDecodeError, TypeError, ValueError):
+            continue
     return rc, TOOL_RE.sub("", rest).strip(), calls
+
+
+class TerminalUI:
+    def __init__(self) -> None:
+        self.has_block = self.started = False
+        self.th_nl = 0
+
+    def _sep(self) -> None:
+        if self.has_block:
+            print(flush=True)
+        self.has_block = True
+
+    def __call__(self, ev: str, *a: Any) -> None:
+        if ev == "turn":
+            self.has_block = False
+        elif ev == "step":
+            self.started, self.th_nl = False, 0
+            if a[0]:
+                self._sep()
+                print(f"{DIM}- thinking", flush=True)
+        elif ev == "think":
+            p = a[0]
+            if not self.started:
+                if not p.strip():
+                    return
+                self.started, p = True, p.lstrip("\n")
+            s = p.rstrip("\n")
+            if s:
+                if self.th_nl:
+                    print("\n" * self.th_nl, end="", flush=True)
+                    self.th_nl = 0
+                print(s, end="", flush=True)
+            self.th_nl += len(p) - len(s)
+        elif ev == "text":
+            p = a[0]
+            if not self.started:
+                if not p.strip():
+                    return
+                self.started = True
+                self._sep()
+                p = p.lstrip("\n")
+            print(p, end="", flush=True)
+        elif ev == "think_end":
+            print(RESET, flush=True)
+            self.started, self.th_nl = False, 0
+        elif ev == "step_end" and (a[0] or self.started):
+            print(RESET if a[0] else "", flush=True)
+        elif ev == "tool_call":
+            self._sep()
+            args_s = json.dumps(a[1], ensure_ascii=False)
+            print(f"{DIM}- tool · {a[0]}({args_s}){RESET}", flush=True)
+        elif ev == "tool_result":
+            s = json.dumps(a[0], ensure_ascii=False)
+            print(f"{DIM}  {s[:160] + '...' if len(s) > 160 else s}{RESET}", flush=True)
+        elif ev == "stats":
+            pt, ng, ttft, tps, note = a
+            ex = f"  {DIM}({note}){RESET}" if note else ""
+            print(
+                f"{DIM}{pt}+{ng} tok · ttft {ttft:.0f}ms · {tps:.1f} tok/s{RESET}{ex}\n",
+                flush=True,
+            )
+        elif ev == "full":
+            print(f"{DIM}Context full ({a[0]}/{a[1]}). /clear{RESET}\n")
+
+
+async def stream_tokens(
+    engine, prompt: str, on_token, **kw
+) -> tuple[int, float, float]:
+    n, t0, t1 = 0, time.perf_counter(), None
+    async with aclosing(engine.generate_events(prompt, **kw)) as st:
+        async for ch in st:
+            for tid in ch.delta_token_ids:
+                if t1 is None:
+                    t1 = time.perf_counter()
+                n += 1
+                on_token(tid)
+    t2 = time.perf_counter()
+    if t1 is None:
+        return 0, 0.0, 0.0
+    ttft_ms = (t1 - t0) * 1000.0
+    tps = (n - 1) / max(t2 - t1, 1e-6) if n > 1 else n / max(t2 - t0, 1e-6)
+    return n, ttft_ms, tps
+
+
+async def run_turn(engine, tok, smap, st, query: str, args, base_kw, on_event, on_tool):
+    st["msgs"].append({"role": "user", "content": query})
+    on_event("turn")
+    for step in range(args.max_tool_steps + 1):
+        prompt = tok.apply_chat_template(
+            st["msgs"],
+            tools=st["tools"] if st["tools_on"] else None,
+            enable_thinking=st["think_on"],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        ptoks = len(tok.encode(prompt, add_special_tokens=False))
+        rem = args.max_seq_len - ptoks
+        if rem <= 16:
+            on_event("full", ptoks, args.max_seq_len)
+            break
+        dec, pieces, mode = (
+            StreamDecoder(tok),
+            [],
+            "think" if st["think_on"] else "text",
+        )
+        on_event("step", st["think_on"])
+
+        def on_token(tid: int, _d=dec, _p=pieces) -> None:
+            nonlocal mode
+            piece = smap[tid] if tid in smap else _d.push(tid)
+            _p.append(piece)
+            if mode == "think" and piece == "</think>":
+                on_event("think_end")
+                mode = "text"
+            elif mode == "text" and piece == "<tool_call>":
+                mode = "tool"
+            elif mode == "tool" and piece == "</tool_call>":
+                mode = "text"
+            elif mode != "tool":
+                on_event(mode, piece)
+
+        gen_kw = {
+            **base_kw,
+            "max_tokens": min(args.max_tokens, rem),
+            "frequency_penalty": args.frequency_penalty,
+            "rep_window": args.rep_window,
+            "ensure_token_closure": True,
+            "thinking_budget": st["budget"] if st["think_on"] else None,
+        }
+        n_gen, ttft_ms, tps = await stream_tokens(engine, prompt, on_token, **gen_kw)
+        on_event("step_end", mode == "think")
+        rc, content, calls = split_output("".join(pieces), st["think_on"])
+        msg: dict[str, Any] = {"role": "assistant", "content": content}
+        if rc:
+            msg["reasoning_content"] = rc
+        if calls:
+            msg["tool_calls"] = calls
+        st["msgs"].append(msg)
+        if not calls or not st["tools_on"] or step >= args.max_tool_steps:
+            note = (
+                f"max_tool_steps={args.max_tool_steps}"
+                if calls and st["tools_on"]
+                else ""
+            )
+            on_event("stats", ptoks, n_gen, ttft_ms, tps, note)
+            break
+        for tc in calls:
+            fn, fa = tc["function"]["name"], tc["function"]["arguments"]
+            on_event("tool_call", fn, fa)
+            res = on_tool(fn, fa)
+            on_event("tool_result", res)
+            st["msgs"].append(
+                {"role": "tool", "tool_call_id": tc["id"], "content": res}
+            )
 
 
 def parse_args():
@@ -167,7 +310,7 @@ def parse_args():
     return args
 
 
-async def run_chat(args):
+async def run_chat(args) -> None:
     logging.getLogger("astrai").setLevel(logging.WARNING)
     engine = build_engine(args.model_path, max_seq_len=args.max_seq_len)
     tok = engine.tokenizer
@@ -183,28 +326,49 @@ async def run_chat(args):
         if args.tools
         else (list(DEMO_TOOLS) if args.demo_tools else [])
     )
-    think_on, tools_on = args.enable_thinking, bool(tools)
-    budget: Optional[int] = args.thinking_budget or None
-    msgs: List[Dict[str, Any]] = (
+    sys_msgs = (
         [{"role": "system", "content": args.system_prompt}]
         if args.system_prompt
         else []
     )
+    st = {
+        "msgs": list(sys_msgs),
+        "tools": tools,
+        "think_on": args.enable_thinking,
+        "tools_on": bool(tools),
+        "budget": args.thinking_budget or None,
+    }
+    base_kw = {
+        "temperature": args.temperature,
+        "top_p": args.top_p,
+        "top_k": args.top_k,
+        "do_sample": args.temperature > 0,
+    }
+    ui = TerminalUI()
+    approve = (
+        None
+        if args.auto_approve
+        else (lambda _n, _a: input("  allow? [y/N]: ").strip().lower() in ("y", "yes"))
+    )
 
-    def show_status():
-        b = budget or "unlimited"
-        print(
-            f"{DIM}think={'on' if think_on else 'off'}  "
-            f"tools={'on' if tools_on else 'off'}  "
-            f"budget={b}  msgs={len(msgs)}{RESET}\n"
-        )
+    def status_parts() -> str:
+        parts = [
+            f"ctx={args.max_seq_len}",
+            f"think={'on' if st['think_on'] else 'off'}",
+            f"tools={'on' if st['tools_on'] else 'off'}",
+        ]
+        if st["budget"]:
+            parts.append(f"budget={st['budget']}")
+        return ", ".join(parts)
 
     if args.prompt is None and not args.raw:
         print(
-            f"AstrAI · {args.model_path.name} · {args.max_seq_len} ctx\n"
-            f"{DIM}/think on|off · /tools on|off · /budget <N|0> · /clear · /quit{RESET}"
+            f"AstrAI  ({status_parts()})\n"
+            f"{DIM}  /think   toggle thinking mode\n"
+            f"  /tools   toggle demo tools\n"
+            f"  /clear   clear conversation\n"
+            f"  /quit    exit{RESET}\n"
         )
-        show_status()
 
     try:
         while True:
@@ -217,171 +381,40 @@ async def run_chat(args):
                 if args.prompt is not None:
                     break
                 continue
-
             if not args.raw and args.prompt is None and query.startswith("/"):
                 cmd, _, val = query.partition(" ")
                 cmd, val = cmd.lower(), val.strip().lower()
                 if cmd in ("/quit", "/exit"):
                     break
                 if cmd == "/clear":
-                    msgs = (
-                        [{"role": "system", "content": args.system_prompt}]
-                        if args.system_prompt
-                        else []
-                    )
+                    st["msgs"] = list(sys_msgs)
                 elif cmd == "/think":
-                    think_on = val in ("on", "true", "1", "yes")
+                    st["think_on"] = (
+                        (not st["think_on"])
+                        if not val
+                        else val in ("on", "true", "1", "yes")
+                    )
                 elif cmd == "/tools":
-                    tools_on = val in ("on", "true", "1", "yes")
-                    if tools_on and not tools:
-                        tools = list(DEMO_TOOLS)
-                elif cmd == "/budget":
-                    budget = int(val) if val.isdigit() and int(val) > 0 else None
-                show_status()
+                    st["tools_on"] = (
+                        (not st["tools_on"])
+                        if not val
+                        else val in ("on", "true", "1", "yes")
+                    )
+                    if st["tools_on"] and not st["tools"]:
+                        st["tools"] = list(DEMO_TOOLS)
+                print(f"{DIM}({status_parts()}, msgs={len(st['msgs'])}){RESET}\n")
                 continue
-
             if args.raw:
                 print(query, end="", flush=True)
                 dec = StreamDecoder(tok)
-                async with aclosing(
-                    engine.generate_events(
-                        query,
-                        max_tokens=args.max_tokens,
-                        temperature=args.temperature,
-                        top_p=args.top_p,
-                        top_k=args.top_k,
-                        do_sample=args.temperature > 0,
-                    )
-                ) as st:
-                    async for ch in st:
-                        for tid in ch.delta_token_ids:
-                            print(dec.push(tid), end="", flush=True)
-                print()
-                if args.prompt is not None:
-                    break
-                continue
-
-            msgs.append({"role": "user", "content": query})
-            has_block = False
-            for step in range(args.max_tool_steps + 1):
-                prompt = tok.apply_chat_template(
-                    msgs,
-                    tools=tools if tools_on else None,
-                    enable_thinking=think_on,
-                    tokenize=False,
-                    add_generation_prompt=True,
+                raw_cb = lambda tid, d=dec: print(d.push(tid), end="", flush=True)
+                await stream_tokens(
+                    engine, query, raw_cb, **base_kw, max_tokens=args.max_tokens
                 )
-                ptoks = len(tok.encode(prompt, add_special_tokens=False))
-                rem = args.max_seq_len - ptoks
-                if rem <= 16:
-                    print(
-                        f"{DIM}Context full ({ptoks}/{args.max_seq_len}). /clear{RESET}\n"
-                    )
-                    break
-
-                dec, pieces = StreamDecoder(tok), []
-                in_th, saw_th, th_nl, saw_answer = think_on, False, 0, False
-                in_tc, n_gen, t0 = False, 0, time.perf_counter()
-                if in_th:
-                    if has_block:
-                        print(flush=True)
-                    print(f"{DIM}- thinking", flush=True)
-                    has_block = True
-
-                async with aclosing(
-                    engine.generate_events(
-                        prompt,
-                        max_tokens=min(args.max_tokens, rem),
-                        temperature=args.temperature,
-                        top_p=args.top_p,
-                        top_k=args.top_k,
-                        do_sample=args.temperature > 0,
-                        frequency_penalty=args.frequency_penalty,
-                        rep_window=args.rep_window,
-                        ensure_token_closure=True,
-                        thinking_budget=budget if think_on else None,
-                    )
-                ) as st:
-                    async for ch in st:
-                        for tid in ch.delta_token_ids:
-                            n_gen += 1
-                            piece = smap[tid] if tid in smap else dec.push(tid)
-                            pieces.append(piece)
-                            if in_th:
-                                if piece == "</think>":
-                                    print(f"{RESET}", flush=True)
-                                    in_th = False
-                                else:
-                                    if not saw_th:
-                                        if not piece.strip():
-                                            continue
-                                        saw_th = True
-                                        piece = piece.lstrip("\n")
-                                    stripped = piece.rstrip("\n")
-                                    tail = len(piece) - len(stripped)
-                                    if stripped:
-                                        if th_nl:
-                                            print("\n" * th_nl, end="", flush=True)
-                                            th_nl = 0
-                                        print(stripped, end="", flush=True)
-                                    th_nl += tail
-                            elif piece == "<tool_call>":
-                                in_tc = True
-                            elif piece == "</tool_call>":
-                                in_tc = False
-                            elif not in_tc:
-                                if not saw_answer:
-                                    if not piece.strip():
-                                        continue
-                                    saw_answer = True
-                                    if has_block:
-                                        print(flush=True)
-                                    has_block = True
-                                    print(piece.lstrip("\n"), end="", flush=True)
-                                else:
-                                    print(piece, end="", flush=True)
-
-                if in_th:
-                    print(f"{RESET}", flush=True)
-                elif saw_answer:
-                    print(flush=True)
-                dt = max(time.perf_counter() - t0, 1e-6)
-                stats_line = f"{DIM}{ptoks}+{n_gen} tok · {n_gen / dt:.1f} tok/s{RESET}"
-
-                rc, content, calls = split_output("".join(pieces), think_on)
-                msg: Dict[str, Any] = {"role": "assistant", "content": content}
-                if rc:
-                    msg["reasoning_content"] = rc
-                if calls:
-                    msg["tool_calls"] = calls
-                msgs.append(msg)
-
-                if not calls or not tools_on:
-                    print(f"{stats_line}\n", flush=True)
-                    break
-                if step >= args.max_tool_steps:
-                    print(
-                        f"{stats_line}  {DIM}(max_tool_steps={args.max_tool_steps}){RESET}\n",
-                        flush=True,
-                    )
-                    break
-                for tc in calls:
-                    fn, fa = tc["function"]["name"], tc["function"]["arguments"]
-                    if has_block:
-                        print(flush=True)
-                    has_block = True
-                    print(
-                        f"{DIM}- tool · {fn}({json.dumps(fa, ensure_ascii=False)}){RESET}",
-                        flush=True,
-                    )
-                    res = run_tool(fn, fa, auto_approve=args.auto_approve)
-                    summary = json.dumps(res, ensure_ascii=False)
-                    if len(summary) > 160:
-                        summary = summary[:160] + "..."
-                    print(f"{DIM}  {summary}{RESET}", flush=True)
-                    msgs.append(
-                        {"role": "tool", "tool_call_id": tc["id"], "content": res}
-                    )
+                print()
+            else:
+                on_tool = lambda n, a: execute_tool(n, a, approve=approve)
+                await run_turn(engine, tok, smap, st, query, args, base_kw, ui, on_tool)
             if args.prompt is not None:
                 break
     finally:

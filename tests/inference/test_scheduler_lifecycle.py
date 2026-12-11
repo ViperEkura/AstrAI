@@ -515,3 +515,47 @@ def test_queued_admission_settles_when_the_loop_exits(crash):
     finally:
         resume.set()
         core.stop()
+
+
+def test_cancel_request_drains_on_next_tick_without_lock_starvation():
+    core, _, _ = make_real_scheduler("cpu")
+    in_tick = threading.Event()
+    resume = threading.Event()
+    ticks_after_admit = 0
+    original_tick = core.tick
+
+    def gated_tick():
+        nonlocal ticks_after_admit
+        if core.scheduler.has_requests():
+            ticks_after_admit += 1
+            in_tick.set()
+            assert resume.wait(5)
+        return original_tick()
+
+    core.tick = gated_tick
+    core.start()
+    try:
+        admit = core.enqueue_requests(
+            prompts_ids=[[1, 2]], request_ids=["req-1"], max_tokens=64
+        )
+        assert admit.result(timeout=5) == ["req-1"]
+        assert in_tick.wait(5)
+
+        # Non-blocking cancellation queues without waiting on the tick lock
+        assert core.cancel_request("req-1") is True
+        assert core.cancel_request("req-1") is False
+        assert core.cancel_request("nonexistent") is False
+        resume.set()
+
+        deadline = time.perf_counter() + 5.0
+        while time.perf_counter() < deadline:
+            stats = core.get_stats()
+            if stats["running"] == 0 and stats["cancelled_total"] == 1:
+                break
+            time.sleep(0.005)
+        assert ticks_after_admit == 1
+        assert core.get_stats()["running"] == 0
+        assert core.get_stats()["cancelled_total"] == 1
+    finally:
+        resume.set()
+        core.stop()

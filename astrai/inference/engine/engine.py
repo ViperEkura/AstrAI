@@ -457,7 +457,7 @@ class InferenceEngine:
         return self._core.cuda_graph_enabled
 
     def shutdown(self):
-        self._core.stop()
+        self._core.stop(timeout=10.0)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         gc.collect()

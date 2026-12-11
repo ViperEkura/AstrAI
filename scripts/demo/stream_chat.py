@@ -39,7 +39,6 @@ def _spec(name: str, desc: str, props: dict[str, str], req: list[str]):
 
 
 DEMO_TOOLS = [
-    _spec("list_dir", "List files in a directory.", {"path": "string"}, []),
     _spec(
         "read_file",
         "Read lines from a text file.",
@@ -64,18 +63,8 @@ DEMO_TOOLS = [
 def execute_tool(name: str, a: dict[str, Any], *, approve: ApproveFn | None = None):
     if name in ("write_file", "run_command") and approve and not approve(name, a):
         return {"error": "Rejected by user"}
-    if name == "list_dir":
-        p = Path(str(a.get("path") or ".")).expanduser()
-        if not p.is_dir():
-            return {"error": f"Not a directory: {p}"}
-        out = [f"{x.name}/" if x.is_dir() else x.name for x in sorted(p.iterdir())[:80]]
-        return {"path": str(p.resolve()), "entries": out}
     if name == "read_file":
         p = Path(str(a.get("path", ""))).expanduser()
-        if p.is_dir():
-            return {
-                "error": f"Path is a directory, not a file: {p}. Use list_dir instead."
-            }
         if not p.is_file():
             return {"error": f"File not found: {p}"}
         s = max(1, int(a.get("start_line") or 1))
@@ -88,7 +77,8 @@ def execute_tool(name: str, a: dict[str, Any], *, approve: ApproveFn | None = No
             "content": body,
         }
     if name == "write_file":
-        p, text = Path(str(a.get("path", ""))).expanduser(), str(a.get("content", ""))
+        p = Path(str(a.get("path", ""))).expanduser()
+        text = str(a.get("content", ""))
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
         return {"path": str(p.resolve()), "bytes": len(text.encode("utf-8"))}
@@ -98,15 +88,19 @@ def execute_tool(name: str, a: dict[str, Any], *, approve: ApproveFn | None = No
             return {"error": "Empty command"}
         try:
             r = subprocess.run(
-                cmd, check=False, shell=True, capture_output=True, text=True, timeout=30
+                ["bash", "-c", cmd],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
             )
             return {
                 "returncode": r.returncode,
                 "stdout": r.stdout[:6000],
                 "stderr": r.stderr[:2000],
             }
-        except subprocess.TimeoutExpired:
-            return {"error": "Timed out after 30s"}
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"error": str(exc)}
     return {"error": f"Unknown tool: {name}"}
 
 
@@ -192,26 +186,27 @@ class TerminalUI:
             print(f"{DIM}Context full ({a[0]}/{a[1]}). /clear{RESET}\n")
 
 
-async def stream_tokens(
-    engine, prompt: str, on_token, **kw
-) -> tuple[int, float, float]:
-    n, t0, t1 = 0, time.perf_counter(), None
-    async with aclosing(engine.generate_events(prompt, **kw)) as st:
-        async for ch in st:
-            for tid in ch.delta_token_ids:
-                if t1 is None:
-                    t1 = time.perf_counter()
-                n += 1
-                on_token(tid)
-    t2 = time.perf_counter()
-    if t1 is None:
-        return 0, 0.0, 0.0
-    ttft_ms = (t1 - t0) * 1000.0
-    tps = (n - 1) / max(t2 - t1, 1e-6) if n > 1 else n / max(t2 - t0, 1e-6)
-    return n, ttft_ms, tps
+def stream_tokens(engine, prompt: str, on_token, **kw) -> tuple[int, float, float]:
+    async def _drive() -> tuple[int, float, float]:
+        n, t0, t1 = 0, time.perf_counter(), None
+        async with aclosing(engine.generate_events(prompt, **kw)) as st:
+            async for ch in st:
+                for tid in ch.delta_token_ids:
+                    if t1 is None:
+                        t1 = time.perf_counter()
+                    n += 1
+                    on_token(tid)
+        t2 = time.perf_counter()
+        if t1 is None:
+            return 0, 0.0, 0.0
+        ttft_ms = (t1 - t0) * 1000.0
+        tps = (n - 1) / max(t2 - t1, 1e-6) if n > 1 else n / max(t2 - t0, 1e-6)
+        return n, ttft_ms, tps
+
+    return asyncio.run(_drive())
 
 
-async def run_turn(engine, tok, smap, st, query: str, args, base_kw, on_event, on_tool):
+def run_turn(engine, tok, smap, st, query: str, args, base_kw, on_event, on_tool):
     st["msgs"].append({"role": "user", "content": query})
     on_event("turn")
     for step in range(args.max_tool_steps + 1):
@@ -256,7 +251,7 @@ async def run_turn(engine, tok, smap, st, query: str, args, base_kw, on_event, o
             "ensure_token_closure": True,
             "thinking_budget": st["budget"] if st["think_on"] else None,
         }
-        n_gen, ttft_ms, tps = await stream_tokens(engine, prompt, on_token, **gen_kw)
+        n_gen, ttft_ms, tps = stream_tokens(engine, prompt, on_token, **gen_kw)
         on_event("step_end", mode == "think")
         rc, content, calls = split_output("".join(pieces), st["think_on"])
         msg: dict[str, Any] = {"role": "assistant", "content": content}
@@ -310,7 +305,7 @@ def parse_args():
     return args
 
 
-async def run_chat(args) -> None:
+def run_chat(args) -> None:
     logging.getLogger("astrai").setLevel(logging.WARNING)
     engine = build_engine(args.model_path, max_seq_len=args.max_seq_len)
     tok = engine.tokenizer
@@ -404,17 +399,30 @@ async def run_chat(args) -> None:
                         st["tools"] = list(DEMO_TOOLS)
                 print(f"{DIM}({status_parts()}, msgs={len(st['msgs'])}){RESET}\n")
                 continue
-            if args.raw:
-                print(query, end="", flush=True)
-                dec = StreamDecoder(tok)
-                raw_cb = lambda tid, d=dec: print(d.push(tid), end="", flush=True)
-                await stream_tokens(
-                    engine, query, raw_cb, **base_kw, max_tokens=args.max_tokens
-                )
-                print()
-            else:
-                on_tool = lambda n, a: execute_tool(n, a, approve=approve)
-                await run_turn(engine, tok, smap, st, query, args, base_kw, ui, on_tool)
+            prev_len = len(st["msgs"])
+            try:
+                if args.raw:
+                    print(query, end="", flush=True)
+                    dec = StreamDecoder(tok)
+
+                    def raw_cb(tid: int, d=dec) -> None:
+                        print(d.push(tid), end="", flush=True)
+
+                    stream_tokens(
+                        engine, query, raw_cb, **base_kw, max_tokens=args.max_tokens
+                    )
+                    print()
+                else:
+
+                    def on_tool(n: str, a: dict[str, Any]):
+                        return execute_tool(n, a, approve=approve)
+
+                    run_turn(engine, tok, smap, st, query, args, base_kw, ui, on_tool)
+            except KeyboardInterrupt:
+                st["msgs"] = st["msgs"][:prev_len]
+                print(f"{RESET}\n{DIM}(interrupted){RESET}\n", flush=True)
+                if args.prompt is not None:
+                    break
             if args.prompt is not None:
                 break
     finally:
@@ -422,7 +430,10 @@ async def run_chat(args) -> None:
 
 
 def chat():
-    asyncio.run(run_chat(parse_args()))
+    try:
+        run_chat(parse_args())
+    except KeyboardInterrupt:
+        print()
 
 
 if __name__ == "__main__":

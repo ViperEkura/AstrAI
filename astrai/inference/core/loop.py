@@ -131,6 +131,8 @@ class EngineLoop:
         self.loop_thread = None
         self._lifecycle_lock = threading.Lock()
         self._admissions = deque()
+        self._cancellations = deque()
+        self._pending_cancels = set()
         self._pending = deque()
         self._closing = False
         self._shutdown_failed = False
@@ -198,6 +200,28 @@ class EngineLoop:
         return reply
 
     def cancel_request(self, request_id: str) -> bool:
+        with self._lifecycle_lock:
+            thread = self.loop_thread
+            running = (
+                thread is not None
+                and thread.is_alive()
+                and thread is not threading.current_thread()
+                and not self._closing
+            )
+            if running:
+                if request_id in self._pending_cancels:
+                    return False
+                state = self.scheduler._states.get(request_id)
+                in_admissions = any(
+                    request_id in (kw.get("request_ids") or ())
+                    for kw, _ in self._admissions
+                )
+                if (state is None or state.terminal_emitted) and not in_admissions:
+                    return False
+                self._pending_cancels.add(request_id)
+                self._cancellations.append(request_id)
+                self.scheduler.wake()
+                return True
         with self.lock:
             return self.scheduler.cancel_request(request_id)
 
@@ -441,6 +465,14 @@ class EngineLoop:
                                         raise
                                 else:
                                     reply.set_result(ids)
+                        with self._lifecycle_lock:
+                            cancels = list(self._cancellations)
+                            self._cancellations.clear()
+                        for request_id in cancels:
+                            self.scheduler.cancel_request(request_id)
+                        if cancels:
+                            with self._lifecycle_lock:
+                                self._pending_cancels.difference_update(cancels)
                         work = self.tick()
                     if not work:
                         if self.scheduler.has_requests():
@@ -456,6 +488,8 @@ class EngineLoop:
             with self._lifecycle_lock:
                 self._closing = True
                 admissions, self._admissions = self._admissions, deque()
+                self._cancellations.clear()
+                self._pending_cancels.clear()
             for _, reply in admissions:
                 if reply.set_running_or_notify_cancel():
                     reply.set_exception(

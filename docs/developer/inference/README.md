@@ -60,7 +60,7 @@ classDiagram
 | Runner | Input tensors, model execution, sampling, workspace, graphs and deferred results | Device optimizations do not decide request completion or logical KV release |
 
 The source import direction is **frontend → core → worker → model/cache ABI**;
-all layers can use `types.py` / `interface.py`. `tests/inference/test_layering.py` rejects
+all layers can use `types.py` / `interface.py`. `tests/config/test_layering.py` rejects
 reverse runtime imports. Execution snapshots carry cache slots. The workspace
 binds them to model tensors using the shared pool. See [cache binding](core.md#cache-binding-boundary).
 

@@ -41,12 +41,12 @@ or develop training objectives and execution backends. The
 
 | Area | What you can do |
 | --- | --- |
-| **Data preparation** | Tokenize JSON/JSONL data, configure role-based loss masks, pack sequences and write binary datasets with explicit record boundaries. |
+| **Data preparation** | Tokenize JSON/JSONL data, configure role-based loss masks, pack sequences, write binary datasets with explicit record boundaries, or load prompt JSONL directly for online RL. |
 | **Training** | Run pretraining, SFT, DPO and online GRPO/PPO; accumulate gradients, validate during training and resume from committed checkpoints. |
-| **Optimization and parallelism** | Configure compute, gradient and optimizer-state precision; use CPU optimizer-state offload, DDP/FSDP and supported CP/TP layouts. |
+| **Optimization and parallelism** | Configure compute, gradient and optimizer-state precision; use CPU optimizer-state offload, DDP/FSDP and supported CP/TP/PP layouts. |
 | **Inference** | Generate synchronously or asynchronously, stream text, batch requests continuously and optionally use paged KV allocation with prefix reuse. |
 | **Serving** | Expose OpenAI and Anthropic chat endpoints with streaming responses, or call the Python inference engine directly. |
-| **Evaluation** | Compare checkpoints with MMLU, HumanEval, MBPP, IFEval and other evaluation tools, including perplexity and weight analysis. |
+| **Evaluation** | Run unified four-stage evaluations (GSM8K, HumanEval, MBPP, IFEval, MMLU, HellaSwag, PPL, ROUGE, IFD) with explicit thinking-mode controls and weight analysis. |
 
 Training objectives, datasets, optimizers and schedulers can be selected through
 configuration or extended in Python. Attention and other operations have selectable
@@ -76,10 +76,14 @@ python scripts/demo/download.py
 python scripts/demo/stream_chat.py
 ```
 
-The download is saved to `params/`. Each prompt is independent; press Ctrl+C
-or Ctrl+D to exit. To use another local checkpoint, pass `--model_path /path/to/checkpoint`.
+The download is saved to `params/`. Interactive mode keeps multi-turn history
+with `/think`, `/tools`, `/clear`, and `/quit` commands (or press Ctrl+C /
+Ctrl+D to exit). Pass `--model_path /path/to/checkpoint` for another checkpoint.
 
 ```bash
+# Thinking + built-in demo tools
+python scripts/demo/stream_chat.py --enable-thinking --demo-tools
+
 # Raw continuation (omit --prompt for interactive input)
 python scripts/demo/stream_chat.py --raw --prompt "Once upon a time"
 

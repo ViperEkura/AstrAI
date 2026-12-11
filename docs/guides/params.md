@@ -25,6 +25,7 @@ with `--help` for the complete current option list.
 | `--n_epoch` | Total training epochs | 1 |
 | `--batch_per_device` | Batch size per device | 1 |
 | `--grad_accum_steps` | Gradient accumulation steps between optimizer steps | 1 |
+| `--epoch_tail_policy` | How to handle an incomplete optimizer window at epoch end (`drop`, `flush`) | `drop` |
 | `--loss_backend` | Cross-entropy backend for `seq`/`sft` (`torch` or `cuda_linear_ce`) | `torch` |
 | `--loss_chunk_size` | Token chunk size for `cuda_linear_ce` | 512 |
 
@@ -48,6 +49,9 @@ non-matrix parameters through **AdamW** (`fused=True`).
 | `--muon_momentum` | Muon momentum factor | 0.95 |
 | `--muon_nesterov`, `--no-muon_nesterov` | Enable or disable Nesterov momentum for Muon | enabled |
 | `--muon_ns_steps` | Newton-Schulz iteration steps for Muon | 5 |
+| `--muon_reuse_ns_buffers`, `--no-muon_reuse_ns_buffers` | Reuse Newton-Schulz scratch buffers within each matrix update | disabled |
+| `--muon_ns_kernels`, `--no-muon_ns_kernels` | Use optional symmetric CUDA kernels for eligible Muon NS matrices | disabled |
+| `--muon_ns_batch_size` | Maximum same-shape matrices per optional Muon NS batch | 4 |
 | `--muon_adjust_lr` | Muon LR adjustment strategy (`original`, `match_rms_adamw`) | `match_rms_adamw` |
 
 `nora_nadamw` routes internal `Linear.weight` matrices to **Nora** and
@@ -141,14 +145,19 @@ changing its sampling interval during a full resume is rejected.
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `--dp_size` | Data-parallel replicas; the launcher starts `dp_size × cp_size × tp_size` processes | 1 |
+| `--dp_size` | Data-parallel replicas; total processes = `dp_size × cp_size × tp_size × pp_size` | 1 |
+| `--cp_size` | Context parallelism: shard sequences across contiguous ranks (`seq` pretraining) | 1 |
+| `--tp_size` | Tensor-parallel group size: shards Linear projections over features (attention heads / ffn channels) | 1 |
+| `--pp_size` | Pipeline stages per data replica (`seq` pretraining with `none`/`ddp`) | 1 |
+| `--pp_split_points` | First decoder layer of each subsequent pipeline stage (repeatable) | () |
+| `--pp_checkpoint_counts` | Leading decoder blocks to recompute per pipeline stage (repeatable) | () |
 | `--dp_mode` | Parallel strategy (`none`, `ddp`, `fsdp`) | fsdp |
 | `--device_type` | Device type | cuda |
 | `--start_method` | Multiprocessing start method (`spawn`, `fork`, `forkserver`) | spawn |
 | `--backend` | Distributed training backend | nccl |
+| `--process_group_timeout` | Seconds a stalled collective may block before aborting | None |
 | `--master_addr` | Master node address | localhost |
 | `--master_port` | Master node port | 29500 |
-| `--tp_size` | Tensor-parallel group size: shards Linear projections over features (attention heads / ffn channels) | 1 |
 
 ### Strategy-specific
 
@@ -168,6 +177,7 @@ changing its sampling interval during a full resume is rejected.
 | `--grpo_overlong_max_len` | Optional maximum response length for DAPO soft overlong shaping | None | `grpo`, `online_grpo` |
 | `--grpo_overlong_buffer_len` | Linear penalty window before `grpo_overlong_max_len` | 0 | `grpo`, `online_grpo` |
 | `--grpo_overlong_penalty_scale` | Scale for the soft overlong reward penalty | 1.0 | `grpo`, `online_grpo` |
+| `--moe_aux_loss_coef` | MoE load-balancing auxiliary loss coefficient (`0` disables) | 0.01 | MoE models |
 | `--neftune_alpha` | NEFTune noise alpha (0=disabled, typical: 5.0) | 0.0 | `sft` |
 
 ### Online Rollout
@@ -177,28 +187,40 @@ changing its sampling interval during a full resume is rejected.
 than separate strategy subclasses. `online_ppo` is a dedicated actor-critic
 strategy: a `ValueModel` critic supplies GAE advantages, and its state persists
 as `value_model.pt`/`value_optimizer.pt` checkpoint extras (required for
-resume). These options apply to the online strategies.
-Online strategies require a reward factory. Use `--reward_model module:qualified_name`
-or `training.reward_model` in YAML; Python callers use `TrainConfig.reward_model_fn`.
-Async mode also exposes `--rollout_mode async_round` and repeatable
-`--rollout_devices cuda:N`; see the [rollout example](training.md#configuring-asynchronous-rollout-from-the-cli).
+resume). All online strategies work directly with prompt JSONL files via the
+registered `PromptDataset` and require a reward factory or score function via
+`--reward_model module:qualified_name` or `--reward_model /path/to/verifier.py:compute_score`
+(or `training.reward_model` in YAML; Python callers use `TrainConfig.reward_model_fn`).
+See the [rollout example](training.md#configuring-asynchronous-rollout-from-the-cli).
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `--rollout_interval` | Optimizer steps between rollout refreshes | 512 |
-| `--rollout_max_policy_lag` | Maximum accepted rollout/live policy-version gap (`None` derives `rollout_interval - 1`) | None |
+| `--reward_model` | Reward factory or score function (`module:name` or `path.py:name`) | None |
+| `--rollout_mode` | Rollout execution mode (`sync` colocated/DDP or `async_round` single-node workers) | `sync` |
+| `--rollout_devices` | Indexed logical CUDA devices for `async_round` workers (repeatable) | () |
+| `--rollout_max_policy_lag` | Maximum accepted rollout/live policy-version gap (`async_round` uses `1`) | None |
 | `--rollout_temperature` | Rollout sampling temperature | 0.7 |
 | `--rollout_top_k` | Rollout top-k filtering (`0` disables) | 0 |
 | `--rollout_top_p` | Rollout nucleus sampling threshold | 0.9 |
 | `--rollout_max_tokens` | Maximum generated tokens per response | 1024 |
+| `--rollout_enable_thinking` | Default `enable_thinking` flag passed to `apply_chat_template` | None |
+| `--rollout_thinking_budget` | Optional token budget cap for `<think>` blocks | None |
+| `--rollout_ensure_token_closure`, `--no-rollout_ensure_token_closure` | Force closing open structured tags (e.g. `</think>`) before cutoff | disabled |
 | `--rollout_val_temperature` | Validation rollout temperature (`0` = greedy); unset inherits `rollout_temperature` | None |
 | `--rollout_val_top_p` | Validation top-p; unset inherits `rollout_top_p` | None |
 | `--rollout_val_top_k` | Validation top-k; unset inherits `rollout_top_k` | None |
 | `--rollout_val_max_tokens` | Validation max tokens; unset inherits `rollout_max_tokens` | None |
 | `--rollout_val_group_size` | Validation responses per prompt; unset inherits the strategy's group size | None |
-| `--rollout_device` | Device for the training rollout backend (e.g. `cuda:1`): a frozen replica with its own scheduler/KV pool, synced inside the policy-version lock each step; unset keeps the in-process colocated backend | None |
-| `--rollout_val_device` | Device for a dedicated validation rollout backend; unset shares the training backend | None |
-| `--rollout_pool_seq_len` | Sequence budget per rollout request when sizing the scheduler's KV pool (must cover longest prompt + `rollout_max_tokens`); unset uses the model's `max_position_embeddings` | None |
+| `--rollout_val_thinking_budget` | Validation thinking token budget; unset inherits training | None |
+| `--rollout_val_enable_thinking` | Validation `enable_thinking` flag; unset inherits training | None |
+| `--rollout_pool_seq_len` | Sequence budget per rollout request when sizing the KV pool (longest prompt + `rollout_max_tokens`); unset uses `max_position_embeddings` | None |
+| `--rl_update_epochs` | Learner update epochs per collected rollout round | 1 |
+| `--rl_minibatch_prompts` | Prompts per independent learner update within a round | None |
+| `--gradient_chunked_logprobs`, `--no-gradient_chunked_logprobs` | Recompute training log-probabilities in chunks to reduce memory | disabled |
+| `--async_train_microbatch_prompts` | Prompts per backward pass in an `async_round` learner update | 1 |
+| `--rollout_startup_timeout_s` | Async worker startup timeout (seconds) | 300.0 |
+| `--rollout_worker_timeout_s` | Async generation timeout per round (seconds) | 600.0 |
+| `--rollout_weight_timeout_s` | Async NCCL weight broadcast and ACK timeout (seconds) | 600.0 |
 
 ### Scheduler
 

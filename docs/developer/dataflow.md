@@ -107,9 +107,12 @@ path supplies its own transform; it does not accept a transform override through
 `JsonlStore.load()` requires `transform=` to be passed explicitly for eager mode
 (raises `ValueError` if missing).
 
-Only DPO gets an automatic lazy route from `DatasetFactory`: raw JSONL plus
-`tokenizer_path` installs `dpo_processor` and tokenizes each record in
-`fetch_record`. GRPO does not currently have an automatic lazy processor.
+Only DPO and online RL (`online_grpo`, `online_ppo`, `online_dpo`) get automatic
+lazy routes from `DatasetFactory`: raw DPO JSONL plus `tokenizer_path` installs
+`dpo_processor` and tokenizes each record in `fetch_record`, while online RL
+strategies install `PromptDataset` to stream raw prompt records (`messages`,
+optional `tools`, `enable_thinking`, `ground_truth`, `extra_info`) without
+pre-tokenization. Offline GRPO does not have an automatic lazy processor.
 
 Eager-loaded stores normalize tensors into `Store._data[Dict[str, List[Tensor]]]`
 and `Store._cum[Dict[str, List[int]]]` (cumulative lengths for stream indexing).
@@ -136,6 +139,7 @@ records and processes them in `fetch_record`.
 | `sft` packed records | `sequence`, `loss_mask`, `seq_lengths` | record (`fetch_record`), then `sft_collate_fn` |
 | `dpo` | `chosen`, `rejected`, `chosen_mask`, `rejected_mask` | record (`fetch_record`) |
 | `grpo` | `prompts`, `responses`, `masks`, `rewards` | record (`fetch_record`) |
+| `online_grpo` / `online_ppo` / `online_dpo` | `messages` (+ optional `tools`, `enable_thinking`, `ground_truth`, `extra_info`) | lazy JSONL record (`PromptDataset`), then `prompt_collate_fn` |
 
 Offline DPO `.bin` output supports single and multiple shards with per-record
 offsets. Legacy DPO binary output without offsets requires reprocessing. GRPO
@@ -164,7 +168,8 @@ Record mode (DPO, GRPO and SFT packs with seq_lengths):
 ```
 
 Class hierarchy: `BaseDataset` is the direct base of `SEQDataset`, `SFTDataset`,
-`DPODataset`, and `GRPODataset`. Record access is selected by the dataset and storage metadata.
+`DPODataset`, `GRPODataset`, and `PromptDataset`. Record access is selected by
+the dataset and storage metadata.
 
 `window_size` = max input length, `stride` = step between consecutive samples (defaults to `window_size`, optional). Stream mode uses both for slicing. DPO/GRPO ignore them; SFT record mode
 uses `window_size` to reject oversized packs rather than re-slicing them. `storage_type` defaults to `None` (auto-detect via `detect_format`).

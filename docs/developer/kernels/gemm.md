@@ -205,13 +205,12 @@ when a transposed copy is produced. Quantize also accepts column and matrix
 multipliers, while GEMM's scale inputs still vary only along M/N; scales
 varying along K cannot be folded into its epilogue.
 
-Python layer (two levels): `astrai/extension/kernel/quantize.py` and
-`kernel/gemm.py` are the stateless kernel adapters (`quantize` /
-`quantize_scaled` / `gemm` wrappers, one adapter file per compiled kernel
-module). `astrai/extension/policy/quantization/autocast.py` owns the FP8
+Python layer: `astrai/extension/float8/quantize.py` and
+`astrai/extension/gemm/binding.py` are the stateless kernel adapters (`quantize` /
+`quantize_scaled` / `gemm` wrappers). `astrai/extension/float8/autocast.py` owns the FP8
 strategy: recipes, history / dynamic scaling and `fp8_autocast`. The same quantize
 adapter executes FP8 and int8 casts with caller-provided multipliers.
-FP8 linear is composed in Python (`astrai/extension/policy/quantization/state.py`)
+FP8 linear is composed in Python (`astrai/extension/float8/state.py`)
 on top of stateless C++ primitives (`quantize` / `quantize_scaled` and `gemm` /
 `gemm`). Each `Linear` module owns its `FP8LinearState` (`ScaleRing` +
 version-checked `WeightCast`), and `_FP8LinearFn` executes forward and backward

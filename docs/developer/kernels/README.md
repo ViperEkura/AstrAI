@@ -32,16 +32,16 @@ Additionally, optimized `.cuh` variants with tensor-core MMA (Matrix Multiply-Ac
 
 | Operator | Doc | Kernel module | Python entry |
 |---|---|---|---|
-| SYRK / SYMM | [symmetric.md](symmetric.md) | `csrc/newton_schulz/` | `astrai/extension/backend/newton_schulz.py`; adapter `astrai/extension/kernel/newton_schulz.py` |
-| Muon Newton-Schulz | [muon_ns.md](muon_ns.md) | SYRK/SYMM or Torch | `astrai/extension/backend/newton_schulz.py` |
-| Quantize (FP8 / int8) | [quantize.md](quantize.md) | `csrc/quantize/` (bindings + entry; headers: `csrc/include/`) | `astrai/extension/kernel/quantize.py`; FP8 strategy `astrai/extension/policy/quantization/autocast.py` (`fp8_autocast`, Module-owned `state.py`) |
-| GEMM / Linear (bf16 · fp8 · w8a16 · w8a8) | [gemm.md](gemm.md) | `csrc/gemm/` (headers: `csrc/include/`) | adapter `astrai/extension/kernel/gemm.py` |
-| Attention (decode / paged / split-Q prefill, MMA variants) | [attention.md](attention.md) | `csrc/attention/` (module `attention`; headers: `csrc/include/`) | `astrai/extension/kernel/attention.py`; dispatch `astrai/extension/backend/attention/dispatcher.py` |
-| Gated DeltaNet (chunked fwd prep / fused decode step / bwd output stage) | [attention.md](attention.md) (§GDN) | `csrc/gated_deltanet/` (headers: `csrc/include/`) | `astrai/extension/kernel/gdn.py` |
-| MLA (fused absorbed decode preparation) | [attention.md](attention.md) (§MLA) | `csrc/mla/` (headers: `csrc/include/`) | `astrai/extension/kernel/mla.py` |
-| Rotary embedding | [rotary.md](rotary.md) | `csrc/rotary_emb.cu` | `astrai/extension/kernel/rotary.py`; dispatch `astrai/extension/backend/rotary.py` |
-| SwiGLU | [swiglu.md](swiglu.md) | `csrc/swiglu.cu` | `astrai/extension/kernel/swiglu.py`; dispatch `astrai/extension/backend/swiglu.py` |
-| Cross-entropy | [cross_entropy.md](cross_entropy.md) | `csrc/cross_entropy.cu` | `astrai/extension/kernel/cross_entropy.py`; `astrai/trainer/strategy/supervised.py` |
+| SYRK / SYMM | [symmetric.md](symmetric.md) | `csrc/newton_schulz/` | `astrai/extension/newton_schulz/{ops,binding,plan}.py` |
+| Muon Newton-Schulz | [muon_ns.md](muon_ns.md) | SYRK/SYMM or Torch | `astrai/extension/newton_schulz/ops.py` |
+| Quantize (FP8 / int8) | [quantize.md](quantize.md) | `csrc/quantize/` (bindings + entry; headers: `csrc/include/`) | `astrai/extension/float8/{quantize,autocast,state}.py` (`fp8_autocast`, Module-owned `state.py`) |
+| GEMM / Linear (bf16 · fp8 · w8a16 · w8a8) | [gemm.md](gemm.md) | `csrc/gemm/` (headers: `csrc/include/`) | `astrai/extension/gemm/{binding,plan,autotune}.py` |
+| Attention (decode / paged / split-Q prefill, MMA variants) | [attention.md](attention.md) | `csrc/attention/` (module `attention`; headers: `csrc/include/`) | `astrai/extension/attention/{__init__,cuda,flash,native}.py` |
+| Gated DeltaNet (chunked fwd prep / fused decode step / bwd output stage) | [attention.md](attention.md) (§GDN) | `csrc/gated_deltanet/` (headers: `csrc/include/`) | `astrai/extension/gated_deltanet/{chunk,step,varlen}.py` |
+| MLA (fused absorbed decode preparation) | [attention.md](attention.md) (§MLA) | `csrc/mla/` (headers: `csrc/include/`) | `astrai/extension/mla/{attention,absorb}.py` |
+| Rotary embedding | [rotary.md](rotary.md) | `csrc/rotary_emb.cu` | `astrai/extension/rotary.py` |
+| SwiGLU | [swiglu.md](swiglu.md) | `csrc/swiglu.cu` | `astrai/extension/swiglu.py` |
+| Cross-entropy | [cross_entropy.md](cross_entropy.md) | `csrc/cross_entropy.cu` | `astrai/extension/cross_entropy.py`; `astrai/trainer/strategy/supervised.py` |
 
 Conventions: every operator doc leads with its **math contract** — if the
 contract and the kernel disagree, one of them is a bug, fixed in the same
@@ -519,17 +519,10 @@ manifest. The per-pair/schedule units still emit the kernels for their CUDA
 architecture images; standalone native callers instantiate directly.
 The instantiation macro shares the signature between these build paths.
 
-Check rejected template configurations without GPU
-launches (a C++17 compiler and CUDA element headers are required):
+Check extension family registration and compile the host planners independently:
 
 ```bash
-.venv/bin/python -m pytest tests/extension/test_torch_dispatch.py -q
-```
-
-Check the dependency boundary and compile the host planners independently:
-
-```bash
-.venv/bin/python -m pytest tests/extension/test_csrc_api.py -q
+.venv/bin/python -m pytest tests/extension/test_families.py -q
 g++ -std=c++17 -I csrc/include -fsyntax-only \
     csrc/gemm/plan/planner.cpp csrc/gemm/plan/table.cpp \
     csrc/gemm/plan/builtin.cpp

@@ -99,84 +99,74 @@ for an exact sampling-policy ratio. Validation uses its own decoding settings.
 
 `online_grpo` and `online_dpo` use the respective GRPO and DPO strategies with
 a `RolloutRunner`. The runner renders prompts through the tokenizer chat
-template, generates grouped responses through the inference backend, then scores
-them with a `BaseRewardModel`. It refreshes cached rollouts every
-`rollout_interval` optimizer steps. `online_grpo` carries the sampler's aligned
-behaviour log-probabilities into the loss, so it does not allocate or synchronize
-a separate old-policy model.
+template (forwarding per-sample `tools` and `enable_thinking`), generates
+grouped responses through the inference backend, then scores them with a
+`BaseRewardModel`. Multi-step policy reuse per rollout round is controlled by
+`--rl_update_epochs` and `--rl_minibatch_prompts`. `online_grpo` carries the
+sampler's aligned behaviour log-probabilities into the loss, so it does not
+allocate or synchronize a separate old-policy model.
 
 `online_ppo` is actor-critic PPO on the same rollout pipeline. A `ValueModel`
 critic (backbone warm-started from the policy, zero-initialized value head)
-scores the rollout states; advantages come from GAE(`--ppo_gamma`,
+scores the rollout states; advantages come from GAE (`--ppo_gamma`,
 `--ppo_gae_lambda`) with the terminal reward on each response's last token and
 the reference-KL penalty (k3 estimator, `--grpo_kl_coef`) folded into per-token
 rewards. Advantages and returns are computed once per rollout and pinned on the
-`RolloutResult`, so replayed steps optimize fixed targets. The critic has its
-own optimizer, stepped outside the policy-version lock, and persists as
-`value_model.pt`/`value_optimizer.pt` checkpoint extras — resume without them
-fails loudly, and `scripts/docker/lib/train-common.sh` (via
-`CHECKPOINT_EXTRA_FILES` in `scripts/train.sh`) treats a PPO checkpoint as
-incomplete when they are missing.
+`RolloutResult`. The critic has its own optimizer, stepped outside the
+policy-version lock, and persists as `value_model.pt`/`value_optimizer.pt`
+checkpoint extras — resume without them fails loudly, and
+`scripts/docker/lib/train-common.sh` (via `CHECKPOINT_EXTRA_FILES` in
+`scripts/train.sh`) treats a PPO checkpoint as incomplete when they are missing.
 
 Every successful optimizer step mutates the shared model and advances its
-monotonic `policy_version` under the same generation lock. The scheduler
+monotonic `policy_version` under the backend snapshot boundary. The scheduler
 invalidates reusable KV prefixes before accepting the new version, so an async
 rollout cannot observe partially updated weights under the previous version.
 `RawRollout` and `RolloutResult` retain the version that actually generated
-their behavior log-probabilities, so cached rollout samples remain attributable
-even while later optimizer steps advance the live policy. Results from a future
-version or beyond `rollout_max_policy_lag` are rejected before training. The
-final version check and rollout-cache publication share that policy lock, so a
-concurrent update cannot land between validation and cache insertion.
+their behavior log-probabilities; results from a future version or beyond
+`--rollout_max_policy_lag` are rejected before training.
 
-Online strategies require `TrainConfig.reward_model_fn`. The CLI accepts
-`--reward_model module:qualified_name`, or `training.reward_model` in YAML,
-pointing to a callable reward factory.
+Online strategies work directly with prompt JSONL files (`messages`, plus
+optional `tools`, `enable_thinking`, `ground_truth`, `extra_info`) through the
+registered `PromptDataset` (`--data_root_path prompts.jsonl`), and require a
+reward model via `--reward_model module:qualified_name` or
+`--reward_model /path/to/verifier.py:compute_score` (or `training.reward_model`
+in YAML; Python callers pass `TrainConfig.reward_model_fn`).
 
 ### Rollout backends and validation sampling
 
-For one-learner online GRPO, set `TrainConfig(rollout_mode="async_round",
-rollout_devices=worker_devices, rollout_interval=1,
-rollout_max_policy_lag=1)`, where `worker_devices` contains distinct CUDA
-devices separate from the learner device. The learner holds the trainable
-policy, optimizer and frozen KL reference; each listed device hosts one frozen
-generation process. A round distributes its prompts across the listed workers;
-each worker handles up to `ceil(batch_per_device / len(rollout_devices))`
-prompts. The learner accumulates prompt microbatches
-(`async_train_microbatch_prompts=1`) and steps the optimizer once per round.
-The next round generates while the current round trains, with at most one
-optimizer-version lag; a stale or failed round is never partially trained.
+By default (`--rollout_mode sync`), generation runs in-process on the learner
+model (`ColocatedBackend`, zero weight-copy overhead), with optional DDP
+replicated inference views across multiple GPUs.
 
-Async mode supports one CUDA learner with dense models and `online_grpo`;
-validation is not supported. It is available through both Python configuration
-and the CLI example below. See [async rounds](../developer/trainer/async_round.md)
-for worker startup, NCCL weight transfer, version checks and failure deadlines.
-Synchronous rollout remains the default.
+For single-node overlapped online GRPO, set `--rollout_mode async_round` and
+`--rollout_devices cuda:1 --rollout_devices cuda:2` (distinct CUDA devices
+separate from the learner device, with `rollout_max_policy_lag=1`). The learner
+holds the trainable policy, optimizer and frozen KL reference; each listed
+device hosts one spawned frozen generation worker synchronized over a dedicated
+NCCL channel. A round distributes its prompts across workers (up to
+`ceil(batch_per_device / len(rollout_devices))` prompts per worker); the learner
+accumulates prompt microbatches (`--async_train_microbatch_prompts`) and steps
+the optimizer once per round while the next round generates concurrently.
 
-Where generation physically runs is a *backend* choice
-(`astrai/trainer/backend.py`): by default the scheduler wraps the training
-model object in-process (`ColocatedBackend`, weight updates are free).
-Setting `--rollout_device` builds a frozen replica on the selected device
-with its own scheduler and KV pool; a `P2PCopyPublisher` copies the
-training weights into the replica inside the policy-version lock on every
-optimizer step, so the replica's generations stay version-attributable. The
-copy transfers the full model state at every optimizer step.
+Async mode supports dense models with `online_grpo` and does not support online
+validation; see [async rounds](../developer/trainer/async_round.md) for worker
+startup, NCCL broadcast, version checks and failure deadlines.
 
-The scheduler's KV pool is sized from the model's full
-`max_position_embeddings` by default; `--rollout_pool_seq_len` right-sizes it
-to the true rollout horizon (it must cover the longest prompt plus
-`rollout_max_tokens`). Requests beyond the budget are
-rejected (`prompt_too_long`) rather than silently truncated.
+The scheduler's KV pool is sized from the model's `max_position_embeddings` by
+default; `--rollout_pool_seq_len` right-sizes it to the true rollout horizon
+(longest prompt plus `rollout_max_tokens`). Requests beyond the budget are
+rejected (`prompt_too_long`) rather than silently truncated. Use
+`--rollout_enable_thinking`, `--rollout_thinking_budget`, and
+`--rollout_ensure_token_closure` to control `<think>` generation and forced tag
+closure.
 
-`--rollout_val_device` gives *validation* its own replica, so evaluation
-generation never disturbs the training scheduler's KV pool. Validation
-sampling is decoupled from training via the `rollout_val_*` overrides
-(`--rollout_val_temperature 0` decodes greedily; group size, top-p, top-k,
-and max tokens inherit the training rollout when unset). Online validation
-runs through a `RolloutEvaluator` that reports reward statistics
-(`reward_mean`/`reward_std`/`reward_max`/`response_len_mean`) in the
-`validation` metric events instead of the training RL loss, which is
-degenerate under greedy decoding or `group_size == 1`.
+Validation sampling is decoupled from training via the `rollout_val_*`
+overrides (`--rollout_val_temperature 0` decodes greedily; group size, top-p,
+top-k, max tokens, thinking budget, and `enable_thinking` inherit training
+settings when unset). Online validation runs through `RolloutEvaluator` and
+reports `reward_mean`, `reward_std`, `reward_max`, `response_len_mean`, and
+`truncation_rate` in `validation` metric events.
 
 ## Precision
 
@@ -458,21 +448,23 @@ options remain supported and normalize to these component specs.
 
 ### Configuring asynchronous rollout from the CLI
 
-Use a reward factory import path (`module:qualified_name`) returning your reward
-model. A YAML example for one learner and two rollout workers:
+Use a reward factory or score function (`module:qualified_name` or
+`/path/to/verifier.py:compute_score`). A YAML example for one learner and two
+rollout workers:
 
 ```yaml
 training:
   train_type: online_grpo
   param_path: /path/to/policy
-  data_root_path: /path/to/dataset
+  data_root_path: /path/to/prompts.jsonl
   dp_mode: none
   rollout_mode: async_round
   rollout_devices: [cuda:1, cuda:2]
-  rollout_interval: 1
   rollout_max_policy_lag: 1
   group_size: 4
-  reward_model: my_rewards:make_reward
+  reward_model: /path/to/verifier.py:compute_score
+  rollout_enable_thinking: true
+  rollout_ensure_token_closure: true
   rollout_startup_timeout_s: 300
   rollout_worker_timeout_s: 600
   rollout_weight_timeout_s: 600

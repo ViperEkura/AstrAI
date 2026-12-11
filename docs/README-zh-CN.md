@@ -40,12 +40,12 @@ AstrAI 是基于 PyTorch 的数据处理、模型训练、检查点评测和推�
 
 | 领域 | 可以做什么 |
 | --- | --- |
-| **数据处理** | 对 JSON/JSONL 数据分词，配置按角色监督的 loss mask，打包序列，并保存带有明确记录边界的二进制数据集。 |
+| **数据处理** | 对 JSON/JSONL 数据分词，配置按角色监督的 loss mask，打包序列并保存带记录边界的二进制数据集，或直接为在线 RL 加载 prompt JSONL。 |
 | **训练** | 运行预训练、SFT、DPO 和在线 GRPO/PPO，支持梯度累积、训练中验证，以及从已提交状态的检查点恢复。 |
-| **优化与并行** | 分别配置计算、梯度和优化器状态精度，使用优化器状态 CPU 卸载、DDP/FSDP，以及受支持的 CP/TP 并行配置。 |
+| **优化与并行** | 分别配置计算、梯度和优化器状态精度，使用优化器状态 CPU 卸载、DDP/FSDP，以及受支持的 CP/TP/PP 并行配置。 |
 | **推理** | 同步或异步生成、流式输出、连续批处理，并可选用分页 KV 分配与前缀复用。 |
 | **服务** | 提供 OpenAI 和 Anthropic 聊天接口及流式响应，也可以直接调用 Python 推理引擎。 |
-| **评测** | 使用 MMLU、HumanEval、MBPP、IFEval 等工具对比检查点，也可计算困惑度和分析权重。 |
+| **评测** | 基于四阶段评测管线运行 GSM8K、HumanEval、MBPP、IFEval、MMLU、HellaSwag、PPL、ROUGE、IFD 等评测，支持显式思考模式控制与权重分析。 |
 
 训练目标、数据集、优化器和学习率调度器可以通过配置选择，也可以在 Python 中扩展。
 Attention 等算子提供可选择的 Torch 和加速后端；模块边界与扩展入口见[架构说明](developer/architecture.md)。
@@ -70,10 +70,12 @@ python scripts/demo/download.py
 python scripts/demo/stream_chat.py
 ```
 
-下载文件保存在 `params/`。每次提问独立处理，按 Ctrl+C 或 Ctrl+D 退出。
-使用其他本地检查点时，传入 `--model_path /path/to/checkpoint`。
+下载文件保存在 `params/`。交互模式保留多轮对话历史，支持 `/think`、`/tools`、`/clear`、`/quit` 命令（或按 Ctrl+C / Ctrl+D 退出）。使用其他本地检查点时，传入 `--model_path /path/to/checkpoint`。
 
 ```bash
+# 开启思考模式与内置演示工具
+python scripts/demo/stream_chat.py --enable-thinking --demo-tools
+
 # 原始文本续写（省略 --prompt 则交互输入）
 python scripts/demo/stream_chat.py --raw --prompt "很久很久以前"
 

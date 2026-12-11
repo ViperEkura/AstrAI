@@ -105,8 +105,8 @@ classDiagram
     }
     namespace Rollout {
         class RolloutRunner
+        class RolloutGenerator
         class RolloutEvaluator
-        class WeightPublisher
     }
     namespace CallbacksAndPersistence {
         class MetricCallback
@@ -124,8 +124,8 @@ classDiagram
     Trainer --> BaseExecutor : backward and synchronization
     TrainContext *-- RolloutRunner : sync or async generation
     TrainContext *-- RolloutEvaluator : online validation
-    Trainer --> RolloutRunner : collect and publish
-    RolloutRunner --> WeightPublisher : copy replicas inside version lock
+    Trainer --> RolloutRunner : collect and apply_weight_update
+    RolloutRunner --> RolloutGenerator : generate and score groups
     Trainer --> Optimizer : actor update
     Trainer --> LRScheduler : advance after update
     Trainer --> MetricCallback : pre-update hook

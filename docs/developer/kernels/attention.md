@@ -251,7 +251,7 @@ run inference:
 | `recurrent_gated_delta_rule_step` | single token | `GDN.decode_step` |
 
 The chunked operator and the decode step are both extension operators
-(`astrai/extension/backend/gdn.py`, family `gdn`): `chunk_gated_delta_rule` only
+(`astrai/extension/gated_deltanet/`, family `gdn`): `chunk_gated_delta_rule` only
 forwards to `gdn_chunk`, and `recurrent_gated_delta_rule_step` only forwards to
 `gdn_step`, so either call is served by the CUDA kernels or by the float32
 reference depending on the selection and the tensors. The full-sequence
@@ -298,11 +298,10 @@ a paged state pool or ReplaySSM-style decode bandwidth reduction.
 
 `csrc/gated_deltanet/` holds the kernels that had to be CUDA. The module
 is `gated_deltanet` and exposes `gated_deltanet_fwd` and `gated_deltanet_bwd`; the
-Python wrappers live in `astrai/extension/kernel/gdn.py`, where `gdn_fwd` mirrors the
-entry point it calls.
+Python wrappers live in `astrai/extension/gated_deltanet/chunk.py` and `step.py`.
 
-The operator that selects between them is
-`astrai/extension/backend/gdn.py`: `gdn_chunk` dispatches to `_torch_chunked` or
+The operator dispatch lives in `astrai/extension/gated_deltanet/chunk.py`:
+`gdn_chunk` dispatches to `_torch_chunked` or
 `_cuda_chunked` under the usual `gdn` family, and both run the shared
 `chunk_from_prepared` body. The kernel path therefore changes only how the
 inputs arrive (prepared and head-major instead of raw), never the arithmetic —
@@ -400,7 +399,7 @@ backward kernel; a separate backward wrapper is unnecessary.
 
 ## Multi-head Latent Attention (MLA)
 
-`astrai/extension/backend/mla.py` owns the family. The attention call itself is
+`astrai/extension/mla/attention.py` and `astrai/extension/mla/absorb.py` own the family. The attention call itself is
 torch's scaled dot product attention and nothing else: a fused absorbed-decode
 kernel was written and measured at 0.4x-1.2x of SDPA, so it was dropped rather
 than kept behind a flag. What *is* native is the preparation an absorbed decode

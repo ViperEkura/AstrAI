@@ -50,14 +50,19 @@ imports are described in [HF files](developer/huggingface.md).
 
 ```bash
 python scripts/demo/stream_chat.py
-# Type your message after >>, press Ctrl+C or Ctrl+D to exit
+# Or enable thinking and built-in demo tools:
+python scripts/demo/stream_chat.py --enable-thinking --demo-tools
 ```
 
-This starts a single-turn interactive prompt loop with streaming output. Each prompt is independent; conversation history is not retained.
+This starts a multi-turn interactive terminal session with streaming output,
+TTFT/throughput stats, and slash commands (`/think on|off`, `/tools on|off`,
+`/clear`, `/quit`). Pass `--raw` for plain single-turn continuation without a
+chat template, or `--prompt "..."` for one-shot generation.
 
 The demo defaults to a 4096-token total context and at most 2048 generated
-tokens. Its frequency penalty is 0.5 for chat and 0 for `--raw`; pass
-`--frequency_penalty 0` explicitly to disable it in chat mode.
+tokens. Pass `--thinking-budget N` to cap `<think>` tokens and
+`--frequency_penalty 0` to disable the default chat frequency penalty (`0.5`;
+`0` in `--raw` mode).
 
 ### Start an HTTP Server
 
@@ -148,16 +153,24 @@ all CLI options.
 
 ## 6. Evaluate
 
-HumanEval and MMLU download their benchmark data through HuggingFace
-`datasets`, which is not part of the base install:
+Generative benchmarks (`evaluate_gsm8k.py`, `evaluate_humaneval.py`,
+`evaluate_mbpp.py`, `evaluate_ifeval.py`) share unified `--param_path`,
+`--data_path`, `--output`, and `--thinking {on,off}` flags. MMLU downloads its
+benchmark data through HuggingFace `datasets` (optional dependency):
 
 ```bash
 pip install datasets
 ```
 
 ```bash
-# HumanEval (code generation, auto-downloads dataset)
-python scripts/eval/evaluate_humaneval.py --param_path ./params --num_samples 20
+# GSM8K (math, direct or --thinking on)
+python scripts/eval/evaluate_gsm8k.py \
+    --param_path ./params --data_path ./gsm8k --output results/gsm8k.json
+
+# HumanEval (code generation)
+python scripts/eval/evaluate_humaneval.py \
+    --param_path ./params --data_path ./humaneval.jsonl \
+    --output results/humaneval.json --num_samples 20
 
 # MMLU (knowledge, auto-downloads dataset)
 python scripts/eval/evaluate_mmlu.py --param_path ./params --n_shot 5

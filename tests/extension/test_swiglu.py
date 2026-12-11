@@ -95,3 +95,24 @@ def test_unaligned_contiguous_view_uses_scalar_kernel():
     torch.testing.assert_close(output.float(), reference, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(grad_up.float(), ref_grad_up, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(grad_gate.float(), ref_grad_gate, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("up_grad,gate_grad", [(True, False), (False, True)])
+def test_partial_requires_grad_and_no_grad(up_grad, gate_grad):
+    torch.manual_seed(34)
+    up = torch.randn(32, 128, device="cuda", dtype=torch.bfloat16).requires_grad_(
+        up_grad
+    )
+    gate = torch.randn(32, 128, device="cuda", dtype=torch.bfloat16).requires_grad_(
+        gate_grad
+    )
+    with op_backend(swiglu="cuda"):
+        out = swiglu(up, gate)
+    out.sum().backward()
+    assert (up.grad is not None) is up_grad
+    assert (gate.grad is not None) is gate_grad
+
+    with torch.no_grad():
+        out_ng = fused_swiglu(up, gate)
+    assert not out_ng.requires_grad and out_ng.grad_fn is None

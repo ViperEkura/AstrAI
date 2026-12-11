@@ -179,8 +179,16 @@ class _CMakeBuildExt(_build_ext):
         # options.cmake applies its memory-bounded formula, then reuse the
         # resolved ASTRAI_JOBS for `cmake --build`.
         env = dict(os.environ)
-        if (nvcc := _find_nvcc()) and not env.get("CUDACXX"):
-            env["CUDACXX"] = nvcc
+        nvcc = env.get("CUDACXX") or _find_nvcc()
+        if nvcc:
+            env.setdefault("CUDACXX", nvcc)
+            resolved_nvcc = shutil.which(nvcc) or nvcc
+            toolkit_root = Path(resolved_nvcc).resolve().parent.parent
+            if (
+                not env.get("CUDAToolkit_ROOT")
+                and (toolkit_root / "include" / "cuda_runtime.h").is_file()
+            ):
+                cfg.append(f"-DCUDAToolkit_ROOT={toolkit_root}")
         subprocess.run(cfg, check=True, env=env)
         build_env = dict(env)
         build_env["CMAKE_BUILD_PARALLEL_LEVEL"] = (
@@ -219,17 +227,24 @@ class _CMakeBuildExt(_build_ext):
 
 
 def _find_nvcc():
-    """nvcc path: PATH first, then the standard toolkit locations."""
+    """nvcc path: PATH first, then active Python env, bundled cu*, and standard locations."""
+    nvcc_name = "nvcc.exe" if os.name == "nt" else "nvcc"
     nvcc = shutil.which("nvcc")
     if nvcc:
         return nvcc
-    for root in (
-        os.environ.get("CUDA_HOME"),
-        os.environ.get("CUDA_PATH"),
-        "/usr/local/cuda",
-    ):
-        if root and (Path(root) / "bin" / "nvcc").is_file():
-            return str(Path(root) / "bin" / "nvcc")
+    venv_nvcc = Path(sys.executable).parent / nvcc_name
+    if venv_nvcc.is_file():
+        return str(venv_nvcc)
+    roots = [os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH")]
+    torch_cuda = _torch_cuda_version()
+    torch_home = _torch_prefix()
+    if torch_home and torch_cuda:
+        major = torch_cuda.split(".", 1)[0]
+        roots.append(str(Path(torch_home).parent / "nvidia" / f"cu{major}"))
+    roots.append("/usr/local/cuda")
+    for root in roots:
+        if root and (Path(root) / "bin" / nvcc_name).is_file():
+            return str(Path(root) / "bin" / nvcc_name)
     return None
 
 

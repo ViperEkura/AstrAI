@@ -336,3 +336,24 @@ def test_compacted_projection_large_irregular_shape(dtype):
     ):
         error = (grad.float() - ref.float()).norm() / ref.float().norm()
         assert error < (0.008 if dtype == torch.bfloat16 else 1e-5)
+
+
+@pytest.mark.cuda
+@skip_no_ce
+def test_no_grad_skips_gradient_allocation():
+    x = torch.randn(2048, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(
+        32000, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    y = torch.randint(32000, (2048,), device="cuda")
+
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    with torch.no_grad():
+        loss = linear_cross_entropy(x, w, y, chunk_size=256)
+    torch.cuda.synchronize()
+    peak_delta = torch.cuda.max_memory_allocated() - baseline
+    # Saved FP32 dw_raw alone would be 32000 * 1024 * 4 = 128 MiB.
+    assert not loss.requires_grad and loss.grad_fn is None
+    assert peak_delta < 64 * 1024 * 1024

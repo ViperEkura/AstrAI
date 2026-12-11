@@ -1,11 +1,12 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/ATen.h>
+#include <torch/autograd.h>
 #include <torch/library.h>
 #include <torch/types.h>
 
 #include <algorithm>
 #include <cstdint>
-#include <vector>
+#include <tuple>
 
 #include <utils/launch.cuh>
 
@@ -92,9 +93,7 @@ bool vector_aligned(const torch::Tensor& a, const torch::Tensor& b,
              reinterpret_cast<uintptr_t>(c.data_ptr())) & mask) == 0;
 }
 
-}  // namespace
-
-torch::Tensor swiglu(torch::Tensor up, torch::Tensor gate) {
+torch::Tensor swiglu_forward(const torch::Tensor& up, const torch::Tensor& gate) {
     check_inputs(up, gate);
     const at::cuda::OptionalCUDAGuard guard(device_of(up));
     auto out = torch::empty_like(up);
@@ -119,8 +118,9 @@ torch::Tensor swiglu(torch::Tensor up, torch::Tensor gate) {
     return out;
 }
 
-std::vector<torch::Tensor> swiglu_backward(torch::Tensor grad, torch::Tensor up,
-                                           torch::Tensor gate) {
+std::tuple<torch::Tensor, torch::Tensor> swiglu_backward(const torch::Tensor& grad,
+                                                         const torch::Tensor& up,
+                                                         const torch::Tensor& gate) {
     check_inputs(up, gate);
     TORCH_CHECK(grad.is_cuda() && grad.device() == up.device() &&
                     grad.scalar_type() == up.scalar_type() &&
@@ -153,25 +153,58 @@ std::vector<torch::Tensor> swiglu_backward(torch::Tensor grad, torch::Tensor up,
     return {grad_up, grad_gate};
 }
 
-#include <tuple>
+}  // namespace
 
-namespace {
+struct SwiGLUAutograd : public torch::autograd::Function<SwiGLUAutograd> {
+    static torch::Tensor forward(torch::autograd::AutogradContext* ctx,
+                                 const torch::Tensor& up,
+                                 const torch::Tensor& gate) {
+        const bool need_up = up.requires_grad();
+        const bool need_gate = gate.requires_grad();
+        ctx->saved_data["need_up"] = need_up;
+        ctx->saved_data["need_gate"] = need_gate;
+        at::AutoDispatchBelowADInplaceOrView guard;
+        auto out = swiglu_forward(up, gate);
+        ctx->save_for_backward({up, gate});
+        return out;
+    }
 
-std::tuple<torch::Tensor, torch::Tensor> swiglu_backward_op(torch::Tensor grad,
-                                                            torch::Tensor up,
-                                                            torch::Tensor gate) {
-    auto out = swiglu_backward(grad, up, gate);
-    return {std::move(out[0]), std::move(out[1])};
+    static torch::autograd::variable_list backward(
+        torch::autograd::AutogradContext* ctx,
+        torch::autograd::variable_list grad_outputs) {
+        auto saved = ctx->get_saved_variables();
+        const bool need_up = ctx->saved_data["need_up"].toBool();
+        const bool need_gate = ctx->saved_data["need_gate"].toBool();
+        at::AutoDispatchBelowADInplaceOrView guard;
+        auto [grad_up, grad_gate] =
+            swiglu_backward(grad_outputs[0].contiguous(), saved[0], saved[1]);
+        return {
+            need_up ? grad_up : torch::Tensor(),
+            need_gate ? grad_gate : torch::Tensor(),
+        };
+    }
+};
+
+torch::Tensor swiglu_cuda(const torch::Tensor& up, const torch::Tensor& gate) {
+    return swiglu_forward(up, gate);
 }
 
-} // namespace
+torch::Tensor swiglu_autograd(const torch::Tensor& up, const torch::Tensor& gate) {
+    if (!at::GradMode::is_enabled() || (!up.requires_grad() && !gate.requires_grad())) {
+        at::AutoDispatchBelowADInplaceOrView guard;
+        return swiglu_forward(up, gate);
+    }
+    return SwiGLUAutograd::apply(up, gate);
+}
 
 TORCH_LIBRARY_FRAGMENT(astrai, m) {
     m.def("swiglu(Tensor up, Tensor gate) -> Tensor");
-    m.def("swiglu_backward(Tensor grad, Tensor up, Tensor gate) -> (Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(astrai, CUDA, m) {
-    m.impl("swiglu", &swiglu);
-    m.impl("swiglu_backward", &swiglu_backward_op);
+    m.impl("swiglu", &swiglu_cuda);
+}
+
+TORCH_LIBRARY_IMPL(astrai, Autograd, m) {
+    m.impl("swiglu", &swiglu_autograd);
 }

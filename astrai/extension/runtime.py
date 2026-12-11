@@ -26,13 +26,9 @@ _LIB_DIR = os.path.dirname(__file__)
 
 _REQUIRED_OPS: Dict[str, Tuple[str, ...]] = {
     "attention": ("attention", "attention_varlen", "attention_with_kvcache"),
-    "rotary_emb": ("rotary_emb", "rotary_emb_backward"),
-    "swiglu": ("swiglu", "swiglu_backward"),
-    "cross_entropy": (
-        "linear_cross_entropy",
-        "linear_ce_forward",
-        "linear_ce_backward",
-    ),
+    "rotary_emb": ("rotary_emb",),
+    "swiglu": ("swiglu",),
+    "cross_entropy": ("linear_cross_entropy",),
     "gated_deltanet": (
         "gated_deltanet_fwd",
         "gated_deltanet_step",

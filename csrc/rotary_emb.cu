@@ -1,6 +1,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_bf16.h>
 #include <ATen/ATen.h>
+#include <torch/autograd.h>
 #include <torch/library.h>
 #include <torch/types.h>
 
@@ -91,9 +92,8 @@ __global__ void rotary_emb_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
-}  // namespace
-
-torch::Tensor rotary_emb(torch::Tensor x, torch::Tensor freqs_cis) {
+template <bool inverse>
+torch::Tensor launch_rotary(const torch::Tensor& x, const torch::Tensor& freqs_cis) {
     const auto geometry = check_inputs(x, freqs_cis);
     const at::cuda::OptionalCUDAGuard guard(device_of(x));
     auto out = torch::empty(x.sizes(), x.options());
@@ -104,7 +104,7 @@ torch::Tensor rotary_emb(torch::Tensor x, torch::Tensor freqs_cis) {
     const int grid = std::min((work + 255) / 256, 2048);
     const int seq_len = x.dim() == 4 ? static_cast<int>(x.size(1)) : 0;
     const auto stream = at::cuda::getCurrentCUDAStream();
-    rotary_emb_kernel<false><<<grid, 256, 0, stream>>>(
+    rotary_emb_kernel<inverse><<<grid, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
         freqs_cis.data_ptr<float>(),
         reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
@@ -114,33 +114,60 @@ torch::Tensor rotary_emb(torch::Tensor x, torch::Tensor freqs_cis) {
     return out;
 }
 
-torch::Tensor rotary_emb_backward(torch::Tensor grad, torch::Tensor freqs_cis) {
-    const auto geometry = check_inputs(grad, freqs_cis);
-    const at::cuda::OptionalCUDAGuard guard(device_of(grad));
-    auto grad_x = torch::empty(grad.sizes(), grad.options());
-    if (grad.numel() == 0)
-        return grad_x;
+torch::Tensor rotary_forward(const torch::Tensor& x, const torch::Tensor& freqs_cis) {
+    return launch_rotary<false>(x, freqs_cis);
+}
 
-    const int work = geometry.tokens * geometry.heads * (geometry.dim / 4);
-    const int grid = std::min((work + 255) / 256, 2048);
-    const int seq_len = grad.dim() == 4 ? static_cast<int>(grad.size(1)) : 0;
-    const auto stream = at::cuda::getCurrentCUDAStream();
-    rotary_emb_kernel<true><<<grid, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(grad.data_ptr()),
-        freqs_cis.data_ptr<float>(),
-        reinterpret_cast<__nv_bfloat16*>(grad_x.data_ptr()),
-        geometry.tokens, geometry.heads, geometry.dim, seq_len,
-        grad.stride(0), grad.stride(1), grad.stride(-2));
-    ASTRAI_LAUNCH_CHECK();
-    return grad_x;
+torch::Tensor rotary_backward(const torch::Tensor& grad, const torch::Tensor& freqs_cis) {
+    return launch_rotary<true>(grad, freqs_cis);
+}
+
+}  // namespace
+
+struct RotaryEmbAutograd : public torch::autograd::Function<RotaryEmbAutograd> {
+    static torch::Tensor forward(torch::autograd::AutogradContext* ctx,
+                                 const torch::Tensor& x,
+                                 const torch::Tensor& freqs_cis) {
+        TORCH_CHECK(!freqs_cis.requires_grad(),
+                    "CUDA rotary does not support freqs_cis gradients");
+        at::AutoDispatchBelowADInplaceOrView guard;
+        auto out = rotary_forward(x, freqs_cis);
+        ctx->save_for_backward({freqs_cis});
+        return out;
+    }
+
+    static torch::autograd::variable_list backward(
+        torch::autograd::AutogradContext* ctx,
+        torch::autograd::variable_list grad_outputs) {
+        auto saved = ctx->get_saved_variables();
+        at::AutoDispatchBelowADInplaceOrView guard;
+        auto grad = grad_outputs[0].stride(-1) == 1 ? grad_outputs[0]
+                                                    : grad_outputs[0].contiguous();
+        auto grad_x = rotary_backward(grad, saved[0]);
+        return {grad_x, torch::Tensor()};
+    }
+};
+
+torch::Tensor rotary_emb_cuda(const torch::Tensor& x, const torch::Tensor& freqs_cis) {
+    return rotary_forward(x, freqs_cis);
+}
+
+torch::Tensor rotary_emb_autograd(const torch::Tensor& x, const torch::Tensor& freqs_cis) {
+    if (!at::GradMode::is_enabled() || (!x.requires_grad() && !freqs_cis.requires_grad())) {
+        at::AutoDispatchBelowADInplaceOrView guard;
+        return rotary_forward(x, freqs_cis);
+    }
+    return RotaryEmbAutograd::apply(x, freqs_cis);
 }
 
 TORCH_LIBRARY_FRAGMENT(astrai, m) {
     m.def("rotary_emb(Tensor x, Tensor freqs_cis) -> Tensor");
-    m.def("rotary_emb_backward(Tensor grad, Tensor freqs_cis) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(astrai, CUDA, m) {
-    m.impl("rotary_emb", &rotary_emb);
-    m.impl("rotary_emb_backward", &rotary_emb_backward);
+    m.impl("rotary_emb", &rotary_emb_cuda);
+}
+
+TORCH_LIBRARY_IMPL(astrai, Autograd, m) {
+    m.impl("rotary_emb", &rotary_emb_autograd);
 }

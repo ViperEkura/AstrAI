@@ -169,7 +169,6 @@ class RolloutConfig(BaseConfig):
     """Online RL rollout sampling, worker layout, and update settings."""
 
     mode: str = "sync"
-    interval: int = 512
     max_policy_lag: Optional[int] = None
     temperature: float = 0.7
     top_k: int = 0
@@ -187,9 +186,7 @@ class RolloutConfig(BaseConfig):
     val_group_size: Optional[int] = None
     val_thinking_budget: Optional[int] = None
     pool_seq_len: Optional[int] = None
-    device: Optional[str] = None
     devices: List[str] = field(default_factory=list)
-    val_device: Optional[str] = None
     worker_timeout_s: float = 600.0
     startup_timeout_s: float = 300.0
     weight_timeout_s: float = 600.0
@@ -205,7 +202,6 @@ class RolloutConfig(BaseConfig):
         return v
 
     @field_validator(
-        "interval",
         "max_tokens",
         "thinking_budget",
         "dynamic_sampling_max_retries",
@@ -250,12 +246,6 @@ class RolloutConfig(BaseConfig):
     )
     def _validate_non_negative(cls, v, info: ValidationInfo):
         return _check_non_negative(v, info.field_name)
-
-    @field_validator("device", "val_device")
-    def _validate_device(cls, v: Optional[str]) -> Optional[str]:
-        if v is not None and not v.strip():
-            raise ValueError("rollout device must be a device string or None")
-        return v
 
     def val_overrides(self) -> Dict[str, Any]:
         """Only the validation sampling fields explicitly set by the user."""
@@ -473,16 +463,9 @@ class TrainConfig(BaseConfig):
                 )
             if p.tp_size != 1 or p.cp_size != 1:
                 raise ValueError("async_round does not support TP or CP")
-            if r.device is not None or r.val_device is not None:
-                raise ValueError(
-                    "async_round uses rollout_devices, not rollout_device "
-                    "or rollout_val_device"
-                )
             r.devices = list(resolve_rollout_devices(r.devices, p.nprocs))
-            if r.interval != 1 or r.rl_update_epochs != 1:
-                raise ValueError(
-                    "async_round requires rollout_interval=1 and rl_update_epochs=1"
-                )
+            if r.rl_update_epochs != 1:
+                raise ValueError("async_round requires rl_update_epochs=1")
             if r.rl_minibatch_prompts is not None or self.grad_accum_steps != 1:
                 raise ValueError(
                     "async_round uses async_train_microbatch_prompts and "
@@ -513,13 +496,5 @@ class TrainConfig(BaseConfig):
                     f"dp_mode='ddp', got {p.dp_mode!r}: each rank "
                     f"needs a replicated inference view that can run a different "
                     f"number of rollout forwards without distributed collectives"
-                )
-            if r.max_policy_lag is not None and r.max_policy_lag < r.interval - 1:
-                raise ValueError(
-                    f"rollout_max_policy_lag={r.max_policy_lag} "
-                    f"cannot be below rollout_interval - 1 = "
-                    f"{r.interval - 1}: the replay cache reuses "
-                    f"rollouts up to that lag, so a tighter bound guarantees "
-                    f"a fatal RolloutVersionError mid-training"
                 )
         return self

@@ -1,6 +1,5 @@
 """Generate grouped responses through the shared inference backend."""
 
-import threading
 from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
@@ -35,27 +34,15 @@ class RolloutGenerator:
             if output_device is not None
             else getattr(backend, "device", None)
         )
-        self._weight_lock = threading.RLock()
 
     @property
     def policy_version(self) -> int:
         return self.backend.policy_version
 
-    def update_weights(self, policy_version: int) -> int:
-        with self._weight_lock:
-            return self.backend.update_weights(policy_version)
-
     def apply_weight_update(
         self, policy_version: Optional[int], update: Callable[[int], T]
     ) -> T:
-        with self._weight_lock:
-            return self.backend.apply_weight_update(policy_version, update)
-
-    def with_policy_snapshot(self, inspect: Callable[[int], T]) -> T:
-        if not callable(inspect):
-            raise TypeError("inspect must be callable")
-        with self._weight_lock:
-            return self.backend.with_policy_snapshot(inspect)
+        return self.backend.apply_weight_update(policy_version, update)
 
     @torch.no_grad()
     def generate(
@@ -66,10 +53,9 @@ class RolloutGenerator:
         seeds: Optional[List[int]] = None,
     ) -> RawRollout:
         effective = self.params if params is None else params
-        with self._weight_lock:
-            return self.backend.with_policy_snapshot(
-                lambda version: self._generate_eval(batch, version, effective, seeds)
-            )
+        return self.backend.with_policy_snapshot(
+            lambda version: self._generate_eval(batch, version, effective, seeds)
+        )
 
     def _generate_eval(
         self,

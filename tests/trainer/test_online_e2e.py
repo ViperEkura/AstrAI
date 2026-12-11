@@ -77,7 +77,6 @@ def _online_config(env, *, dataset_length=4, **overrides):
         device_type=env["device"],
         dp_mode="none",
         strategy_kwargs={"clip_eps": 0.2, "kl_coef": 0.01, "group_size": 2},
-        rollout_interval=1,
         rollout_temperature=1.0,
         rollout_top_k=0,
         rollout_top_p=1.0,
@@ -241,25 +240,6 @@ def test_configured_rollout_metrics_reduce_and_resume(online_env, tmp_path):
     assert [row["experiment/all_wrong_rate"] for row in published] == [1 / 3, 1 / 3]
 
 
-def test_online_config_rejects_contradictory_policy_lag(online_env):
-    """rollout_max_policy_lag below rollout_interval - 1 guarantees a fatal
-    RolloutVersionError mid-training; it must fail at config time instead."""
-    with pytest.raises(ValueError, match="rollout_max_policy_lag=0"):
-        _online_config(online_env, rollout_interval=3, rollout_max_policy_lag=0)
-
-    # lag == interval - 1 (including the derived default) stays valid.
-    config = _online_config(online_env, rollout_interval=3, rollout_max_policy_lag=2)
-    assert config.rollout.max_policy_lag == 2
-    config = _online_config(online_env, rollout_interval=3)
-    assert config.rollout.max_policy_lag is None
-
-    # Offline strategies never consult the rollout window.
-    config = _online_config(
-        online_env, strategy="sft", rollout_interval=3, rollout_max_policy_lag=0
-    )
-    assert config.rollout.max_policy_lag == 0
-
-
 def test_rollout_val_overrides_drop_unset_fields(online_env):
     """Only explicitly set validation fields enter the replace() dict."""
     config = _online_config(online_env, rollout_val_temperature=0.0)
@@ -294,7 +274,6 @@ def test_async_round_rejects_moe_before_starting_workers(online_env):
         online_env,
         rollout_mode="async_round",
         rollout_devices=["cuda:1", "cuda:2", "cuda:3", "cuda:4"],
-        rollout_interval=1,
         rollout_max_policy_lag=1,
         device_type="cuda",
         dp_mode="none",

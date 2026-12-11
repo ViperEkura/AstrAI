@@ -1,43 +1,18 @@
-"""Rollout backends: where online-RL generation physically runs.
-
-A :class:`~astrai.trainer.rollout.RolloutGenerator` is location-agnostic —
-it renders prompts, expands groups, pads and decodes.  Where the
-prefill/decode loop executes, on which model object and device, is a
-backend concern:
-
-- :class:`ColocatedBackend` wraps an :class:`EngineLoop` that
-  shares the *training* model object in-process (the historical rollout
-  path; weight updates are free because there is only one model).
-- :class:`ReplicaBackend` owns a frozen copy of the policy on its own
-  device with its own engine core and KV pool.  Fresh weights arrive via a
-  :class:`P2PCopyPublisher` invoked inside the policy-version lock, so a
-  replica generation can never observe new-version weights that are
-  actually stale.
-
-The :class:`RolloutBackend` protocol is the seam: anything that can
-generate given tokenized prompts and expose the policy-version protocol
-can serve as a rollout backend.
-"""
+"""Rollout backends: where online-RL generation physically runs."""
 
 from contextlib import nullcontext
-from typing import Any, Callable, List, Optional, Protocol, TypeVar
+from typing import Callable, List, Optional, Protocol, TypeVar
 
 import torch
 from torch import nn
 
 from astrai.inference.core.loop import EngineLoop
-from astrai.parallel.executor import strip_compile_prefix
 
 T = TypeVar("T")
 
 
 def _device_context(device):
-    """Pin CUDA work to ``device``; a no-op on CPU.
-
-    CUDA graph replay and scheduler work use the calling thread's current
-    device, so a scheduler living on another GPU must be constructed and
-    driven under ``torch.cuda.device``.
-    """
+    """Pin CUDA work to ``device``; a no-op on CPU."""
     if isinstance(device, torch.device) and device.type == "cuda":
         return torch.cuda.device(device)
     if isinstance(device, str) and device.startswith("cuda"):
@@ -49,35 +24,22 @@ class RolloutBackend(Protocol):
     """Where rollout generation runs, behind the policy-version protocol."""
 
     @property
-    def device(self):
-        """Device the backend generates on (rollout tensors start here)."""
+    def device(self): ...
 
     @property
-    def policy_version(self) -> int:
-        """Version of the weights used for subsequent generations."""
+    def policy_version(self) -> int: ...
 
-    def generate(self, prompt_ids_list: List[List[int]], **kwargs):
-        """Run prefill+decode to completion with rollout sampling arguments."""
-
-    def update_weights(self, policy_version: int) -> int:
-        """Acknowledge externally applied weights and invalidate KV."""
+    def generate(self, prompt_ids_list: List[List[int]], **kwargs): ...
 
     def apply_weight_update(
         self, policy_version: Optional[int], update: Callable[[int], T]
-    ) -> T:
-        """Mutate weights and publish the version atomically."""
+    ) -> T: ...
 
-    def with_policy_snapshot(self, inspect: Callable[[int], T]) -> T:
-        """Run ``inspect`` while the policy version is stable."""
+    def with_policy_snapshot(self, inspect: Callable[[int], T]) -> T: ...
 
 
 class ColocatedBackend:
-    """EngineLoop wrapping the training model object itself (the default).
-
-    Weight updates mutate the shared object in place, so publishing a
-    version is bookkeeping only.  Generation toggles the shared model to
-    eval mode and restores its prior mode afterwards.
-    """
+    """EngineLoop wrapping the training model object itself."""
 
     def __init__(self, engine_loop: EngineLoop):
         self.engine_loop = engine_loop
@@ -102,9 +64,6 @@ class ColocatedBackend:
 
         return self.engine_loop.with_policy_snapshot(generate_with_snapshot)
 
-    def update_weights(self, policy_version: int) -> int:
-        return self.engine_loop.update_weights(policy_version)
-
     def apply_weight_update(
         self, policy_version: Optional[int], update: Callable[[int], T]
     ) -> T:
@@ -115,13 +74,7 @@ class ColocatedBackend:
 
 
 class ReplicaBackend:
-    """Frozen policy copy on its own device, with its own core/KV pool.
-
-    The model is expected to be already placed on ``device`` and frozen
-    (see :func:`astrai.trainer.components.create_ref_model`); it never
-    toggles out of eval mode.  All scheduler work — construction (CUDA
-    graph capture) and generation — runs pinned to ``device``.
-    """
+    """Frozen policy copy on its own CUDA device, used by async_round workers."""
 
     def __init__(
         self,
@@ -155,9 +108,6 @@ class ReplicaBackend:
         with _device_context(self.device):
             return self.engine_loop.run_batch(prompt_ids_list, **kwargs)
 
-    def update_weights(self, policy_version: int) -> int:
-        return self.engine_loop.update_weights(policy_version)
-
     def apply_weight_update(
         self, policy_version: Optional[int], update: Callable[[int], T]
     ) -> T:
@@ -165,61 +115,3 @@ class ReplicaBackend:
 
     def with_policy_snapshot(self, inspect: Callable[[int], T]) -> T:
         return self.engine_loop.with_policy_snapshot(inspect)
-
-
-class WeightPublisher(Protocol):
-    """Fan out the training model's new weights to a rollout backend.
-
-    Implementations run inside the policy-version lock as part of the
-    atomic commit (see
-    :meth:`BaseStrategy.optimizer_step
-    <astrai.trainer.strategy.BaseStrategy.optimizer_step>`): copying the
-    weights and advancing the receiving backend's version must be
-    indivisible from the trainer's own version publication, otherwise a
-    generation could observe new-version weights that are actually stale.
-    """
-
-    def publish(self, policy_version: int, source: nn.Module) -> None:
-        """Copy ``source`` weights and acknowledge ``policy_version``.
-
-        Args:
-            policy_version: The version the receiving backend must expose
-                after this call; monotonically increasing.
-            source: The (unwrapped) training model to copy from.
-        """
-        ...
-
-
-class P2PCopyPublisher:
-    """Copies training weights into a :class:`ReplicaBackend` each commit.
-
-    Parameter pairs (source tensor, replica tensor) are resolved once from
-    ``state_dict(keep_vars=True)`` on the first publish — no per-step
-    state-dict materialization, and cross-device ``copy_`` rides the P2P
-    or host path automatically.  A full copy runs per optimizer step, so
-    on a 1B bf16 policy this is ~2GB of traffic per step by design: pay
-    it only when the isolation (separate KV pool, non-blocking val) is
-    worth it.
-    """
-
-    def __init__(self, backend: ReplicaBackend):
-        self._backend = backend
-        self._pairs = None
-
-    def publish(self, policy_version: int, source: nn.Module) -> None:
-        def copy_weights(_version):
-            if self._pairs is None:
-                src = strip_compile_prefix(dict(source.state_dict(keep_vars=True)))
-                dst = dict(self._backend.model.state_dict(keep_vars=True))
-                missing = set(dst) - set(src)
-                if missing:
-                    raise RuntimeError(
-                        f"replica has parameters absent from the training "
-                        f"model: {sorted(missing)[:5]}"
-                    )
-                self._pairs = [(src[name], dst[name]) for name in dst]
-            with torch.no_grad():
-                for src_tensor, dst_tensor in self._pairs:
-                    dst_tensor.copy_(src_tensor)
-
-        self._backend.apply_weight_update(policy_version, copy_weights)

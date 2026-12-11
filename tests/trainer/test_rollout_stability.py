@@ -162,7 +162,6 @@ def test_rollout_runner_dynamic_sampling_resamples_zero_var_groups():
     runner = RolloutRunner(
         generator=gen,
         reward_model=reward,
-        rollout_interval=1,
         dynamic_sampling=True,
         dynamic_sampling_max_retries=2,
     )
@@ -173,8 +172,7 @@ def test_rollout_runner_dynamic_sampling_resamples_zero_var_groups():
             [{"role": "user", "content": "p2"}],
         ]
     }
-    result, fresh = runner(batch)
-    assert fresh is True
+    result = runner(batch)
     # Call 1: [p0, p1, p2]; Call 2: [p1, p2]; Call 3: [p2]
     assert gen.calls == [["p0", "p1", "p2"], ["p1", "p2"], ["p2"]]
     assert result.prompt_texts == ["p0", "p1", "p2"]

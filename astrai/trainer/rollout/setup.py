@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Type
+from typing import TYPE_CHECKING, Callable, Dict, Optional, Type
 
 import torch
 
@@ -10,7 +10,7 @@ from astrai.config.inference_config import load_generation_config
 from astrai.config.rollout import resolve_rollout_devices
 from astrai.config.train_config import TrainConfig
 from astrai.parallel.executor import BaseExecutor
-from astrai.trainer.backend import ColocatedBackend, P2PCopyPublisher, ReplicaBackend
+from astrai.trainer.backend import ColocatedBackend
 from astrai.trainer.components import build_model_component
 from astrai.trainer.rollout import (
     RolloutEvaluator,
@@ -26,17 +26,6 @@ if TYPE_CHECKING:
     from astrai.trainer.context import TrainContext
 
 
-def _validate_cuda_device(name: str, value: Optional[str]) -> Optional[str]:
-    if value is None or not value.startswith("cuda"):
-        return value
-    count = torch.cuda.device_count()
-    if count == 0:
-        raise ValueError(f"{name}={value!r} but no CUDA device is available")
-    if ":" in value and int(value.split(":", 1)[1]) >= count:
-        raise ValueError(f"{name}={value!r} exceeds available CUDA devices ({count})")
-    return value
-
-
 def resolve_async_rollout(
     config: TrainConfig,
     learner_device: torch.device,
@@ -49,8 +38,9 @@ def resolve_async_rollout(
     if world_size < 1 or not 0 <= rank < world_size:
         raise ValueError("invalid async_round learner rank or world_size")
     devices = resolve_rollout_devices(config.rollout.devices, world_size)
-    for device in devices:
-        _validate_cuda_device("rollout_devices", device)
+    available = torch.cuda.device_count()
+    if any(torch.device(name).index >= available for name in devices):
+        raise ValueError(f"rollout_devices exceed available CUDA devices ({available})")
     if learner_device.type != "cuda" or learner_device.index is None:
         raise ValueError("async_round learner must use an indexed CUDA device")
     if sample_cursor < 0 or sample_cursor % world_size:
@@ -75,38 +65,6 @@ def resolve_async_rollout(
         random_seed=config.random_seed,
         sample_cursor=sample_cursor // world_size,
         learner_rank=rank if world_size > 1 else None,
-    )
-
-
-def _build_replica(
-    context: "TrainContext",
-    inference_model,
-    tokenizer,
-    model_factory: Optional[Callable],
-    create_ref_model: Callable,
-    device: str,
-    max_batch_size: int,
-    max_seq_len: Optional[int],
-    policy_version: int,
-) -> ReplicaBackend:
-    model = create_ref_model(
-        model_fn=model_factory,
-        executor=context.executor,
-        model=context.model,
-        device=device,
-    )
-    if model is None:
-        raise RuntimeError(f"cannot build rollout replica on {device!r}")
-    model.to(dtype=next(context.model.parameters()).dtype)
-    model.generation_config = dict(inference_model.generation_config)
-    return ReplicaBackend(
-        model=model,
-        tokenizer=tokenizer,
-        device=device,
-        max_batch_size=max_batch_size,
-        max_seq_len=max_seq_len,
-        policy_version=policy_version,
-        enable_cuda_graph=True,
     )
 
 
@@ -218,35 +176,16 @@ def configure_rollout(
         )
         return
 
-    rollout_device = _validate_cuda_device("rollout_device", cfg.rollout.device)
-    val_device = _validate_cuda_device("rollout_val_device", cfg.rollout.val_device)
     batch_capacity = group_size * max(1, cfg.batch_per_device)
-    publishers: List = []
-
-    if rollout_device is None:
-        train_backend = ColocatedBackend(
-            engine_core_cls(
-                model=inference_model,
-                tokenizer=tokenizer,
-                max_batch_size=batch_capacity,
-                max_seq_len=max_seq_len,
-                policy_version=policy_version,
-            )
+    train_backend = ColocatedBackend(
+        engine_core_cls(
+            model=inference_model,
+            tokenizer=tokenizer,
+            max_batch_size=batch_capacity,
+            max_seq_len=max_seq_len,
+            policy_version=policy_version,
         )
-    else:
-        train_backend = _build_replica(
-            context,
-            inference_model,
-            tokenizer,
-            model_factory,
-            create_ref_model,
-            rollout_device,
-            batch_capacity,
-            max_seq_len,
-            policy_version,
-        )
-        publishers.append(P2PCopyPublisher(train_backend))
-
+    )
     generator = RolloutGenerator(
         backend=train_backend,
         tokenizer=tokenizer,
@@ -255,37 +194,13 @@ def configure_rollout(
     )
     reward_model = cfg.reward_model_fn()
     val_params = replace(generator.params, **cfg.rollout.val_overrides())
-    if val_device is None:
-        val_generator = generator
-    else:
-        val_backend = _build_replica(
-            context,
-            inference_model,
-            tokenizer,
-            model_factory,
-            create_ref_model,
-            val_device,
-            val_params.group_size * max(1, cfg.batch_per_device),
-            max_seq_len,
-            policy_version,
-        )
-        publishers.append(P2PCopyPublisher(val_backend))
-        val_generator = RolloutGenerator(
-            backend=val_backend,
-            tokenizer=tokenizer,
-            params=val_params,
-            output_device=train_device,
-        )
-
     context.val_evaluator = RolloutEvaluator(
-        generator=val_generator, reward_model=reward_model, params=val_params
+        generator=generator, reward_model=reward_model, params=val_params
     )
     context.rollout = RolloutRunner(
         generator=generator,
         reward_model=reward_model,
-        rollout_interval=cfg.rollout.interval,
-        max_policy_lag=cfg.rollout.max_policy_lag,
-        publishers=publishers,
+        max_policy_lag=cfg.rollout.max_policy_lag or 0,
         dynamic_sampling=cfg.rollout.dynamic_sampling,
         dynamic_sampling_max_retries=cfg.rollout.dynamic_sampling_max_retries,
         dynamic_sampling_min_std=cfg.rollout.dynamic_sampling_min_std,

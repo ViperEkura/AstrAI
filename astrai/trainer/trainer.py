@@ -132,17 +132,15 @@ class Trainer:
 
     @staticmethod
     def _step_policy(context: TrainContext) -> None:
-        """Mutate actor weights and publish replicas under one version lock."""
+        """Mutate actor weights under the rollout policy-version lock."""
         if context.rollout is None:
             context.optimizer.step()
             return
 
-        def update(version: int):
+        def update(_version: int):
             context.optimizer.step()
-            context.rollout.publish_weights(version, context.model)
 
         context.rollout.apply_weight_update(None, update)
-        context.rollout.step()
 
     def _commit_global_update(
         self, context: TrainContext, new_data: bool, rollout_metrics=None
@@ -398,11 +396,10 @@ class Trainer:
                 prepared = []
                 totals: RolloutMetricTotals = {}
                 for batch, real_count in batches:
-                    result, fresh = context.rollout(batch)
-                    if fresh:
-                        self._collect_rollout_metrics(
-                            context, rollout_hooks, result, real_count, totals
-                        )
+                    result = context.rollout(batch)
+                    self._collect_rollout_metrics(
+                        context, rollout_hooks, result, real_count, totals
+                    )
                     prepared.append(
                         {
                             key: value.detach().cpu()

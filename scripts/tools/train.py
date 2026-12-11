@@ -380,7 +380,6 @@ _SPECS = [
         "Algorithm",
         help="Recompute training logprobs in chunks.",
     ),
-    OptSpec("rollout_interval", "Algorithm", help="Steps between rollouts."),
     OptSpec(
         "rollout_max_policy_lag",
         "Algorithm",
@@ -414,16 +413,6 @@ _SPECS = [
         "rollout_val_group_size",
         "Algorithm",
         help="Validation responses per prompt (unset inherits training group).",
-    ),
-    OptSpec(
-        "rollout_device",
-        "Algorithm",
-        help="Device for the training rollout backend, e.g. cuda:1 (unset: in-process).",
-    ),
-    OptSpec(
-        "rollout_val_device",
-        "Algorithm",
-        help="Device for a dedicated validation rollout backend (unset: shared).",
     ),
     OptSpec(
         "rollout_pool_seq_len",

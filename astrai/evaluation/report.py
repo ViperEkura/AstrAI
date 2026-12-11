@@ -1,4 +1,4 @@
-"""Typed summaries and task-independent comparison tables."""
+"""Stage 4 (report): typed summaries, atomic persistence, and comparison tables."""
 
 import json
 import math
@@ -165,7 +165,7 @@ def render_table(collected: Dict[str, Dict[str, EvaluationResult]]) -> str:
     return "\n".join("| " + " | ".join(row) + " |" for row in rows)
 
 
-def load_jsonl(path: str) -> List[Dict]:
+def load_jsonl(path: Union[str, Path]) -> List[Dict]:
     rows = []
     with open(path, encoding="utf-8") as f:
         for line in f:

@@ -22,14 +22,12 @@ from pathlib import Path
 from typing import Dict
 
 import tqdm
-from datasets import load_dataset
 
 from astrai.evaluation import (
     EvaluationResult,
     Metric,
     check_output,
     load_jsonl,
-    load_score_model,
     loglikelihood_batched,
     save_json,
     save_result,
@@ -52,6 +50,9 @@ def download(data_dir: str):
     if os.path.exists(path):
         return
     os.makedirs(data_dir, exist_ok=True)
+
+    from datasets import load_dataset
+
     print(f"Downloading HellaSwag from HuggingFace ({HELLASWAG_HF_DATASET}) ...")
     ds = load_dataset(HELLASWAG_HF_DATASET, split="validation")
     with open(path, "w", encoding="utf-8") as f:
@@ -167,9 +168,14 @@ def main():
         print(result)
         return
 
-    download(os.path.dirname(args.data_path) or ".")
+    data_path = (
+        os.path.join(args.data_path, "val.jsonl")
+        if os.path.isdir(args.data_path) or not args.data_path.endswith(".jsonl")
+        else args.data_path
+    )
+    download(os.path.dirname(data_path) or ".")
 
-    rows = load_jsonl(args.data_path)
+    rows = load_jsonl(data_path)
     items = [build_item(r) for r in rows]
     if args.limit:
         items = items[: args.limit]

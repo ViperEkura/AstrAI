@@ -1,30 +1,33 @@
+import importlib.util
 import json
 import math
+import sys
+from pathlib import Path
 
 import pytest
 
 from astrai.evaluation import (
     EvaluationResult,
+    GenerationEvalConfig,
     Metric,
     collect_results,
-    exact_match,
+    group_by_index,
     load_result,
+    loglikelihood_batched,
     mean,
     pass_at_k,
-    perplexity,
     render_table,
+    run_code_tests,
     save_result,
+    score_results,
 )
+from astrai.evaluation.generate import generate_requests
+from astrai.evaluation.prepare import prepare_requests
 
 
-def test_scores_and_token_weighted_perplexity():
-    assert exact_match("A", "A")
-    assert not exact_match(" A", "A")
-    assert not exact_match("a", "A")
+def test_scores_and_pass_at_k():
     assert mean([True, False, True]) == pytest.approx(2 / 3)
     assert mean(iter([2, 4])) == 3
-    assert perplexity(2 * 1 + 8 * 3, 10) == pytest.approx(math.exp(2.6))
-    assert perplexity(0, 10) == 1
     for n in range(1, 15):
         for correct in range(n + 1):
             for k in range(1, n + 1):
@@ -45,9 +48,6 @@ def test_empty_denominators_and_nonfinite_values():
     for values in ([], [float("nan")], [float("inf")]):
         with pytest.raises(ValueError):
             mean(values)
-    for total, count in [(1, 0), (1, -1), (-1, 2), (float("nan"), 2), (2, 1.5)]:
-        with pytest.raises(ValueError):
-            perplexity(total, count)
 
 
 @pytest.mark.parametrize(
@@ -132,7 +132,7 @@ def test_atomic_failure_preserves_original(tmp_path, monkeypatch):
     def fail_replace(*args):
         raise OSError("injected replace failure")
 
-    monkeypatch.setattr("astrai.evaluation.results.os.replace", fail_replace)
+    monkeypatch.setattr("astrai.evaluation.report.os.replace", fail_replace)
     with pytest.raises(OSError):
         save_result(path, EvaluationResult("test", 2, {}))
     assert path.read_bytes() == original
@@ -158,8 +158,6 @@ def test_validation_on_save_and_unit_conflicts(tmp_path):
 
 
 def test_loglikelihood_batched_maps_unscorable_to_neg_inf():
-    from astrai.evaluation.utils import loglikelihood_batched
-
     class StubEngine:
         _max_seq_len = 8
 
@@ -189,26 +187,24 @@ def test_loglikelihood_batched_maps_unscorable_to_neg_inf():
     assert max(range(len(scores)), key=scores.__getitem__) == 0
 
 
-def test_generate_batch_preserves_multiplicity_and_test_all_dedups_execution(
+def test_generate_requests_preserves_multiplicity_and_code_tests_dedup_execution(
     monkeypatch,
 ):
-    from astrai.evaluation import score_results
-    from astrai.evaluation.utils import generate_batch, test_all
-
     class StubEngine:
-        def generate(self, prompt, **kwargs):
-            return ["wrong"] * (len(prompt) - 1) + ["right"]
+        def generate(self, prompts, **kwargs):
+            return ["wrong"] * (len(prompts) - 1) + ["right"]
 
-    samples = generate_batch(
-        StubEngine(),
-        "p",
-        n=10,
+    gen_cfg = GenerationEvalConfig(
+        num_samples=10,
         batch_size=10,
         max_tokens=16,
         temperature=0.8,
         top_p=0.95,
         top_k=50,
     )
+    reqs = prepare_requests(["p"], None, lambda item, _tok: item, gen_cfg)
+    records = generate_requests(StubEngine(), reqs, gen_cfg)
+    samples = [r["answer"] for r in records]
     assert len(samples) == 10
     assert samples.count("wrong") == 9 and samples.count("right") == 1
 
@@ -229,8 +225,8 @@ def test_generate_batch_preserves_multiplicity_and_test_all_dedups_execution(
             executed.extend(items)
             return [code == "right" for code, _ in items]
 
-    monkeypatch.setattr("astrai.evaluation.utils.ProcessPoolExecutor", InlinePool)
-    results = test_all(
+    monkeypatch.setattr("astrai.evaluation.score.ProcessPoolExecutor", InlinePool)
+    results = run_code_tests(
         [{"id": "t1", "samples": samples}],
         lambda it: (it["id"], [(c, 1.0) for c in it["samples"]]),
         test_workers=2,
@@ -243,10 +239,6 @@ def test_generate_batch_preserves_multiplicity_and_test_all_dedups_execution(
 
 
 def test_mbpp_task_id_import_preservation_and_unbiased_denominator():
-    import importlib.util
-    import sys
-    from pathlib import Path
-
     spec = importlib.util.spec_from_file_location(
         "evaluate_mbpp_mod", Path("scripts/eval/evaluate_mbpp.py")
     )
@@ -271,18 +263,36 @@ def test_mbpp_task_id_import_preservation_and_unbiased_denominator():
         def generate(self, prompt, **kwargs):
             return ["", "def f(x): return x", "def f(x): return x"]
 
-    cfg = mod.EvalConfig(num_samples=3, batch_size=3)
+    gen_cfg = GenerationEvalConfig(num_samples=3, batch_size=3)
     problem = {
         "task_id": 11,
         "text": "Return x",
         "code": "def f(x):\n    return x",
         "test_list": ["assert f(1) == 1"],
     }
-    generated = mod.generate_all(StubEngine(), [problem], cfg)
-    assert generated[0]["task_id"] == 11
-    assert len(generated[0]["completions"]) == 3
+    engine = StubEngine()
+    reqs = prepare_requests(
+        [problem],
+        engine.tokenizer,
+        lambda item, tok: mod.build_prompt(item, tok, enable_thinking=False),
+        gen_cfg,
+    )
+    records = generate_requests(
+        engine,
+        reqs,
+        gen_cfg,
+        extra_fields=lambda req, ans: {
+            "task_id": req.item["task_id"],
+            "text": req.item["text"],
+            "test_list": req.item["test_list"],
+            "completion": mod.clean_completion(ans),
+        },
+    )
+    groups = group_by_index(records)
+    assert groups[0][0]["task_id"] == 11
+    assert len(groups[0]) == 3
 
-    task_id, codes = mod.mbpp_codes(generated[0], 3.0)
+    task_id, codes = mod.mbpp_codes(groups[0], 3.0)
     assert task_id == 11
     assert len(codes) == 3
     assert "raise ValueError" in codes[0][0]

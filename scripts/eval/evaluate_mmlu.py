@@ -18,10 +18,24 @@ from astrai.evaluation import (
     Metric,
     check_output,
     load_jsonl,
-    load_score_model,
     loglikelihood_batched,
     save_result,
 )
+from astrai.model import AutoModel
+from astrai.tokenize import AutoTokenizer
+
+
+def load_score_model(
+    param_path: str,
+    device: str = "cuda",
+    dtype: str = "bfloat16",
+) -> Tuple[torch.nn.Module, AutoTokenizer]:
+    model = AutoModel.from_pretrained(param_path)
+    tokenizer = AutoTokenizer.from_pretrained(param_path)
+    model.to(device=device, dtype=getattr(torch, dtype))
+    model.eval()
+    return model, tokenizer
+
 
 MMLU_HF_DATASET = "cais/mmlu"
 MMLU_SUBJECTS = [
@@ -395,7 +409,10 @@ def main():
         "--param_path", type=str, default="./params", help="Model directory"
     )
     parser.add_argument(
-        "--data_dir", type=str, default="./mmlu_data", help="MMLU data directory"
+        "--data_path",
+        type=str,
+        default="./mmlu_data",
+        help="MMLU data directory",
     )
     parser.add_argument("--download", action="store_true", help="Download MMLU data")
     parser.add_argument("--prompt_format", choices=["raw", "chat"], default="raw")
@@ -444,8 +461,8 @@ def main():
         print(result)
         return
 
-    if args.download or not os.path.exists(args.data_dir):
-        download_mmlu(args.data_dir)
+    if args.download or not os.path.exists(args.data_path):
+        download_mmlu(args.data_path)
 
     device = args.device
     model, tokenizer = load_score_model(args.param_path, device, args.dtype)
@@ -456,9 +473,9 @@ def main():
     details = []
 
     for subject in subjects:
-        dev_path = os.path.join(args.data_dir, "dev", f"{subject}_dev.csv")
+        dev_path = os.path.join(args.data_path, "dev", f"{subject}_dev.csv")
         test_path = os.path.join(
-            args.data_dir, args.split, f"{subject}_{args.split}.csv"
+            args.data_path, args.split, f"{subject}_{args.split}.csv"
         )
 
         if not os.path.exists(test_path):

@@ -1,4 +1,4 @@
-"""Model scoring, code sampling and resource-limited execution helpers."""
+"""Stage 3 (score): metrics, ``<think>`` splitting, loglikelihood, and code sandbox."""
 
 import contextlib
 import math
@@ -7,16 +7,29 @@ import os
 import signal
 import sys
 import tempfile
+from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from ctypes import c_byte
 from math import ceil
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from numbers import Integral
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
+import numpy as np
 import torch
 import tqdm
 
-from astrai.model import AutoModel
-from astrai.tokenize import AutoTokenizer
+from astrai.evaluation.report import EvaluationResult, summarize_code
 
 if TYPE_CHECKING:
     from astrai.inference import InferenceEngine
@@ -25,16 +38,116 @@ if sys.platform == "linux":
     import resource
 
 
-def load_score_model(
-    param_path: str,
-    device: str = "cuda",
-    dtype: str = "bfloat16",
-) -> Tuple[torch.nn.Module, AutoTokenizer]:
-    model = AutoModel.from_pretrained(param_path)
-    tokenizer = AutoTokenizer.from_pretrained(param_path)
-    model.to(device=device, dtype=getattr(torch, dtype))
-    model.eval()
-    return model, tokenizer
+def split_thinking(
+    text: str,
+    open_tag: str = "<think>",
+    close_tag: str = "</think>",
+    *,
+    prefilled_think: bool = False,
+) -> Tuple[str, str, bool]:
+    """Split a model response into ``(think, answer, closed)``."""
+    if close_tag in text:
+        before, answer = text.rsplit(close_tag, 1)
+        think = before.split(open_tag, 1)[1] if open_tag in before else before
+        return think.strip(), answer.strip(), True
+    if open_tag in text:
+        return text.split(open_tag, 1)[1].strip(), "", False
+    if prefilled_think:
+        return text.strip(), "", False
+    return "", text, True
+
+
+def summarize_generation_stats(
+    responses: Sequence[str],
+    *,
+    tokenizer: Any = None,
+    prefilled_think: bool = False,
+) -> Dict[str, Any]:
+    """Compute truncation and length diagnostics over raw generated strings."""
+    n = len(responses)
+    if not n:
+        return {
+            "count": 0,
+            "unclosed_think_count": 0,
+            "unclosed_think_ratio": 0.0,
+            "avg_response_chars": 0.0,
+            "p95_response_chars": 0.0,
+            "avg_think_chars": 0.0,
+            "avg_answer_chars": 0.0,
+        }
+    splits = [split_thinking(r, prefilled_think=prefilled_think) for r in responses]
+    unclosed = sum(not closed for _, _, closed in splits)
+    resp_lens = [len(r) for r in responses]
+    stats: Dict[str, Any] = {
+        "count": n,
+        "unclosed_think_count": unclosed,
+        "unclosed_think_ratio": unclosed / n,
+        "avg_response_chars": round(float(np.mean(resp_lens)), 2),
+        "p95_response_chars": round(float(np.percentile(resp_lens, 95)), 2),
+        "avg_think_chars": round(float(np.mean([len(t) for t, _, _ in splits])), 2),
+        "avg_answer_chars": round(float(np.mean([len(a) for _, a, _ in splits])), 2),
+    }
+    if tokenizer is not None:
+        tok_lens = [len(tokenizer.encode(r)) for r in responses]
+        stats["avg_response_tokens"] = round(float(np.mean(tok_lens)), 2)
+        stats["p95_response_tokens"] = round(float(np.percentile(tok_lens, 95)), 2)
+    return stats
+
+
+def group_by_index(records: Sequence[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    """Group generated sample records by ``index``, ordered by ``sample_index``."""
+    grouped: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for row in records:
+        grouped[int(row["index"])].append(row)
+    return [
+        sorted(grouped[idx], key=lambda r: int(r.get("sample_index", 0)))
+        for idx in sorted(grouped)
+    ]
+
+
+def mean(values: Iterable[float]) -> float:
+    values = list(values)
+    if not values:
+        raise ValueError("Cannot average an empty sequence")
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("Values must be finite")
+    return math.fsum(values) / len(values)
+
+
+def pass_at_k(n: int, correct: int, k: int) -> float:
+    if any(isinstance(x, bool) or not isinstance(x, Integral) for x in (n, correct, k)):
+        raise ValueError("n, correct and k must be integers")
+    if not 0 <= correct <= n or not 1 <= k <= n:
+        raise ValueError("Expected 0 <= correct <= n and 1 <= k <= n")
+    if n - correct < k:
+        return 1.0
+    return 1.0 - math.prod(1.0 - k / i for i in range(n - correct + 1, n + 1))
+
+
+def score_results(
+    results: Sequence[Tuple[str, int, int]],
+    k_values: Tuple[int, ...],
+) -> Dict:
+    """Unbiased pass@k per problem; per-problem k entries are None when n < k."""
+    scores: Dict[int, List[float]] = {k: [] for k in k_values}
+    output: Dict = {}
+    for task_id, n, passed in results:
+        entry = {"task_id": task_id, "n": n, "passed": passed}
+        for k in k_values:
+            if k <= n:
+                pk = round(pass_at_k(n, passed, k), 4)
+                entry[f"pass@{k}"] = pk
+                scores[k].append(pk)
+            else:
+                entry[f"pass@{k}"] = None
+        output[str(task_id)] = entry
+
+    summary = {}
+    for k in k_values:
+        vals = scores[k]
+        summary[f"pass@{k}"] = round(float(np.mean(vals)), 4) if vals else None
+    output["_summary"] = summary
+    return output
 
 
 def causal_sequence_logits(
@@ -44,12 +157,7 @@ def causal_sequence_logits(
     position_ids: Optional[List[List[int]]] = None,
     group_ids: Optional[List[List[int]]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Return logits [B, S, V] and valid-token mask [B, S].
-
-    Ragged rows are right-padded. Attention permits only earlier/equal
-    positions within the same document; optional group IDs define documents.
-    Logits at position p predict the token at p + 1.
-    """
+    """Return logits [B, S, V] and valid-token mask [B, S]."""
     n = len(rows)
     max_len = max(len(r) for r in rows)
     ids = torch.zeros(n, max_len, dtype=torch.long, device=device)
@@ -83,14 +191,7 @@ def loglikelihood_batched(
     device: str,
     max_model_len: int,
 ) -> List[float]:
-    """Summed log-probability of each continuation given its context.
-
-    Accepts either an :class:`~astrai.inference.InferenceEngine` (fast packed
-    varlen scoring via ``engine.score``) or a raw :class:`torch.nn.Module`.
-    ``requests`` are ``(ctx_ids, cont_ids)`` pairs concatenated as
-    ``ctx_ids + cont_ids`` — callers must ensure the tokenization matches how
-    the model saw such text in training (see lm-eval's _encode_pair caveat).
-    """
+    """Summed log-probability of each continuation given its context."""
     if not requests:
         return []
 
@@ -157,39 +258,6 @@ def loglikelihood_batched(
     return scores
 
 
-def deduplicate(seq: Sequence[str]) -> List[str]:
-    return list(dict.fromkeys(seq))
-
-
-def generate_batch(
-    engine: "InferenceEngine",
-    prompt: str,
-    n: int,
-    batch_size: int,
-    max_tokens: int,
-    temperature: float,
-    top_p: float,
-    top_k: int,
-) -> List[str]:
-    """Draw n completions for one prompt, preserving sample multiplicity."""
-    completions: List[str] = []
-    remaining = n
-    while remaining > 0:
-        current = min(batch_size, remaining)
-        outputs = engine.generate(
-            prompt=[prompt] * current,
-            stream=False,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            do_sample=temperature > 0,
-            top_p=top_p,
-            top_k=top_k,
-        )
-        completions.extend(outputs if isinstance(outputs, list) else [outputs])
-        remaining -= current
-    return completions
-
-
 def _execute_worker(code: str, timeout: float, directory: str, passed: c_byte) -> None:
     os.setsid()
     os.chdir(directory)
@@ -215,7 +283,7 @@ def _execute_worker(code: str, timeout: float, directory: str, passed: c_byte) -
     passed.value = True
 
 
-def execute_one(args: Tuple[str, float]) -> bool:
+def _execute_one(args: Tuple[str, float]) -> bool:
     """Fork a worker with 512 MiB additional address space and 16 MiB/file limits."""
     full_code, timeout = args
     context = multiprocessing.get_context("fork")
@@ -239,23 +307,37 @@ def execute_one(args: Tuple[str, float]) -> bool:
             proc.close()
 
 
-def test_all(
-    items: Sequence[Dict],
-    codes_for: Callable[[Dict], Tuple[str, Sequence[Tuple[str, float]]]],
+def run_code_tests(
+    items: Sequence[Any],
+    codes_for: Callable[[Any], Tuple[str, Sequence[Tuple[str, float]]]],
     test_workers: int,
     desc: str = "Testing",
 ) -> List[Tuple[str, int, int]]:
-    """Execute generated code for each item in a process pool.
-
-    codes_for(item) -> (task_id, [(full_code, timeout), ...]); returns
-    (task_id, n, passed) per item.
-    """
+    """Execute generated code for each item in a process pool with deduplication."""
     results: List[Tuple[str, int, int]] = []
     with ProcessPoolExecutor(max_workers=test_workers) as pool:
         for item in tqdm.tqdm(items, desc=desc, unit="problem"):
             task_id, codes = codes_for(item)
             unique = list(dict.fromkeys(codes))
-            outcomes = dict(zip(unique, pool.map(execute_one, unique)))
+            outcomes = dict(zip(unique, pool.map(_execute_one, unique)))
             passed = sum(1 for code in codes if outcomes[code])
             results.append((task_id, len(codes), passed))
     return results
+
+
+def score_code_records(
+    records: Sequence[Dict[str, Any]],
+    *,
+    task: str,
+    codes_for: Callable[
+        [List[Dict[str, Any]]], Tuple[str, Sequence[Tuple[str, float]]]
+    ],
+    k_values: Tuple[int, ...],
+    test_workers: int,
+    metadata: Dict[str, Any],
+) -> Tuple[EvaluationResult, Dict[str, Any]]:
+    """Strategy helper shared by code benchmarks: group -> execute -> pass@k -> summarize."""
+    grouped = group_by_index(records)
+    outcomes = run_code_tests(grouped, codes_for, test_workers)
+    scored = score_results(outcomes, k_values)
+    return summarize_code(task, scored, metadata), scored

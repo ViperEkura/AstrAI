@@ -6,46 +6,89 @@ import json
 import random
 import re
 from pathlib import Path
-from typing import Optional
-
-import torch
-from datasets import load_dataset
-from tqdm import tqdm
+from typing import Any, Dict, List, Optional, Sequence
 
 from astrai.evaluation import (
+    EvalCallbacks,
     EvaluationResult,
     Metric,
-    check_output,
-    exact_match,
-    load_jsonl,
+    build_eval_parser,
+    format_chat_prompt,
+    group_by_index,
     mean,
-    save_result,
+    pass_at_k,
+    resolve_generation_config,
+    run_generative_eval,
+    split_thinking,
 )
-from astrai.inference import build_engine
+
+_NUMBER_PATTERN = r"(-?[$0-9.,]{2,})|(-?[0-9]+)"
+
+
+def _normalize_number(value: str) -> str:
+    return value.replace(",", "").replace("$", "").strip().removesuffix(".")
+
+
+def _extract_last_boxed(text: str) -> Optional[str]:
+    marker = r"\boxed{"
+    idx = text.rfind(marker)
+    if idx == -1:
+        return None
+    depth = 0
+    start = idx + len(marker)
+    for pos in range(start, len(text)):
+        ch = text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            if depth == 0:
+                return text[start:pos].strip()
+            depth -= 1
+    return None
 
 
 def extract_answer(text: str, strict: bool = True) -> Optional[str]:
-    pattern = r"#### (\-?[0-9\.\,]+)" if strict else r"(-?[$0-9.,]{2,})|(-?[0-9]+)"
-    matches = list(re.finditer(pattern, text))
+    if not text:
+        return None
+    if strict:
+        matches = list(re.finditer(r"####\s*(\-?[0-9\.\,]+)", text))
+        if matches:
+            return _normalize_number(matches[0].group(1))
+        boxed = _extract_last_boxed(text)
+        if boxed is not None:
+            num_matches = list(re.finditer(_NUMBER_PATTERN, boxed))
+            if num_matches:
+                value = next(g for g in num_matches[-1].groups() if g is not None)
+                return _normalize_number(value)
+        return None
+    strict_val = extract_answer(text, strict=True)
+    if strict_val is not None:
+        return strict_val
+    matches = list(re.finditer(_NUMBER_PATTERN, text))
     if not matches:
         return None
-    match = matches[0] if strict else matches[-1]
-    value = next(group for group in match.groups() if group is not None)
-    return value.replace(",", "").replace("$", "").removesuffix(".")
+    return _normalize_number(next(g for g in matches[-1].groups() if g is not None))
 
 
-def build_prompt(question, examples, tokenizer, prompt_format):
+def build_prompt(
+    question: str,
+    examples: Sequence[Dict[str, Any]],
+    tokenizer: Any,
+    prompt_format: str,
+    *,
+    enable_thinking: bool = False,
+) -> str:
     if prompt_format == "raw":
         return "\n\n".join(
             [f"Question: {ex['question']}\nAnswer: {ex['answer']}" for ex in examples]
             + [f"Question: {question}\nAnswer:"]
         )
     turns = []
-    for example in examples:
+    for ex in examples:
         turns.extend(
             [
-                {"role": "user", "content": example["question"]},
-                {"role": "assistant", "content": example["answer"]},
+                {"role": "user", "content": ex["question"]},
+                {"role": "assistant", "content": ex["answer"]},
             ]
         )
     turns.append(
@@ -55,79 +98,78 @@ def build_prompt(question, examples, tokenizer, prompt_format):
             + "\nSolve step by step and end with #### followed by the final numeric answer.",
         }
     )
-    return tokenizer.apply_chat_template(
-        turns, tokenize=False, add_generation_prompt=True
-    )
+    return format_chat_prompt(tokenizer, turns, enable_thinking=enable_thinking)
 
 
-def score_response(record):
-    target = extract_answer(record["reference"])
+def score_response(
+    record: Dict[str, Any], *, prefilled_think: bool = False
+) -> Dict[str, Any]:
+    target = extract_answer(record["reference"], strict=True)
     if target is None:
         raise ValueError("GSM8K reference missing a #### numeric answer")
-    text = re.split(r"Question:|</s>|<\|im_end\|>", record["response"], maxsplit=1)[0]
+    think, answer, closed = split_thinking(
+        record["response"],
+        prefilled_think=bool(record.get("prefilled_think", prefilled_think)),
+    )
+    text = re.split(r"Question:|</s>|<\|im_end\|>", answer, maxsplit=1)[0]
     predictions = {
         name: extract_answer(text, strict)
         for name, strict in [("strict_match", True), ("flexible_extract", False)]
     }
     return {
         **record,
+        "think": think,
+        "answer": answer,
+        "think_closed": closed,
         "target": target,
         "scored_text": text,
         "predictions": predictions,
-        "correct": {
-            key: exact_match(value, target) for key, value in predictions.items()
-        },
+        "correct": {key: value == target for key, value in predictions.items()},
     }
 
 
-def summarize(records, metadata):
+def summarize(
+    records: Sequence[Dict[str, Any]], metadata: Dict[str, Any]
+) -> EvaluationResult:
     keys = ("strict_match", "flexible_extract")
+    groups = group_by_index(records)
+    metrics: Dict[str, Metric] = {
+        key: Metric(mean(row["correct"][key] for row in records), "ratio")
+        for key in keys
+    }
+    if any(len(rows) > 1 for rows in groups):
+        min_n = min(len(rows) for rows in groups)
+        for key in keys:
+            metrics[f"pass@{min_n}_{key}"] = Metric(
+                mean(
+                    pass_at_k(
+                        len(rows), sum(bool(r["correct"][key]) for r in rows), min_n
+                    )
+                    for rows in groups
+                ),
+                "ratio",
+            )
     return EvaluationResult(
         "gsm8k",
-        len(records),
+        len(groups),
+        metrics,
         {
-            key: Metric(mean(row["correct"][key] for row in records), "ratio")
-            for key in keys
+            **metadata,
+            "total_samples": len(records),
+            "effective_counts": {key: len(records) for key in keys},
         },
-        {**metadata, "effective_counts": {key: len(records) for key in keys}},
     )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--param_path", required=True)
-    parser.add_argument("--data_dir", default="./gsm8k")
-    parser.add_argument("--output", required=True)
-    parser.add_argument("--n_shot", type=int, default=5)
-    parser.add_argument("--prompt_format", choices=["raw", "chat"], default="raw")
-    parser.add_argument("--max_tokens", type=int, default=512)
-    parser.add_argument("--max_seq_len", type=int, default=4096)
-    parser.add_argument("--batch_size", type=int, default=8)
-    parser.add_argument("--limit", type=int)
-    parser.add_argument("--seed", type=int, default=3407)
-    parser.add_argument(
-        "--score_only", help="Rescore saved responses JSONL without loading a model"
-    )
-    args = parser.parse_args()
-    check_output(args.output)
-    if args.score_only:
-        records = [score_response(row) for row in load_jsonl(args.score_only)]
-        result = summarize(records, {"source": args.score_only})
-        save_result(args.output, result)
-        print({key: metric.value for key, metric in result.metrics.items()})
-        return
-    if (
-        args.n_shot < 0
-        or min(args.batch_size, args.max_tokens, args.max_seq_len) <= 0
-        or (args.limit is not None and args.limit <= 0)
-    ):
-        parser.error("n_shot must be nonnegative; sizes and limit must be positive")
-    data_dir = Path(args.data_dir)
+def _load_splits(data_path: str, n_shot: int):
+    data_dir = Path(data_path)
     data_dir.mkdir(parents=True, exist_ok=True)
     splits, hashes = {}, {}
-    for split in ["train", "test"] if args.n_shot else ["test"]:
+    for split in ["train", "test"] if n_shot else ["test"]:
         path = data_dir / f"{split}.jsonl"
         if not path.exists():
+            from datasets import load_dataset
+
             dataset = load_dataset("openai/gsm8k", "main", split=split)
             temp = path.with_suffix(".tmp")
             temp.write_text(
@@ -141,86 +183,90 @@ def main():
             for line in path.read_text(encoding="utf-8").split("\n")
             if line.strip()
         ]
-    problems = splits["test"][: args.limit]
-    if not problems or args.n_shot > len(splits.get("train", [])):
-        parser.error("Empty test split or insufficient training demonstrations")
-    shot_indices = random.Random(args.seed).sample(
-        range(len(splits.get("train", []))), args.n_shot
-    )
-    examples = [splits["train"][i] for i in shot_indices]
-    golds = [extract_answer(row["answer"]) for row in problems]
-    if any(answer is None for answer in golds):
-        raise ValueError("GSM8K reference missing a #### numeric answer")
-    output = Path(args.output)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    torch.manual_seed(args.seed)
-    engine = build_engine(
-        args.param_path, max_batch_size=args.batch_size, max_seq_len=args.max_seq_len
-    )
-    records = []
+    return splits, hashes
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = build_eval_parser(__doc__, default_batch_size=8)
+    parser.add_argument("--n_shot", type=int, default=5)
+    parser.add_argument("--prompt_format", choices=["raw", "chat"], default="raw")
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
     try:
-        engine.model.eval()
-        prompts = [
-            build_prompt(
-                row["question"], examples, engine.tokenizer, args.prompt_format
-            )
-            for row in problems
-        ]
-        for i, prompt in enumerate(prompts):
-            if (
-                len(engine.tokenizer.encode(prompt)) + args.max_tokens
-                > args.max_seq_len
-            ):
-                raise ValueError(
-                    f"Question {i} exceeds context budget; increase max_seq_len or reduce n_shot/max_tokens"
-                )
-        with output.with_suffix(".responses.jsonl").open("w", encoding="utf-8") as out:
-            for start in tqdm(
-                range(0, len(problems), args.batch_size), desc="GSM8K batches"
-            ):
-                batch = prompts[start : start + args.batch_size]
-                responses = engine.generate(
-                    batch,
-                    stream=False,
-                    max_tokens=args.max_tokens,
-                    temperature=0.0,
-                    do_sample=False,
-                    top_p=1.0,
-                    top_k=0,
-                    frequency_penalty=0.0,
-                )
-                if len(responses) != len(batch):
-                    raise RuntimeError("Generation returned an incomplete batch")
-                for i, response in enumerate(responses, start):
-                    record = score_response(
-                        {
-                            "index": i,
-                            "question": problems[i]["question"],
-                            "reference": problems[i]["answer"],
-                            "response": response,
-                        }
-                    )
-                    records.append(record)
-                    out.write(json.dumps(record, ensure_ascii=False) + "\n")
-                out.flush()
-    finally:
-        engine.shutdown()
-    result = summarize(
-        records,
-        {
-            **vars(args),
-            "dataset": "openai/gsm8k",
-            "subset": "main",
-            "split": "test",
-            "data_sha256": hashes,
-            "shot_indices": shot_indices,
-            "temperature": 0.0,
-            "do_sample": False,
-            "note": "Seeded fixed train demonstrations; not an exact lm-eval harness reproduction.",
+        gen_cfg = resolve_generation_config(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.n_shot < 0:
+        parser.error("n_shot must be nonnegative")
+
+    state: Dict[str, Any] = {"examples": [], "hashes": {}, "shot_indices": []}
+
+    def load_items() -> List[Dict[str, Any]]:
+        splits, hashes = _load_splits(args.data_path, args.n_shot)
+        problems = splits["test"][: args.limit]
+        if not problems or args.n_shot > len(splits.get("train", [])):
+            parser.error("Empty test split or insufficient training demonstrations")
+        shot_indices = random.Random(gen_cfg.seed).sample(
+            range(len(splits.get("train", []))), args.n_shot
+        )
+        if any(extract_answer(row["answer"], strict=True) is None for row in problems):
+            raise ValueError("GSM8K reference missing a #### numeric answer")
+        state.update(
+            examples=[splits["train"][i] for i in shot_indices],
+            hashes=hashes,
+            shot_indices=shot_indices,
+        )
+        return problems
+
+    def score_records(records, _stats, base_metadata):
+        scored = [score_response(row) for row in records]
+        metadata = (
+            base_metadata
+            if args.score_only
+            else {
+                **vars(args),
+                **base_metadata,
+                "dataset": "openai/gsm8k",
+                "subset": "main",
+                "split": "test",
+                "data_sha256": state["hashes"],
+                "shot_indices": state["shot_indices"],
+                "note": "Seeded fixed train demonstrations; not an exact lm-eval harness reproduction.",
+            }
+        )
+        return summarize(scored, metadata)
+
+    run_generative_eval(
+        param_path=args.param_path,
+        gen_cfg=gen_cfg,
+        load_items=load_items,
+        build_prompt=lambda item, tok: build_prompt(
+            item["question"],
+            state["examples"],
+            tok,
+            args.prompt_format,
+            enable_thinking=gen_cfg.enable_thinking,
+        ),
+        extra_fields=lambda req, _ans: {
+            "question": req.item["question"],
+            "reference": req.item["answer"],
         },
+        score_records=score_records,
+        output=args.output,
+        score_only=args.score_only,
+        generate_only=args.generate_only,
+        validate_context=True,
+        callbacks=EvalCallbacks(
+            on_report=lambda res: print(
+                {key: metric.value for key, metric in res.metrics.items()}
+            )
+        ),
+        desc="GSM8K batches",
     )
-    save_result(output, result)
-    print({key: metric.value for key, metric in result.metrics.items()})
 
 
 if __name__ == "__main__":

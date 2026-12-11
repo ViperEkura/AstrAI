@@ -1,9 +1,11 @@
 import argparse
 import glob
 import json
+import math
 import os
 import random
 import statistics
+from numbers import Integral
 from typing import Dict, FrozenSet, List, Optional, Tuple
 
 import torch
@@ -15,12 +17,23 @@ from astrai.evaluation import (
     Metric,
     causal_sequence_logits,
     check_output,
-    perplexity,
     save_json,
     save_result,
 )
 from astrai.model import AutoModel
 from astrai.tokenize import AutoTokenizer
+
+
+def perplexity(nll_sum: float, token_count: int) -> float:
+    if (
+        isinstance(token_count, bool)
+        or not isinstance(token_count, Integral)
+        or token_count <= 0
+    ):
+        raise ValueError("token_count must be a positive integer")
+    if not math.isfinite(nll_sum) or nll_sum < 0:
+        raise ValueError("nll_sum must be finite and nonnegative")
+    return math.exp(nll_sum / token_count)
 
 
 def _collect_input_files(input_path: str) -> List[str]:

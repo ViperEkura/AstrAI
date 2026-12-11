@@ -1,6 +1,12 @@
-"""Evaluation scores, results and shared model/execution helpers."""
+"""Four-stage evaluation runtime: prepare -> generate -> score -> report."""
 
-from .results import (
+from astrai.evaluation.generate import (
+    GenerationEvalConfig,
+    build_eval_parser,
+    resolve_generation_config,
+)
+from astrai.evaluation.prepare import PreparedRequest, format_chat_prompt
+from astrai.evaluation.report import (
     EvaluationResult,
     Metric,
     check_output,
@@ -10,40 +16,44 @@ from .results import (
     render_table,
     save_json,
     save_result,
-    summarize_code,
 )
-from .scoring import exact_match, mean, pass_at_k, perplexity, score_results
-from .utils import (
+from astrai.evaluation.runner import EvalCallbacks, run_generative_eval
+from astrai.evaluation.score import (
     causal_sequence_logits,
-    deduplicate,
-    execute_one,
-    generate_batch,
-    load_score_model,
+    group_by_index,
     loglikelihood_batched,
-    test_all,
+    mean,
+    pass_at_k,
+    run_code_tests,
+    score_code_records,
+    score_results,
+    split_thinking,
 )
 
 __all__ = [
+    "EvalCallbacks",
     "EvaluationResult",
+    "GenerationEvalConfig",
     "Metric",
+    "PreparedRequest",
+    "build_eval_parser",
     "causal_sequence_logits",
     "check_output",
     "collect_results",
-    "deduplicate",
-    "exact_match",
-    "execute_one",
-    "generate_batch",
+    "format_chat_prompt",
+    "group_by_index",
     "load_jsonl",
     "load_result",
-    "load_score_model",
     "loglikelihood_batched",
     "mean",
     "pass_at_k",
-    "perplexity",
     "render_table",
+    "resolve_generation_config",
+    "run_code_tests",
+    "run_generative_eval",
     "save_json",
     "save_result",
+    "score_code_records",
     "score_results",
-    "summarize_code",
-    "test_all",
+    "split_thinking",
 ]

@@ -7,9 +7,12 @@ and the argument validation holds.  The causality property is the one whose
 absence let a 2-D attention mask silently make MMLU/HellaSwag bidirectional.
 """
 
+import math
+
 import pytest
 import torch
 
+from astrai.evaluation import loglikelihood_batched
 from astrai.inference import build_engine
 from tests.support.models import make_model
 from tests.support.tokenizers import FakeTokenizer
@@ -111,8 +114,6 @@ def test_unscorable_pair_returns_none(engine):
 
 
 def test_loglikelihood_batched_engine_matches_raw_model(engine):
-    from astrai.evaluation.utils import loglikelihood_batched
-
     pairs = [
         ([3, 5, 7, 11], [13, 17]),
         ([2, 4, 6], [8]),
@@ -128,10 +129,6 @@ def test_loglikelihood_batched_engine_matches_raw_model(engine):
 
 
 def test_loglikelihood_batched_overlong_continuation_and_unscorable(engine):
-    import math
-
-    from astrai.evaluation.utils import loglikelihood_batched
-
     device = str(next(engine.model.parameters()).device)
     pairs = [
         ([1, 2], [3, 4, 5, 6, 7, 8]),  # continuation longer than max_len=4

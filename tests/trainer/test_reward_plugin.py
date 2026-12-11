@@ -13,8 +13,8 @@ from astrai.trainer.rollout import (
     FunctionRewardModel,
     OpenAIJudgeRewardModel,
     RawRollout,
-    _score_rewards,
     build_reward_factory,
+    score_rollout_rewards,
 )
 
 
@@ -60,7 +60,7 @@ def compute_score(messages, ground_truth=None, bonus=0.0, **kwargs):
         messages=trajs,
         ground_truths=["42"],
     )
-    scores = _score_rewards(rm, raw)
+    scores = score_rollout_rewards(rm, raw)
     assert scores.shape == (1, 2)
     assert torch.allclose(scores, torch.tensor([[1.5, 0.0]]))
 
@@ -84,7 +84,7 @@ def score_fn(messages, ground_truth=None, **kwargs):
         prompt_texts=["hi"],
         response_texts=[["abc", "abcdef"]],
     )
-    scores = _score_rewards(rm, raw)
+    scores = score_rollout_rewards(rm, raw)
     assert torch.allclose(scores, torch.tensor([[3.0, 6.0]]))
 
 

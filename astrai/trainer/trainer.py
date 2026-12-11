@@ -26,7 +26,7 @@ from astrai.trainer.callbacks.metrics import (
 )
 from astrai.trainer.components import resolve_component, stop_loader_workers
 from astrai.trainer.context import TrainContext, TrainContextBuilder
-from astrai.trainer.rollout.batching import slice_batch
+from astrai.trainer.rollout import slice_batch
 from astrai.trainer.session import TrainSession
 from astrai.trainer.step_plan import learner_update_slices
 

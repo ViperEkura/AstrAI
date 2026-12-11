@@ -1,9 +1,8 @@
-"""One learner coordinating versioned online GRPO rollout rounds."""
+"""One learner coordinating versioned single-node multi-GPU rollout rounds."""
 
 import hashlib
 import logging
 import multiprocessing as mp
-import os
 import pickle
 import time
 from dataclasses import dataclass
@@ -13,7 +12,6 @@ from typing import Callable, Dict, Iterator, List, Optional
 import torch
 from torch import nn
 
-from astrai.trainer.rollout.batching import merge_rollouts, slice_batch
 from astrai.trainer.rollout.nccl_transport import NCCLWeightChannel
 from astrai.trainer.rollout.protocol import (
     GenerationRequest,
@@ -23,11 +21,14 @@ from astrai.trainer.rollout.protocol import (
     recv_message,
     send_message,
 )
-from astrai.trainer.rollout.runner import _score_rewards
+from astrai.trainer.rollout.reward import score_rollout_rewards
 from astrai.trainer.rollout.types import (
+    RawRollout,
     ResolvedAsyncRolloutConfig,
     RolloutResult,
     RolloutVersionError,
+    slice_batch,
+    slice_seeds,
 )
 from astrai.trainer.rollout.worker import RolloutWorkerSpec, run_rollout_worker
 
@@ -41,15 +42,11 @@ def _response_seeds(
     group_size: int,
     rank: Optional[int] = None,
 ) -> List[int]:
+    prefix = f"{base_seed}:" if rank is None else f"{base_seed}:{rank}:"
     return [
         int.from_bytes(
             hashlib.blake2b(
-                (
-                    f"{base_seed}:{sample_cursor + i}:{g}"
-                    if rank is None
-                    else f"{base_seed}:{rank}:{sample_cursor + i}:{g}"
-                ).encode(),
-                digest_size=8,
+                f"{prefix}{sample_cursor + i}:{g}".encode(), digest_size=8
             ).digest(),
             "little",
         )
@@ -71,7 +68,7 @@ class PendingRound:
 
 
 class AsyncRoundCoordinator:
-    """Bounded one-round lookahead with killable rollout processes."""
+    """Bounded one-round lookahead with killable single-node rollout processes."""
 
     def __init__(
         self,
@@ -99,46 +96,28 @@ class AsyncRoundCoordinator:
         self.generated_tokens = 0
         self.generation_seconds = 0.0
         self.learner_wait_seconds = 0.0
-        self.peak_gpu_memory = {}
-        self.worker_cuda_graph_enabled = {}
+        self.peak_gpu_memory: Dict[str, int] = {}
+        self.worker_cuda_graph_enabled: Dict[str, bool] = {}
         self.weights = weight_channel or NCCLWeightChannel(source, policy_version)
         self._ctx = mp.get_context("spawn")
-        self._processes = []
-        self._pipes = []
-        self._worker_versions = []
-        self._active_round = None
+        self._processes: List = []
+        self._pipes: List = []
+        self._worker_versions: List[Optional[int]] = []
+        self._active_round: Optional[PendingRound] = None
         self._worker_target = worker_target or run_rollout_worker
+
         logger.info(
-            "async rollout: learner=%s workers=%s CUDA_VISIBLE_DEVICES=%s sampling=%s startup_timeout=%s generation_timeout=%s weight_timeout=%s seed=%s cursor=%s",
+            "async rollout: learner=%s workers=%s seed=%s cursor=%s",
             next(source.parameters()).device,
             config.devices,
-            os.environ.get("CUDA_VISIBLE_DEVICES", "all"),
-            config.params,
-            config.startup_timeout_s,
-            config.generation_timeout_s,
-            config.weight_timeout_s,
             config.random_seed,
             config.sample_cursor,
         )
-        if next(source.parameters()).device.type == "cuda":
-            logger.info(
-                "rollout GPU UUIDs: %s",
-                {
-                    str(device): str(
-                        getattr(
-                            torch.cuda.get_device_properties(device),
-                            "uuid",
-                            "unavailable",
-                        )
-                    )
-                    for device in [next(source.parameters()).device]
-                    + [torch.device(name) for name in config.devices]
-                },
-            )
         try:
+            n_workers = len(config.devices)
             startup_deadline = time.monotonic() + config.startup_timeout_s
             self._rendezvous_port = self.weights.prepare_rendezvous(
-                len(config.devices) + 1, config.startup_timeout_s
+                n_workers + 1, config.startup_timeout_s
             )
             for index, device in enumerate(config.devices):
                 parent, child = self._ctx.Pipe(duplex=True)
@@ -152,15 +131,14 @@ class AsyncRoundCoordinator:
                     policy_version=policy_version,
                     model_dtype=str(model_dtype).split(".")[-1],
                     rank=index + 1,
-                    world_size=len(config.devices) + 1,
+                    world_size=n_workers + 1,
                     rendezvous_port=self._rendezvous_port,
                     nccl_timeout_s=config.weight_timeout_s,
                     layout=self.weights.layout,
                     max_prompts_per_worker=config.max_prompts_per_worker,
                 )
                 process = self._ctx.Process(
-                    target=self._worker_target,
-                    args=(child, spec),
+                    target=self._worker_target, args=(child, spec)
                 )
                 try:
                     process.start()
@@ -172,28 +150,32 @@ class AsyncRoundCoordinator:
                 self._pipes.append(parent)
                 self._processes.append(process)
                 self._worker_versions.append(None)
+
+            all_indices = list(range(n_workers))
+            zero_reqs = {i: 0 for i in all_indices}
             self._collect_replies(
-                list(range(len(config.devices))),
+                all_indices,
                 MessageKind.MODEL_READY,
                 startup_deadline,
-                request_ids={index: 0 for index in range(len(config.devices))},
+                request_ids=zero_reqs,
                 version=policy_version,
             )
             self._sync_weights(policy_version)
             ready = self._collect_replies(
-                list(range(len(config.devices))),
+                all_indices,
                 MessageKind.READY,
                 startup_deadline,
-                request_ids={index: 0 for index in range(len(config.devices))},
+                request_ids=zero_reqs,
                 version=policy_version,
             )
             for index, message in ready.items():
-                payload = message.payload
                 self._worker_versions[index] = message.policy_version
                 self.worker_cuda_graph_enabled[config.devices[index]] = (
-                    payload.cuda_graph_enabled
+                    message.payload.cuda_graph_enabled
                 )
-                self.peak_gpu_memory[config.devices[index]] = payload.peak_gpu_memory
+                self.peak_gpu_memory[config.devices[index]] = (
+                    message.payload.peak_gpu_memory
+                )
         except BaseException:
             self.close(force=True)
             raise
@@ -213,16 +195,16 @@ class AsyncRoundCoordinator:
                 raise TimeoutError(
                     f"async rollout {kind} timed out on workers {sorted(pending)}"
                 )
-            handles = [self._pipes[index] for index in pending]
-            handles.extend(self._processes[index].sentinel for index in pending)
+            handles = [self._pipes[i] for i in pending] + [
+                self._processes[i].sentinel for i in pending
+            ]
             ready = wait(handles, timeout=remaining)
             if not ready:
                 continue
             for index in list(pending):
-                conn = self._pipes[index]
-                if conn in ready:
+                if self._pipes[index] in ready:
                     try:
-                        message = recv_message(conn)
+                        message = recv_message(self._pipes[index])
                     except (EOFError, OSError) as exc:
                         raise RuntimeError(
                             f"async rollout worker {index} exited"
@@ -253,18 +235,17 @@ class AsyncRoundCoordinator:
         if not self._processes[index].is_alive():
             raise RuntimeError(f"async rollout worker {index} exited")
         self._request_id += 1
-        request_id = self._request_id
         send_message(
             self._pipes[index],
-            RolloutMessage(kind, request_id, round_id, version, payload),
+            RolloutMessage(kind, self._request_id, round_id, version, payload),
         )
-        return request_id
+        return self._request_id
 
-    def _sync_weights(self, version):
+    def _sync_weights(self, version: int) -> None:
         missing = [
-            index
-            for index in range(len(self._processes))
-            if self._worker_versions[index] != version
+            i
+            for i in range(len(self._processes))
+            if self._worker_versions[i] != version
         ]
         if not missing:
             return
@@ -275,8 +256,8 @@ class AsyncRoundCoordinator:
         self.weights.begin_fanout(missing)
         started = time.perf_counter()
         request_ids = {
-            index: self._send_command(index, MessageKind.WEIGHT_SYNC, version=version)
-            for index in missing
+            i: self._send_command(i, MessageKind.WEIGHT_SYNC, version=version)
+            for i in missing
         }
         self.weights.connect(
             rank=0,
@@ -319,10 +300,8 @@ class AsyncRoundCoordinator:
             try:
                 rollout = self.collect_round(handle)
             except RolloutVersionError:
-                # A stale round contributes no gradient or sample accounting.
                 handle = self.submit_round(batch, seeds=handle.seeds)
                 rollout = self.collect_round(handle)
-
             next_batch = next(batches, None)
             next_handle = (
                 self.submit_round(next_batch) if next_batch is not None else None
@@ -340,41 +319,39 @@ class AsyncRoundCoordinator:
         total = len(next(iter(batch.values())))
         if total == 0:
             raise ValueError("async rollout round cannot be empty")
+        group_size = self.config.params.group_size
         fresh = seeds is None
         if fresh:
             seeds = _response_seeds(
                 self.config.random_seed,
                 self._sample_cursor,
                 total,
-                self.config.params.group_size,
+                group_size,
                 self.config.learner_rank,
             )
-        if len(seeds) != total * self.config.params.group_size:
+        if len(seeds) != total * group_size:
             raise ValueError("rollout seeds must match the prompt/response count")
         version = self._policy_version
+        n_workers = len(self._processes)
         jobs = {
-            index: list(range(index, total, len(self._processes)))
-            for index in range(min(total, len(self._processes)))
+            i: list(range(i, total, n_workers)) for i in range(min(total, n_workers))
         }
         try:
             self._sync_weights(version)
             self._round_id += 1
-            request_ids = {}
-            for index, indices in jobs.items():
-                request_ids[index] = self._send_command(
+            request_ids = {
+                index: self._send_command(
                     index,
                     MessageKind.GENERATE,
                     round_id=self._round_id,
                     version=version,
                     payload=GenerationRequest(
                         slice_batch(batch, indices, total),
-                        [
-                            seeds[i * self.config.params.group_size + g]
-                            for i in indices
-                            for g in range(self.config.params.group_size)
-                        ],
+                        slice_seeds(seeds, indices, group_size),
                     ),
                 )
+                for index, indices in jobs.items()
+            }
             handle = PendingRound(
                 total,
                 jobs,
@@ -411,11 +388,10 @@ class AsyncRoundCoordinator:
         finally:
             self._active_round = None
         self.learner_wait_seconds += time.perf_counter() - wait_started
-        parts = []
-        durations = []
+
+        parts, durations = [], []
         for index, indices in handle.jobs.items():
-            message = messages[index]
-            payload = message.payload
+            payload = messages[index].payload
             if payload.rollout.policy_version != handle.version:
                 raise RolloutVersionError("mixed rollout versions")
             parts.append((indices, payload.rollout))
@@ -424,13 +400,14 @@ class AsyncRoundCoordinator:
             self.peak_gpu_memory[device] = max(
                 self.peak_gpu_memory.get(device, 0), payload.peak_gpu_memory
             )
+
         lag = self._policy_version - handle.version
         if lag < 0 or lag > self.config.max_policy_lag:
             raise RolloutVersionError(
                 f"rollout policy lag {lag} exceeds {self.config.max_policy_lag}"
             )
-        raw = merge_rollouts(parts, handle.total)
-        rewards = _score_rewards(self.reward_model, raw).to(device="cpu")
+        raw = RawRollout.merge(parts, handle.total)
+        rewards = score_rollout_rewards(self.reward_model, raw).to(device="cpu")
         self.generated_tokens += int(raw.response_mask.sum().item())
         self.generation_seconds += max(durations)
         return RolloutResult.from_raw(raw, rewards)
@@ -448,8 +425,6 @@ class AsyncRoundCoordinator:
                             self._send_command(index, MessageKind.STOP)
                         except (BrokenPipeError, EOFError, OSError, RuntimeError):
                             pass
-                # NCCL shutdown involves every rank. Join only after the
-                # learner has entered shutdown alongside the workers.
                 self.weights.close()
                 weights_closed = True
                 deadline = time.monotonic() + 5.0

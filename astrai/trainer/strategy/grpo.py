@@ -9,8 +9,7 @@ import torch.nn as nn
 from torch import Tensor
 
 from astrai.parallel.executor import broadcast_state_dict
-from astrai.trainer.rollout import RolloutResult
-from astrai.trainer.rollout.batching import slice_batch
+from astrai.trainer.rollout import RolloutResult, slice_batch
 from astrai.trainer.strategy.base import BaseStrategy
 from astrai.trainer.strategy.factory import StrategyCapabilities, StrategyFactory
 from astrai.trainer.strategy.ops import (

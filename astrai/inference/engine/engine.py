@@ -31,11 +31,10 @@ import torch.nn as nn
 from astrai.extension.runtime import OpSelection
 from astrai.inference.cache import BlockPool
 from astrai.inference.caps import (
-    BlockCap,
     LogitCap,
-    build_closure_caps,
     discover_tag_pairs,
     lookup_added_token_id,
+    resolve_closure_caps,
 )
 from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import encode_one
@@ -123,32 +122,17 @@ class InferenceEngine:
             if caps is not None
             else (sampling.caps if sampling is not None else ())
         )
-        budgets: Dict[str, int] = dict(cap_budgets or {})
-        if thinking_budget is not None:
-            budgets.setdefault("think", thinking_budget)
-        if ensure_token_closure:
-            prompt_ids = processed[0].prompt_ids if processed else ()
-            resolved.extend(
-                build_closure_caps(
-                    self._tag_pairs,
-                    prompt_ids,
-                    im_start_id=self._im_start_id,
-                    budgets=budgets or None,
-                )
+        prompt_ids = processed[0].prompt_ids if processed else ()
+        resolved.extend(
+            resolve_closure_caps(
+                self._tag_pairs,
+                prompt_ids,
+                im_start_id=self._im_start_id,
+                ensure_token_closure=ensure_token_closure,
+                thinking_budget=thinking_budget,
+                cap_budgets=cap_budgets,
             )
-        elif thinking_budget is not None:
-            think_pair = self._tag_pairs.get("think")
-            if think_pair is None:
-                raise ValueError("tokenizer does not define <think>/</think> tag pair")
-            resolved.append(
-                BlockCap(
-                    open_id=think_pair[0],
-                    close_id=think_pair[1],
-                    starts_open=True,
-                    max_tokens=thinking_budget,
-                    max_blocks=1,
-                )
-            )
+        )
         return tuple(resolved) if resolved else None
 
     def _submit_processed(

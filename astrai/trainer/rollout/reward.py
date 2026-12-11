@@ -1,4 +1,4 @@
-"""Dynamic reward script loading, function adapter, and OpenAI judge reward."""
+"""Reward scoring, dynamic reward script loading, and OpenAI judge reward."""
 
 from __future__ import annotations
 
@@ -11,21 +11,46 @@ import os
 import re
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Union
 
 import torch
 from torch import Tensor
 
-from astrai.trainer.rollout.types import BaseRewardModel
+from astrai.trainer.rollout.types import BaseRewardModel, RawRollout
 
 
-def _call_with_kwargs(
-    raw_fn: Callable, extra_kwargs: Dict[str, Any], *args: Any, **kwargs: Any
-) -> Any:
-    merged = {**kwargs, **extra_kwargs}
-    return raw_fn(*args, **merged)
+def score_rollout_rewards(reward_model: BaseRewardModel, raw: RawRollout) -> Tensor:
+    """Score a rollout's trajectories, validating shape and finiteness."""
+    messages = raw.messages or [
+        [
+            [
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": response},
+            ]
+            for response in group
+        ]
+        for prompt, group in zip(raw.prompt_texts, raw.response_texts)
+    ]
+    call_kwargs: Dict[str, Any] = {}
+    if raw.extra_info:
+        call_kwargs["extra_info"] = raw.extra_info
+    if raw.finish_reasons:
+        call_kwargs["finish_reasons"] = raw.finish_reasons
+    rewards = reward_model.score(
+        messages, ground_truths=raw.ground_truths or None, **call_kwargs
+    )
+    if not isinstance(rewards, Tensor):
+        rewards = torch.as_tensor(rewards, dtype=torch.float32)
+    expected_shape = raw.responses.shape[:2]
+    if rewards.shape != expected_shape:
+        raise ValueError(
+            f"Reward model returned shape {tuple(rewards.shape)}, "
+            f"expected {tuple(expected_shape)}"
+        )
+    if not torch.isfinite(rewards).all():
+        raise ValueError("Reward model returned non-finite values")
+    return rewards
 
 
 def load_extern_object(path_or_module: str, object_name: str) -> Any:
@@ -56,11 +81,8 @@ class FunctionRewardModel(BaseRewardModel):
     """Wrap a per-trajectory ``compute_score(messages, ...)`` callable."""
 
     def __init__(self, compute_score: Callable[..., Any], **reward_kwargs: Any):
-        self._fn = (
-            partial(_call_with_kwargs, compute_score, dict(reward_kwargs))
-            if reward_kwargs
-            else compute_score
-        )
+        self._fn = compute_score
+        self._kwargs = dict(reward_kwargs)
 
     def score(
         self,
@@ -68,12 +90,11 @@ class FunctionRewardModel(BaseRewardModel):
         ground_truths: Optional[List[Any]] = None,
         **kwargs: Any,
     ) -> Tensor:
-        batch_size = len(messages)
-        if batch_size == 0:
+        if not messages:
             return torch.empty((0, 0), dtype=torch.float32)
-        group_size = len(messages[0])
         extra_info = kwargs.pop("extra_info", None)
         finish_reasons = kwargs.pop("finish_reasons", None)
+        base_kw = {**kwargs, **self._kwargs}
 
         rows: List[List[float]] = []
         for i, group in enumerate(messages):
@@ -89,7 +110,7 @@ class FunctionRewardModel(BaseRewardModel):
             )
             row: List[float] = []
             for j, traj in enumerate(group):
-                call_kw = dict(kwargs)
+                call_kw = dict(base_kw)
                 if info is not None:
                     call_kw["extra_info"] = info
                 if (
@@ -104,24 +125,18 @@ class FunctionRewardModel(BaseRewardModel):
                         raise ValueError(
                             "Reward dict output must contain a 'score' key"
                         )
-                    val = float(raw_score["score"])
-                else:
-                    val = float(raw_score)
-                row.append(val)
+                    raw_score = raw_score["score"]
+                row.append(float(raw_score))
             rows.append(row)
-        return torch.tensor(rows, dtype=torch.float32).reshape(batch_size, group_size)
+        return torch.tensor(rows, dtype=torch.float32).reshape(
+            len(messages), len(messages[0])
+        )
 
 
 def build_reward_factory(
     spec: Union[str, Mapping[str, Any]],
 ) -> Callable[[], BaseRewardModel]:
-    """Build a zero-arg reward model factory from a CLI string or YAML dict.
-
-    Supported forms:
-    - ``"module:qualified_name"``
-    - ``"/path/to/verifier.py:compute_score"``
-    - ``{"path": "/path/to/verifier.py", "name": "compute_score", "kwargs": {...}}``
-    """
+    """Build a zero-arg reward model factory from a CLI string or YAML dict."""
     reward_kwargs: Dict[str, Any] = {}
     if isinstance(spec, Mapping):
         path_or_module = str(spec.get("path") or spec.get("module") or "").strip()
@@ -145,17 +160,15 @@ def build_reward_factory(
         raise ValueError(
             "reward_model must resolve to a callable factory or score function"
         )
-
     if isinstance(target, type) and issubclass(target, BaseRewardModel):
         return lambda: target(**reward_kwargs)
 
     def _factory() -> BaseRewardModel:
         if isinstance(target, BaseRewardModel):
             return target
-        sig = inspect.signature(target)
         req_pos = [
             p
-            for p in sig.parameters.values()
+            for p in inspect.signature(target).parameters.values()
             if p.kind
             in (
                 inspect.Parameter.POSITIONAL_ONLY,
@@ -190,12 +203,10 @@ _DEFAULT_JUDGE_SYSTEM = (
 def _format_trajectory(messages: List[Dict[str, Any]], ground_truth: Any = None) -> str:
     lines = []
     for msg in messages:
-        role = msg.get("role", "unknown")
         content = msg.get("content") or ""
-        tc = msg.get("tool_calls")
-        if tc:
-            content = f"{content}\n<tool_calls>{tc}</tool_calls>".strip()
-        lines.append(f"[{role}]: {content}")
+        if msg.get("tool_calls"):
+            content = f"{content}\n<tool_calls>{msg['tool_calls']}</tool_calls>".strip()
+        lines.append(f"[{msg.get('role', 'unknown')}]: {content}")
     if ground_truth is not None:
         lines.append(f"\n[reference_answer]: {ground_truth}")
     return "\n".join(lines)
@@ -208,26 +219,20 @@ def _parse_judge_score(text: str, default: float = 0.0) -> float:
     m_json = re.search(r'\{[^{}]*"score"[^{}]*\}', text, re.S)
     if m_json:
         try:
-            val = float(json.loads(m_json.group(0))["score"])
-            return max(0.0, min(1.0, val))
+            return max(0.0, min(1.0, float(json.loads(m_json.group(0))["score"])))
         except Exception:
             pass
     m_num = re.search(r"(?:score\s*[:=]?\s*)?([0-9]+(?:\.[0-9]+)?)", text, re.I)
     if m_num:
         val = float(m_num.group(1))
         if 1.0 < val <= 10.0:
-            val = val / 10.0
+            val /= 10.0
         return max(0.0, min(1.0, val))
     return default
 
 
 class OpenAIJudgeRewardModel(BaseRewardModel):
-    """LLM-as-a-Judge reward model over any OpenAI-compatible chat endpoint.
-
-    Uses only Python stdlib (``urllib.request`` + ``ThreadPoolExecutor``), so it
-    works with vLLM, SGLang, AstrAI ``serve.sh``, or hosted OpenAI APIs without
-    extra dependencies.
-    """
+    """LLM-as-a-Judge reward model over any OpenAI-compatible chat endpoint."""
 
     def __init__(
         self,
@@ -278,8 +283,9 @@ class OpenAIJudgeRewardModel(BaseRewardModel):
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
-            content = body["choices"][0]["message"]["content"]
-            return _parse_judge_score(content, default=self.default_score)
+            return _parse_judge_score(
+                body["choices"][0]["message"]["content"], default=self.default_score
+            )
         except Exception:
             return self.default_score
 
@@ -289,10 +295,8 @@ class OpenAIJudgeRewardModel(BaseRewardModel):
         ground_truths: Optional[List[Any]] = None,
         **kwargs: Any,
     ) -> Tensor:
-        batch_size = len(messages)
-        if batch_size == 0:
+        if not messages:
             return torch.empty((0, 0), dtype=torch.float32)
-        group_size = len(messages[0])
         tasks = [
             (
                 traj,
@@ -310,4 +314,6 @@ class OpenAIJudgeRewardModel(BaseRewardModel):
                 max_workers=min(self.max_workers, len(tasks))
             ) as ex:
                 flat = list(ex.map(lambda item: self._score_one(*item), tasks))
-        return torch.tensor(flat, dtype=torch.float32).reshape(batch_size, group_size)
+        return torch.tensor(flat, dtype=torch.float32).reshape(
+            len(messages), len(messages[0])
+        )

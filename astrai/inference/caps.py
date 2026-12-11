@@ -198,3 +198,39 @@ def build_closure_caps(
             )
         )
     return tuple(caps)
+
+
+def resolve_closure_caps(
+    tag_pairs: Mapping[str, Tuple[int, int]],
+    prompt_ids: Sequence[int],
+    *,
+    im_start_id: Optional[int] = None,
+    ensure_token_closure: bool = False,
+    thinking_budget: Optional[int] = None,
+    cap_budgets: Optional[Mapping[str, int]] = None,
+) -> Tuple[BlockCap, ...]:
+    """Resolve closure and/or ``<think>`` budget caps for a single prompt."""
+    budgets: Dict[str, int] = dict(cap_budgets or {})
+    if thinking_budget is not None:
+        budgets.setdefault("think", thinking_budget)
+    if ensure_token_closure:
+        return build_closure_caps(
+            tag_pairs,
+            prompt_ids,
+            im_start_id=im_start_id,
+            budgets=budgets or None,
+        )
+    if thinking_budget is not None:
+        think_pair = tag_pairs.get("think")
+        if think_pair is None:
+            raise ValueError("tokenizer does not define <think>/</think> tag pair")
+        return (
+            BlockCap(
+                open_id=think_pair[0],
+                close_id=think_pair[1],
+                starts_open=True,
+                max_tokens=thinking_budget,
+                max_blocks=1,
+            ),
+        )
+    return ()

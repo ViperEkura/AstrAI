@@ -1,4 +1,4 @@
-"""A rollout replica owned by one spawned process and CUDA device."""
+"""A rollout replica owned by one spawned single-node process and CUDA device."""
 
 import time
 import traceback
@@ -11,7 +11,6 @@ from astrai.config.inference_config import load_generation_config
 from astrai.parallel.setup import die_with_parent
 from astrai.tokenize import AutoTokenizer
 from astrai.trainer.backend import ReplicaBackend
-from astrai.trainer.rollout.batching import merge_rollouts, slice_batch
 from astrai.trainer.rollout.generator import RolloutGenerator
 from astrai.trainer.rollout.nccl_transport import NCCLWeightChannel
 from astrai.trainer.rollout.protocol import (
@@ -24,7 +23,12 @@ from astrai.trainer.rollout.protocol import (
     recv_message,
     send_message,
 )
-from astrai.trainer.rollout.types import SamplingParams
+from astrai.trainer.rollout.types import (
+    RawRollout,
+    SamplingParams,
+    slice_batch,
+    slice_seeds,
+)
 
 
 @dataclass(frozen=True)
@@ -43,6 +47,15 @@ class RolloutWorkerSpec:
     nccl_timeout_s: float
     layout: List[Tuple[str, Tuple[int, ...], str]]
     max_prompts_per_worker: int
+
+
+def _ack_weight_sync(conn, request_id: int, version: int) -> None:
+    send_message(
+        conn,
+        RolloutMessage(
+            MessageKind.WEIGHT_SYNC_ACK, request_id=request_id, policy_version=version
+        ),
+    )
 
 
 def run_rollout_worker(conn, spec: RolloutWorkerSpec):
@@ -84,14 +97,8 @@ def run_rollout_worker(conn, spec: RolloutWorkerSpec):
             timeout_s=spec.nccl_timeout_s,
         )
         channel.broadcast()
-        send_message(
-            conn,
-            RolloutMessage(
-                MessageKind.WEIGHT_SYNC_ACK,
-                request_id=request_id,
-                policy_version=spec.policy_version,
-            ),
-        )
+        _ack_weight_sync(conn, request_id, spec.policy_version)
+
         tokenizer = AutoTokenizer.from_pretrained(spec.param_path)
         model.generation_config = load_generation_config(spec.param_path)
         backend = ReplicaBackend(
@@ -121,6 +128,8 @@ def run_rollout_worker(conn, spec: RolloutWorkerSpec):
                 ),
             ),
         )
+
+        group_size = spec.params.group_size
         while True:
             command = recv_message(conn)
             request_id = command.request_id
@@ -132,20 +141,10 @@ def run_rollout_worker(conn, spec: RolloutWorkerSpec):
                     raise RolloutProtocolError("weight command is missing a version")
                 if version <= backend.policy_version:
                     raise RuntimeError("weight version must advance")
-
-                backend.apply_weight_update(
-                    version, lambda _version: channel.broadcast()
-                )
-                send_message(
-                    conn,
-                    RolloutMessage(
-                        MessageKind.WEIGHT_SYNC_ACK,
-                        request_id=request_id,
-                        policy_version=version,
-                    ),
-                )
+                backend.apply_weight_update(version, lambda _v: channel.broadcast())
+                _ack_weight_sync(conn, request_id, version)
             elif command.kind == MessageKind.GENERATE:
-                round_id, version, chunk = (
+                round_id, version, req = (
                     command.round_id,
                     command.policy_version,
                     command.payload,
@@ -153,43 +152,34 @@ def run_rollout_worker(conn, spec: RolloutWorkerSpec):
                 if (
                     round_id is None
                     or version is None
-                    or not isinstance(chunk, GenerationRequest)
+                    or not isinstance(req, GenerationRequest)
                 ):
                     raise RolloutProtocolError("generate command is incomplete")
                 if backend.policy_version != version:
                     raise RuntimeError(
                         "rollout worker did not receive requested version"
                     )
-                seeds = chunk.seeds
-                chunk = chunk.batch
                 started = time.perf_counter()
-                total = len(next(iter(chunk.values())))
-                if len(seeds) != total * spec.params.group_size:
+                total = len(next(iter(req.batch.values())))
+                if len(req.seeds) != total * group_size:
                     raise RolloutProtocolError(
                         "generate seeds do not match the prompt count"
                     )
                 pieces = []
                 for begin in range(0, total, spec.max_prompts_per_worker):
                     indices = list(
-                        range(
-                            begin,
-                            min(begin + spec.max_prompts_per_worker, total),
-                        )
+                        range(begin, min(begin + spec.max_prompts_per_worker, total))
                     )
                     pieces.append(
                         (
                             indices,
                             generator.generate(
-                                slice_batch(chunk, indices, total),
-                                seeds=[
-                                    seeds[i * spec.params.group_size + g]
-                                    for i in indices
-                                    for g in range(spec.params.group_size)
-                                ],
+                                slice_batch(req.batch, indices, total),
+                                seeds=slice_seeds(req.seeds, indices, group_size),
                             ),
                         )
                     )
-                raw = merge_rollouts(pieces, total)
+                raw = RawRollout.merge(pieces, total)
                 send_message(
                     conn,
                     RolloutMessage(

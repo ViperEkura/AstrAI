@@ -1,9 +1,4 @@
-"""Control-plane messages for the local online rollout worker processes.
-
-Each worker has one ordered, duplex pipe and at most one outstanding command.
-Policy tensors travel through NCCL; only metadata and CPU rollout results are
-serialized through these messages.
-"""
+"""Control-plane messages for local single-node rollout worker processes."""
 
 from dataclasses import dataclass
 from enum import Enum
@@ -11,8 +6,6 @@ from multiprocessing.connection import Connection
 from typing import Any, Dict, List, Optional
 
 from astrai.trainer.rollout.types import RawRollout
-
-PROTOCOL_VERSION = 3
 
 
 class MessageKind(str, Enum):
@@ -28,44 +21,6 @@ class MessageKind(str, Enum):
 
 class RolloutProtocolError(RuntimeError):
     """A worker sent a malformed or out-of-order control message."""
-
-
-@dataclass(frozen=True, slots=True)
-class RolloutMessage:
-    kind: MessageKind
-    request_id: int
-    round_id: Optional[int] = None
-    policy_version: Optional[int] = None
-    payload: Any = None
-    protocol_version: int = PROTOCOL_VERSION
-
-    def expect(
-        self,
-        kind: MessageKind,
-        request_id: int,
-        *,
-        round_id: Optional[int] = None,
-        policy_version: Optional[int] = None,
-    ) -> None:
-        """Validate a reply against its one outstanding worker command."""
-        if self.kind != kind:
-            raise RolloutProtocolError(f"unexpected rollout message {self.kind}")
-        if self.request_id != request_id:
-            raise RolloutProtocolError("wrong request ID")
-        if round_id is not None and self.round_id != round_id:
-            raise RolloutProtocolError("stale round ID")
-        if policy_version is not None and self.policy_version != policy_version:
-            raise RolloutProtocolError("wrong policy version")
-        if kind in (MessageKind.MODEL_READY, MessageKind.WEIGHT_SYNC_ACK):
-            if self.payload is not None:
-                raise RolloutProtocolError(f"{kind} must not carry a payload")
-            return
-        expected_payload = {
-            MessageKind.READY: WorkerReady,
-            MessageKind.RESULT: GenerationResult,
-        }[kind]
-        if not isinstance(self.payload, expected_payload):
-            raise RolloutProtocolError("invalid rollout payload")
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,22 +42,53 @@ class GenerationResult:
     peak_gpu_memory: int
 
 
+_PAYLOAD_TYPES = {
+    MessageKind.READY: WorkerReady,
+    MessageKind.RESULT: GenerationResult,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class RolloutMessage:
+    kind: MessageKind
+    request_id: int
+    round_id: Optional[int] = None
+    policy_version: Optional[int] = None
+    payload: Any = None
+
+    def expect(
+        self,
+        kind: MessageKind,
+        request_id: int,
+        *,
+        round_id: Optional[int] = None,
+        policy_version: Optional[int] = None,
+    ) -> None:
+        """Validate a reply against its one outstanding worker command."""
+        if self.kind != kind:
+            raise RolloutProtocolError(f"unexpected rollout message {self.kind}")
+        if self.request_id != request_id:
+            raise RolloutProtocolError("wrong request ID")
+        if round_id is not None and self.round_id != round_id:
+            raise RolloutProtocolError("stale round ID")
+        if policy_version is not None and self.policy_version != policy_version:
+            raise RolloutProtocolError("wrong policy version")
+        expected = _PAYLOAD_TYPES.get(kind)
+        if expected is None:
+            if self.payload is not None:
+                raise RolloutProtocolError(f"{kind} must not carry a payload")
+        elif not isinstance(self.payload, expected):
+            raise RolloutProtocolError("invalid rollout payload")
+
+
 def send_message(conn: Connection, message: RolloutMessage) -> None:
-    if not isinstance(message, RolloutMessage):
-        raise RolloutProtocolError("rollout message has an invalid envelope")
     conn.send(message)
 
 
 def recv_message(conn: Connection) -> RolloutMessage:
     message = conn.recv()
-    if not isinstance(message, RolloutMessage):
-        raise RolloutProtocolError("rollout message has an invalid envelope")
-    if message.protocol_version != PROTOCOL_VERSION:
-        raise RolloutProtocolError(
-            f"rollout protocol version {message.protocol_version} is unsupported"
-        )
-    if not isinstance(message.kind, MessageKind):
-        raise RolloutProtocolError("rollout message has an unknown kind")
-    if type(message.request_id) is not int or message.request_id < 0:
-        raise RolloutProtocolError("rollout message has an invalid request ID")
+    if not isinstance(message, RolloutMessage) or not isinstance(
+        message.kind, MessageKind
+    ):
+        raise RolloutProtocolError("invalid rollout control message")
     return message

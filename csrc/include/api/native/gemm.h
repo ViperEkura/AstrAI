@@ -69,7 +69,7 @@ struct GemmParams {
      */
     int batch = 1;
     int m, n, k;
-    int a_ld, b_ld, out_ld;
+    int64_t a_ld = 0, b_ld = 0, out_ld = 0;
     int64_t a_batch_stride = 0;
     int64_t b_batch_stride = 0;
     int64_t out_batch_stride = 0;

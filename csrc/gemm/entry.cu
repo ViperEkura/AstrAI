@@ -57,25 +57,38 @@ namespace {
  */
 struct GemmOperand {
     torch::Tensor storage;
-    int ld;
+    int64_t ld;
     int64_t batch_stride;
     bool transposed;
 };
 
 GemmOperand resolve_operand(const torch::Tensor& input, bool transposed) {
     torch::Tensor storage = input;
+    const bool bad_batch_stride =
+        storage.dim() == 3 && storage.size(0) > 1 && storage.stride(0) < 0;
     bool col_major = false;
-    if (storage.stride(-1) != 1) {
+    if (bad_batch_stride) {
+        storage = storage.contiguous();
+    } else if (storage.stride(-1) != 1) {
         if (storage.stride(-2) == 1) {
             col_major = true;
         } else {
             storage = storage.contiguous();
         }
     }
-    const int64_t ld = col_major ? storage.stride(-1) : storage.stride(-2);
-    TORCH_CHECK(ld >= 0 && ld <= INT_MAX, "operand leading stride must fit native int");
+    int64_t ld = col_major ? storage.stride(-1) : storage.stride(-2);
+    const int64_t outer_extent = col_major ? storage.size(-1) : storage.size(-2);
+    const int64_t inner_extent = col_major ? storage.size(-2) : storage.size(-1);
+    // Broadcasted (stride == 0) or overlapping (ld < inner_extent) views must be materialized.
+    if (ld < inner_extent && outer_extent > 1) {
+        storage = storage.contiguous();
+        col_major = false;
+        ld = storage.stride(-2);
+    } else if (ld <= 0) {
+        ld = inner_extent;
+    }
     const int64_t batch_stride = storage.dim() == 3 ? storage.stride(0) : 0;
-    return {std::move(storage), static_cast<int>(ld), batch_stride, transposed != col_major};
+    return {std::move(storage), ld, batch_stride, transposed != col_major};
 }
 
 // A resolved dequant scale: n == 0 marks the per-tensor device scalar.
@@ -92,8 +105,12 @@ QuantScale resolve_quant_scale(const torch::Tensor& s,
     TORCH_CHECK(s.is_cuda() && s.scalar_type() == torch::kFloat32 && s.is_contiguous(), name,
                 " must be a contiguous CUDA float32 tensor");
     TORCH_CHECK(s.device() == device, name, " must be on the same device as operands");
-    TORCH_CHECK(s.numel() == 1 || s.numel() == extent, name,
-                " must hold 1 element (per-tensor) or ", extent, " (per-row/per-channel)");
+    const bool valid_shape =
+        s.numel() == 1 || (s.dim() == 1 && s.size(0) == extent) ||
+        (s.dim() == 2 && ((s.size(0) == extent && s.size(1) == 1) ||
+                          (s.size(0) == 1 && s.size(1) == extent)));
+    TORCH_CHECK(valid_shape, name, " must be a scalar (1 element) or 1D/singleton-2D of length ",
+                extent, " (got shape ", s.sizes(), ")");
     return {s.data_ptr<float>(), s.numel() == 1 ? 0 : (int)extent};
 }
 
@@ -144,16 +161,18 @@ PreparedGemm prepare_gemm(const torch::Tensor& a,
                     " given for a bf16 operand (nothing to dequant)");
         return resolve_quant_scale(*s, extent, name, a.device());
     };
-    const bool is_mx =
+    const bool a_is_mx =
         a_scale.has_value() && a_scale->defined() && a_scale->scalar_type() == at::kByte;
+    const bool b_is_mx =
+        b_scale.has_value() && b_scale->defined() && b_scale->scalar_type() == at::kByte;
+    const bool is_mx = a_is_mx || b_is_mx;
     QuantScale sa{}, sb{};
     const uint8_t* a_mx_ptr = nullptr;
     const uint8_t* b_mx_ptr = nullptr;
     int a_mx_ld = 0, b_mx_ld = 0;
     int64_t a_mx_bs = 0, b_mx_bs = 0;
     if (is_mx) {
-        TORCH_CHECK(b_scale.has_value() && b_scale->defined() &&
-                        b_scale->scalar_type() == at::kByte,
+        TORCH_CHECK(a_is_mx && b_is_mx,
                     "gemm: MXFP8 requires both a_scale and b_scale as uint8 UE8M0 tensors");
         TORCH_CHECK((dt_a == at::kFloat8_e4m3fn || dt_a == at::kFloat8_e5m2) && dt_a == dt_b,
                     "gemm: MXFP8 requires matching FP8 operands");
@@ -183,7 +202,7 @@ PreparedGemm prepare_gemm(const torch::Tensor& a,
         sb = opt_scale(b_scale, n, "b_scale", dt_b);
     }
     const void* bias_ptr = nullptr;
-    if (bias.has_value() && bias->defined() && bias->numel() > 0) {
+    if (bias.has_value() && bias->defined()) {
         TORCH_CHECK(bias->is_cuda() && bias->scalar_type() == at::kBFloat16,
                     "quantized gemm bias must be a CUDA bf16 tensor");
         TORCH_CHECK(bias->device() == a.device(),
@@ -224,7 +243,7 @@ PreparedGemm prepare_gemm(const torch::Tensor& a,
     p.a_batch_stride = (batch_a == 1 && batch > 1) ? 0 : resolved_a.batch_stride;
     p.b_batch_stride = (batch_b == 1 && batch > 1) ? 0 : resolved_b.batch_stride;
     p.out_batch_stride = m * n;
-    p.out_ld = static_cast<int>(n);
+    p.out_ld = n;
     return {std::move(resolved_a), std::move(resolved_b), std::move(output), p};
 }
 
@@ -415,12 +434,14 @@ torch::Tensor gemm_impl(torch::Tensor a,
     const auto variant = select_gemm_variant(a.scalar_type(), b.scalar_type());
     auto prepared = prepare_gemm(a, b, a_scale, b_scale, trans_a, trans_b, bias);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    const int sk =
+    const int max_grid_sk = std::max(1, 65535 / prepared.params.batch);
+    const int raw_sk =
         (split_k > 0)
             ? std::min(split_k, std::max(1, static_cast<int>((prepared.params.k + 63) / 64)))
             : (split_k < 0
                    ? choose_consistent_split_k(prepared.params.n, prepared.params.k, variant.device)
                    : choose_split_k(prepared.params, variant.device));
+    const int sk = std::min(raw_sk, max_grid_sk);
     torch::Tensor split_ws;
     if (sk > 1) {
         split_ws = torch::empty({prepared.params.batch, sk, prepared.params.m, prepared.params.n},

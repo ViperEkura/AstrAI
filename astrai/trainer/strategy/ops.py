@@ -14,9 +14,12 @@ import numpy as np
 import torch
 import torch.nn as nn
 from torch import Tensor
+from torch.distributed.tensor import DTensor
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from astrai.extension.attention.cuda import ROLLOUT_KV_SPLIT_SIZE
+from astrai.extension.cross_entropy import is_available as ce_available
+from astrai.extension.cross_entropy import linear_logprobs
 from astrai.extension.runtime import snapshot_op_selection
 from astrai.model.components.linear import consistent_linear
 from astrai.model.components.mlp import RouterStats
@@ -73,6 +76,26 @@ def _policy_logits(logits: Tensor, temperature: float) -> Tensor:
     return logits if temperature == 1.0 else logits / temperature
 
 
+def _can_use_cuda_linear_logprobs(hidden_states: Tensor, weight: Tensor) -> bool:
+    if not (ce_available() and hidden_states.is_cuda and weight.is_cuda):
+        return False
+    if isinstance(weight, DTensor):
+        return False
+    if snapshot_op_selection().choice("attention")[0] == "cuda_consistent":
+        return False
+    if torch.is_autocast_enabled("cuda"):
+        return torch.get_autocast_dtype("cuda") in (
+            torch.bfloat16,
+            torch.float16,
+            torch.float32,
+        )
+    return hidden_states.dtype == weight.dtype and hidden_states.dtype in (
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+    )
+
+
 def _chunked_token_logprobs(
     hidden_states: Tensor, weight: Tensor, targets: Tensor, temperature: float = 1.0
 ):
@@ -92,6 +115,14 @@ def _chunked_token_logprobs(
     flat_targets = targets.reshape(n * s)
     vocab, dtype_bytes = weight.shape[0], weight.element_size()
     rows_per_chunk = max(1, _CHUNK_LOGIT_BYTES // (vocab * dtype_bytes))
+    if _can_use_cuda_linear_logprobs(hidden_states, weight):
+        return linear_logprobs(
+            flat_hidden,
+            weight,
+            flat_targets,
+            temperature=temperature,
+            chunk_size=rows_per_chunk,
+        ).view(n, s)
     out = torch.empty(n * s, dtype=torch.float32, device=hidden_states.device)
     for start in range(0, n * s, rows_per_chunk):
         end = min(start + rows_per_chunk, n * s)
@@ -108,21 +139,24 @@ def _chunked_token_logprobs_grad(
 ) -> Tensor:
     """Gradient-enabled twin of :func:`_chunked_token_logprobs`.
 
-    Each row-chunk's lm_head matmul + logsumexp runs under non-reentrant
-    activation checkpointing: the forward frees the chunk's logits right
-    after producing its per-token log-probs, and the backward recomputes
-    one chunk at a time.  Autograd therefore never retains the full
-    ``[N, S, V]`` logits tensor (nor one copy per chunk), while the
-    hidden-state and lm_head gradients match the full-tensor path up to
-    GEMM tiling noise.  Gradients reach ``weight`` through the closure —
-    non-reentrant checkpoint re-runs the body with grad enabled during
-    backward, so closed-over parameters receive their grads naturally.
+    When the CUDA ``cross_entropy`` extension is available and batch-invariant
+    ``cuda_consistent`` mode is not active, delegates to ``linear_logprobs``
+    (C++ autograd with online softmax and saved ``[N*S]`` LSE). Otherwise falls
+    back to non-reentrant activation checkpointing over row chunks.
     """
     n, s, hidden = hidden_states.shape
     flat_hidden = hidden_states.reshape(n * s, hidden)
     flat_targets = targets.reshape(n * s)
     vocab, dtype_bytes = weight.shape[0], weight.element_size()
     rows_per_chunk = max(1, _CHUNK_LOGIT_BYTES // (vocab * dtype_bytes))
+    if _can_use_cuda_linear_logprobs(hidden_states, weight):
+        return linear_logprobs(
+            flat_hidden,
+            weight,
+            flat_targets,
+            temperature=temperature,
+            chunk_size=rows_per_chunk,
+        ).view(n, s)
 
     use_consistent = snapshot_op_selection().choice("attention")[0] == "cuda_consistent"
 

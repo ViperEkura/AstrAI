@@ -28,7 +28,7 @@ _REQUIRED_OPS: Dict[str, Tuple[str, ...]] = {
     "attention": ("attention", "attention_varlen", "attention_with_kvcache"),
     "rotary_emb": ("rotary_emb",),
     "swiglu": ("swiglu",),
-    "cross_entropy": ("linear_cross_entropy",),
+    "cross_entropy": ("linear_cross_entropy", "linear_logprobs"),
     "gated_deltanet": (
         "gated_deltanet_fwd",
         "gated_deltanet_step",

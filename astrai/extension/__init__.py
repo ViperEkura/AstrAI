@@ -2,7 +2,7 @@
 
 from astrai.extension import cross_entropy
 from astrai.extension.attention import attention
-from astrai.extension.cross_entropy import linear_cross_entropy
+from astrai.extension.cross_entropy import linear_cross_entropy, linear_logprobs
 from astrai.extension.float8 import (
     FP8Recipe,
     autocast,
@@ -77,6 +77,7 @@ __all__ = [
     "gemm",
     "is_available",
     "linear_cross_entropy",
+    "linear_logprobs",
     "mla_absorb_step",
     "mla_attention",
     "newton_schulz",

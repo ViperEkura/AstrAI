@@ -329,3 +329,57 @@ def test_fixed_attention_rollout_and_checkpointed_replay(cuda_graph):
     for parameter, reference in zip(model.parameters(), full_grads):
         assert torch.isfinite(parameter.grad).all()
         torch.testing.assert_close(parameter.grad, reference, atol=2e-3, rtol=2e-2)
+
+
+@pytest.mark.cuda
+@skip_no_cuda
+def test_cuda_chunked_logprobs_matches_full_forward_and_backward():
+    if not is_available("cross_entropy"):
+        pytest.skip("CE CUDA kernel not built")
+    torch.manual_seed(11)
+    model, _ = make_model("cuda")
+    model = model.to(dtype=torch.bfloat16)
+    prompts = torch.randint(3, 200, (2, 6), device="cuda")
+    prompt_mask = torch.ones(2, 6, dtype=torch.bool, device="cuda")
+    responses = torch.randint(3, 200, (2, 2, 8), device="cuda")
+    masks = torch.ones(2, 2, 8, dtype=torch.bool, device="cuda")
+    masks[0, 1, 5:] = False
+    responses[~masks] = 0
+
+    with torch.no_grad():
+        ng = rollout_token_logprobs(
+            model, prompts, prompt_mask, responses, masks, temperature=0.8
+        )["logprobs"]
+
+    full = rollout_token_logprobs(
+        model,
+        prompts,
+        prompt_mask,
+        responses,
+        masks,
+        grad_chunked=False,
+        temperature=0.8,
+    )["logprobs"]
+    chunked = rollout_token_logprobs(
+        model,
+        prompts,
+        prompt_mask,
+        responses,
+        masks,
+        grad_chunked=True,
+        temperature=0.8,
+    )["logprobs"]
+    torch.testing.assert_close(ng, full, rtol=1e-3, atol=2e-3)
+    torch.testing.assert_close(chunked, full, rtol=1e-3, atol=2e-3)
+
+    weights = torch.randn_like(full) * masks.float()
+    full_grads = torch.autograd.grad(
+        full, (model.lm_head.weight,), grad_outputs=weights
+    )[0]
+    chunked_grads = torch.autograd.grad(
+        chunked, (model.lm_head.weight,), grad_outputs=weights
+    )[0]
+    rel = (
+        chunked_grads.float() - full_grads.float()
+    ).norm() / full_grads.float().norm()
+    assert rel < 0.01

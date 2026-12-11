@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from astrai.extension.cross_entropy import (
     is_available,
     linear_cross_entropy,
+    linear_logprobs,
 )
 
 
@@ -357,3 +358,146 @@ def test_no_grad_skips_gradient_allocation():
     # Saved FP32 dw_raw alone would be 32000 * 1024 * 4 = 128 MiB.
     assert not loss.requires_grad and loss.grad_fn is None
     assert peak_delta < 64 * 1024 * 1024
+
+
+def test_linear_logprobs_validation():
+    with pytest.raises(ValueError, match="CUDA"):
+        linear_logprobs(
+            torch.ones(2, 3), torch.ones(4, 3), torch.zeros(2, dtype=torch.long)
+        )
+    for bad_temp in (0.0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="temperature"):
+            linear_logprobs(
+                torch.ones(2, 3),
+                torch.ones(4, 3),
+                torch.zeros(2, dtype=torch.long),
+                temperature=bad_temp,
+            )
+
+
+@pytest.mark.cuda
+@skip_no_ce
+@pytest.mark.parametrize("chunk", [1, 17, 128])
+@pytest.mark.parametrize("temperature", [0.6, 1.0])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_linear_logprobs_gradients(chunk, temperature, dtype):
+    torch.manual_seed(71)
+    x = torch.randn(97, 64, device="cuda", dtype=dtype, requires_grad=True)
+    w = (torch.randn(257, 64, device="cuda", dtype=dtype) * 0.02).requires_grad_()
+    y = torch.randint(257, (97,), device="cuda")
+
+    actual = linear_logprobs(x, w, y, temperature=temperature, chunk_size=chunk)
+    x_ref = x.detach().float().requires_grad_()
+    w_ref = w.detach().float().requires_grad_()
+    expected = (
+        F.log_softmax(F.linear(x_ref, w_ref) / temperature, dim=-1)
+        .gather(-1, y[:, None])
+        .squeeze(-1)
+    )
+    assert actual.dtype == torch.float32
+    torch.testing.assert_close(actual, expected, rtol=3e-4, atol=2e-3)
+
+    g1 = torch.randn(97, device="cuda", dtype=torch.float32)
+    g1[::3] = 0.0
+    g2 = torch.randn(97, device="cuda", dtype=torch.float32) * 1e-4
+    for g in (g1, g2):
+        grads = torch.autograd.grad(actual, (x, w), grad_outputs=g, retain_graph=True)
+        refs = torch.autograd.grad(
+            expected, (x_ref, w_ref), grad_outputs=g, retain_graph=True
+        )
+        for grad, raw_ref in zip(grads, refs):
+            ref = raw_ref.to(dtype)
+            assert torch.isfinite(grad).all()
+            relative_l2 = (grad.float() - ref.float()).norm() / ref.float().norm()
+            tol = (
+                1e-5
+                if dtype == torch.float32
+                else (0.003 if dtype == torch.float16 else 0.008)
+            )
+            assert relative_l2 < tol
+
+
+@pytest.mark.cuda
+@skip_no_ce
+@pytest.mark.parametrize(
+    "input_grad,weight_grad", [(True, False), (False, True), (True, True)]
+)
+def test_linear_logprobs_partial_grad_empty_zero_and_autocast(input_grad, weight_grad):
+    torch.manual_seed(72)
+    x = torch.randn(32, 48, device="cuda", dtype=torch.float32).requires_grad_(
+        input_grad
+    )
+    w = (
+        torch.randn(193, 48, device="cuda", dtype=torch.float32) * 0.02
+    ).requires_grad_(weight_grad)
+    y = torch.randint(193, (32,), device="cuda")
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        lp = linear_logprobs(x, w, y, temperature=0.8, chunk_size=13)
+    active = tuple(t for t in (x, w) if t.requires_grad)
+    zero_grads = torch.autograd.grad(
+        lp, active, grad_outputs=torch.zeros_like(lp), retain_graph=True
+    )
+    for g in zero_grads:
+        assert torch.count_nonzero(g) == 0
+    grads = torch.autograd.grad(lp, active, grad_outputs=torch.ones_like(lp))
+    for g in grads:
+        assert g.dtype == torch.float32 and torch.isfinite(g).all()
+
+    with torch.no_grad():
+        lp_ng = linear_logprobs(x, w, y, temperature=0.8)
+    assert not lp_ng.requires_grad and lp_ng.grad_fn is None
+
+    empty_x = torch.empty(
+        0, 48, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    empty_w = torch.randn(
+        193, 48, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    empty_y = torch.empty(0, device="cuda", dtype=torch.long)
+    empty_lp = linear_logprobs(empty_x, empty_w, empty_y)
+    assert empty_lp.shape == (0,)
+    dx, dw = torch.autograd.grad(empty_lp.sum(), (empty_x, empty_w))
+    assert dx.shape == (0, 48) and torch.count_nonzero(dw) == 0
+
+
+@pytest.mark.cuda
+@skip_no_ce
+def test_linear_logprobs_cuda_graph_and_fp16_extreme_scales():
+    torch.manual_seed(73)
+    x = torch.randn(128, 64, device="cuda", dtype=torch.float16, requires_grad=True)
+    w = (
+        torch.randn(2051, 64, device="cuda", dtype=torch.float16) * 0.02
+    ).requires_grad_()
+    y = torch.randint(2051, (128,), device="cuda")
+    g = torch.randn(128, device="cuda", dtype=torch.float32) * 1e-5
+    g[::2] = 0.0
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            x.grad = w.grad = None
+            linear_logprobs(x, w, y, temperature=0.7, chunk_size=32).backward(g)
+        x.grad = w.grad = None
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            lp = linear_logprobs(x, w, y, temperature=0.7, chunk_size=32)
+            lp.backward(g)
+        graph.replay()
+    torch.cuda.current_stream().wait_stream(stream)
+
+    x_ref = x.detach().float().requires_grad_()
+    w_ref = w.detach().float().requires_grad_()
+    ref_lp = (
+        F.log_softmax(F.linear(x_ref, w_ref) / 0.7, dim=-1)
+        .gather(-1, y[:, None])
+        .squeeze(-1)
+    )
+    ref_dx, ref_dw = torch.autograd.grad(ref_lp, (x_ref, w_ref), grad_outputs=g)
+    torch.testing.assert_close(lp, ref_lp, rtol=5e-4, atol=2e-3)
+    ulp = 2 * torch.finfo(torch.float16).tiny * torch.finfo(torch.float16).eps
+    for actual, expected in ((x.grad, ref_dx), (w.grad, ref_dw)):
+        assert torch.isfinite(actual).all()
+        torch.testing.assert_close(
+            actual, expected.to(torch.float16), rtol=2e-3, atol=ulp
+        )

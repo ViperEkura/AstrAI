@@ -224,6 +224,7 @@ class SamplingParams(InferenceSamplingParams):
     group_size: int = 8
     ensure_token_closure: bool = False
     thinking_budget: Optional[int] = None
+    enable_thinking: Optional[bool] = None
 
     def to_inference_params(self) -> InferenceSamplingParams:
         return InferenceSamplingParams(

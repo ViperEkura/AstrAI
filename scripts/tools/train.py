@@ -390,6 +390,21 @@ _SPECS = [
     OptSpec("rollout_top_p", "Algorithm", help="Rollout top-p."),
     OptSpec("rollout_max_tokens", "Algorithm", help="Max tokens per rollout response."),
     OptSpec(
+        "rollout_ensure_token_closure",
+        "Algorithm",
+        help="Force closing open structured tags (e.g. </think>) before rollout cutoff.",
+    ),
+    OptSpec(
+        "rollout_thinking_budget",
+        "Algorithm",
+        help="Optional token budget cap for <think> blocks during rollout.",
+    ),
+    OptSpec(
+        "rollout_enable_thinking",
+        "Algorithm",
+        help="Default enable_thinking flag passed to apply_chat_template during rollout.",
+    ),
+    OptSpec(
         "rollout_val_temperature",
         "Algorithm",
         help="Validation rollout temperature (0=greedy; unset inherits training).",
@@ -413,6 +428,16 @@ _SPECS = [
         "rollout_val_group_size",
         "Algorithm",
         help="Validation responses per prompt (unset inherits training group).",
+    ),
+    OptSpec(
+        "rollout_val_thinking_budget",
+        "Algorithm",
+        help="Validation thinking token budget (unset inherits training).",
+    ),
+    OptSpec(
+        "rollout_val_enable_thinking",
+        "Algorithm",
+        help="Validation enable_thinking flag (unset inherits training).",
     ),
     OptSpec(
         "rollout_pool_seq_len",

@@ -12,6 +12,7 @@ from astrai.data.dataset import (
     dpo_collate_fn,
     grpo_collate_fn,
     load_bin,
+    prompt_collate_fn,
     save_bin,
     sft_collate_fn,
 )
@@ -53,6 +54,7 @@ __all__ = [
     "load_bin",
     "pack_sequences",
     "plan_bfd",
+    "prompt_collate_fn",
     "read_jsonl",
     "render_batch",
     "render_item",

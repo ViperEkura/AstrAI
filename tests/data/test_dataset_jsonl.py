@@ -5,7 +5,16 @@ import tempfile
 import pytest
 import torch
 
-from astrai.data import DatasetFactory, grpo_collate_fn
+from astrai.config.train_config import ComponentSpec
+from astrai.data import (
+    DatasetFactory,
+    dpo_collate_fn,
+    grpo_collate_fn,
+    prompt_collate_fn,
+    sft_collate_fn,
+)
+from astrai.data.dataset.dataset import PromptDataset
+from astrai.trainer.components import build_dataset_component, resolve_collate
 from tests.support.data import make_grpo_config
 
 
@@ -205,10 +214,6 @@ def test_validate_keys_reports_actual_store_load_path(tmp_path):
 
 
 def test_resolve_collate_uses_dataset_class_metadata():
-    from astrai.config.train_config import ComponentSpec
-    from astrai.data import dpo_collate_fn, sft_collate_fn
-    from astrai.trainer.components import resolve_collate
-
     assert (
         resolve_collate(ComponentSpec(type="packed", params={"train_type": "sft"}))
         is sft_collate_fn
@@ -222,9 +227,63 @@ def test_resolve_collate_uses_dataset_class_metadata():
         is grpo_collate_fn
     )
     assert (
+        resolve_collate(
+            ComponentSpec(type="packed", params={"train_type": "online_grpo"})
+        )
+        is prompt_collate_fn
+    )
+    assert (
         resolve_collate(ComponentSpec(type="packed", params={"train_type": "seq"}))
         is None
     )
+
+
+def test_prompt_dataset_loads_jsonl_with_tools_and_thinking(tmp_path):
+    train_file = tmp_path / "train.jsonl"
+    val_file = tmp_path / "val.jsonl"
+    tool = {"type": "function", "function": {"name": "get_weather", "parameters": {}}}
+    rows = [
+        {
+            "messages": [{"role": "user", "content": "What is 3+4?"}],
+            "enable_thinking": True,
+            "ground_truth": "7",
+            "extra_info": {"domain": "math"},
+        },
+        {
+            "messages": [{"role": "user", "content": "Check weather"}],
+            "tools": [tool],
+            "enable_thinking": False,
+            "ground_truth": [],
+            "extra_info": {"domain": "tool"},
+        },
+    ]
+    train_file.write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+    val_file.write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+
+    for strategy in ("online_grpo", "online_ppo", "online_dpo"):
+        assert DatasetFactory.is_registered(strategy)
+
+    spec = ComponentSpec(
+        type="packed",
+        params={
+            "path": str(train_file),
+            "val_path": str(val_file),
+            "train_type": "online_grpo",
+        },
+    )
+    train_ds, val_ds = build_dataset_component(spec, None, seed=42)
+    assert isinstance(train_ds, PromptDataset)
+    assert isinstance(val_ds, PromptDataset)
+    assert len(train_ds) == 2 and len(val_ds) == 1
+
+    batch = prompt_collate_fn([train_ds[0], train_ds[1]])
+    assert len(batch["messages"]) == 2
+    assert batch["tools"] == [None, [tool]]
+    assert batch["enable_thinking"] == [True, False]
+    assert batch["ground_truth"] == ["7", []]
+    assert [info["domain"] for info in batch["extra_info"]] == ["math", "tool"]
 
 
 def test_rdsampler_handles_zero_samples_per_replica():

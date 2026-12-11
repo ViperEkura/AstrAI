@@ -176,6 +176,7 @@ class RolloutConfig(BaseConfig):
     max_tokens: int = 1024
     ensure_token_closure: bool = False
     thinking_budget: Optional[int] = None
+    enable_thinking: Optional[bool] = None
     dynamic_sampling: bool = False
     dynamic_sampling_max_retries: int = 3
     dynamic_sampling_min_std: float = 1e-6
@@ -185,6 +186,7 @@ class RolloutConfig(BaseConfig):
     val_max_tokens: Optional[int] = None
     val_group_size: Optional[int] = None
     val_thinking_budget: Optional[int] = None
+    val_enable_thinking: Optional[bool] = None
     pool_seq_len: Optional[int] = None
     devices: List[str] = field(default_factory=list)
     worker_timeout_s: float = 600.0
@@ -257,6 +259,7 @@ class RolloutConfig(BaseConfig):
             "val_max_tokens",
             "val_group_size",
             "val_thinking_budget",
+            "val_enable_thinking",
         ):
             value = getattr(self, name)
             if value is not None:

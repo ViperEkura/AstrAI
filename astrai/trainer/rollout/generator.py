@@ -1,6 +1,6 @@
 """Generate grouped responses through the shared inference backend."""
 
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
@@ -64,7 +64,9 @@ class RolloutGenerator:
         params: SamplingParams,
         seeds: Optional[List[int]] = None,
     ) -> RawRollout:
-        prompt_texts, flat_prompt_ids = self._prepare_prompts(batch)
+        prompt_texts, flat_prompt_ids = self._prepare_prompts(
+            batch, enable_thinking=params.enable_thinking
+        )
         B, G = len(prompt_texts), params.group_size
         expanded_ids = [list(ids) for ids in flat_prompt_ids for _ in range(G)]
 
@@ -160,7 +162,34 @@ class RolloutGenerator:
             for i, group in enumerate(response_texts)
         ]
         gts = batch.get("ground_truth") or batch.get("ground_truths") or []
-        extra_info = batch.get("extra_info") or []
+        raw_extra = batch.get("extra_info") or []
+        batch_tools = batch.get("tools")
+        prefilled_flags = [p.rstrip().endswith("<think>") for p in prompt_texts]
+        has_extra = isinstance(raw_extra, (list, tuple)) and len(raw_extra) > 0
+        has_tools = isinstance(batch_tools, (list, tuple)) and any(batch_tools)
+        if has_extra or has_tools or any(prefilled_flags):
+            extra_info: List[Dict[str, Any]] = []
+            for i in range(B):
+                base = (
+                    raw_extra[i]
+                    if has_extra
+                    and i < len(raw_extra)
+                    and isinstance(raw_extra[i], dict)
+                    else {}
+                )
+                info = dict(base)
+                if (
+                    has_tools
+                    and i < len(batch_tools)
+                    and batch_tools[i]
+                    and "tools" not in info
+                ):
+                    info["tools"] = batch_tools[i]
+                if prefilled_flags[i] and "prefilled_think" not in info:
+                    info["prefilled_think"] = True
+                extra_info.append(info)
+        else:
+            extra_info = []
 
         return RawRollout(
             prompts=prompts_tensor,
@@ -174,12 +203,32 @@ class RolloutGenerator:
             finish_reasons=finish_reasons,
             messages=trajectories,
             ground_truths=list(gts) if isinstance(gts, (list, tuple)) else [],
-            extra_info=list(extra_info)
-            if isinstance(extra_info, (list, tuple))
-            else [],
+            extra_info=extra_info,
         )
 
-    def _prepare_prompts(self, batch: Dict) -> Tuple[List[str], List[List[int]]]:
+    def _encode_batch(
+        self, texts: List[str], expected: int
+    ) -> Optional[List[List[int]]]:
+        try:
+            ids = self.tokenizer.encode(texts, add_special_tokens=False)
+        except TypeError:
+            try:
+                ids = self.tokenizer.encode(texts)
+            except (TypeError, AttributeError):
+                return None
+        except (AttributeError, ValueError):
+            return None
+        if (
+            isinstance(ids, list)
+            and len(ids) == expected
+            and all(isinstance(row, list) for row in ids)
+        ):
+            return ids
+        return None
+
+    def _prepare_prompts(
+        self, batch: Dict, *, enable_thinking: Optional[bool] = None
+    ) -> Tuple[List[str], List[List[int]]]:
         if "messages" in batch:
             messages_list = batch["messages"]
         elif "instruction" in batch:
@@ -197,36 +246,60 @@ class RolloutGenerator:
                 f"'instruction' (optionally 'input'/'output'); got keys: {list(batch)}"
             )
 
-        try:
-            texts = self.tokenizer.apply_chat_template(
-                messages_list, tokenize=False, add_generation_prompt=True
-            )
-            if not (
-                isinstance(texts, list)
-                and len(texts) == len(messages_list)
-                and all(isinstance(t, str) for t in texts)
-            ):
-                raise TypeError
-            ids = self.tokenizer.encode(texts)
-            if len(ids) == len(messages_list) and all(isinstance(x, list) for x in ids):
-                return texts, ids
-        except (TypeError, IndexError, KeyError):
-            pass
+        B = len(messages_list)
+        raw_tools = batch.get("tools")
+        tools_list = (
+            list(raw_tools)
+            if isinstance(raw_tools, (list, tuple)) and len(raw_tools) == B
+            else [None] * B
+        )
+        raw_think = batch.get("enable_thinking")
+        if isinstance(raw_think, (list, tuple)) and len(raw_think) == B:
+            think_list = [
+                enable_thinking if value is None else bool(value) for value in raw_think
+            ]
+        elif isinstance(raw_think, bool):
+            think_list = [raw_think] * B
+        else:
+            think_list = [enable_thinking] * B
 
-        texts = [
-            self.tokenizer.apply_chat_template(
-                m, tokenize=False, add_generation_prompt=True
-            )
-            for m in messages_list
-        ]
-        ids = [
-            list(
-                self.tokenizer.apply_chat_template(
-                    m, tokenize=True, add_generation_prompt=True
+        has_per_sample_opts = any(tools_list) or any(
+            value is not None for value in think_list
+        )
+        if not has_per_sample_opts:
+            try:
+                texts = self.tokenizer.apply_chat_template(
+                    messages_list, tokenize=False, add_generation_prompt=True
                 )
-            )
-            for m in messages_list
-        ]
+                if not (
+                    isinstance(texts, list)
+                    and len(texts) == B
+                    and all(isinstance(t, str) for t in texts)
+                ):
+                    raise TypeError
+                ids = self._encode_batch(texts, B)
+                if ids is not None:
+                    return texts, ids
+            except (TypeError, IndexError, KeyError):
+                pass
+
+        tpl_kwargs: List[Dict[str, Any]] = []
+        texts = []
+        for msgs, tools, think in zip(messages_list, tools_list, think_list):
+            kw: Dict[str, Any] = {"add_generation_prompt": True}
+            if tools:
+                kw["tools"] = tools
+            if think is not None:
+                kw["enable_thinking"] = think
+            tpl_kwargs.append(kw)
+            texts.append(self.tokenizer.apply_chat_template(msgs, tokenize=False, **kw))
+
+        ids = self._encode_batch(texts, B)
+        if ids is None:
+            ids = [
+                list(self.tokenizer.apply_chat_template(msgs, tokenize=True, **kw))
+                for msgs, kw in zip(messages_list, tpl_kwargs)
+            ]
         return texts, ids
 
     @staticmethod

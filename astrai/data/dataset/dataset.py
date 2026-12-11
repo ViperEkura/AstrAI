@@ -2,13 +2,18 @@
 
 from abc import ABC, abstractmethod
 from functools import partial
-from typing import Callable, ClassVar, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, ClassVar, Dict, List, Optional, Sequence, Tuple
 
 import torch
 from torch import Tensor
 from torch.utils.data import Dataset
 
-from astrai.data.dataset.collate import dpo_collate_fn, grpo_collate_fn, sft_collate_fn
+from astrai.data.dataset.collate import (
+    dpo_collate_fn,
+    grpo_collate_fn,
+    prompt_collate_fn,
+    sft_collate_fn,
+)
 from astrai.data.dataset.storage import Store, StoreFactory
 from astrai.data.io import detect_format
 from astrai.data.transform import build_jsonl_transform, dpo_processor
@@ -238,3 +243,36 @@ class GRPODataset(BaseDataset):
             "masks": [m.to(dtype=torch.bool) for m in record["masks"]],
             "rewards": record["rewards"].to(dtype=torch.float32),
         }
+
+
+def _prompt_record_processor(record: Dict[str, Any]) -> Dict[str, Any]:
+    messages = record.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("Online RL prompt record requires a non-empty 'messages' list")
+    return {
+        "messages": messages,
+        "tools": record.get("tools"),
+        "enable_thinking": record.get("enable_thinking"),
+        "ground_truth": record.get("ground_truth"),
+        "extra_info": dict(record.get("extra_info") or {}),
+    }
+
+
+@DatasetFactory.register("online_grpo")
+@DatasetFactory.register("online_ppo")
+@DatasetFactory.register("online_dpo")
+class PromptDataset(BaseDataset):
+    """JSONL prompt dataset for online RL strategies."""
+
+    required_keys = ("messages",)
+    collate_fn = staticmethod(prompt_collate_fn)
+
+    @classmethod
+    def build_processor(
+        cls, tokenizer_path: Optional[str], max_len: int
+    ) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
+        del tokenizer_path, max_len
+        return _prompt_record_processor
+
+    def __getitem__(self, index: int) -> Dict[str, Any]:
+        return self.store[index]

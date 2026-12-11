@@ -161,6 +161,7 @@ def configure_rollout(
         top_p=cfg.rollout.top_p,
         ensure_token_closure=cfg.rollout.ensure_token_closure,
         thinking_budget=cfg.rollout.thinking_budget,
+        enable_thinking=cfg.rollout.enable_thinking,
     )
     if cfg.rollout.mode == "async_round":
         _configure_async_round(

@@ -1,6 +1,6 @@
-"""Batch collate functions for SFT, DPO, and GRPO datasets."""
+"""Batch collate functions for SFT, DPO, GRPO, and online RL prompt datasets."""
 
-from typing import Dict, List
+from typing import Any, Dict, List, Sequence
 
 import torch
 from torch import Tensor
@@ -101,4 +101,18 @@ def grpo_collate_fn(batch: List[Dict[str, Tensor]]) -> Dict[str, Tensor]:
     }
 
 
-__all__ = ["dpo_collate_fn", "grpo_collate_fn", "sft_collate_fn"]
+def prompt_collate_fn(batch: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Collate online RL prompt records into aligned lists for rollout generation."""
+    out: Dict[str, Any] = {
+        "messages": [sample["messages"] for sample in batch],
+        "ground_truth": [sample.get("ground_truth") for sample in batch],
+        "extra_info": [dict(sample.get("extra_info") or {}) for sample in batch],
+    }
+    if any(sample.get("tools") is not None for sample in batch):
+        out["tools"] = [sample.get("tools") for sample in batch]
+    if any(sample.get("enable_thinking") is not None for sample in batch):
+        out["enable_thinking"] = [sample.get("enable_thinking") for sample in batch]
+    return out
+
+
+__all__ = ["dpo_collate_fn", "grpo_collate_fn", "prompt_collate_fn", "sft_collate_fn"]

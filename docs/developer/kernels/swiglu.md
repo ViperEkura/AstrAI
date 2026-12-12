@@ -1,6 +1,6 @@
 # SwiGLU
 
-Native kernel: `csrc/swiglu.cu`. Python operator: `astrai.extension.swiglu.fused_swiglu`. Dispatch: `astrai.extension.swiglu.swiglu`.
+Native kernel: `csrc/swiglu/{entry.cpp,kernels.cu}`. Python operator: `astrai.extension.swiglu.fused_swiglu`. Dispatch: `astrai.extension.swiglu.swiglu`.
 
 ## Math contract
 

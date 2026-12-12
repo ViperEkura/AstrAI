@@ -154,16 +154,15 @@ Headers under `csrc/include` contain declarations and device templates;
 | `launcher/gemm_dispatch.cuh` | Heavy definitions: typed query construction, layout canonicalization and routing shared by launch and probe |
 | `api/native/gemm_plan.h` | Pure C++ query/decision, staging, probe results, capabilities, configuration and vocabulary interfaces |
 | `gemm/plan/table.h` / `gemm/plan/table.cpp` | Private host row contract, parsing, row sources, configuration and row selection |
-| `gemm/plan/builtin.cpp` | Generated measured rows, compiled in a separate host TU |
 | `gemm/plan/planner.cpp` | Recipe vocabulary, model ranking and raster selection |
 | `api/torch/gemm.h` | Tensor-based `gemm_impl` and `ScalarType`-based `plan_probe`; imports native result types and contains no Python interfaces or kernel instantiations |
 | `gemm/entry.cu` | Typed host dispatch using the launcher header: one dtype-pair visitor feeds launch and probe; the schedule visitor selects the compiled architecture variant. Holds no `py::` type |
 | `gemm/fp8/linear.cu` | Composed fp8 training linear (forward and backward) in one C++ `autograd::Function` |
 | `gemm/fp8/runtime.cu` / `gemm/fp8/linear.h` | Single `State` owner, checkpoint/debug and pybind interface; internal declarations connecting the runtime to the autograd entry |
 | `gemm/fp8/ring.h` / `gemm/fp8/cache.h` / `gemm/fp8/state.h` | Scale-ring lifecycle; reusable weight/activation casts; typed metadata registry and checkpoint snapshots |
-| `gemm/bindings.cu` | Quantized GEMM and planner pybind surface: None-tolerant argument marshalling, state/config dict contracts and `PYBIND11_MODULE`; calls `bind_fp8` from `gemm/fp8/runtime.cu` |
-| `csrc/quantize/bindings.cu` | pybind surface only → module `quantize` |
-| `csrc/quantize/entry.cu` | the entry implementation: quantize / quantize_scaled validation, allocation and dtype dispatch (compiled once as the `quantize_entry` object target and linked into both modules) |
+| `gemm/bindings.cpp` | Quantized GEMM and planner pybind surface: None-tolerant argument marshalling, state/config dict contracts and `PYBIND11_MODULE`; calls `bind_fp8` from `gemm/fp8/runtime.cu` |
+| `csrc/quantize/bindings.cpp` | pybind surface only → module `quantize` |
+| `csrc/quantize/entry.cpp` + `kernels.cu` | Pure host validation/allocation entry and CUDA quantization launchers |
 
 `api/torch/` may include `api/native/`; native contracts and shared device
 headers must never include the Torch adapters. The planner implementations
@@ -266,7 +265,7 @@ in `api/native/gemm.h`. Private packing types never enter the native API.
 
 | Location | Responsibility |
 |---|---|
-| `gemm/bindings.cu` | Python arguments and planner dictionaries |
+| `gemm/bindings.cpp` | Python arguments and planner dictionaries |
 | `gemm/entry.cu` | Device guard, metadata validation, operand/output ownership, dtype/schedule selection and probe |
 | `gemm/plan/` | Ordinary C++ planner, row table and generated builtin rows |
 | `gemm/fp8/` | Training autograd, scale rings, cast caches and runtime state |

@@ -10,10 +10,22 @@ if(NOT DEFINED ASTRAI_CUDA_ARCH AND DEFINED ENV{ASTRAI_CUDA_ARCH})
 endif()
 
 set(ASTRAI_CUDA_ARCH_LIST "")
+set(ASTRAI_CUDA_PTX_ARCHES "")
 if(ASTRAI_CUDA_ARCH)
     string(REPLACE ";" " " _arch_tokens "${ASTRAI_CUDA_ARCH}")
-    separate_arguments(ASTRAI_CUDA_ARCH_LIST NATIVE_COMMAND "${_arch_tokens}")
+    string(REPLACE "," " " _arch_tokens "${_arch_tokens}")
+    separate_arguments(_raw_tokens NATIVE_COMMAND "${_arch_tokens}")
+    foreach(tok IN LISTS _raw_tokens)
+        if(tok MATCHES "^([0-9]+(a|f)?)\\+[Pp][Tt][Xx]$")
+            set(_base "${CMAKE_MATCH_1}")
+            list(APPEND ASTRAI_CUDA_ARCH_LIST "${_base}")
+            list(APPEND ASTRAI_CUDA_PTX_ARCHES "${_base}")
+        else()
+            list(APPEND ASTRAI_CUDA_ARCH_LIST "${tok}")
+        endif()
+    endforeach()
     list(REMOVE_DUPLICATES ASTRAI_CUDA_ARCH_LIST)
+    list(REMOVE_DUPLICATES ASTRAI_CUDA_PTX_ARCHES)
 endif()
 
 # "120a" is a compute capability plus a feature suffix, never a CC on its own.
@@ -37,7 +49,7 @@ foreach(token IN LISTS ASTRAI_CUDA_ARCH_LIST)
     if(NOT EXISTS "${_probe_dir}/${token}.o")
         execute_process(
             COMMAND "${CMAKE_CUDA_COMPILER}" -c "${_probe_dir}/probe.cu"
-                "--generate-code=arch=compute_${token},code=[sm_${token},compute_${token}]"
+                "--generate-code=arch=compute_${token},code=sm_${token}"
                 -o "${_probe_dir}/${token}.o"
             RESULT_VARIABLE status ERROR_VARIABLE error OUTPUT_QUIET)
         if(NOT status EQUAL 0)
@@ -51,11 +63,36 @@ endforeach()
 # dead weight in every fatbin.
 set(CMAKE_CUDA_ARCHITECTURES OFF CACHE STRING "Managed by ASTRAI_CUDA_ARCH" FORCE)
 
+# Emit SASS-only for intermediate targets and embed PTX only on the highest
+# generic target (plus any explicit +PTX targets, or the sole target when all
+# targets carry an arch-specific 'a' suffix).
 function(astrai_target_arches target)
     set_target_properties(${target} PROPERTIES CUDA_ARCHITECTURES OFF)
+    set(_ptx_default "")
+    set(_ptx_default_cc -1)
+    set(_fallback_last "")
     foreach(token IN LISTS ARGN)
+        set(_fallback_last "${token}")
+        if(token MATCHES "^([0-9]+)(f)?$")
+            set(_cc "${CMAKE_MATCH_1}")
+            if(_cc GREATER _ptx_default_cc)
+                set(_ptx_default_cc "${_cc}")
+                set(_ptx_default "${token}")
+            endif()
+        endif()
+    endforeach()
+    if(_ptx_default STREQUAL "")
+        set(_ptx_default "${_fallback_last}")
+    endif()
+    foreach(token IN LISTS ARGN)
+        list(FIND ASTRAI_CUDA_PTX_ARCHES "${token}" _explicit_ptx)
+        if(token STREQUAL _ptx_default OR NOT _explicit_ptx EQUAL -1)
+            set(_code "[sm_${token},compute_${token}]")
+        else()
+            set(_code "sm_${token}")
+        endif()
         target_compile_options(${target} PRIVATE
-            "$<$<COMPILE_LANGUAGE:CUDA>:--generate-code=arch=compute_${token},code=[sm_${token},compute_${token}]>")
+            "$<$<COMPILE_LANGUAGE:CUDA>:--generate-code=arch=compute_${token},code=${_code}>")
     endforeach()
 endfunction()
 

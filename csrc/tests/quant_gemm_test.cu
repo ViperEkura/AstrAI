@@ -4,8 +4,8 @@ quant_gemm family test: correctness for every operand dtype combination
 per-row / per-channel scales, fp32 output) + a per-combination TFLOPS table
 over llama-linear shapes through the production NT route.
 
-nvcc -I csrc/include -arch=sm_89 -std=c++17 -O3 csrc/tests/quant_gemm_test.cu \
-    csrc/gemm/plan/planner.cpp csrc/gemm/plan/table.cpp csrc/gemm/plan/builtin.cpp -o /tmp/quant_gemm_test && /tmp/quant_gemm_test
+nvcc -I csrc/include -arch=sm_89 -std=c++20 -O3 csrc/tests/quant_gemm_test.cu \
+    csrc/gemm/plan/planner.cpp csrc/gemm/plan/table.cpp -o /tmp/quant_gemm_test && /tmp/quant_gemm_test
 */
 
 #include "test_utils.cuh"

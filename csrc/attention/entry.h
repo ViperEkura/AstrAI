@@ -4,13 +4,14 @@
 #include <float.h>
 #include <limits>
 
-#include <c10/cuda/CUDAGuard.h>
 #include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <torch/types.h>
 
 #include <api/native/attention.h>
-#include <datatype/element.cuh>
-#include <launcher/attention.cuh>
+#include <api/native/attention_launch.h>
+#include <api/torch/check.h>
 
 namespace astrai {
 namespace attention {
@@ -25,8 +26,7 @@ inline void check_int32_offset(const torch::Tensor& tensor, const char* name, in
                         stride <= std::numeric_limits<int>::max(),
                     name, " shape or stride exceeds int32 range");
         const int64_t last_index = size - 1;
-        if (last_index <= 0)
-            continue;
+        if (last_index <= 0) continue;
         TORCH_CHECK(stride <= (std::numeric_limits<int>::max() - last_offset) / last_index, name,
                     " indexed offset exceeds int32 range");
         last_offset += last_index * stride;
@@ -34,8 +34,8 @@ inline void check_int32_offset(const torch::Tensor& tensor, const char* name, in
 }
 
 /* Kernels use one dtype for Q/K/V/O, dispatched from Q's scalar type. */
-inline void
-check_qkv_dtype(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v) {
+inline void check_qkv_dtype(const torch::Tensor& q, const torch::Tensor& k,
+                            const torch::Tensor& v) {
     TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda(), "Q/K/V must be CUDA tensors");
     TORCH_CHECK(q.device() == k.device() && q.device() == v.device(),
                 "Q/K/V must be on the same CUDA device");
@@ -87,16 +87,13 @@ inline void set_kv_split_size(AttentionParams& p, int64_t size) {
  * Head/q dimensions with size 1 broadcast (stride set to 0).
  */
 
-inline void pack_mask(const c10::optional<torch::Tensor>& mask,
-                      AttentionParams& p,
-                      const torch::Device& device,
-                      bool paged = false) {
+inline void pack_mask(const c10::optional<torch::Tensor>& mask, AttentionParams& p,
+                      const torch::Device& device, bool paged = false) {
     p.mask = nullptr;
     p.mask_q_size = 1;
     p.mask_k_size = 0;
     p.mask_b_stride = p.mask_h_stride = p.mask_q_stride = 0;
-    if (!mask.has_value() || !mask->defined())
-        return;
+    if (!mask.has_value() || !mask->defined()) return;
     const auto& m = mask.value();
     TORCH_CHECK(m.device() == device && m.dtype() == torch::kBool,
                 "mask must be bool on Q's device");
@@ -123,6 +120,53 @@ inline void pack_mask(const c10::optional<torch::Tensor>& mask,
         p.mask_q_size = static_cast<int>(m.size(q_dim));
         p.mask_q_stride = p.mask_q_size == 1 ? 0 : static_cast<int>(m.stride(q_dim));
     }
+}
+
+template <typename Fn> inline void visit_attention_inst(int head_dim, DType dtype, Fn&& fn) {
+    auto dispatch_dim = [&](auto dtype_tag) {
+        constexpr DType kDType = decltype(dtype_tag)::value;
+        switch (head_dim) {
+        case 32:
+            return fn(std::integral_constant<int, 32>{}, std::integral_constant<DType, kDType>{});
+        case 64:
+            return fn(std::integral_constant<int, 64>{}, std::integral_constant<DType, kDType>{});
+        case 128:
+            return fn(std::integral_constant<int, 128>{}, std::integral_constant<DType, kDType>{});
+        case 256:
+            return fn(std::integral_constant<int, 256>{}, std::integral_constant<DType, kDType>{});
+        default:
+            TORCH_CHECK(false, "attention head_dim ", head_dim,
+                        " has no kernel instantiation (instantiated: 32 64 128 256)");
+        }
+    };
+    if (dtype == DType::kBFloat16) {
+        dispatch_dim(std::integral_constant<DType, DType::kBFloat16>{});
+    } else {
+        dispatch_dim(std::integral_constant<DType, DType::kFloat16>{});
+    }
+}
+
+inline void dispatch_attention_dense(AttentionParams& p, DType dtype, cudaStream_t stream) {
+    visit_attention_inst(p.head_dim, dtype, [&](auto hdim, auto dt) {
+        launch_attention_dense_inst<decltype(hdim)::value, decltype(dt)::value>(p, stream);
+    });
+}
+
+inline void dispatch_attention_varlen(AttentionParams& p, DType dtype, cudaStream_t stream) {
+    visit_attention_inst(p.head_dim, dtype, [&](auto hdim, auto dt) {
+        launch_attention_varlen_inst<decltype(hdim)::value, decltype(dt)::value>(p, stream);
+    });
+}
+
+inline void dispatch_attention_kvcache(AttentionParams& p, DType dtype, bool fp8_cache,
+                                       cudaStream_t stream, SplitAllocHook alloc) {
+    if (fp8_cache || p.cu_seqlens_q || p.q_len != 1) {
+        launch_append_kv_op(p, dtype, fp8_cache, stream);
+    }
+    visit_attention_inst(p.head_dim, dtype, [&](auto hdim, auto dt) {
+        launch_attention_kvcache_inst<decltype(hdim)::value, decltype(dt)::value>(p, fp8_cache,
+                                                                                  stream, alloc);
+    });
 }
 
 } // namespace attention

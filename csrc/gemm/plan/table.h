@@ -6,10 +6,10 @@
 #include <policy/gemm/config.h>
 #include <policy/gemm/manifest.h>
 
-namespace astrai {
-namespace gemm {
+namespace astrai::gemm {
 
 inline constexpr int kTableRowK = 64;
+
 struct TableRow {
     TileClass cta;
     int64_t m_min;
@@ -23,18 +23,12 @@ struct TableRow {
     int k_tile = kTableRowK;
     int64_t k_min = 0;
     int64_t k_max = 0;
-    int min_ctas_per_sm = 0;
-    int min_wave_permille = 0;
 };
 
 std::optional<TableRow> plan_override_row(const PlanQuery& q);
 std::optional<TableRow> plan_injected_row(const PlanQuery& q);
-std::optional<TableRow> plan_builtin_row(const PlanQuery& q);
-bool builtin_rows_match_device(const DeviceFacts& dev);
-const TableRow* builtin_plan_table(int perf_class, int& count);
 int plan_resident_ctas(TileClass cta, int k_stages, int k_tile, const PlanQuery& q);
 int gemm_planner_mode();
 bool gemm_table_off();
 
-} // namespace gemm
-} // namespace astrai
+} // namespace astrai::gemm

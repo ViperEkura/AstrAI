@@ -41,6 +41,19 @@ template <> struct maximum<float> {
     }
 };
 
+/* NaN-propagating maximum for losses/logprobs that must surface NaN inputs. */
+template <typename T> struct maximum_nan {
+    DEVICE_FORCEINLINE T operator()(const T& lhs, const T& rhs) const {
+        return (lhs != lhs || rhs != rhs) ? (lhs + rhs) : (lhs < rhs ? rhs : lhs);
+    }
+};
+
+template <> struct maximum_nan<float> {
+    DEVICE_FORCEINLINE float operator()(const float& lhs, const float& rhs) const {
+        return isnan(lhs) || isnan(rhs) ? NAN : fmaxf(lhs, rhs);
+    }
+};
+
 /*
  * Full-warp butterfly reduction over a binary op (32 lanes). The op rides
  * on the template parameter list with a default, so the sum call sites read
@@ -51,6 +64,33 @@ template <typename Op = plus<float>> DEVICE_FORCEINLINE float warp_reduce(float 
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
         v = op(v, __shfl_xor_sync(0xFFFFFFFFu, v, offset));
+    return v;
+}
+
+/*
+ * Block-wide reduction returning the broadcast result to every lane in the CTA.
+ * kThreads must be a multiple of 32 and at most 1024 (32 warps).
+ */
+template <int kThreads, typename Op = plus<float>>
+DEVICE_FORCEINLINE float block_reduce(float v, float identity = 0.0f) {
+    static_assert(kThreads % 32 == 0 && kThreads <= 1024, "kThreads must be a warp multiple");
+    constexpr int kWarps = kThreads / 32;
+    __shared__ float warps[kWarps];
+    v = warp_reduce<Op>(v);
+    if ((threadIdx.x & 31) == 0) {
+        warps[threadIdx.x >> 5] = v;
+    }
+    __syncthreads();
+    v = threadIdx.x < kWarps ? warps[threadIdx.x] : identity;
+    if (threadIdx.x < 32) {
+        v = warp_reduce<Op>(v);
+        if (threadIdx.x == 0) {
+            warps[0] = v;
+        }
+    }
+    __syncthreads();
+    v = warps[0];
+    __syncthreads();
     return v;
 }
 
@@ -73,8 +113,7 @@ DEVICE_FORCEINLINE float group_reduce(float v, unsigned mask) {
  * destination disables the update (kernels with optional amax slots).
  */
 DEVICE_FORCEINLINE void atomic_max_float(float* destination, float value) {
-    if (destination)
-        atomicMax(reinterpret_cast<unsigned*>(destination), __float_as_uint(value));
+    if (destination) atomicMax(reinterpret_cast<unsigned*>(destination), __float_as_uint(value));
 }
 
 } // namespace astrai

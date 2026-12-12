@@ -3,13 +3,14 @@
 # One extension module per operator family. Everything that decides *how* a
 # module is built lives next to this file, and each piece has one job:
 #
-#   cmake/options.cmake   language standard, build parallelism, ptxas verbosity
+#   cmake/options.cmake   language standard, build parallelism, cache, kernel filter
 #   cmake/torch.cmake     the headers and import libraries from the torch tree
 #   cmake/arch.cmake      target validation, the feature split, the GEMM manifest
 #   cmake/win32|linux     the host compiler's flags and the link step
 #   cmake/kernels.cmake   the shape of a module (output name, suffix, pool)
 #
-# What is left here is the list of what to build.
+# Host bindings/validation/autograd live in pure .cpp files (never routed
+# through nvcc); device kernels live in zero-Torch .cu files.
 
 cmake_minimum_required(VERSION 3.21)
 project(astrai_kernels LANGUAGES CXX CUDA)
@@ -39,63 +40,105 @@ else()
 endif()
 include(kernels)
 
-astrai_kernel_module(attention
-    attention/attention.cu
-    attention/varlen.cu
-    attention/cache.cu
-    attention/bindings.cu)
+astrai_kernel_enabled(attention _build_attention)
+if(_build_attention)
+    astrai_kernel_module(attention
+        attention/attention.cpp
+        attention/varlen.cpp
+        attention/cache.cpp
+        attention/bindings.cpp
+        attention/instantiations/kv_append.cu
+        attention/instantiations/attn_hdim32_bf16.cu
+        attention/instantiations/attn_hdim32_fp16.cu
+        attention/instantiations/attn_hdim64_bf16.cu
+        attention/instantiations/attn_hdim64_fp16.cu
+        attention/instantiations/attn_hdim128_bf16.cu
+        attention/instantiations/attn_hdim128_fp16.cu
+        attention/instantiations/attn_hdim256_bf16.cu
+        attention/instantiations/attn_hdim256_fp16.cu)
+endif()
 
-astrai_kernel_module(rotary_emb rotary_emb.cu)
-astrai_kernel_module(swiglu swiglu.cu)
-astrai_kernel_module(cross_entropy cross_entropy.cu)
-target_link_libraries(cross_entropy PRIVATE CUDA::cublas)
+astrai_kernel_enabled(rotary_emb _build_rotary_emb)
+if(_build_rotary_emb)
+    astrai_kernel_module(rotary_emb
+        rotary_emb/entry.cpp
+        rotary_emb/kernels.cu)
+endif()
 
-astrai_kernel_module(gated_deltanet
-    gated_deltanet/gated_deltanet_fwd.cu
-    gated_deltanet/gated_deltanet_step.cu
-    gated_deltanet/gated_deltanet_bwd.cu
-    gated_deltanet/bindings.cu)
+astrai_kernel_enabled(swiglu _build_swiglu)
+if(_build_swiglu)
+    astrai_kernel_module(swiglu
+        swiglu/entry.cpp
+        swiglu/kernels.cu)
+endif()
 
-astrai_kernel_module(mla
-    mla/mla_step.cu
-    mla/bindings.cu)
+astrai_kernel_enabled(cross_entropy _build_cross_entropy)
+if(_build_cross_entropy)
+    astrai_kernel_module(cross_entropy
+        cross_entropy/entry.cpp
+        cross_entropy/kernels.cu)
+    target_link_libraries(cross_entropy PRIVATE CUDA::cublas)
+endif()
 
-astrai_kernel_module(newton_schulz
-    newton_schulz/entry.cu
-    newton_schulz/kernels.cu
-    newton_schulz/bindings.cu)
+astrai_kernel_enabled(gated_deltanet _build_gated_deltanet)
+if(_build_gated_deltanet)
+    astrai_kernel_module(gated_deltanet
+        gated_deltanet/gated_deltanet_fwd.cu
+        gated_deltanet/gated_deltanet_step.cu
+        gated_deltanet/gated_deltanet_bwd.cu
+        gated_deltanet/bindings.cpp)
+endif()
 
-astrai_kernel_object(quantize_entry quantize/entry.cu)
-astrai_kernel_module(quantize
-    quantize/bindings.cu
-    $<TARGET_OBJECTS:quantize_entry>)
+astrai_kernel_enabled(mla _build_mla)
+if(_build_mla)
+    astrai_kernel_module(mla
+        mla/mla_step.cu
+        mla/bindings.cpp)
+endif()
+
+astrai_kernel_enabled(newton_schulz _build_newton_schulz)
+if(_build_newton_schulz)
+    astrai_kernel_module(newton_schulz
+        newton_schulz/entry.cpp
+        newton_schulz/kernels.cu
+        newton_schulz/bindings.cpp)
+endif()
+
+astrai_kernel_enabled(quantize _build_quantize)
+if(_build_quantize)
+    astrai_kernel_module(quantize
+        quantize/entry.cpp
+        quantize/kernels.cu
+        quantize/bindings.cpp)
+endif()
 
 # One source set per schedule, each compiled only for the targets that can run
 # it, then linked into the single `gemm` module as objects.
+astrai_kernel_enabled(gemm _build_gemm)
+if(_build_gemm)
+    set(GEMM_BASE_SOURCES
+        gemm/instantiations/bf16_bf16.cu
+        gemm/instantiations/bf16_int8.cu
+        gemm/instantiations/int8_int8.cu)
+    set(GEMM_FP8_SOURCES
+        gemm/instantiations/fp8_e4m3_fp8_e4m3.cu
+        gemm/instantiations/fp8_e5m2_fp8_e5m2.cu)
 
-set(GEMM_BASE_SOURCES
-    gemm/instantiations/bf16_bf16.cu
-    gemm/instantiations/bf16_int8.cu
-    gemm/instantiations/int8_int8.cu)
-set(GEMM_FP8_SOURCES
-    gemm/instantiations/fp8_e4m3_fp8_e4m3.cu
-    gemm/instantiations/fp8_e5m2_fp8_e5m2.cu)
+    astrai_kernel_module(gemm
+        gemm/entry.cu
+        gemm/bindings.cpp
+        gemm/plan/planner.cpp
+        gemm/plan/table.cpp)
 
-astrai_kernel_module(gemm
-    gemm/entry.cu
-    gemm/bindings.cu
-    gemm/plan/planner.cpp
-    gemm/plan/table.cpp
-    gemm/plan/builtin.cpp)
-
-astrai_gemm_objects(gemm_base MmaSync "${ASTRAI_CUDA_ARCH_LIST}" "${GEMM_BASE_SOURCES}")
-if(ASTRAI_FP8_ARCHES)
-    astrai_gemm_objects(gemm_fp8 MmaSync "${ASTRAI_FP8_ARCHES}" "${GEMM_FP8_SOURCES}")
-endif()
-if(ASTRAI_TMA_ARCHES)
-    astrai_gemm_objects(gemm_tma TmaMma "${ASTRAI_TMA_ARCHES}"
-        "${GEMM_BASE_SOURCES};${GEMM_FP8_SOURCES}")
-endif()
-if(ASTRAI_MX_ARCHES)
-    astrai_gemm_objects(gemm_mx Sm120Mma "${ASTRAI_MX_ARCHES}" "${GEMM_FP8_SOURCES}")
+    astrai_gemm_objects(gemm_base MmaSync "${ASTRAI_CUDA_ARCH_LIST}" "${GEMM_BASE_SOURCES}")
+    if(ASTRAI_FP8_ARCHES)
+        astrai_gemm_objects(gemm_fp8 MmaSync "${ASTRAI_FP8_ARCHES}" "${GEMM_FP8_SOURCES}")
+    endif()
+    if(ASTRAI_TMA_ARCHES)
+        astrai_gemm_objects(gemm_tma TmaMma "${ASTRAI_TMA_ARCHES}"
+            "${GEMM_BASE_SOURCES};${GEMM_FP8_SOURCES}")
+    endif()
+    if(ASTRAI_MX_ARCHES)
+        astrai_gemm_objects(gemm_mx Sm120Mma "${ASTRAI_MX_ARCHES}" "${GEMM_FP8_SOURCES}")
+    endif()
 endif()

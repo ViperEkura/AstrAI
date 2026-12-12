@@ -128,3 +128,49 @@ message(STATUS
 
 option(ASTRAI_PTXAS_VERBOSE
     "Print ptxas register and shared-memory usage for every kernel" OFF)
+
+# Optional compiler cache (sccache / ccache) for fast cross-branch and multi-arch rebuilds.
+if(DEFINED ENV{ASTRAI_NO_CCACHE} AND NOT "$ENV{ASTRAI_NO_CCACHE}" STREQUAL "")
+    set(_astrai_use_ccache_default OFF)
+else()
+    set(_astrai_use_ccache_default ON)
+endif()
+option(ASTRAI_USE_CCACHE "Use sccache or ccache when available" ${_astrai_use_ccache_default})
+
+if(ASTRAI_USE_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER AND NOT CMAKE_CUDA_COMPILER_LAUNCHER)
+    find_program(_astrai_compiler_cache NAMES sccache ccache)
+    if(_astrai_compiler_cache)
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${_astrai_compiler_cache}")
+        set(CMAKE_CUDA_COMPILER_LAUNCHER "${_astrai_compiler_cache}")
+        message(STATUS "AstrAI build cache: ${_astrai_compiler_cache}")
+    endif()
+endif()
+
+# Optional kernel subset filter (e.g. ASTRAI_KERNELS="cross_entropy;rotary_emb;swiglu").
+if(NOT DEFINED ASTRAI_KERNELS AND DEFINED ENV{ASTRAI_KERNELS})
+    set(ASTRAI_KERNELS "$ENV{ASTRAI_KERNELS}")
+endif()
+set(ASTRAI_KERNELS "${ASTRAI_KERNELS}" CACHE STRING
+    "Semicolon/comma-separated kernel subset to build (empty or 'all' builds every module)")
+
+set(_astrai_kernel_filter "")
+if(ASTRAI_KERNELS AND NOT ASTRAI_KERNELS STREQUAL "all")
+    string(REPLACE ";" " " _kf "${ASTRAI_KERNELS}")
+    string(REPLACE "," " " _kf "${_kf}")
+    separate_arguments(_astrai_kernel_filter NATIVE_COMMAND "${_kf}")
+    list(REMOVE_DUPLICATES _astrai_kernel_filter)
+    message(STATUS "AstrAI kernel subset: ${_astrai_kernel_filter}")
+endif()
+
+function(astrai_kernel_enabled name out_var)
+    if(NOT _astrai_kernel_filter)
+        set(${out_var} TRUE PARENT_SCOPE)
+        return()
+    endif()
+    list(FIND _astrai_kernel_filter "${name}" _idx)
+    if(NOT _idx EQUAL -1)
+        set(${out_var} TRUE PARENT_SCOPE)
+    else()
+        set(${out_var} FALSE PARENT_SCOPE)
+    endif()
+endfunction()

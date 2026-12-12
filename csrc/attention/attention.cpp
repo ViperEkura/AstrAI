@@ -1,18 +1,13 @@
 #include "entry.h"
 #include <api/torch/attention.h>
-#include <launcher/attention.cuh>
 
 namespace astrai {
 namespace attention {
 
 // Contiguous-KV parameter packing
-static void pack_dense(torch::Tensor q,
-                       torch::Tensor k,
-                       torch::Tensor v,
-                       c10::optional<torch::Tensor> mask,
-                       c10::optional<double> scale,
-                       AttentionParams& p,
-                       bool is_causal) {
+static void pack_dense(torch::Tensor q, torch::Tensor k, torch::Tensor v,
+                       c10::optional<torch::Tensor> mask, c10::optional<double> scale,
+                       AttentionParams& p, bool is_causal) {
     const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
 
     check_qkv_dtype(q, k, v);
@@ -64,13 +59,9 @@ static void pack_dense(torch::Tensor q,
     pack_mask(mask, p, q.device());
 }
 
-torch::Tensor attention(torch::Tensor q,
-                        torch::Tensor k,
-                        torch::Tensor v,
-                        c10::optional<torch::Tensor> mask,
-                        c10::optional<double> scale,
-                        bool is_causal,
-                        int64_t kv_split_size) {
+torch::Tensor attention(torch::Tensor q, torch::Tensor k, torch::Tensor v,
+                        c10::optional<torch::Tensor> mask, c10::optional<double> scale,
+                        bool is_causal, int64_t kv_split_size) {
     const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
     auto stream = at::cuda::getCurrentCUDAStream();
 
@@ -82,11 +73,7 @@ torch::Tensor attention(torch::Tensor q,
     p.o_ptr = O.data_ptr();
     set_kv_split_size(p, kv_split_size);
 
-    if (q.scalar_type() == at::kBFloat16)
-        launch_attention<bf16>(p, stream);
-    else
-        launch_attention<fp16>(p, stream);
-    C10_CUDA_CHECK(cudaGetLastError());
+    dispatch_attention_dense(p, to_native_dtype(q.scalar_type(), "attention"), stream.stream());
     return O;
 }
 

@@ -12,14 +12,15 @@
  * broadcast.
  */
 
+#include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_bf16.h>
-#include <ATen/ATen.h>
 #include <torch/types.h>
 
 #include <cmath>
 #include <limits>
 
+#include <api/torch/check.h>
 #include <api/torch/gated_deltanet.h>
 #include <utils/launch.cuh>
 
@@ -40,20 +41,12 @@ constexpr int kDPerThread = kDElem / kThreads; // 32
 // 128 x 128 outputs over 256 threads: dh is twice as large as the rest.
 constexpr int kHPerThread = kHElem / kThreads; // 64
 
-__global__ void gated_deltanet_bwd_o_kernel(const __nv_bfloat16* __restrict__ q,
-                                            const __nv_bfloat16* __restrict__ k,
-                                            const __nv_bfloat16* __restrict__ v_new,
-                                            const __nv_bfloat16* __restrict__ h,
-                                            const float* __restrict__ g,
-                                            const __nv_bfloat16* __restrict__ do_ptr,
-                                            __nv_bfloat16* __restrict__ dq,
-                                            __nv_bfloat16* __restrict__ dk,
-                                            float* __restrict__ dv_new,
-                                            float* __restrict__ dh,
-                                            float* __restrict__ dg,
-                                            int seq,
-                                            int heads,
-                                            float scale) {
+__global__ void gated_deltanet_bwd_o_kernel(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v_new, const __nv_bfloat16* __restrict__ h,
+    const float* __restrict__ g, const __nv_bfloat16* __restrict__ do_ptr,
+    __nv_bfloat16* __restrict__ dq, __nv_bfloat16* __restrict__ dk, float* __restrict__ dv_new,
+    float* __restrict__ dh, float* __restrict__ dg, int seq, int heads, float scale) {
     extern __shared__ char smem[];
     __nv_bfloat16* q_s = reinterpret_cast<__nv_bfloat16*>(smem);
     __nv_bfloat16* k_s = q_s + kDElem;
@@ -250,47 +243,24 @@ __global__ void gated_deltanet_bwd_o_kernel(const __nv_bfloat16* __restrict__ q,
 namespace astrai {
 namespace gdn {
 
-std::vector<torch::Tensor> gated_deltanet_bwd(torch::Tensor q,
-                                              torch::Tensor k,
-                                              torch::Tensor v_new,
-                                              torch::Tensor h,
-                                              torch::Tensor g,
-                                              torch::Tensor do_grad,
-                                              double scale) {
-    TORCH_CHECK(q.is_cuda() && k.is_cuda() && v_new.is_cuda() && h.is_cuda() &&
-                    g.is_cuda() && do_grad.is_cuda(),
-                "q/k/v_new/h/g/do must be on CUDA");
-    TORCH_CHECK(q.device() == k.device() && q.device() == v_new.device() &&
-                    q.device() == h.device() && q.device() == g.device() &&
-                    q.device() == do_grad.device(),
-                "q/k/v_new/h/g/do must be on the same CUDA device");
-    TORCH_CHECK(q.scalar_type() == torch::kBFloat16, "q must be bf16");
-    TORCH_CHECK(k.scalar_type() == torch::kBFloat16, "k must be bf16");
-    TORCH_CHECK(v_new.scalar_type() == torch::kBFloat16, "v_new must be bf16");
-    TORCH_CHECK(h.scalar_type() == torch::kBFloat16, "h must be bf16");
-    TORCH_CHECK(do_grad.scalar_type() == torch::kBFloat16, "do must be bf16");
-    TORCH_CHECK(g.scalar_type() == torch::kFloat32, "g must be fp32");
-    TORCH_CHECK(q.dim() == 4 && q.size(3) == kHeadDim, "q must be [B, H, T, ", kHeadDim, "]");
-    TORCH_CHECK(k.sizes() == q.sizes() && v_new.sizes() == q.sizes() &&
-                    do_grad.sizes() == q.sizes(), "k/v_new/do must match q");
-    TORCH_CHECK(g.dim() == 3 && g.size(0) == q.size(0) &&
-                    g.size(1) == q.size(1) && g.size(2) == q.size(2),
-                "g must be [B, H, T] matching q");
-    TORCH_CHECK(q.size(2) % kChunk == 0, "seq must be a multiple of ", kChunk);
-    TORCH_CHECK(h.dim() == 5 && h.size(0) == q.size(0) && h.size(1) == q.size(1) &&
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+gated_deltanet_bwd(torch::Tensor q, torch::Tensor k, torch::Tensor v_new, torch::Tensor h,
+                   torch::Tensor g, torch::Tensor do_grad, double scale) {
+    TensorCheck(q, "q").cuda().dtype(at::kBFloat16).dim(4).contiguous();
+    TensorCheck(k, "k").same_device(q).dtype(at::kBFloat16).same_shape(q).contiguous();
+    TensorCheck(v_new, "v_new").same_device(q).dtype(at::kBFloat16).same_shape(q).contiguous();
+    TensorCheck(do_grad, "do").same_device(q).dtype(at::kBFloat16).same_shape(q).contiguous();
+    TensorCheck(h, "h").same_device(q).dtype(at::kBFloat16).dim(5).contiguous();
+    TensorCheck(g, "g").same_device(q).dtype(at::kFloat).dim(3).contiguous();
+    TORCH_CHECK(q.size(0) > 0 && q.size(1) > 0 && q.size(2) > 0 && q.size(3) == kHeadDim &&
+                    q.size(2) % kChunk == 0 && g.size(0) == q.size(0) && g.size(1) == q.size(1) &&
+                    g.size(2) == q.size(2) && h.size(0) == q.size(0) && h.size(1) == q.size(1) &&
                     h.size(2) == q.size(2) / kChunk && h.size(3) == kHeadDim &&
-                    h.size(4) == kHeadDim,
-                "h must be [B, H, chunks, K, V] matching q");
-    TORCH_CHECK(q.size(0) > 0 && q.size(1) > 0 && q.size(2) > 0,
-                "batch, heads, and sequence must be positive");
-    TORCH_CHECK(q.numel() <= std::numeric_limits<int>::max(),
-                "GatedDeltaNet input exceeds int32 kernel indexing");
+                    h.size(4) == kHeadDim && q.numel() <= std::numeric_limits<int>::max(),
+                "invalid GatedDeltaNet backward shape");
     TORCH_CHECK(std::isfinite(scale) && scale > 0.0 && std::isfinite(static_cast<float>(scale)) &&
-                    static_cast<float>(scale) > 0.0f, "scale must be finite and positive");
-    for (const auto* named : {&q, &k, &v_new, &do_grad}) {
-        TORCH_CHECK(named->is_contiguous(), "q/k/v_new/do must be head-major contiguous");
-    }
-    TORCH_CHECK(h.is_contiguous() && g.is_contiguous(), "h/g must be contiguous");
+                    static_cast<float>(scale) > 0.0f,
+                "scale must be finite and positive");
 
     const int batch = static_cast<int>(q.size(0));
     const int heads = static_cast<int>(q.size(1));

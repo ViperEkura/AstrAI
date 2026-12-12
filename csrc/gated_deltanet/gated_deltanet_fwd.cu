@@ -5,14 +5,15 @@
  * launches, which took 53%/59% of operator time at T=2048/8192.
  */
 
+#include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_bf16.h>
-#include <ATen/ATen.h>
 #include <torch/types.h>
 
 #include <cmath>
 #include <limits>
 
+#include <api/torch/check.h>
 #include <api/torch/gated_deltanet.h>
 #include <utils/launch.cuh>
 
@@ -30,18 +31,11 @@ constexpr int kQkvSharedBytes = 3 * kHeadDim * kPitch * sizeof(__nv_bfloat16) +
                                 (2 * kQuarters * kTile + 2 * kTile) * sizeof(float);
 
 // One block per (b, h, token tile).
-__global__ void gated_deltanet_fwd_qkv_kernel(const __nv_bfloat16* __restrict__ q,
-                                              const __nv_bfloat16* __restrict__ k,
-                                              const __nv_bfloat16* __restrict__ v,
-                                              __nv_bfloat16* __restrict__ q_out,
-                                              __nv_bfloat16* __restrict__ k_out,
-                                              __nv_bfloat16* __restrict__ v_out,
-                                              int64_t stride_qb,
-                                              int64_t stride_kb,
-                                              int64_t stride_vb,
-                                              int seq,
-                                              int heads,
-                                              float eps) {
+__global__ void gated_deltanet_fwd_qkv_kernel(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v, __nv_bfloat16* __restrict__ q_out,
+    __nv_bfloat16* __restrict__ k_out, __nv_bfloat16* __restrict__ v_out, int64_t stride_qb,
+    int64_t stride_kb, int64_t stride_vb, int seq, int heads, float eps) {
     extern __shared__ unsigned char smem[];
     auto* q_s = reinterpret_cast<__nv_bfloat16*>(smem);
     auto* k_s = q_s + kHeadDim * kPitch;
@@ -147,9 +141,7 @@ __global__ void gated_deltanet_fwd_qkv_kernel(const __nv_bfloat16* __restrict__ 
 __global__ void gated_deltanet_fwd_gates_kernel(const float* __restrict__ g,
                                                 const float* __restrict__ beta,
                                                 float* __restrict__ g_out,
-                                                float* __restrict__ beta_out,
-                                                int seq,
-                                                int heads,
+                                                float* __restrict__ beta_out, int seq, int heads,
                                                 int chunk) {
     extern __shared__ float scan[];
     const int i = threadIdx.x;
@@ -189,39 +181,23 @@ __global__ void gated_deltanet_fwd_gates_kernel(const float* __restrict__ g,
 namespace astrai {
 namespace gdn {
 
-std::vector<torch::Tensor> gated_deltanet_fwd(torch::Tensor q,
-                                              torch::Tensor k,
-                                              torch::Tensor v,
-                                              torch::Tensor g,
-                                              torch::Tensor beta,
-                                              double eps,
-                                              int64_t chunk) {
-    TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda() && g.is_cuda() && beta.is_cuda(),
-                "q/k/v/g/beta must be on CUDA");
-    TORCH_CHECK(q.device() == k.device() && q.device() == v.device() &&
-                    q.device() == g.device() && q.device() == beta.device(),
-                "q/k/v/g/beta must be on the same CUDA device");
-    TORCH_CHECK(q.scalar_type() == torch::kBFloat16, "q must be bf16");
-    TORCH_CHECK(k.scalar_type() == torch::kBFloat16, "k must be bf16");
-    TORCH_CHECK(v.scalar_type() == torch::kBFloat16, "v must be bf16");
-    TORCH_CHECK(g.scalar_type() == torch::kFloat32, "g must be fp32 (log decay)");
-    TORCH_CHECK(beta.scalar_type() == torch::kFloat32, "beta must be fp32");
-    TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4, "q/k/v must be [B, T, H, D]");
-    TORCH_CHECK(g.dim() == 3 && beta.dim() == 3, "g/beta must be [B, T, H]");
-    TORCH_CHECK(q.sizes() == k.sizes() && q.sizes() == v.sizes(), "q/k/v must share a shape");
-    TORCH_CHECK(g.sizes() == beta.sizes() &&
-                    g.size(0) == q.size(0) && g.size(1) == q.size(1) &&
-                    g.size(2) == q.size(2), "g/beta must be [B, T, H] matching q");
-    TORCH_CHECK(g.is_contiguous() && beta.is_contiguous(), "g/beta must be contiguous");
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+gated_deltanet_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g,
+                   torch::Tensor beta, double eps, int64_t chunk) {
+    TensorCheck(q, "q").cuda().dtype(at::kBFloat16).dim(4);
+    TensorCheck(k, "k").same_device(q).dtype(at::kBFloat16).same_shape(q);
+    TensorCheck(v, "v").same_device(q).dtype(at::kBFloat16).same_shape(q);
+    TensorCheck(g, "g").same_device(q).dtype(at::kFloat).dim(3).contiguous();
+    TensorCheck(beta, "beta").same_device(q).dtype(at::kFloat).same_shape(g).contiguous();
+    TORCH_CHECK(g.size(0) == q.size(0) && g.size(1) == q.size(1) && g.size(2) == q.size(2),
+                "g/beta must be [B, T, H] matching q");
     TORCH_CHECK(std::isfinite(eps) && eps > 0.0 && std::isfinite(static_cast<float>(eps)) &&
-                    static_cast<float>(eps) > 0.0f, "eps must be finite and positive");
-    TORCH_CHECK(q.size(0) > 0 && q.size(1) > 0 && q.size(2) > 0,
-                "batch, sequence, and heads must be positive");
-    TORCH_CHECK(q.size(3) == kHeadDim, "head dim must be ", kHeadDim, " for the prep kernel");
-    TORCH_CHECK(chunk == kTile, "the scan kernel needs chunk == ", kTile);
-    TORCH_CHECK(q.size(1) % kTile == 0, "seq must be a multiple of ", kTile);
-    TORCH_CHECK(q.numel() <= std::numeric_limits<int>::max(),
-                "GatedDeltaNet input exceeds int32 kernel indexing");
+                    static_cast<float>(eps) > 0.0f,
+                "eps must be finite and positive");
+    TORCH_CHECK(q.size(0) > 0 && q.size(1) > 0 && q.size(2) > 0 && q.size(3) == kHeadDim &&
+                    chunk == kTile && q.size(1) % kTile == 0 &&
+                    q.numel() <= std::numeric_limits<int>::max(),
+                "invalid GatedDeltaNet forward shape or chunk");
 
     const int batch = static_cast<int>(q.size(0));
     const int seq = static_cast<int>(q.size(1));

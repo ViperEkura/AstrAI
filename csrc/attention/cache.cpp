@@ -1,6 +1,5 @@
 #include "entry.h"
 #include <api/torch/attention.h>
-#include <launcher/attention.cuh>
 
 namespace astrai::attention {
 
@@ -12,8 +11,7 @@ struct SplitWorkspace {
 
 static SplitWorkspace resolve_split_buffers(const c10::optional<torch::Tensor>& o_part_buf,
                                             const c10::optional<torch::Tensor>& ml_part_buf,
-                                            AttentionParams& p,
-                                            bool direct_output,
+                                            AttentionParams& p, bool direct_output,
                                             const torch::Tensor& q) {
     const bool has_o = o_part_buf.has_value() && o_part_buf->defined();
     const bool has_ml = ml_part_buf.has_value() && ml_part_buf->defined();
@@ -55,21 +53,13 @@ static SplitWorkspace resolve_split_buffers(const c10::optional<torch::Tensor>& 
     return workspace;
 }
 
-torch::Tensor attention_with_kvcache(torch::Tensor q,
-                                     torch::Tensor kc,
-                                     torch::Tensor vc,
-                                     torch::Tensor k,
-                                     torch::Tensor v,
-                                     torch::Tensor past,
-                                     torch::Tensor pages,
-                                     c10::optional<torch::Tensor> qs,
-                                     c10::optional<torch::Tensor> mask,
-                                     bool causal,
-                                     int64_t split,
+torch::Tensor attention_with_kvcache(torch::Tensor q, torch::Tensor kc, torch::Tensor vc,
+                                     torch::Tensor k, torch::Tensor v, torch::Tensor past,
+                                     torch::Tensor pages, c10::optional<torch::Tensor> qs,
+                                     c10::optional<torch::Tensor> mask, bool causal, int64_t split,
                                      c10::optional<torch::Tensor> op,
                                      c10::optional<torch::Tensor> ml,
-                                     c10::optional<torch::Tensor> output,
-                                     double k_scale,
+                                     c10::optional<torch::Tensor> output, double k_scale,
                                      double v_scale) {
     const at::cuda::OptionalCUDAGuard guard(device_of(q));
     TORCH_CHECK(!at::GradMode::is_enabled() ||
@@ -156,8 +146,7 @@ torch::Tensor attention_with_kvcache(torch::Tensor q,
     pack_mask(mask, p, q.device(), true);
     if (!qs) {
         p.q_len = regular_q_len;
-        if (p.batch > 1)
-            p.q_b_stride = static_cast<int>(regular_q_len * q.stride(0));
+        if (p.batch > 1) p.q_b_stride = static_cast<int>(regular_q_len * q.stride(0));
     }
     finish_pack(c10::nullopt, p);
     set_kv_split_size(p, split);
@@ -173,8 +162,15 @@ torch::Tensor attention_with_kvcache(torch::Tensor q,
         out = torch::empty_strided(q.sizes(), q.strides(), q.options());
     p.o_ptr = out.data_ptr();
     auto stream = at::cuda::getCurrentCUDAStream();
+    SplitWorkspace workspace;
     auto allocate = [&](bool direct_output) {
-        return resolve_split_buffers(op, ml, p, direct_output, q);
+        workspace = resolve_split_buffers(op, ml, p, direct_output, q);
+    };
+    SplitAllocHook hook{
+        [](void* ctx, bool direct_output) {
+            (*static_cast<decltype(&allocate)>(ctx))(direct_output);
+        },
+        &allocate,
     };
     if (fp8_cache) {
         p.k_scale = static_cast<float>(k_scale);
@@ -182,16 +178,9 @@ torch::Tensor attention_with_kvcache(torch::Tensor q,
         p.k_inv_scale = static_cast<float>(1.0 / k_scale);
         p.v_inv_scale = static_cast<float>(1.0 / v_scale);
         p.scale *= p.k_scale;
-        if (q.scalar_type() == at::kBFloat16)
-            launch_attention_with_kvcache_fp8<bf16>(p, stream, allocate);
-        else
-            launch_attention_with_kvcache_fp8<fp16>(p, stream, allocate);
-    } else if (q.scalar_type() == at::kBFloat16) {
-        launch_attention_with_kvcache<bf16>(p, stream, allocate);
-    } else {
-        launch_attention_with_kvcache<fp16>(p, stream, allocate);
     }
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    dispatch_attention_kvcache(p, to_native_dtype(q.scalar_type(), "attention_with_kvcache"),
+                               fp8_cache, stream.stream(), hook);
     return shape.size() == 4 ? out.view(shape) : out;
 }
 } // namespace astrai::attention

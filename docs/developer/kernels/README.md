@@ -11,15 +11,15 @@ maps to one family of translation units under `csrc/` (headers live in the `csrc
 ## Overview
 | Kernel | File | Description |
 |--------|------|-------------|
-| `attention` | `attention/attention.cu` | Dense attention |
-| `attention_varlen` | `attention/varlen.cu` | Forward attention over contiguous packed segments |
-| `attention_with_kvcache` | `attention/cache.cu` | Append K/V and attend over BF16/FP16 or E4M3 FP8 physical pages |
-| `newton_schulz` | `newton_schulz/{bindings,entry,kernels}.cu` | Generic BF16 SYRK/SYMM with measured tile dispatch |
-| `rotary_emb` | `rotary_emb.cu` | Fused rotary forward and input gradient |
-| `swiglu` | `swiglu.cu` | Fused SwiGLU forward and both input gradients |
-| `cross_entropy` | `cross_entropy.cu` | Fused cross-entropy and chunked linear cross-entropy |
-| `quantize` | `quantize/bindings.cu` + `quantize/entry.cu` | Shared FP8/int8 and OCP MXFP8 (`quantize_mxfp8`) quantization kernels (sm_80+) |
-| `gemm` | `gemm/entry.cu` + `gemm/instantiations/*.cu` | Tensor-core GEMM: BF16/INT8/FP8, SM120 MXFP8 block scales, and automatic Split-K |
+| `attention` | `attention/attention.cpp` + `attention/instantiations/*.cu` | Dense attention |
+| `attention_varlen` | `attention/varlen.cpp` + `attention/instantiations/*.cu` | Forward attention over contiguous packed segments |
+| `attention_with_kvcache` | `attention/cache.cpp` + `attention/instantiations/*.cu` | Append K/V and attend over BF16/FP16 or E4M3 FP8 physical pages |
+| `newton_schulz` | `newton_schulz/{bindings,entry}.cpp` + `kernels.cu` | Generic BF16 SYRK/SYMM with measured tile dispatch |
+| `rotary_emb` | `rotary_emb/{entry.cpp,kernels.cu}` | Fused rotary forward and input gradient |
+| `swiglu` | `swiglu/{entry.cpp,kernels.cu}` | Fused SwiGLU forward and both input gradients |
+| `cross_entropy` | `cross_entropy/{entry.cpp,kernels.cu}` | Fused cross-entropy, chunked linear cross-entropy, and chunked linear logprobs |
+| `quantize` | `quantize/{bindings,entry}.cpp` + `kernels.cu` | Shared FP8/int8 and OCP MXFP8 (`quantize_mxfp8`) quantization kernels (sm_80+) |
+| `gemm` | `gemm/bindings.cpp` + `gemm/entry.cu` + `gemm/instantiations/*.cu` | Tensor-core GEMM: BF16/INT8/FP8, SM120 MXFP8 block scales, and automatic Split-K |
 
 Additionally, optimized `.cuh` variants with tensor-core MMA (Matrix Multiply-Accumulate) exist:
 
@@ -39,9 +39,9 @@ Additionally, optimized `.cuh` variants with tensor-core MMA (Matrix Multiply-Ac
 | Attention (decode / paged / split-Q prefill, MMA variants) | [attention.md](attention.md) | `csrc/attention/` (module `attention`; headers: `csrc/include/`) | `astrai/extension/attention/{__init__,cuda,flash,native}.py` |
 | Gated DeltaNet (chunked fwd prep / fused decode step / bwd output stage) | [attention.md](attention.md) (§GDN) | `csrc/gated_deltanet/` (headers: `csrc/include/`) | `astrai/extension/gated_deltanet/{chunk,step,varlen}.py` |
 | MLA (fused absorbed decode preparation) | [attention.md](attention.md) (§MLA) | `csrc/mla/` (headers: `csrc/include/`) | `astrai/extension/mla/{attention,absorb}.py` |
-| Rotary embedding | [rotary.md](rotary.md) | `csrc/rotary_emb.cu` | `astrai/extension/rotary.py` |
-| SwiGLU | [swiglu.md](swiglu.md) | `csrc/swiglu.cu` | `astrai/extension/swiglu.py` |
-| Cross-entropy | [cross_entropy.md](cross_entropy.md) | `csrc/cross_entropy.cu` | `astrai/extension/cross_entropy.py`; `astrai/trainer/strategy/supervised.py` |
+| Rotary embedding | [rotary.md](rotary.md) | `csrc/rotary_emb/` | `astrai/extension/rotary.py` |
+| SwiGLU | [swiglu.md](swiglu.md) | `csrc/swiglu/` | `astrai/extension/swiglu.py` |
+| Cross-entropy | [cross_entropy.md](cross_entropy.md) | `csrc/cross_entropy/` | `astrai/extension/cross_entropy.py`; `astrai/trainer/strategy/supervised.py` |
 
 Conventions: every operator doc leads with its **math contract** — if the
 contract and the kernel disagree, one of them is a bug, fixed in the same
@@ -85,18 +85,25 @@ CMAKE_BUILD_PARALLEL_LEVEL=16 cmake --build build/cmake
 
 ### Architecture flags
 
-`setup.py` passes `ASTRAI_CUDA_ARCH` to CMake, for example `"80;89;120a"`.
-Tokens contain compute-capability digits and an optional architecture-specific
-`a` or family-specific `f` suffix. `csrc/cmake/arch.cmake` probes each exact
-target with NVCC, rejects targets below SM80, and emits explicit SASS and PTX
-images for each selected token. Feature-specific targets do not implicitly
-add a baseline image.
+`setup.py` passes `ASTRAI_CUDA_ARCH` to CMake, for example `"80;89;120a"` or
+`"80;89+PTX"`. Tokens contain compute-capability digits, an optional
+architecture-specific `a` or family-specific `f` suffix, and an optional `+PTX`
+marker. `csrc/cmake/arch.cmake` probes each exact target with NVCC, rejects
+targets below SM80, emits SASS-only images (`code=sm_XX`) for intermediate
+targets, and embeds forward-compatible PTX (`code=[sm_XX,compute_XX]`) on the
+highest generic target (or any explicit `+PTX` target). Feature-specific
+targets do not implicitly add a baseline image.
 
 There is **no CMake architecture default**. An empty list creates no kernel
 targets, but direct CMake configuration still requires the CUDA toolchain.
-When the environment variable is unset, `setup.py` detects the local GPU;
-CC 12.0 selects `120a`. The normal installer skips compilation when CUDA is
-unavailable, and the Python loader can run without compiled modules.
+When the environment variable is unset, `setup.py` scans all visible GPUs and
+deduplicates their compute capabilities (CC 12.0 selects `120a`). CMake build
+directories are isolated per `(CUDA version, arch)` under
+`build/cmake-cu<ver>-<arch>` (overrideable via `ASTRAI_BUILD_DIR`), and
+`ASTRAI_KERNELS` can filter which modules are built (e.g.
+`ASTRAI_KERNELS="rotary_emb;swiglu"`). The normal installer skips compilation
+when CUDA is unavailable, and the Python loader can run without compiled
+modules.
 
 - **sm_80+** (Ampere and later): the minimum for the attention family — the
   kernels use `mma.sync.m16n8k16.bf16` / `.f16` for BF16 / FP16 attention;
@@ -448,15 +455,17 @@ csrc/
 │   ├── mma/                # Tensor-core instructions and fragments
 │   ├── epilogue/           # Output transforms and stores
 │   └── arith/, datatype/, utils/  # Shared primitives
-├── attention/              # One module: bindings and four entry TUs
+├── attention/              # Pure host bindings/entries (.cpp) + per-(hdim, dtype) CUDA instantiations
 ├── mla/                    # One module: fused decode preparation
-├── gemm/                   # Bindings, entry and dtype instantiations
+├── gemm/                   # Pure host bindings, entry and dtype instantiations
 │   ├── plan/               # Host planner and measured rows
 │   └── fp8/                # Training composition and persistent state
-├── newton_schulz/          # SYRK/SYMM bindings, entry and kernels
-├── quantize/               # Bindings plus a shared entry object
-├── gated_deltanet/         # Chunked GDN kernels and bindings
-├── rotary_emb.cu, swiglu.cu, cross_entropy.cu
+├── newton_schulz/          # SYRK/SYMM pure host bindings, entry and kernels
+├── quantize/               # Pure host bindings plus a shared entry object
+├── gated_deltanet/         # Chunked GDN kernels and pure host bindings
+├── rotary_emb/             # Pure host autograd entry (.cpp) + pure CUDA kernels (.cu)
+├── swiglu/                 # Pure host autograd entry (.cpp) + pure CUDA kernels (.cu)
+├── cross_entropy/          # Pure host cuBLAS/autograd entry (.cpp) + pure CUDA kernels (.cu)
 ├── bench/                  # Measurement and dispatch analysis
 └── tests/                  # Standalone native harnesses
 ```
@@ -485,47 +494,31 @@ query/config/result types; `policy/gemm/config.h` retains the existing single
 runtime config owner and helpers. Compute promotion lives in
 `policy/gemm/traits.cuh`; the manifest and shared geometry remain ordinary C++.
 (2) Standalone harnesses stay outside the module registry and carry their own
-`nvcc` commands. GEMM harnesses link `gemm/plan/planner.cpp`, `gemm/plan/table.cpp` and
-`gemm/plan/builtin.cpp`, without Torch headers or libraries. (3) One project
+`nvcc` commands. GEMM harnesses link `gemm/plan/planner.cpp` and `gemm/plan/table.cpp`
+without Torch headers or libraries. (3) One project
 include root, `csrc/include`, and root-qualified angle includes for shared
 headers, such as `<api/native/gemm.h>` and `<api/torch/gemm.h>`. Private
 same-family implementation headers and harness-local helpers use quoted
 includes.
 
-Dtype dispatch uses `TypeList<Ts...>` and `DTypePair<A,B>` with shared
-`visit_dtype<List>` / `visit_dtype_pair<List>` templates in
-`api/torch/dispatch.cuh`. Each family owns its supported list: attention keeps
-BF16/FP16 in its private `attention/entry.h`, GEMM keeps legal A/B pairs in
-its entry, and quantize keeps BF16/FP16/FP32 in its entry. Names and support queries
-derive from the same lists as dispatch. There is no Cartesian expansion of
-GEMM operand types. Duplicate dispatch keys fail compilation. An empty list
-supports queries and diagnostics, but cannot instantiate a visitor.
-
-Visitors invoke the callback once on a match and preserve void, value or
-reference returns. Every candidate must return the same type. A miss invokes
-the caller's error formatter and throws `std::runtime_error`. Attention and
-quantize share `unsupported_dtype_message<List>`. Callback exceptions
-propagate unchanged. Compile-time recursion supplies the small
-runtime comparison chain, with no runtime registry or allocation.
-
-`api/torch/dtype.h` holds CUDA-free dtype names, metadata and FP8/int8 range
-queries. Quantize bindings and `ScaleRing` use that header directly; their
-range queries do not depend on CUDA dispatch. The typed visitors and CUDA
-element mapping stay in `api/torch/dispatch.cuh`. GEMM's
-Torch entry includes `launcher/gemm_dispatch.cuh` for native launch and probe,
-with no local forward declarations. That header owns definitions, defaults,
-and the external instantiations selected by the extension's `gemm_build.h`
-manifest. The per-pair/schedule units still emit the kernels for their CUDA
-architecture images; standalone native callers instantiate directly.
+Dtype validation and conversion use the native `DType` enum in
+`api/native/dtype.h` and fluent `TensorCheck` / `to_native_dtype` /
+`to_float_dtype` helpers in `api/torch/check.h` (pure host C++, no CUDA
+headers). Operator host entries (`entry.cpp`) validate tensors and dispatch
+into pure CUDA kernel translation units (`kernels.cu` or `instantiations/*.cu`).
+GEMM's Torch entry includes `launcher/gemm_dispatch.cuh` for native launch and
+probe, with no local forward declarations. That header owns definitions,
+defaults, and the external instantiations selected by the extension's
+`gemm_build.h` manifest. The per-pair/schedule units still emit the kernels for
+their CUDA architecture images; standalone native callers instantiate directly.
 The instantiation macro shares the signature between these build paths.
 
 Check extension family registration and compile the host planners independently:
 
 ```bash
 .venv/bin/python -m pytest tests/extension/test_families.py -q
-g++ -std=c++17 -I csrc/include -fsyntax-only \
-    csrc/gemm/plan/planner.cpp csrc/gemm/plan/table.cpp \
-    csrc/gemm/plan/builtin.cpp
+g++ -std=c++20 -I csrc/include -fsyntax-only \
+    csrc/gemm/plan/planner.cpp csrc/gemm/plan/table.cpp
 ```
 
 The dependency test walks project includes transitively, including private
@@ -543,8 +536,9 @@ module's CMake sources (`quantize/entry.cu`, compiled once and linked into both 
 quantize and gemm modules), with its Tensor declaration in `api/torch/`.
 `launcher/` owns GEMM CUDA dispatch. `api/native/gemm_plan.h` carries the shared query
 and launch decision; `policy/gemm/config.h` owns internal configuration helpers. `gemm/plan/planner.cpp` ranks recipes, while `gemm/plan/table.cpp`
-owns mutable row state and parsing; generated rows live in `gemm/plan/builtin.cpp`.
+owns mutable row state and parsing.
 The dtype-pair
-instantiation units include neither planner nor table headers. A family
-gains a directory when it gains a second file; single-file families
-(`rotary_emb.cu`) stay at the top level.
+instantiation units include neither planner nor table headers. Every operator
+family keeps its pure host entry/binding TUs (`.cpp`, compiled by the host C++
+compiler) separated from pure CUDA kernel instantiation TUs (`.cu`, free of
+Torch and pybind11 headers).

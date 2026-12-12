@@ -1,6 +1,6 @@
 # Rotary Embedding
 
-Native kernel: `csrc/rotary_emb.cu`. Python operator: `astrai.extension.rotary.rotary_emb`. Dispatch: `astrai.extension.rotary.apply_rotary_emb`.
+Native kernel: `csrc/rotary_emb/{entry.cpp,kernels.cu}`. Python operator: `astrai.extension.rotary.rotary_emb`. Dispatch: `astrai.extension.rotary.apply_rotary_emb`.
 
 ## Math contract
 

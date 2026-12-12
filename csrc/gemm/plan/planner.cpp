@@ -21,7 +21,9 @@
 namespace astrai {
 namespace gemm {
 
-int plan_raster(const PlanQuery& q, int bm, int bn) { return geometry_raster(q, bm, bn); }
+int plan_raster(const PlanQuery& q, int bm, int bn) {
+    return geometry_raster(q, bm, bn);
+}
 
 // Build the same recipe for introspection and model scans.
 namespace {
@@ -51,8 +53,7 @@ template <typename Manifest> constexpr bool unique_recipe_keys() {
                Manifest{});
     for (std::size_t i = 0; i < count; ++i)
         for (std::size_t j = i + 1; j < count; ++j)
-            if (keys[i] == keys[j])
-                return false;
+            if (keys[i] == keys[j]) return false;
     return true;
 }
 
@@ -85,8 +86,7 @@ inline bool recipe_scan(int cta, int k_stages, int k_tile, int ba, int bb, GemmR
     bool found = false;
     auto consider = [&](auto tile) {
         using T = decltype(tile);
-        if (found)
-            return;
+        if (found) return;
         if ((int)tile_class<T>() != cta || (int)T::kStages != k_stages || (int)T::kTile != k_tile)
             return;
         out = recipe_for_tile<T>(ba, bb);
@@ -96,21 +96,19 @@ inline bool recipe_scan(int cta, int k_stages, int k_tile, int ba, int bb, GemmR
     return found;
 }
 
-inline std::optional<GemmRecipe>
-recipe_of(int cta, int k_stages, int k_tile, bool crosswise, int ba, int bb) {
+inline std::optional<GemmRecipe> recipe_of(int cta, int k_stages, int k_tile, bool crosswise,
+                                           int ba, int bb) {
     GemmRecipe out{};
     const bool found = with_manifest(crosswise, ba, bb, [&](auto manifest) {
         return recipe_scan<decltype(manifest)>(cta, k_stages, k_tile, ba, bb, out);
     });
-    if (!found)
-        return std::nullopt;
+    if (!found) return std::nullopt;
     return out;
 }
 
 // The [gemm-plan] decision line (gen_plan_table's tag regex reads it).
 inline void log_dispatch(const PlanQuery& q, const PlanDecision& d) {
-    if (!gemm_plan_log_enabled())
-        return;
+    if (!gemm_plan_log_enabled()) return;
     std::fprintf(stderr,
                  "[gemm-plan] %s m%lld n%lld k%lld b=%d -> cta%d s%d "
                  "raster %d\n",
@@ -119,10 +117,9 @@ inline void log_dispatch(const PlanQuery& q, const PlanDecision& d) {
 }
 
 // Validate table recipes against the compiled manifest and device limits.
-std::optional<PlanDecision>
-row_plan(const PlanQuery& q, std::optional<TableRow> row, const char* source) {
-    if (!row)
-        return std::nullopt;
+std::optional<PlanDecision> row_plan(const PlanQuery& q, std::optional<TableRow> row,
+                                     const char* source) {
+    if (!row) return std::nullopt;
     const auto recipe =
         recipe_of((int)row->cta, row->k_stages, row->k_tile, q.crosswise > 0, q.ba, q.bb);
     if (!recipe || plan_resident_ctas(row->cta, row->k_stages, row->k_tile, q) <= 0)
@@ -132,8 +129,8 @@ row_plan(const PlanQuery& q, std::optional<TableRow> row, const char* source) {
 }
 
 // Geometry scoring uses the resolved kernel's tile and occupancy.
-KernelResources
-geometry_resources(const GemmRecipe& named, const PlanQuery& q, int fallback_resident) {
+KernelResources geometry_resources(const GemmRecipe& named, const PlanQuery& q,
+                                   int fallback_resident) {
     KernelResources resource{};
     if (q.resources) {
         resource = q.resources(named, q);
@@ -150,16 +147,14 @@ geometry_resources(const GemmRecipe& named, const PlanQuery& q, int fallback_res
 }
 
 bool same_model_query(const PlanQuery& a, const PlanQuery& b) {
-    const auto& x = a.dev;
-    const auto& y = b.dev;
-    return a.m == b.m && a.n == b.n && a.k == b.k && a.batch == b.batch &&
-           a.perf_class == b.perf_class && a.crosswise == b.crosswise && a.ba == b.ba &&
-           a.bb == b.bb && a.out_elem_bytes == b.out_elem_bytes && a.mma_k == b.mma_k &&
-           a.tma == b.tma && a.resources == b.resources && a.rank3a == b.rank3a &&
-           a.rank3b == b.rank3b && a.contiguous == b.contiguous &&
-           x.threads_per_sm == y.threads_per_sm && x.ordinal == y.ordinal && x.sms == y.sms &&
-           x.smem_max == y.smem_max && x.smem_per_sm == y.smem_per_sm &&
-           x.regs_per_sm == y.regs_per_sm && x.l2_bytes == y.l2_bytes && x.cc == y.cc;
+    auto key = [](const PlanQuery& p) {
+        return std::tie(p.m, p.n, p.k, p.batch, p.perf_class, p.crosswise, p.ba, p.bb,
+                        p.out_elem_bytes, p.mma_k, p.tma, p.resources, p.rank3a, p.rank3b,
+                        p.contiguous, p.dev.threads_per_sm, p.dev.ordinal, p.dev.sms,
+                        p.dev.smem_max, p.dev.smem_per_sm, p.dev.regs_per_sm, p.dev.l2_bytes,
+                        p.dev.cc);
+    };
+    return key(a) == key(b);
 }
 
 std::optional<PlanDecision> model_plan(const PlanQuery& q, bool heuristic = false) {
@@ -190,22 +185,18 @@ std::optional<PlanDecision> model_plan(const PlanQuery& q, bool heuristic = fals
         for_each_recipe<decltype(manifest)>(q.ba, q.bb, [&](GemmRecipe recipe) {
             const int resident = plan_resident_ctas(static_cast<TileClass>(recipe.cta),
                                                     recipe.k_stages, recipe.k_tile, q);
-            if (resident <= 0)
-                return;
-            if (recipe.k_tile == 64)
-                shallow_k_stages = std::min(shallow_k_stages, recipe.k_stages);
+            if (resident <= 0) return;
+            if (recipe.k_tile == 64) shallow_k_stages = std::min(shallow_k_stages, recipe.k_stages);
             const auto resource = heuristic ? geometry_resources(recipe, q, resident)
                                             : KernelResources{recipe, resident};
-            if (resource.resident <= 0)
-                return;
+            if (resource.resident <= 0) return;
             const auto& tile = resource.effective;
             const double blocks = static_cast<double>(q.batch) * ((q.m + tile.bm - 1) / tile.bm) *
                                   ((q.n + tile.bn - 1) / tile.bn);
             const RecipeCost cost =
                 recipe_cost(model, tile, q, resource.resident, blocks,
                             static_cast<double>(q.out_elem_bytes) * tile.bm * tile.bn);
-            if (!std::isfinite(cost.work))
-                return;
+            if (!std::isfinite(cost.work)) return;
             if (!heuristic && recipe.k_tile == 32 && (!short_k_best || cost.work < short_k_cost)) {
                 short_k_best = recipe;
                 short_k_cost = cost.work;
@@ -219,8 +210,7 @@ std::optional<PlanDecision> model_plan(const PlanQuery& q, bool heuristic = fals
             }
         });
     });
-    if (!best)
-        return std::nullopt;
+    if (!best) return std::nullopt;
     // Before the shallowest compiled 64-deep pipeline reaches steady state,
     // its prologue and ring footprint may outweigh the shorter K-tile. Limit this
     // measured RTX 5090 BF16 correction to the contiguous NT, batch-one domain;
@@ -243,16 +233,11 @@ PlanDecision select_plan(const PlanQuery& q) {
         throw std::invalid_argument("GEMM planner: M, N and K must be greater than zero");
     const int mode = gemm_planner_mode();
     if ((mode == 0 || mode == 1) && !gemm_table_off()) {
-        if (auto d = row_plan(q, plan_override_row(q), "override"))
-            return *d;
-        if (auto d = row_plan(q, plan_injected_row(q), "injected"))
-            return *d;
-        if (auto d = row_plan(q, plan_builtin_row(q), "builtin"))
-            return *d;
+        if (auto d = row_plan(q, plan_override_row(q), "override")) return *d;
+        if (auto d = row_plan(q, plan_injected_row(q), "injected")) return *d;
     }
     if (mode == 1 || mode == 2 || mode == 3)
-        if (auto d = model_plan(q, mode != 2))
-            return *d;
+        if (auto d = model_plan(q, mode != 2)) return *d;
 
     throw std::runtime_error(
         "GEMM planner: no eligible recipe for the selected mode, shape and device");

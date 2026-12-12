@@ -54,8 +54,8 @@ flowchart LR
     CUDA --> Scheduler[GemmTileScheduler]
 ```
 
-The C++ module has three translation units: `bindings.cu` owns the pybind
-surface, `entry.cu` validates tensors and packs GEMM parameters, and
+The C++ module has three translation units: `bindings.cpp` owns the pybind
+surface, `entry.cpp` validates tensors and packs GEMM parameters, and
 `kernels.cu` owns the typed kernels, launch dispatch and their resource
 planner. Their declarations are private to `newton_schulz/entry.h`.
 

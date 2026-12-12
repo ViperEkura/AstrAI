@@ -201,7 +201,8 @@ def main():
         source_sha256={
             p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
             for p in (
-                "csrc/cross_entropy.cu",
+                "csrc/cross_entropy/kernels.cu",
+                "csrc/cross_entropy/entry.cpp",
                 "astrai/extension/kernel/cross_entropy.py",
                 "astrai/model/autoregressive_lm.py",
                 "astrai/trainer/strategy.py",

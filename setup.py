@@ -98,7 +98,6 @@ def _python_soabi():
 class _CMakeBuildExt(_build_ext):
     def run(self):
         src = Path(__file__).parent
-        build_dir = src / "build" / "cmake"
         torch_home = _torch_prefix()
         if not torch_home:
             raise RuntimeError(
@@ -127,44 +126,61 @@ class _CMakeBuildExt(_build_ext):
         if cmake is None:
             raise RuntimeError("cmake not found on PATH; install it to build kernels")
 
-        cfg = [
-            cmake,
-            "-S",
-            str(src / "csrc"),
-            "-B",
-            str(build_dir),
-            f"-DTORCH_HOME={torch_home}",
-            f"-DPYTHON_INCLUDE_DIR={_python_include()}",
-            f"-DPY_SOABI={_python_soabi()}",
-            f"-DCMAKE_BUILD_TYPE={os.environ.get('CMAKE_BUILD_TYPE', 'Release')}",
-        ]
-        arch = os.environ.get("ASTRAI_CUDA_ARCH")
+        arch = os.environ.get("ASTRAI_CUDA_ARCH", "").strip()
+        if not arch:
+            # Default: detect all visible GPUs (handles heterogeneous multi-GPU boxes).
+            arch = _detect_cuda_arch() or ""
         max_arch = None
         try:
             if arch:
-                # Accept a semicolon list ("80;89;120a"); the FP8 gate keys
-                # on the maximum, matching the CMake-side validation. The
-                # arch-specific 'a' suffix selects a compile pass, never a
-                # CC number, so the comparison strips it.
-                max_arch = max(
-                    int(re.sub(r"[^0-9]", "", a))
-                    for a in arch.split(";")
-                    if re.sub(r"[^0-9]", "", a)
-                )
-            else:
-                # No env: follow the local GPU (dev iteration — one arch,
-                # arch-specific where it matters). The mixed fleet is the
-                # explicit release opt-in (ASTRAI_CUDA_ARCH="80;89;120a").
-                # With no GPU either, CMake builds no kernel targets at all
-                # (there is no arch fallback), so this path may pass None.
-                arch = _detect_cuda_arch()
-                max_arch = int(re.sub(r"[^0-9]", "", arch)) if arch else None
+                # Accept a semicolon/comma/space list ("80;89;120a" or "80;89+PTX").
+                tokens = [
+                    t.split("+", 1)[0] for t in re.split(r"[;,\s]+", arch) if t.strip()
+                ]
+                nums = [
+                    int(re.sub(r"[^0-9]", "", t)) for t in tokens if re.search(r"\d", t)
+                ]
+                max_arch = max(nums) if nums else None
         except ValueError:
             warnings.warn(
                 f"Could not parse ASTRAI_CUDA_ARCH={arch!r}; "
                 "FP8 capability will be decided by CMake.",
                 stacklevel=2,
             )
+
+        # Isolate CMake cache per (CUDA version, target arch) so switching GPUs or
+        # toolkits on a shared tree never contaminates CMakeCache.txt / cuBLAS links.
+        if explicit_build := os.environ.get("ASTRAI_BUILD_DIR", "").strip():
+            build_dir = Path(explicit_build)
+        else:
+            cuda_tag = f"cu{nvcc_ver[0]}.{nvcc_ver[1]}" if nvcc_ver else "cu"
+            arch_slug = re.sub(r"[^0-9A-Za-z]+", "_", arch).strip("_") or "none"
+            build_dir = src / "build" / f"cmake-{cuda_tag}-{arch_slug}"
+
+        cfg = [cmake]
+        env = dict(os.environ)
+        # On WSL, Windows /mnt/<drive> entries in PATH cause CMake's FindCUDAToolkit
+        # to issue tens of thousands of slow 9P stat() calls across NTFS (~150s stall).
+        if sys.platform == "linux" and "PATH" in env:
+            env["PATH"] = os.pathsep.join(
+                p
+                for p in env["PATH"].split(os.pathsep)
+                if not re.match(r"^/mnt/[a-zA-Z](?:/|$)", p)
+            )
+        if not env.get("CMAKE_GENERATOR") and _find_ninja():
+            cfg.extend(["-G", "Ninja"])
+        cfg.extend(
+            [
+                "-S",
+                str(src / "csrc"),
+                "-B",
+                str(build_dir),
+                f"-DTORCH_HOME={torch_home}",
+                f"-DPYTHON_INCLUDE_DIR={_python_include()}",
+                f"-DPY_SOABI={_python_soabi()}",
+                f"-DCMAKE_BUILD_TYPE={os.environ.get('CMAKE_BUILD_TYPE', 'Release')}",
+            ]
+        )
         if arch:
             if max_arch is not None and max_arch < 89:
                 warnings.warn(
@@ -173,17 +189,18 @@ class _CMakeBuildExt(_build_ext):
                     stacklevel=2,
                 )
             cfg.append(f"-DASTRAI_CUDA_ARCH={arch}")
+        kernels_filter = os.environ.get("ASTRAI_KERNELS", "").strip()
+        cfg.append(f"-DASTRAI_KERNELS={kernels_filter or 'all'}")
         # CUDACXX: a cold-cache configure cannot find nvcc when it is off
         # PATH — and caches the failure.
         # Leave CMAKE_BUILD_PARALLEL_LEVEL unset during configure so
         # options.cmake applies its memory-bounded formula, then reuse the
         # resolved ASTRAI_JOBS for `cmake --build`.
-        env = dict(os.environ)
         nvcc = env.get("CUDACXX") or _find_nvcc()
         if nvcc:
-            env.setdefault("CUDACXX", nvcc)
-            resolved_nvcc = shutil.which(nvcc) or nvcc
-            toolkit_root = Path(resolved_nvcc).resolve().parent.parent
+            resolved_nvcc = str(Path(shutil.which(nvcc) or nvcc).resolve())
+            env["CUDACXX"] = resolved_nvcc
+            toolkit_root = Path(resolved_nvcc).parent.parent
             if (
                 not env.get("CUDAToolkit_ROOT")
                 and (toolkit_root / "include" / "cuda_runtime.h").is_file()
@@ -214,6 +231,13 @@ class _CMakeBuildExt(_build_ext):
         )
         if max_arch is not None and max_arch >= 80:
             required += ("quantize", "gemm")
+        if kernels_filter and kernels_filter.lower() != "all":
+            selected = {
+                tok.strip()
+                for tok in re.split(r"[;,\s]+", kernels_filter)
+                if tok.strip()
+            }
+            required = tuple(name for name in required if name in selected)
         module_suffix = ".pyd" if os.name == "nt" else ".so"
         missing = [
             name
@@ -222,7 +246,7 @@ class _CMakeBuildExt(_build_ext):
         ]
         if missing:
             raise RuntimeError(
-                "CUDA build completed without some required kernel modules!"
+                f"CUDA build completed without required kernel modules: {', '.join(missing)}"
             )
 
 
@@ -265,23 +289,37 @@ def _cuda_toolkit_version():
     return None
 
 
-def _detect_cuda_arch():
-    """Detect real GPU compute capability via torch (nvidia-smi may be spoofed).
+def _find_ninja():
+    ninja_name = "ninja.exe" if os.name == "nt" else "ninja"
+    venv_ninja = Path(sys.executable).parent / ninja_name
+    if venv_ninja.is_file():
+        return str(venv_ninja)
+    return shutil.which("ninja")
 
-    Returns a token like ``"89"``, ``"103"`` or ``"120a"`` (``None`` if
-    unavailable). CC 12.0 gains the arch-specific suffix: the gemm's fp8
-    block_scale cell lives only in that pass, and an sm_120 device selects
-    the arch-specific image anyway.
+
+def _detect_cuda_arch():
+    """Detect compute capabilities across all visible GPUs via torch.
+
+    Returns a semicolon-separated string like ``"89"`` or ``"89;120a"``
+    (``None`` if no CUDA device is available). CC 12.0 gains the arch-specific
+    ``a`` suffix so sm_120a block-scaled GEMM passes are enabled.
     """
     try:
         import torch
 
         if torch.cuda.is_available():
-            major, minor = torch.cuda.get_device_capability()
-            arch = f"{major}{minor}"
-            if arch == "120":
-                arch += "a"
-            return arch
+            seen = {}
+            for idx in range(torch.cuda.device_count()):
+                major, minor = torch.cuda.get_device_capability(idx)
+                cc = major * 10 + minor
+                token = (
+                    f"{major}{minor}a"
+                    if (major, minor) == (12, 0)
+                    else f"{major}{minor}"
+                )
+                seen[cc] = token
+            if seen:
+                return ";".join(seen[cc] for cc in sorted(seen))
     except Exception:
         pass
     return None

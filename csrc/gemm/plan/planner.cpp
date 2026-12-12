@@ -148,7 +148,7 @@ geometry_resources(const GemmRecipe& named, const PlanQuery& q, int fallback_res
 
 bool same_model_query(const PlanQuery& a, const PlanQuery& b) {
     auto key = [](const PlanQuery& p) {
-        return std::tie(p.m, p.n, p.k, p.batch, p.perf_class, p.crosswise, p.ba, p.bb,
+        return std::tie(p.m, p.n, p.k, p.batch, p.split_k, p.perf_class, p.crosswise, p.ba, p.bb,
                         p.out_elem_bytes, p.mma_k, p.tma, p.mx_scale, p.resources, p.rank3a,
                         p.rank3b, p.contiguous, p.dev.threads_per_sm, p.dev.ordinal, p.dev.sms,
                         p.dev.smem_max, p.dev.smem_per_sm, p.dev.regs_per_sm, p.dev.l2_bytes,
@@ -191,8 +191,8 @@ std::optional<PlanDecision> model_plan(const PlanQuery& q, bool heuristic = fals
                                             : KernelResources{recipe, resident};
             if (resource.resident <= 0) return;
             const auto& tile = resource.effective;
-            const double blocks = static_cast<double>(q.batch) * ((q.m + tile.bm - 1) / tile.bm) *
-                                  ((q.n + tile.bn - 1) / tile.bn);
+            const double blocks = static_cast<double>(q.batch) * std::max(q.split_k, 1) *
+                                  ((q.m + tile.bm - 1) / tile.bm) * ((q.n + tile.bn - 1) / tile.bn);
             const RecipeCost cost =
                 recipe_cost(model, tile, q, resource.resident, blocks,
                             static_cast<double>(q.out_elem_bytes) * tile.bm * tile.bn);
@@ -216,8 +216,8 @@ std::optional<PlanDecision> model_plan(const PlanQuery& q, bool heuristic = fals
     // measured RTX 5090 BF16 correction to the contiguous NT, batch-one domain;
     // other devices and paths retain the legacy ranking until they have sweeps.
     if (!heuristic && q.dev.cc == 120 && q.dev.sms == 170 && q.dev.smem_per_sm == 100 * 1024 &&
-        q.tma && q.contiguous && q.batch == 1 && q.ba == 2 && q.bb == 2 && q.out_elem_bytes == 2 &&
-        q.m >= 128 && q.n >= 128 && q.k >= 128 && short_k_best &&
+        q.tma && q.contiguous && q.batch == 1 && q.split_k <= 1 && q.ba == 2 && q.bb == 2 &&
+        q.out_elem_bytes == 2 && q.m >= 128 && q.n >= 128 && q.k >= 128 && short_k_best &&
         shallow_k_stages != std::numeric_limits<int>::max() &&
         q.k <= (std::int64_t)shallow_k_stages * best->k_tile)
         best = short_k_best;

@@ -79,8 +79,8 @@ using Tile_128x128x32_W64x32_S3 = GemmTileConfig<Shape<128, 128, 32>, Shape<64, 
  */
 using Tile_128x128x32_W32x32_S2 = GemmTileConfig<Shape<128, 128, 32>, Shape<32, 32>, 2>;
 /*
- * 1-byte operands only: the ring is 147KB for a 2-byte pair (past the smem
- * opt-in ceiling) against 74KB for a 1-byte one.
+ * 1-byte operands only: 72KB ring leaves 56KB L1 headroom on SM120 (beating a
+ * 96KB S3 ring on MXFP8 scale LDGs and 4096x28672x8192 FP8 in A/B sweeps).
  */
 using Tile_128x256x64_W64x64_S2 = GemmTileConfig<Shape<128, 256, 64>, Shape<64, 64>, 2>;
 using Tile_128x128x128_W64x32_S2 = GemmTileConfig<Shape<128, 128, 128>, Shape<64, 32>, 2>;

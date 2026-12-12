@@ -35,6 +35,7 @@ struct PlanQuery {
     int64_t n = 0;
     int64_t k = 0;
     int64_t batch = 1;
+    int split_k = 1;
     int perf_class = -1; // GemmPerfClass id; -1 matches any
     int crosswise = 0;   // direct-load operand count, see gemm_dispatch
     int ba = 2;          // operand element bytes

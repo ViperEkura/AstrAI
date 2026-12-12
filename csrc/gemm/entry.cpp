@@ -390,11 +390,12 @@ bool aligned16(const void* ptr, int64_t ld_bytes, int64_t bs_bytes) {
             15) == 0;
 }
 
-bool is_gemv_eligible(
-    const PreparedGemm& prep, int ba, int bb, int split_k, const DeviceFacts& dev) {
+bool is_gemv_eligible(const PreparedGemm& prep, int ba, int bb, int split_k, const DeviceFacts&) {
     if (split_k != 0 || prep.a.transposed || !prep.b.transposed) return false;
     const GemmParams& p = prep.params;
-    const int max_m = p.a_mx_scale != nullptr ? 4 : (dev.cc >= 120 ? 8 : (ba == 2 ? 4 : 2));
+    // Native MMA pairs (BF16, FP8, MXFP8, INT8) use scalar gemv for M=1..2/4 and
+    // single-launch 16x16 direct warp-MMA up to M=16 (1 B pass); W8A16 uses scalar <= 8.
+    const int max_m = (ba == bb) ? 16 : 8;
     return p.m >= 1 && p.m <= max_m && p.k >= 64 && (p.k % 32) == 0 &&
            int64_t(p.batch) * p.n >= 256 &&
            aligned16(p.a_ptr, int64_t(p.a_ld) * ba, p.a_batch_stride * ba) &&

@@ -73,6 +73,7 @@ PlanQuery plan_query(const GemmParams& p, const DeviceFacts* dev = nullptr) {
     q.n = p.n;
     q.k = p.k;
     q.batch = p.batch;
+    q.split_k = p.split_k > 1 ? p.split_k : 1;
     q.perf_class = (int)gemm_perf_class<ElemA, ElemB>();
     q.crosswise = crosswise_of<LayoutA, LayoutB>();
     q.ba = (int)sizeof(ElemA);

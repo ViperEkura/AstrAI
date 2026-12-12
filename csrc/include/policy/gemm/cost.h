@@ -41,7 +41,9 @@ inline RecipeCost recipe_cost(CostModel model,
                               double output_bytes) {
     if (resident_ctas <= 0 || q.dev.sms <= 0 || q.k <= 0 || blocks <= 0 || output_bytes <= 0)
         return {};
-    const double steps = static_cast<double>(q.k / r.k_tile + (q.k % r.k_tile != 0));
+    const int64_t split_k = std::max(q.split_k, 1);
+    const int64_t k_slice = (q.k + split_k - 1) / split_k;
+    const double steps = static_cast<double>(k_slice / r.k_tile + (k_slice % r.k_tile != 0));
     const int operand_row_bytes = r.bm * q.ba + r.bn * q.bb;
 
     if (model == CostModel::kTraffic) {
@@ -67,19 +69,33 @@ inline RecipeCost recipe_cost(CostModel model,
                 q.m % kBf16VectorElements == 0 && q.n % kBf16VectorElements == 0;
             const bool prefer_prefetch = q.perf_class == (int)GemmPerfClass::kW16A16 &&
                                          q.batch == 1 && blocks <= q.dev.sms &&
-                                         q.k >= kMinPrefetchTiles * r.k_tile &&
+                                         k_slice >= kMinPrefetchTiles * r.k_tile &&
                                          (q.crosswise == 1 || (q.crosswise == 2 && full_vectors));
             return {work, prefer_prefetch ? r.k_stages : 0};
         }
 
         // TMA overlaps copies and MMA with minimal per-step loop overhead (warp-level
         // mbarriers + elect.sync). Pricing by ctas_per_sm captures partial tail waves:
-        // BF16 avoids 170-SM wave quantization via 128x64, while MXFP8's scale-perimeter
-        // factor steers saturated grids to the 8-warp 128x256 tile.
-        const double traffic_scale = q.mx_scale ? 1.5 : (q.ba == 2 && q.bb == 2 ? 0.69 : 1.0);
+        // L2-resident two-byte pairs sit past their low L2 ridge point and favor finer
+        // tiles with lower wave quantization, while MXFP8's scale-perimeter factor
+        // steers saturated grids to 8-warp 128x256. Within one CTA shape, keep
+        // occupancy first and prefer deeper TMA rings (and k128 on single-wave deep-K).
+        const int64_t a_bytes = (q.rank3a ? q.batch : 1) * q.m * q.k * q.ba;
+        const int64_t b_bytes = (q.rank3b ? q.batch : 1) * q.n * q.k * q.bb;
+        const bool l2_resident = q.dev.l2_bytes > 0 && (a_bytes + b_bytes) <= q.dev.l2_bytes / 2;
+        const bool two_byte_pair = (q.ba == 2 && q.bb == 2);
+        const double traffic_scale =
+            q.mx_scale ? 1.5 : (two_byte_pair ? (l2_resident ? 0.50 : 0.69) : 1.0);
         const double memory =
-            traffic_scale * static_cast<double>(q.k) * operand_row_bytes + output_bytes;
-        return {std::max(memory, mma) * ctas_per_sm};
+            traffic_scale * static_cast<double>(k_slice) * operand_row_bytes + output_bytes;
+        const int eff_res = std::min(resident_ctas, static_cast<int>(ctas_per_sm));
+        const bool deep_k = k_slice >= 8 * r.k_tile;
+        const double single_wave_k = (eff_res == 1 && blocks <= q.dev.sms && r.k_tile >= 64 &&
+                                      deep_k && (k_slice % r.k_tile) == 0)
+                                         ? (1.0 - 0.005 * (static_cast<double>(r.k_tile) / 128.0))
+                                         : 1.0;
+        return {std::max(memory, mma) * ctas_per_sm * single_wave_k,
+                eff_res * 8 + (deep_k ? r.k_stages : 0)};
     }
 
     // Geometry mode ranks five work estimates in log space using actual CTA residency.

@@ -148,7 +148,7 @@ Headers under `csrc/include` contain declarations and device templates;
 | `kernel/gemm/scheduler.cuh` | CTA id → (block_m, block_n) grouped/plain raster (runtime `raster` knob) |
 | `kernel/gemm/mainloop.cuh` | `GemmMainloopBase`, `GemmCollectiveMainloop` (`cp.async` + crosswise staging), and `GemmTmaMainloop` (SM90+ TMA + warp-level mbarrier staging); SM120 `MxScalePipe` lives alongside `BlockScaledMma` in `mma/sm120.cuh` |
 | `kernel/gemm/epilogue.cuh` | `GemmCollectiveEpilogue`: fused bias + per-row/per-channel scale folding + bf16/fp32 smem scatter + coalesced copy-out |
-| `kernel/gemm/gemv.cuh` | Single-launch vectorized warp-reduce decode kernel for small-M (`M <= 8`, NT) across BF16/FP8/MXFP8/INT8/W8A16 |
+| `kernel/gemm/gemv.cuh` | Single-launch decode kernels for small-M (`M <= 16`, NT): vectorized `uint4` warp-reduce (`M <= 2/4`) and coalesced `LDG.128` + 4-SHFL direct `16x16` warp-MMA (`M <= 16`) across BF16/FP8/MXFP8/INT8/W8A16 |
 | `kernel/gemm/kernel.cuh` | Device entry kernels for cp.async, TMA staging, and vectorized Split-K reduce |
 | `launcher/gemm_launch.cuh` | Typed CUDA launch and TMA descriptor setup |
 | `launcher/gemm_tiles.cuh` | Manifest tile selection, output-reclaim fallback, and launch from the resolved staging decision |
@@ -670,12 +670,14 @@ output orientation (out_layout Dual) produced from one read.
   final `k_seg` (single predicated `LDG.E.CONSTANT`, zero extra registers),
   and saturated MXFP8 grids dispatch to the 8-warp `128x256x64_W64x64_S2` tile.
 - **Small-M decode (`gemv.cuh`)**: for auto-dispatched NT decode shapes
-  (`split_k == 0`, 16B aligned, `K % 32 == 0`, `M <= 4` for MXFP8 / `M <= 8`
-  on SM120 / `M <= 4` BF16 or `M <= 2` FP8 on SM89), `gemm_dispatch` launches
-  a single vectorized `uint4` warp-reduce kernel that loads each weight row
-  once across all `M` tokens and avoids Split-K workspace allocation and
-  reduction launches. Consistent mode (`split_k < 0`) and explicit `split_k > 0`
-  always stay on the MMA path.
+  (`split_k == 0`, 16B aligned, `K % 32 == 0`, `M <= 16` for native MMA pairs
+  and `M <= 8` for mixed W8A16), `gemm_dispatch` launches a single decode kernel
+  without Split-K workspace allocation or reduction launches: `M <= 2` (1-byte)
+  / `M <= 4` (BF16) use exact-M vectorized `uint4` warp-reduce, while `M = 3..16`
+  (1-byte) / `M = 5..16` (BF16) use a register-direct `16x16` warp-MMA kernel
+  with 4-lane coalesced `LDG.128` + 4-SHFL transpose and intra-CTA K-reduction.
+  Consistent mode (`split_k < 0`) and explicit `split_k > 0` always stay on the
+  full MMA path.
 - **Automatic Split-K**: for remaining small-M and high-K shapes (`K >= 1024`,
   `batch * M * N <= 1024^2`, and 2D tiles under-subscribing SMs), `gemm/entry.cpp`
   partitions K-tiles across `grid.z = batch * split_k`, writes FP32 partials via

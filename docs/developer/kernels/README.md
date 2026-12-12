@@ -19,7 +19,7 @@ maps to one family of translation units under `csrc/` (headers live in the `csrc
 | `swiglu` | `swiglu/{entry.cpp,kernels.cu}` | Fused SwiGLU forward and both input gradients |
 | `cross_entropy` | `cross_entropy/{entry.cpp,kernels.cu}` | Fused cross-entropy, chunked linear cross-entropy, and chunked linear logprobs |
 | `quantize` | `quantize/{bindings,entry}.cpp` + `kernels.cu` | Shared FP8/int8 and OCP MXFP8 (`quantize_mxfp8`) quantization kernels (sm_80+) |
-| `gemm` | `gemm/bindings.cpp` + `gemm/entry.cu` + `gemm/instantiations/*.cu` | Tensor-core GEMM: BF16/INT8/FP8, SM120 MXFP8 block scales, and automatic Split-K |
+| `gemm` | `gemm/{bindings,entry}.cpp` + `gemm/instantiations/*.cu` | Tensor-core GEMM: BF16/INT8/FP8, SM120 MXFP8 block scales, and automatic Split-K |
 
 Additionally, optimized `.cuh` variants with tensor-core MMA (Matrix Multiply-Accumulate) exist:
 

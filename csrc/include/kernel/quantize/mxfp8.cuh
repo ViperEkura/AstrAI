@@ -16,8 +16,12 @@ template <typename InT> __device__ __forceinline__ float to_float(InT v);
 template <> __device__ __forceinline__ float to_float<__nv_bfloat16>(__nv_bfloat16 v) {
     return __bfloat162float(v);
 }
-template <> __device__ __forceinline__ float to_float<__half>(__half v) { return __half2float(v); }
-template <> __device__ __forceinline__ float to_float<float>(float v) { return v; }
+template <> __device__ __forceinline__ float to_float<__half>(__half v) {
+    return __half2float(v);
+}
+template <> __device__ __forceinline__ float to_float<float>(float v) {
+    return v;
+}
 
 template <typename OutT> __device__ __forceinline__ uint8_t to_fp8_byte(float v);
 template <> __device__ __forceinline__ uint8_t to_fp8_byte<__nv_fp8_e4m3>(float v) {
@@ -28,7 +32,9 @@ template <> __device__ __forceinline__ uint8_t to_fp8_byte<__nv_fp8_e5m2>(float 
 }
 
 template <typename OutT> __device__ __forceinline__ float fp8_inv_max();
-template <> __device__ __forceinline__ float fp8_inv_max<__nv_fp8_e4m3>() { return 1.0f / 448.0f; }
+template <> __device__ __forceinline__ float fp8_inv_max<__nv_fp8_e4m3>() {
+    return 1.0f / 448.0f;
+}
 template <> __device__ __forceinline__ float fp8_inv_max<__nv_fp8_e5m2>() {
     return 1.0f / 57344.0f;
 }
@@ -40,8 +46,7 @@ __global__ void mxfp8_quantize_kernel(const InT* __restrict__ x,
                                       int64_t num_blocks) {
     const int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t blk = tid >> 3;
-    if (blk >= num_blocks)
-        return;
+    if (blk >= num_blocks) return;
 
     const int sub_lane = threadIdx.x & 7;
     const int64_t elem0 = (blk << 5) + (sub_lane << 2);
@@ -63,10 +68,8 @@ __global__ void mxfp8_quantize_kernel(const InT* __restrict__ x,
         const uint32_t bits = __float_as_uint(ratio);
         // Ceiling to next power of 2 in IEEE-754 biased exponent [1, 254].
         int exp = static_cast<int>((bits + 0x7fffffu) >> 23);
-        if (exp < 1)
-            exp = 1;
-        if (exp > 254)
-            exp = 254;
+        if (exp < 1) exp = 1;
+        if (exp > 254) exp = 254;
         s_u8 = static_cast<uint8_t>(exp);
         inv_scale = __uint_as_float(static_cast<uint32_t>(254 - exp) << 23);
     }
@@ -76,8 +79,7 @@ __global__ void mxfp8_quantize_kernel(const InT* __restrict__ x,
                       (static_cast<uint32_t>(to_fp8_byte<OutT>(v2 * inv_scale)) << 16) |
                       (static_cast<uint32_t>(to_fp8_byte<OutT>(v3 * inv_scale)) << 24);
     reinterpret_cast<uint32_t*>(q)[elem0 >> 2] = packed;
-    if (sub_lane == 0)
-        scales[blk] = s_u8;
+    if (sub_lane == 0) scales[blk] = s_u8;
 }
 
 } // namespace astrai::quant

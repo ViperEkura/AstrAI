@@ -20,9 +20,8 @@ class Error : public std::runtime_error {
 
 inline void check(cudaError_t error, const char* operation, const char* file, int line) {
     if (error != cudaSuccess) {
-        throw Error(std::string("ASTRAI: ") + operation + " failed: " +
-                    cudaGetErrorString(error) + " (" + file + ":" +
-                    std::to_string(line) + ")");
+        throw Error(std::string("ASTRAI: ") + operation + " failed: " + cudaGetErrorString(error) +
+                    " (" + file + ":" + std::to_string(line) + ")");
     }
 }
 

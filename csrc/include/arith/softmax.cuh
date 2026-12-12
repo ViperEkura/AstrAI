@@ -37,11 +37,8 @@ softmax_step(SoftmaxState& s, float score, float w, float& alpha, float& beta, f
 }
 
 // Share the same rounding in the register and workspace combine paths.
-DEVICE_FORCEINLINE void merge_softmax(SoftmaxState& total,
-                                      const SoftmaxState& part,
-                                      float& alpha,
-                                      float& beta,
-                                      float scale_log2) {
+DEVICE_FORCEINLINE void merge_softmax(
+    SoftmaxState& total, const SoftmaxState& part, float& alpha, float& beta, float scale_log2) {
     if (total.l == 0.0f) {
         total = part;
         alpha = 0.0f;
@@ -72,8 +69,8 @@ template <typename Traits> struct AttentionAccumulator {
     typename Traits::OutputFragment output{};
 
     template <SumReduction Reduction = SumReduction::PerTile>
-    DEVICE_FORCEINLINE void update_softmax(typename Traits::ScoreFragment& scores,
-                                           float scale_log2, int row_count = 2) {
+    DEVICE_FORCEINLINE void
+    update_softmax(typename Traits::ScoreFragment& scores, float scale_log2, int row_count = 2) {
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             if (r >= row_count) {
@@ -101,8 +98,7 @@ template <typename Traits> struct AttentionAccumulator {
                 y = exp2f(y * scale_log2 - scaled_max);
                 sum += x + y;
             }
-            if constexpr (Reduction == SumReduction::PerTile)
-                sum = quad_sum(sum);
+            if constexpr (Reduction == SumReduction::PerTile) sum = quad_sum(sum);
             state.l = state.l * corr + sum;
             if (corr != 1.0f) {
 #pragma unroll
@@ -124,8 +120,7 @@ template <typename Traits> struct AttentionAccumulator {
     DEVICE_FORCEINLINE void merge(const AttentionAccumulator& part, float scale_log2) {
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            if (part.rows[r].l == 0.0f)
-                continue;
+            if (part.rows[r].l == 0.0f) continue;
             float alpha, beta;
             merge_softmax(rows[r], part.rows[r], alpha, beta, scale_log2);
 #pragma unroll

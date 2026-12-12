@@ -45,10 +45,14 @@ DEVICE_FORCEINLINE void cp_async(T* dst, const void* src, bool valid) {
 }
 
 // Commit all outstanding cp.async ops of this thread as one group.
-DEVICE_FORCEINLINE void cp_async_commit_group() { asm volatile("cp.async.commit_group;"); }
+DEVICE_FORCEINLINE void cp_async_commit_group() {
+    asm volatile("cp.async.commit_group;");
+}
 
 // Wait for every committed group (pipeline drain).
-DEVICE_FORCEINLINE void cp_async_wait_all() { asm volatile("cp.async.wait_all;"); }
+DEVICE_FORCEINLINE void cp_async_wait_all() {
+    asm volatile("cp.async.wait_all;");
+}
 
 /*
  * Wait until at most KeepGroups committed groups are still in flight.

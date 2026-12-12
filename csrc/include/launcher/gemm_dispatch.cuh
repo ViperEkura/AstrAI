@@ -6,6 +6,7 @@
 #include <utility>
 
 #include <api/native/gemm.h>
+#include <api/native/gemm_launch.h>
 #include <api/native/gemm_plan.h>
 #include <launcher/gemm_tiles.cuh>
 #include <memory/tma.cuh>
@@ -132,12 +133,9 @@ auto with_gemm_layout(const GemmParams& p, bool trans_a, bool trans_b, F&& fn) {
             return fn(swapped, ColMajor{}, ColMajor{}, ColMajor{});
         }
     }
-    if (trans_a && trans_b)
-        return fn(p, ColMajor{}, ColMajor{}, RowMajor{});
-    if (trans_b)
-        return fn(p, RowMajor{}, ColMajor{}, RowMajor{});
-    if (trans_a)
-        return fn(p, ColMajor{}, RowMajor{}, RowMajor{});
+    if (trans_a && trans_b) return fn(p, ColMajor{}, ColMajor{}, RowMajor{});
+    if (trans_b) return fn(p, RowMajor{}, ColMajor{}, RowMajor{});
+    if (trans_a) return fn(p, ColMajor{}, RowMajor{}, RowMajor{});
     if constexpr (std::is_same_v<ElemA, ElemB>) {
         // NN was lowered above; avoid instantiating the direct symmetric kernel.
         return fn(p, ColMajor{}, ColMajor{}, RowMajor{});
@@ -170,6 +168,7 @@ void gemm_dispatch(const GemmParams& p,
                          stream, *dev);
     };
     with_gemm_layout<ElemA, ElemB>(p, trans_a, trans_b, launch);
+    if (p.split_k > 1) launch_split_k_reduce<OutT>(p, stream);
 }
 
 /* Host-only probe: use the launch layout route without launching a kernel. */
@@ -184,47 +183,51 @@ plan_probe_for(const GemmParams& p, bool trans_a, bool trans_b, const DeviceFact
         });
 }
 
-/* One signature spelling for explicit definitions and external instantiations. */
-#define ASTRAI_GEMM_SPECIALIZATIONS(PREFIX, TA, TB, SCHEDULE)                                      \
-    PREFIX void gemm_dispatch<TA, TB, __nv_bfloat16, SCHEDULE>(const GemmParams&, cudaStream_t,    \
-                                                               bool, bool, const DeviceFacts*);    \
-    PREFIX std::pair<PlanDecision, PlanQuery> plan_probe_for<TA, TB, SCHEDULE>(                    \
-        const GemmParams&, bool, bool, const DeviceFacts&)
+template <typename T> struct NativeDTypeOf;
+template <> struct NativeDTypeOf<__nv_bfloat16> {
+    static constexpr DType value = DType::kBFloat16;
+};
+template <> struct NativeDTypeOf<int8_t> {
+    static constexpr DType value = DType::kInt8;
+};
+template <> struct NativeDTypeOf<__nv_fp8_e4m3> {
+    static constexpr DType value = DType::kFloat8E4M3;
+};
+template <> struct NativeDTypeOf<__nv_fp8_e5m2> {
+    static constexpr DType value = DType::kFloat8E5M2;
+};
+
+template <typename S> struct NativeScheduleOf;
+template <> struct NativeScheduleOf<MmaSync> {
+    static constexpr GemmSchedule value = GemmSchedule::kMmaSync;
+};
+template <> struct NativeScheduleOf<TmaMma> {
+    static constexpr GemmSchedule value = GemmSchedule::kTmaMma;
+};
+template <> struct NativeScheduleOf<Sm120Mma> {
+    static constexpr GemmSchedule value = GemmSchedule::kSm120Mma;
+};
 
 #ifndef ASTRAI_GEMM_SCHEDULE
 #define ASTRAI_GEMM_SCHEDULE MmaSync
 #endif
+
 #define ASTRAI_GEMM_INSTANTIATE(TA, TB)                                                            \
-    ASTRAI_GEMM_SPECIALIZATIONS(template, TA, TB, ASTRAI_GEMM_SCHEDULE)
-
-/*
- * The extension entry includes gemm_build.h before this header. Its manifest
- * selects externally compiled specializations, preserving per-schedule CUDA
- * images. Standalone native callers instantiate the definitions above.
- */
-#ifdef ASTRAI_BUILD_FP8
-#define ASTRAI_GEMM_BASE_EXTERN(SCHEDULE)                                                          \
-    ASTRAI_GEMM_SPECIALIZATIONS(extern template, __nv_bfloat16, __nv_bfloat16, SCHEDULE);          \
-    ASTRAI_GEMM_SPECIALIZATIONS(extern template, __nv_bfloat16, int8_t, SCHEDULE);                 \
-    ASTRAI_GEMM_SPECIALIZATIONS(extern template, int8_t, int8_t, SCHEDULE)
-#define ASTRAI_GEMM_FP8_EXTERN(SCHEDULE)                                                           \
-    ASTRAI_GEMM_SPECIALIZATIONS(extern template, __nv_fp8_e4m3, __nv_fp8_e4m3, SCHEDULE);          \
-    ASTRAI_GEMM_SPECIALIZATIONS(extern template, __nv_fp8_e5m2, __nv_fp8_e5m2, SCHEDULE)
-
-ASTRAI_GEMM_BASE_EXTERN(MmaSync);
-#if ASTRAI_BUILD_FP8
-ASTRAI_GEMM_FP8_EXTERN(MmaSync);
-#endif
-#if ASTRAI_BUILD_TMA
-ASTRAI_GEMM_BASE_EXTERN(TmaMma);
-ASTRAI_GEMM_FP8_EXTERN(TmaMma);
-#endif
-#if ASTRAI_BUILD_MX
-ASTRAI_GEMM_FP8_EXTERN(Sm120Mma);
-#endif
-#undef ASTRAI_GEMM_BASE_EXTERN
-#undef ASTRAI_GEMM_FP8_EXTERN
-#endif
+    template <>                                                                                    \
+    void gemm_dispatch_inst<NativeDTypeOf<TA>::value, NativeDTypeOf<TB>::value,                    \
+                            NativeScheduleOf<ASTRAI_GEMM_SCHEDULE>::value>(                        \
+        const GemmParams& p, cudaStream_t stream, bool trans_a, bool trans_b,                      \
+        const DeviceFacts* dev) {                                                                  \
+        gemm_dispatch<TA, TB, __nv_bfloat16, ASTRAI_GEMM_SCHEDULE>(p, stream, trans_a, trans_b,    \
+                                                                   dev);                           \
+    }                                                                                              \
+    template <>                                                                                    \
+    std::pair<PlanDecision, PlanQuery>                                                             \
+    plan_probe_inst<NativeDTypeOf<TA>::value, NativeDTypeOf<TB>::value,                            \
+                    NativeScheduleOf<ASTRAI_GEMM_SCHEDULE>::value>(                                \
+        const GemmParams& p, bool trans_a, bool trans_b, const DeviceFacts& dev) {                 \
+        return plan_probe_for<TA, TB, ASTRAI_GEMM_SCHEDULE>(p, trans_a, trans_b, dev);             \
+    }
 
 } // namespace gemm
 } // namespace astrai

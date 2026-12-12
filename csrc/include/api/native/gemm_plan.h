@@ -70,9 +70,9 @@ struct GemmCapabilities {
 GemmCapabilities capabilities();
 
 /*
- * Planner introspection without launching or timing kernels. `source` names the deciding row tier, the
- * rest is the recipe in dispatch-key form; `crosswise` stays an int (0/1 for
- * the Python tooling).
+ * Planner introspection without launching or timing kernels. `source` names the deciding row tier,
+ * the rest is the recipe in dispatch-key form; `crosswise` stays an int (0/1 for the Python
+ * tooling).
  */
 struct PlanProbe {
     std::string source;

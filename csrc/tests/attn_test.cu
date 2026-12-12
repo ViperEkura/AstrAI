@@ -38,8 +38,7 @@ static int run_split_tests() {
     } catch (const std::runtime_error& error) {
         rejected = std::string(error.what()).find("96") != std::string::npos;
     }
-    if (!rejected)
-        ++fail;
+    if (!rejected) ++fail;
     printf("Attention split tests: %s\n", fail ? "FAILED" : "passed");
     return fail;
 }
@@ -137,11 +136,9 @@ static int run_contig_test(int B, int Hq, int Hk, int ql, int kl, int D, int cau
     const float atol = 0.01f, rtol = 0.01f;
     for (size_t i = 0; i < nQ; i++) {
         float err = fabsf(bf2f(hOut[i]) - ref[i]);
-        if (err > max_abs_err)
-            max_abs_err = err;
+        if (err > max_abs_err) max_abs_err = err;
         float rel = err / fmaxf(fabsf(ref[i]), 1e-4f);
-        if (rel > max_rel_err)
-            max_rel_err = rel;
+        if (rel > max_rel_err) max_rel_err = rel;
         if (!std::isfinite(bf2f(hOut[i])) || !std::isfinite(ref[i]) ||
             err > atol + rtol * fabsf(ref[i]))
             pass = false;
@@ -155,8 +152,7 @@ static int run_contig_test(int B, int Hq, int Hk, int ql, int kl, int D, int cau
     cudaFree(dK);
     cudaFree(dV);
     cudaFree(dO);
-    if (decode)
-        free_scratch(sc);
+    if (decode) free_scratch(sc);
     delete[] hQ;
     delete[] hK;
     delete[] hV;
@@ -210,8 +206,7 @@ static void bench_contig(int B, int Hq, int Hk, int ql, int kl, int D, int causa
     }
 
     double flops = 4.0 * B * Hq * (double)ql * kl * D;
-    if (causal)
-        flops *= 0.5;
+    if (causal) flops *= 0.5;
     BenchResult r = decode ? bench_kernel([&] { launch_contig_decode(p); }, 3, 10, flops)
                            : bench_kernel([&] { launch_attention<bf16>(p, 0); }, 3, 10, flops);
 
@@ -224,14 +219,12 @@ static void bench_contig(int B, int Hq, int Hk, int ql, int kl, int D, int causa
     cudaFree(dK);
     cudaFree(dV);
     cudaFree(dO);
-    if (decode)
-        free_scratch(sc);
+    if (decode) free_scratch(sc);
 }
 
 int main() {
     int fail = run_split_tests();
-    if (fail)
-        return fail;
+    if (fail) return fail;
 
     // DECODE
     {
@@ -247,8 +240,7 @@ int main() {
             int B = configs[ci][0], Hq = configs[ci][1], Hk = configs[ci][2];
             int sl = configs[ci][3], D = configs[ci][4], causal = configs[ci][5];
             fail += run_contig_test(B, Hq, Hk, 1, sl, D, causal, /*decode=*/true);
-            if (fail)
-                break;
+            if (fail) break;
         }
         if (fail) {
             printf("FAILED decode tests\n");
@@ -288,8 +280,7 @@ int main() {
             int ql = configs[ci][3], kl = configs[ci][4], D = configs[ci][5];
             int causal = configs[ci][6];
             fail += run_contig_test(B, Hq, Hk, ql, kl, D, causal, /*decode=*/false);
-            if (fail)
-                break;
+            if (fail) break;
         }
         if (fail) {
             printf("FAILED prefill tests\n");
@@ -309,7 +300,8 @@ int main() {
         print_bench_header();
         for (int ci = 0; ci < (int)(sizeof(bc) / sizeof(bc[0])); ci++)
             bench_contig(bc[ci][0], bc[ci][1], bc[ci][2], bc[ci][3], bc[ci][4], bc[ci][5],
-                         bc[ci][6], /*decode=*/false);
+                         bc[ci][6],
+                         /*decode=*/false);
     }
 
     printf("\nAll tests passed!\n");

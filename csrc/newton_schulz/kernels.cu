@@ -37,9 +37,11 @@ template <typename Tile> std::string tile_name() {
 }
 
 template <typename Tile, bool RankK, bool ColumnInput = false, bool ColumnOutput = false>
-using Policy = GemmPolicy<__nv_bfloat16, __nv_bfloat16,
+using Policy = GemmPolicy<__nv_bfloat16,
+                          __nv_bfloat16,
                           std::conditional_t<RankK != ColumnInput, RowMajor, ColMajor>,
-                          std::conditional_t<RankK && ColumnInput, RowMajor, ColMajor>, Tile,
+                          std::conditional_t<RankK && ColumnInput, RowMajor, ColMajor>,
+                          Tile,
                           std::conditional_t<RankK || ColumnOutput, RowMajor, ColMajor>>;
 
 template <typename Tile, bool RankK, bool ColumnInput>
@@ -50,8 +52,12 @@ inline constexpr bool kTileEligible =
 template <typename Tile, bool RankK, bool ColumnInput, bool ColumnOutput>
 __global__ void __launch_bounds__(Policy<Tile, RankK, ColumnInput, ColumnOutput>::kCtaThreads,
                                   Policy<Tile, RankK, ColumnInput, ColumnOutput>::kMinCtas)
-    symmetric_kernel(GemmParams p, const __nv_bfloat16* addend, int64_t stride0, int64_t stride1,
-                     float alpha, float beta) {
+    symmetric_kernel(GemmParams p,
+                     const __nv_bfloat16* addend,
+                     int64_t stride0,
+                     int64_t stride1,
+                     float alpha,
+                     float beta) {
     using P = Policy<Tile, RankK, ColumnInput, ColumnOutput>;
     using Loop = GemmCollectiveMainloop<P>;
     using Traits = typename P::Traits;
@@ -159,8 +165,13 @@ template <typename Fn> auto with_layout_flags(bool rank_k, bool col_in, bool col
 }
 
 template <typename Tile, bool RankK, bool ColumnInput, bool ColumnOutput>
-void launch_tile(GemmParams p, const __nv_bfloat16* addend, int64_t stride0, int64_t stride1,
-                 float alpha, float beta, cudaStream_t stream) {
+void launch_tile(GemmParams p,
+                 const __nv_bfloat16* addend,
+                 int64_t stride0,
+                 int64_t stride1,
+                 float alpha,
+                 float beta,
+                 cudaStream_t stream) {
     using P = Policy<Tile, RankK, ColumnInput, ColumnOutput>;
     using T = typename P::Traits;
     const auto* props = at::cuda::getCurrentDeviceProperties();
@@ -195,7 +206,9 @@ struct PlanRow {
 };
 
 template <bool RankK, bool ColumnInput, bool ColumnOutput>
-void append_plans(std::vector<PlanRow>& rows, const PlanQuery& q, bool addend,
+void append_plans(std::vector<PlanRow>& rows,
+                  const PlanQuery& q,
+                  bool addend,
                   const std::string& mode) {
     auto eval_tile = [&]<typename Tile>(Tile) {
         if constexpr (kTileEligible<Tile, RankK, ColumnInput> &&
@@ -258,9 +271,17 @@ void append_plans(std::vector<PlanRow>& rows, const PlanQuery& q, bool addend,
 
 namespace astrai::newton_schulz::symmetric {
 
-void launch_symmetric(bool rank_k, gemm::GemmParams p, const void* addend, int64_t stride0,
-                      int64_t stride1, float alpha, float beta, const std::string& tile,
-                      bool column_input, bool column_output, cudaStream_t stream) {
+void launch_symmetric(bool rank_k,
+                      gemm::GemmParams p,
+                      const void* addend,
+                      int64_t stride0,
+                      int64_t stride1,
+                      float alpha,
+                      float beta,
+                      const std::string& tile,
+                      bool column_input,
+                      bool column_output,
+                      cudaStream_t stream) {
     const auto* data = static_cast<const __nv_bfloat16*>(addend);
     const bool found = with_layout_flags(
         rank_k, column_input, column_output, [&]<bool RankK, bool ColIn, bool ColOut>() {
@@ -283,10 +304,18 @@ void launch_symmetric(bool rank_k, gemm::GemmParams p, const void* addend, int64
     TORCH_CHECK(found, "unknown ", rank_k ? "SYRK" : "SYMM", " tile: ", tile);
 }
 
-std::tuple<std::vector<std::string>, std::vector<std::string>, c10::List<c10::List<int64_t>>,
+std::tuple<std::vector<std::string>,
+           std::vector<std::string>,
+           c10::List<c10::List<int64_t>>,
            c10::List<c10::List<double>>>
-plan_rows(std::string operation, int64_t rows, int64_t cols, int64_t batch_size,
-          std::string input_layout, std::string output_layout, bool addend, int device,
+plan_rows(std::string operation,
+          int64_t rows,
+          int64_t cols,
+          int64_t batch_size,
+          std::string input_layout,
+          std::string output_layout,
+          bool addend,
+          int device,
           std::string mode) {
     std::vector<std::string> tiles, sources;
     c10::List<c10::List<int64_t>> ints;
@@ -344,7 +373,8 @@ plan_rows(std::string operation, int64_t rows, int64_t cols, int64_t batch_size,
     return {std::move(tiles), std::move(sources), std::move(ints), std::move(floats)};
 }
 
-std::tuple<std::vector<std::string>, c10::List<c10::List<std::string>>,
+std::tuple<std::vector<std::string>,
+           c10::List<c10::List<std::string>>,
            c10::List<c10::List<int64_t>>>
 tiles_list(std::string operation) {
     TORCH_CHECK(operation == "syrk" || operation == "symm", "operation must be syrk or symm");

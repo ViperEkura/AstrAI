@@ -5,8 +5,8 @@
 
 #include <api/native/gemm.h>
 #include <datatype/element.cuh>
-#include <policy/gemm/geometry.h>
 #include <mma/mma.cuh>
+#include <policy/gemm/geometry.h>
 #include <utils/tensor.cuh>
 
 namespace astrai {

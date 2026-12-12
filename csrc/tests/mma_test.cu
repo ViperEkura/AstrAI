@@ -29,12 +29,10 @@ template <typename Op, unsigned Packed, int K> __device__ void check_atom(int* f
         b[i] = Packed;
     Op::fma(d, a, b, c);
     for (int i = 0; i < 4; ++i)
-        if (d[i] != K + 3)
-            atomicAdd(failures, 1);
+        if (d[i] != K + 3) atomicAdd(failures, 1);
     Op::fma(d, a, b, d);
     for (int i = 0; i < 4; ++i)
-        if (d[i] != 2 * K + 3)
-            atomicAdd(failures, 1);
+        if (d[i] != 2 * K + 3) atomicAdd(failures, 1);
 }
 
 __global__ void check_atoms(int* failures) {

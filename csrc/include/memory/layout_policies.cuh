@@ -18,8 +18,7 @@ namespace astrai {
 namespace attention {
 
 /* One shared-memory layout is used by both the tile producer and MMA consumer. */
-template <int LeadingDim>
-struct SharedTileLayout {
+template <int LeadingDim> struct SharedTileLayout {
     static_assert(LeadingDim >= 16 && (LeadingDim & (LeadingDim - 1)) == 0,
                   "shared attention tiles require a power-of-two leading dimension");
     static constexpr int kMask = LeadingDim >= 64 ? 7 : LeadingDim / 8 - 1;
@@ -28,8 +27,7 @@ struct SharedTileLayout {
     }
 };
 
-template <typename Traits, bool kFp8Cache = false>
-struct KVTileLoader {
+template <typename Traits, bool kFp8Cache = false> struct KVTileLoader {
     static DEVICE_FORCEINLINE typename Traits::Elem fp8_to_elem(uint8_t b, float scale) {
         __half h = __nv_cvt_fp8_to_halfraw(b, __NV_E4M3);
         return ElemTrait<typename Traits::Elem>::from_float(__half2float(h) * scale);
@@ -185,8 +183,7 @@ struct VarlenQSchedule {
 };
 
 // Contiguous K/V
-template <typename T>
-struct ContigKV {
+template <typename T> struct ContigKV {
     using Elem = T;
     static constexpr bool kPaged = false;
     static constexpr bool kFp8Cache = false;
@@ -237,21 +234,13 @@ struct ContigKV {
     }
 
     template <int VEC>
-    static DEVICE_FORCEINLINE KVAddr decode_addr(const AttentionParams& p,
-                                                 const Context& c,
-                                                 int,
-                                                 int,
-                                                 int,
-                                                 int kc,
-                                                 int d,
-                                                 int token,
-                                                 bool) {
+    static DEVICE_FORCEINLINE KVAddr decode_addr(
+        const AttentionParams& p, const Context& c, int, int, int, int kc, int d, int token, bool) {
         return kv_addr_from_token(p, c, token, d);
     }
 };
 
-template <typename T>
-struct VarlenKV : ContigKV<T> {
+template <typename T> struct VarlenKV : ContigKV<T> {
     static DEVICE_FORCEINLINE int kv_len(const AttentionParams& p, int batch) {
         return p.cu_seqlens_k[batch + 1] - p.cu_seqlens_k[batch];
     }
@@ -263,8 +252,7 @@ struct VarlenKV : ContigKV<T> {
 };
 
 // Paged K/V backed by an SGLang-style flat pool
-template <typename T>
-struct PagedKV {
+template <typename T> struct PagedKV {
     using Elem = T;
     static constexpr bool kPaged = true;
     static constexpr bool kFp8Cache = false;
@@ -299,13 +287,11 @@ struct PagedKV {
         int added = p.q_len;
         if (p.cu_seqlens_q) {
             const int begin = p.cu_seqlens_q[batch], end = p.cu_seqlens_q[batch + 1];
-            if (begin < 0 || end < begin || end > p.q_len)
-                __trap();
+            if (begin < 0 || end < begin || end > p.q_len) __trap();
             added = end - begin;
         }
         const int past = p.cache_seqlens[batch];
-        if (past < 0 || past > p.kv_len - added)
-            __trap();
+        if (past < 0 || past > p.kv_len - added) __trap();
         return past + added;
     }
 
@@ -317,15 +303,12 @@ struct PagedKV {
     }
     static DEVICE_FORCEINLINE int
     resolve_token(const AttentionParams& p, const Context& c, int kc, bool valid) {
-        if (!valid)
-            return -1;
-        if (kc < 0 || kc >= p.kv_len)
-            return -1;
+        if (!valid) return -1;
+        if (kc < 0 || kc >= p.kv_len) return -1;
         // Cache the power-of-two divisor once per request, outside the KV tile loop.
         const int block = c.page_shift >= 0 ? kc >> c.page_shift : kc / p.page_size;
         const int page = c.pages[block];
-        if (page < 0 || page >= p.num_pages)
-            __trap();
+        if (page < 0 || page >= p.num_pages) __trap();
         return page * p.page_size + (kc - block * p.page_size);
     }
     static DEVICE_FORCEINLINE KVAddr kv_addr_from_token(const AttentionParams& p,
@@ -348,23 +331,23 @@ struct PagedKV {
             (int64_t)batch * p.new_kv_token_stride + (int64_t)kv_head * p.new_kv_h_stride + d;
         const T* __restrict__ nk = new_kptr(p);
         const T* __restrict__ nv = new_vptr(p);
-        const bool aligned = ((reinterpret_cast<uintptr_t>(&nk[off]) | reinterpret_cast<uintptr_t>(&nv[off])) & 15) == 0;
+        const bool aligned =
+            ((reinterpret_cast<uintptr_t>(&nk[off]) | reinterpret_cast<uintptr_t>(&nv[off])) &
+             15) == 0;
         return {&nk[off], &nv[off], true, aligned};
     }
 
     template <int VEC>
     static DEVICE_FORCEINLINE void
     store_new_kv(const AttentionParams& p, const Context& c, int slot, int d, const KVAddr& src) {
-        if (slot < 0)
-            return;
+        if (slot < 0) return;
         const int64_t off = (int64_t)slot * c.pool_stride + c.head_off + d;
         T* __restrict__ k = const_cast<T*>(kptr(p)) + off;
         T* __restrict__ v = const_cast<T*>(vptr(p)) + off;
         const T* __restrict__ nk = static_cast<const T*>(src.k);
         const T* __restrict__ nv = static_cast<const T*>(src.v);
         if constexpr (VEC * sizeof(T) == 16) {
-            const uintptr_t ptrs = reinterpret_cast<uintptr_t>(k) |
-                                   reinterpret_cast<uintptr_t>(v) |
+            const uintptr_t ptrs = reinterpret_cast<uintptr_t>(k) | reinterpret_cast<uintptr_t>(v) |
                                    reinterpret_cast<uintptr_t>(nk) |
                                    reinterpret_cast<uintptr_t>(nv);
             if ((ptrs & 15) == 0) {
@@ -392,8 +375,7 @@ struct PagedKV {
                                                  bool persist) {
         if (p.new_k_ptr && kc < seq_len && kc == seq_len - 1) {
             KVAddr src = new_kv_addr(p, batch, kv_head, d);
-            if (persist)
-                store_new_kv<VEC>(p, c, token, d, src);
+            if (persist) store_new_kv<VEC>(p, c, token, d, src);
             return src;
         }
         return kv_addr_from_token(p, c, token, d);
@@ -401,8 +383,7 @@ struct PagedKV {
 };
 
 // Paged K/V backed by an E4M3 FP8 flat pool; Q/O stay in T (bf16/fp16).
-template <typename T>
-struct PagedKVFp8 : PagedKV<T> {
+template <typename T> struct PagedKVFp8 : PagedKV<T> {
     using Base = PagedKV<T>;
     using Elem = T;
     using typename Base::Context;
@@ -427,15 +408,8 @@ struct PagedKVFp8 : PagedKV<T> {
         return {&k[gmem_off], &v[gmem_off], valid, true};
     }
     template <int VEC>
-    static DEVICE_FORCEINLINE KVAddr decode_addr(const AttentionParams& p,
-                                                 const Context& c,
-                                                 int,
-                                                 int,
-                                                 int,
-                                                 int,
-                                                 int d,
-                                                 int token,
-                                                 bool) {
+    static DEVICE_FORCEINLINE KVAddr decode_addr(
+        const AttentionParams& p, const Context& c, int, int, int, int, int d, int token, bool) {
         return kv_addr_from_token(p, c, token, d);
     }
 };

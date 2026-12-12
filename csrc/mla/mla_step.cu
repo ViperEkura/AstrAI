@@ -45,7 +45,8 @@ struct AbsorbStrides {
 template <typename T>
 __device__ __forceinline__ void rotate_rope_tile(const T* __restrict__ src,
                                                  const float* __restrict__ table,
-                                                 T* __restrict__ dst, int half) {
+                                                 T* __restrict__ dst,
+                                                 int half) {
     for (int i = threadIdx.x; i < half; i += kTileColumns) {
         const float c = table[i * 2];
         const float s = table[i * 2 + 1];
@@ -57,12 +58,20 @@ __device__ __forceinline__ void rotate_rope_tile(const T* __restrict__ src,
 }
 
 template <typename T>
-__global__ void
-mla_absorb_step_kernel(const T* __restrict__ q_nope, const T* __restrict__ w_uk,
-                       const T* __restrict__ q_rope, const T* __restrict__ k_rope,
-                       const T* __restrict__ c_kv, const float* __restrict__ cos_sin,
-                       T* __restrict__ q_absorbed, T* __restrict__ latent, int heads, int nope,
-                       int lora, int rope, float scale, AbsorbStrides strides) {
+__global__ void mla_absorb_step_kernel(const T* __restrict__ q_nope,
+                                       const T* __restrict__ w_uk,
+                                       const T* __restrict__ q_rope,
+                                       const T* __restrict__ k_rope,
+                                       const T* __restrict__ c_kv,
+                                       const float* __restrict__ cos_sin,
+                                       T* __restrict__ q_absorbed,
+                                       T* __restrict__ latent,
+                                       int heads,
+                                       int nope,
+                                       int lora,
+                                       int rope,
+                                       float scale,
+                                       AbsorbStrides strides) {
     const int bh = blockIdx.y;
     const int batch = bh / heads;
     const int head = bh % heads;
@@ -103,10 +112,14 @@ mla_absorb_step_kernel(const T* __restrict__ q_nope, const T* __restrict__ w_uk,
 namespace astrai {
 namespace mla {
 
-std::tuple<torch::Tensor, torch::Tensor> mla_absorb_step(torch::Tensor q_nope, torch::Tensor w_uk,
-                                                         torch::Tensor q_rope, torch::Tensor k_rope,
-                                                         torch::Tensor c_kv, torch::Tensor cos_sin,
-                                                         double scale, int64_t rope_dim) {
+std::tuple<torch::Tensor, torch::Tensor> mla_absorb_step(torch::Tensor q_nope,
+                                                         torch::Tensor w_uk,
+                                                         torch::Tensor q_rope,
+                                                         torch::Tensor k_rope,
+                                                         torch::Tensor c_kv,
+                                                         torch::Tensor cos_sin,
+                                                         double scale,
+                                                         int64_t rope_dim) {
     TensorCheck(q_nope, "q_nope").cuda().dim(3).inner_contiguous();
     const DType dtype = to_float_dtype(q_nope.scalar_type(), "mla_absorb_step");
     TensorCheck(q_rope, "q_rope").same_device(q_nope).same_dtype(q_nope).dim(3).inner_contiguous();

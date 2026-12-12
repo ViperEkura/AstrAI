@@ -125,7 +125,7 @@ if(_build_gemm)
         gemm/instantiations/fp8_e5m2_fp8_e5m2.cu)
 
     astrai_kernel_module(gemm
-        gemm/entry.cu
+        gemm/entry.cpp
         gemm/bindings.cpp
         gemm/plan/planner.cpp
         gemm/plan/table.cpp)

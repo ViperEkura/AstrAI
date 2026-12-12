@@ -158,11 +158,9 @@ template <typename SmemLayout, typename ElemT, int kThreads, bool kOn> struct Cr
                                   int tid,
                                   int64_t k_base,
                                   int64_t block_row) {
-        if constexpr (!kFits)
-            return;
+        if constexpr (!kFits) return;
         active = tid < kTChunks;
-        if (!active)
-            return;
+        if (!active) return;
         span = tid / kGroups;
         rg = tid % kGroups;
         const int64_t r0 = block_row + rg * kRowsChunk;
@@ -215,8 +213,7 @@ template <typename SmemLayout, typename ElemT, int kThreads, bool kOn> struct Cr
                     tile, operand, rows, contract, ld, tid, k_base, block_row);
             return;
         }
-        if (!active)
-            return;
+        if (!active) return;
         if (fast) {
             crosswise_perm_span(tile, rg, span, v);
             return;

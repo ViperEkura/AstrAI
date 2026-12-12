@@ -41,12 +41,20 @@ constexpr int kDPerThread = kDElem / kThreads; // 32
 // 128 x 128 outputs over 256 threads: dh is twice as large as the rest.
 constexpr int kHPerThread = kHElem / kThreads; // 64
 
-__global__ void gated_deltanet_bwd_o_kernel(
-    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v_new, const __nv_bfloat16* __restrict__ h,
-    const float* __restrict__ g, const __nv_bfloat16* __restrict__ do_ptr,
-    __nv_bfloat16* __restrict__ dq, __nv_bfloat16* __restrict__ dk, float* __restrict__ dv_new,
-    float* __restrict__ dh, float* __restrict__ dg, int seq, int heads, float scale) {
+__global__ void gated_deltanet_bwd_o_kernel(const __nv_bfloat16* __restrict__ q,
+                                            const __nv_bfloat16* __restrict__ k,
+                                            const __nv_bfloat16* __restrict__ v_new,
+                                            const __nv_bfloat16* __restrict__ h,
+                                            const float* __restrict__ g,
+                                            const __nv_bfloat16* __restrict__ do_ptr,
+                                            __nv_bfloat16* __restrict__ dq,
+                                            __nv_bfloat16* __restrict__ dk,
+                                            float* __restrict__ dv_new,
+                                            float* __restrict__ dh,
+                                            float* __restrict__ dg,
+                                            int seq,
+                                            int heads,
+                                            float scale) {
     extern __shared__ char smem[];
     __nv_bfloat16* q_s = reinterpret_cast<__nv_bfloat16*>(smem);
     __nv_bfloat16* k_s = q_s + kDElem;
@@ -244,8 +252,13 @@ namespace astrai {
 namespace gdn {
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-gated_deltanet_bwd(torch::Tensor q, torch::Tensor k, torch::Tensor v_new, torch::Tensor h,
-                   torch::Tensor g, torch::Tensor do_grad, double scale) {
+gated_deltanet_bwd(torch::Tensor q,
+                   torch::Tensor k,
+                   torch::Tensor v_new,
+                   torch::Tensor h,
+                   torch::Tensor g,
+                   torch::Tensor do_grad,
+                   double scale) {
     TensorCheck(q, "q").cuda().dtype(at::kBFloat16).dim(4).contiguous();
     TensorCheck(k, "k").same_device(q).dtype(at::kBFloat16).same_shape(q).contiguous();
     TensorCheck(v_new, "v_new").same_device(q).dtype(at::kBFloat16).same_shape(q).contiguous();

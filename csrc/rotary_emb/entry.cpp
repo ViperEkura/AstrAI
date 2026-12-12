@@ -18,8 +18,8 @@
 namespace astrai::rotary {
 namespace {
 
-RotaryParams pack_params(const torch::Tensor& x, const torch::Tensor& freqs_cis,
-                         const torch::Tensor& out) {
+RotaryParams
+pack_params(const torch::Tensor& x, const torch::Tensor& freqs_cis, const torch::Tensor& out) {
     TensorCheck(x, "x").cuda().dtype(at::kBFloat16);
     TensorCheck(freqs_cis, "freqs_cis").cuda().same_device(x).contiguous().dtype(at::kFloat);
     TORCH_CHECK(x.dim() == 3 || x.dim() == 4, "x must be [tokens, n_heads, head_dim] or "
@@ -77,7 +77,8 @@ torch::Tensor rotary_backward(const torch::Tensor& grad, const torch::Tensor& fr
 }
 
 struct RotaryEmbAutograd : public torch::autograd::Function<RotaryEmbAutograd> {
-    static torch::Tensor forward(torch::autograd::AutogradContext* ctx, const torch::Tensor& x,
+    static torch::Tensor forward(torch::autograd::AutogradContext* ctx,
+                                 const torch::Tensor& x,
                                  const torch::Tensor& freqs_cis) {
         TORCH_CHECK(!freqs_cis.requires_grad(), "CUDA rotary does not support freqs_cis gradients");
         at::AutoDispatchBelowADInplaceOrView guard;

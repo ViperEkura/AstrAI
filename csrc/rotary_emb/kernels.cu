@@ -28,9 +28,15 @@ template <bool Inverse> DEVICE_FORCEINLINE float2 rotate_pair(float2 v, float c,
 }
 
 template <bool Inverse, bool AlignedInput>
-__global__ void rotary_emb_kernel(const bf16* __restrict__ x, const float* __restrict__ freqs_cis,
-                                  bf16* __restrict__ out, int tokens, int heads, int dim,
-                                  int seq_len, int64_t stride0, int64_t stride1,
+__global__ void rotary_emb_kernel(const bf16* __restrict__ x,
+                                  const float* __restrict__ freqs_cis,
+                                  bf16* __restrict__ out,
+                                  int tokens,
+                                  int heads,
+                                  int dim,
+                                  int seq_len,
+                                  int64_t stride0,
+                                  int64_t stride1,
                                   int64_t head_stride) {
     const int chunks = dim >> 2;
     const int total = tokens * heads * chunks;

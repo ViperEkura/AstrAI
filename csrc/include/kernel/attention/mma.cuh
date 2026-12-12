@@ -14,8 +14,7 @@
 namespace astrai {
 namespace attention {
 
-template <int HEAD_DIM_, int BC_, int WARPS_, int STAGES_, typename T_ = bf16>
-struct KernelTraits {
+template <int HEAD_DIM_, int BC_, int WARPS_, int STAGES_, typename T_ = bf16> struct KernelTraits {
     using Elem = T_;
     using Atom = MmaOp<Elem, Elem, typename MmaShapeFor<Elem>::type>;
     using FragmentLayout = typename Atom::Layout;
@@ -55,8 +54,7 @@ struct KernelTraits {
 };
 
 /* Typed tile operations compose the shared warp atom without owning storage or masks. */
-template <typename Traits>
-struct AttentionMma {
+template <typename Traits> struct AttentionMma {
     using T = typename Traits::Elem;
     using Atom = typename Traits::Atom;
     using QueryFragment = typename Traits::QueryFragment;

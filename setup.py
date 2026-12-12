@@ -176,11 +176,12 @@ class _CMakeBuildExt(_build_ext):
                 "-B",
                 str(build_dir),
                 f"-DTORCH_HOME={torch_home}",
-                f"-DPYTHON_INCLUDE_DIR={_python_include()}",
                 f"-DPY_SOABI={_python_soabi()}",
                 f"-DCMAKE_BUILD_TYPE={os.environ.get('CMAKE_BUILD_TYPE', 'Release')}",
             ]
         )
+        if sys.platform == "win32":
+            cfg.append(f"-DPYTHON_INCLUDE_DIR={_python_include()}")
         if arch:
             if max_arch is not None and max_arch < 89:
                 warnings.warn(

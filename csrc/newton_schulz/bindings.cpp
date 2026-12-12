@@ -3,10 +3,17 @@
 
 namespace {
 
-torch::Tensor ns_iterate_op(torch::Tensor x, torch::Tensor gram, torch::Tensor polynomial,
-                            torch::Tensor work, torch::Tensor spare,
-                            c10::optional<torch::Tensor> final_buf, int64_t steps, double a,
-                            double b, double c, std::vector<int64_t> choice_trans,
+torch::Tensor ns_iterate_op(torch::Tensor x,
+                            torch::Tensor gram,
+                            torch::Tensor polynomial,
+                            torch::Tensor work,
+                            torch::Tensor spare,
+                            c10::optional<torch::Tensor> final_buf,
+                            int64_t steps,
+                            double a,
+                            double b,
+                            double c,
+                            std::vector<int64_t> choice_trans,
                             std::vector<std::string> choice_tiles,
                             std::vector<int64_t> choice_rasters) {
     TORCH_CHECK(choice_trans.size() == choice_tiles.size() &&
@@ -23,24 +30,41 @@ torch::Tensor ns_iterate_op(torch::Tensor x, torch::Tensor gram, torch::Tensor p
         static_cast<float>(b), static_cast<float>(c), std::move(choices));
 }
 
-void ns_syrk_out_op(torch::Tensor x, torch::Tensor output, c10::optional<torch::Tensor> addend,
-                    double alpha, double beta, std::string tile) {
+void ns_syrk_out_op(torch::Tensor x,
+                    torch::Tensor output,
+                    c10::optional<torch::Tensor> addend,
+                    double alpha,
+                    double beta,
+                    std::string tile) {
     astrai::newton_schulz::symmetric::syrk_out(x, output, addend, static_cast<float>(alpha),
                                                static_cast<float>(beta), std::move(tile));
 }
 
-void ns_symm_out_op(torch::Tensor symmetric, torch::Tensor x, torch::Tensor output,
-                    c10::optional<torch::Tensor> addend, double alpha, double beta,
-                    std::string tile, int64_t raster) {
+void ns_symm_out_op(torch::Tensor symmetric,
+                    torch::Tensor x,
+                    torch::Tensor output,
+                    c10::optional<torch::Tensor> addend,
+                    double alpha,
+                    double beta,
+                    std::string tile,
+                    int64_t raster) {
     astrai::newton_schulz::symmetric::symm_out(symmetric, x, output, addend,
                                                static_cast<float>(alpha), static_cast<float>(beta),
                                                std::move(tile), static_cast<int>(raster));
 }
 
-std::tuple<std::vector<std::string>, std::vector<std::string>, c10::List<c10::List<int64_t>>,
+std::tuple<std::vector<std::string>,
+           std::vector<std::string>,
+           c10::List<c10::List<int64_t>>,
            c10::List<c10::List<double>>>
-ns_plan_op(std::string operation, int64_t rows, int64_t cols, int64_t batch_size,
-           std::string input_layout, std::string output_layout, bool addend, int64_t device,
+ns_plan_op(std::string operation,
+           int64_t rows,
+           int64_t cols,
+           int64_t batch_size,
+           std::string input_layout,
+           std::string output_layout,
+           bool addend,
+           int64_t device,
            std::string mode) {
     return astrai::newton_schulz::symmetric::plan_rows(
         std::move(operation), rows, cols, batch_size, std::move(input_layout),

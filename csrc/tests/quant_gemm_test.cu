@@ -5,7 +5,8 @@ per-row / per-channel scales, fp32 output) + a per-combination TFLOPS table
 over llama-linear shapes through the production NT route.
 
 nvcc -I csrc/include -arch=sm_89 -std=c++20 -O3 csrc/tests/quant_gemm_test.cu \
-    csrc/gemm/plan/planner.cpp csrc/gemm/plan/table.cpp -o /tmp/quant_gemm_test && /tmp/quant_gemm_test
+    csrc/gemm/plan/planner.cpp csrc/gemm/plan/table.cpp -o /tmp/quant_gemm_test &&
+/tmp/quant_gemm_test
 */
 
 #include "test_utils.cuh"
@@ -38,19 +39,27 @@ namespace {
  * the reference kernel, OutT -> fp32 after the download. fp8 goes through
  * the type constructors; bf16 keeps the rounding intrinsics.
  */
-template <typename ElemT> static inline ElemT to_elem(float x) { return ElemT(x); }
+template <typename ElemT> static inline ElemT to_elem(float x) {
+    return ElemT(x);
+}
 template <> inline int8_t to_elem<int8_t>(float x) {
     return (int8_t)fmaxf(-127.0f, fminf(127.0f, lroundf(x)));
 }
-template <> inline __nv_bfloat16 to_elem<__nv_bfloat16>(float x) { return f2bf(x); }
+template <> inline __nv_bfloat16 to_elem<__nv_bfloat16>(float x) {
+    return f2bf(x);
+}
 template <typename ElemT> DEVICE_FORCEINLINE float elem2f(ElemT x) {
     if constexpr (std::is_same_v<ElemT, __nv_bfloat16>)
         return __bfloat162float(x);
     else
         return (float)x;
 }
-static inline float out2f(__nv_bfloat16 x) { return __bfloat162float(x); }
-static inline float out2f(float x) { return x; }
+static inline float out2f(__nv_bfloat16 x) {
+    return __bfloat162float(x);
+}
+static inline float out2f(float x) {
+    return x;
+}
 
 /*
  * Naive fp32 reference on the GPU (O(m*n) to check instead of O(m*n*k) to
@@ -73,8 +82,7 @@ __global__ static void naive_gemm_ref(const ElemA* a,
                                       const float* a_row_scale) {
     const int i = blockIdx.y * 32 + threadIdx.y;
     const int j = blockIdx.x * 32 + threadIdx.x;
-    if (i >= m || j >= n)
-        return;
+    if (i >= m || j >= n) return;
     const float sc = b_col_scale ? b_col_scale[j] : 1.0f;
     const float sa = a_row_scale ? a_row_scale[i] : 1.0f;
     float acc = 0.f;
@@ -175,8 +183,7 @@ static bool check_gemm(const float* ha,
         for (size_t i = 0; i < nout && ok; ++i) {
             const float err = fabsf(out2f(hout[i]) - href[i]);
             max_rel = fmax(max_rel, (double)(err / fmaxf(fabsf(href[i]), 0.5f)));
-            if (err > tol * fmaxf(fabsf(href[i]), 1.0f))
-                ok = false;
+            if (err > tol * fmaxf(fabsf(href[i]), 1.0f)) ok = false;
         }
         printf("  %-18s max_rel=%.4f %s\n", tag, max_rel, ok ? "PASS" : "FAIL");
     }
@@ -185,10 +192,8 @@ static bool check_gemm(const float* ha,
     cudaFree(dout);
     cudaFree(d_ref);
     cudaFree(d_scale);
-    if (d_bscale)
-        cudaFree(d_bscale);
-    if (d_ascale)
-        cudaFree(d_ascale);
+    if (d_bscale) cudaFree(d_bscale);
+    if (d_ascale) cudaFree(d_ascale);
     return ok;
 }
 
@@ -529,7 +534,8 @@ static bool test_dtype_combos() {
         const std::vector<float> hb_t = transpose(hb, 130, 96);
         printf("W8A16 odd shape (100x130x96, TN):\n");
         all &= check_dispatch<__nv_bfloat16, int8_t>(ha_t.data(), hb_t.data(), 100, 130, 96, 100,
-                                                     130, 0, 1, "w8a16 TN odd", 0.02f, /*ta=*/true,
+                                                     130, 0, 1, "w8a16 TN odd", 0.02f,
+                                                     /*ta=*/true,
                                                      /*tb=*/false, scale);
     }
 
@@ -592,7 +598,8 @@ static bool test_dtype_combos() {
         snprintf(tag, sizeof(tag), "f32-out disp K%d", k);
         all &= check_dispatch<__nv_fp8_e4m3, __nv_fp8_e4m3, float>(ha.data(), hb.data(), 300, 200,
                                                                    k, k, k, 1, 0, tag, 0.02f,
-                                                                   /*ta=*/false, /*tb=*/true);
+                                                                   /*ta=*/false,
+                                                                   /*tb=*/true);
     }
     return all;
 }
@@ -615,10 +622,8 @@ static void bench_combo(int m, int n, int k, const char* tag, float qa_max, floa
     for (float& v : hb)
         v = randf();
     std::vector<float> sa, sb;
-    if (qa_max > 0)
-        sa = div_row_scales(ha, m, k, qa_max);
-    if (qb_max > 0)
-        sb = div_row_scales(hb, n, k, qb_max);
+    if (qa_max > 0) sa = div_row_scales(ha, m, k, qa_max);
+    if (qb_max > 0) sb = div_row_scales(hb, n, k, qb_max);
     std::vector<ElemA> qa((size_t)m * k);
     std::vector<ElemB> qb((size_t)n * k);
     for (size_t i = 0; i < qa.size(); ++i)
@@ -678,10 +683,8 @@ static void bench_combo(int m, int n, int k, const char* tag, float qa_max, floa
     cudaFree(db);
     cudaFree(dout);
     cudaFree(d_one);
-    if (d_sa)
-        cudaFree(d_sa);
-    if (d_sb)
-        cudaFree(d_sb);
+    if (d_sa) cudaFree(d_sa);
+    if (d_sb) cudaFree(d_sb);
 }
 
 static void bench_dtype_combos() {
@@ -711,8 +714,7 @@ static int run_main() {
     bool ok = test_gemm();
     ok &= test_dtype_combos();
     printf(ok ? "All PASS\n" : "FAILURES\n");
-    if (ok)
-        bench_dtype_combos();
+    if (ok) bench_dtype_combos();
     return ok ? 0 : 1;
 }
 

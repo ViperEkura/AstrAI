@@ -216,14 +216,10 @@ template <typename LayoutA, typename LayoutB> constexpr int crosswise_of() {
 enum class ManifestKind { kCrosswise, kTwoByte, kMixed, kByte };
 
 constexpr ManifestKind manifest_kind(bool crosswise_staging, int ba, int bb) {
-    if (ba == 1 && bb == 1)
-        return ManifestKind::kByte;
-    if (crosswise_staging)
-        return ManifestKind::kCrosswise;
-    if (ba == 2 && bb == 2)
-        return ManifestKind::kTwoByte;
-    if (ba + bb == 3)
-        return ManifestKind::kMixed;
+    if (ba == 1 && bb == 1) return ManifestKind::kByte;
+    if (crosswise_staging) return ManifestKind::kCrosswise;
+    if (ba == 2 && bb == 2) return ManifestKind::kTwoByte;
+    if (ba + bb == 3) return ManifestKind::kMixed;
     return ManifestKind::kCrosswise;
 }
 

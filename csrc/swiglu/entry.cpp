@@ -52,7 +52,8 @@ swiglu_backward(const torch::Tensor& grad, const torch::Tensor& up, const torch:
 }
 
 struct SwiGLUAutograd : public torch::autograd::Function<SwiGLUAutograd> {
-    static torch::Tensor forward(torch::autograd::AutogradContext* ctx, const torch::Tensor& up,
+    static torch::Tensor forward(torch::autograd::AutogradContext* ctx,
+                                 const torch::Tensor& up,
                                  const torch::Tensor& gate) {
         ctx->saved_data["need_up"] = up.requires_grad();
         ctx->saved_data["need_gate"] = gate.requires_grad();

@@ -20,7 +20,9 @@ template <int HeadDim, DType Dtype>
 void launch_attention_varlen_inst(AttentionParams& p, cudaStream_t stream);
 
 template <int HeadDim, DType Dtype>
-void launch_attention_kvcache_inst(AttentionParams& p, bool fp8_cache, cudaStream_t stream,
+void launch_attention_kvcache_inst(AttentionParams& p,
+                                   bool fp8_cache,
+                                   cudaStream_t stream,
                                    SplitAllocHook alloc);
 
 void launch_append_kv_op(AttentionParams& p, DType dtype, bool fp8_cache, cudaStream_t stream);

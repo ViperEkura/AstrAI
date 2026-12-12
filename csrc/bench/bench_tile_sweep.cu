@@ -5,8 +5,8 @@ Production dispatch keys a tile on (CTA class, k_stages, k_tile).
 The remaining parameters, including warp shape and copy path, are fixed by
 the manifest or resolver rather than selected by the planner. This bench
 instantiates tile configurations directly and times them, bypassing
-plan_gemm, so the whole parameter space is reachable. Candidates are organised one parameter at a time around the three
-production classes, so a win is attributable to a single axis.
+plan_gemm, so the whole parameter space is reachable. Candidates are organised one parameter at a
+time around the three production classes, so a win is attributable to a single axis.
 
 Compiled standalone (no CMake target), like the C tests:
 
@@ -49,8 +49,8 @@ that computes the wrong thing is not a win.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <exception>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -250,7 +250,9 @@ constexpr TileList<cta_grid_t<EA, EB, Ctas>...> add_ctas(std::tuple<Ctas...>) {
 template <typename EA, typename EB> using tile_grid_t = decltype(add_ctas<EA, EB>(CtaGeoms{}));
 
 // Total candidates of the nested grid (the run header's count).
-template <typename... Ts> constexpr int list_len(TileList<Ts...>) { return (int)sizeof...(Ts); }
+template <typename... Ts> constexpr int list_len(TileList<Ts...>) {
+    return (int)sizeof...(Ts);
+}
 template <typename Grid> struct grid_size;
 template <typename... Ls> struct grid_size<TileList<Ls...>> {
     static constexpr int value = (0 + ... + list_len(Ls{}));
@@ -381,8 +383,7 @@ sweep_shape(int m, int n, int k, bool use_scale, int warmup, int iters, const ch
          * substring (everything still instantiates — the grid is compile
          * time). The bisect tool for a candidate that hangs or MISMATCHes.
          */
-        if (only != nullptr && std::strstr(tile_name<Tile>().c_str(), only) == nullptr)
-            return;
+        if (only != nullptr && std::strstr(tile_name<Tile>().c_str(), only) == nullptr) return;
         Row row;
         row.tile = tile_name<Tile>();
         row.index = index;
@@ -447,8 +448,7 @@ sweep_shape(int m, int n, int k, bool use_scale, int warmup, int iters, const ch
                         launch_policy<Policy>(p, 0);
                     cudaDeviceSynchronize();
                     const double wall = (now_ms() - t0) / iters;
-                    if (w == 0 || wall < row.ms_wall)
-                        row.ms_wall = wall;
+                    if (w == 0 || wall < row.ms_wall) row.ms_wall = wall;
                 }
                 row.launch_err = (int)cudaGetLastError();
 
@@ -547,12 +547,9 @@ void report_shape(const char* cfg,
     const Row* best_any = nullptr;
     const Row* best_prod = nullptr;
     for (const Row& r : rows) {
-        if (!r.ok)
-            continue;
-        if (!best_any || r.tflops > best_any->tflops)
-            best_any = &r;
-        if (r.prod && (!best_prod || r.tflops > best_prod->tflops))
-            best_prod = &r;
+        if (!r.ok) continue;
+        if (!best_any || r.tflops > best_any->tflops) best_any = &r;
+        if (r.prod && (!best_prod || r.tflops > best_prod->tflops)) best_prod = &r;
     }
     if (!best_any) {
         std::printf("# %s %s: no feasible candidate\n", dtype_tag, cfg);
@@ -641,15 +638,12 @@ static int run_main(int argc, char** argv) {
         const bool l_int8 =
             std::strcmp(dtype_arg, "int8") == 0 || std::strcmp(dtype_arg, "both") == 0;
         const bool l_mixed = std::strcmp(dtype_arg, "mixed") == 0;
-        if (l_bf16)
-            list_space<__nv_bfloat16, __nv_bfloat16>("bf16");
+        if (l_bf16) list_space<__nv_bfloat16, __nv_bfloat16>("bf16");
 #ifdef ASTRAI_SWEEP_MIXED
-        if (l_mixed)
-            list_space<__nv_bfloat16, int8_t>("mixed");
+        if (l_mixed) list_space<__nv_bfloat16, int8_t>("mixed");
 #endif
 #ifdef ASTRAI_SWEEP_INT8
-        if (l_int8)
-            list_space<int8_t, int8_t>("int8");
+        if (l_int8) list_space<int8_t, int8_t>("int8");
 #endif
         if (l_int8 && !l_bf16 && !l_mixed) {
 #ifndef ASTRAI_SWEEP_INT8
@@ -677,12 +671,10 @@ static int run_main(int argc, char** argv) {
     std::vector<std::array<int, 3>> grid;
     for (const char* s = shapes; *s;) {
         int m = 0, n = 0, k = 0;
-        if (std::sscanf(s, "%d:%d:%d", &m, &n, &k) != 3)
-            break;
+        if (std::sscanf(s, "%d:%d:%d", &m, &n, &k) != 3) break;
         grid.push_back({m, n, k});
         const char* comma = std::strchr(s, ',');
-        if (comma == nullptr)
-            break;
+        if (comma == nullptr) break;
         s = comma + 1;
     }
     if (grid.empty()) {

@@ -24,8 +24,7 @@ template <int kWarps> DEVICE_FORCEINLINE void publish_amax(const QuantParams& p,
     v = warp_reduce<maximum<float>>(v);
     __shared__ float slots[kWarps];
     const int tid = threadIdx.y * blockDim.x + threadIdx.x;
-    if ((tid & 31) == 0)
-        slots[tid >> 5] = v;
+    if ((tid & 31) == 0) slots[tid >> 5] = v;
     __syncthreads();
     if (tid == 0) {
 #pragma unroll
@@ -38,8 +37,7 @@ template <int kWarps> DEVICE_FORCEINLINE void publish_amax(const QuantParams& p,
         __threadfence();
         /* The kernel uses a 2D grid, so the completion count must include both axes. */
         const unsigned int total = gridDim.x * gridDim.y;
-        if (ticket != total - 1u)
-            return;
+        if (ticket != total - 1u) return;
         float peak = scratch[0];
         for (int s = 1; s < kFoldSlots; ++s)
             peak = fmaxf(peak, scratch[s]);
@@ -71,8 +69,7 @@ template <typename OutT, typename TransposedOutT> struct dual_cvt {
 
     static DEVICE_FORCEINLINE void store(uint8_t (*q)[2], uint8_t (*q2)[2], int j, int k, float v) {
         q[j][k] = ElemTrait<OutT>::cvt_byte(v);
-        if constexpr (kMixed)
-            q2[j][k] = ElemTrait<TransposedOutT>::cvt_byte(v);
+        if constexpr (kMixed) q2[j][k] = ElemTrait<TransposedOutT>::cvt_byte(v);
     }
 
     static DEVICE_FORCEINLINE void zero(uint8_t (*q)[2], uint8_t (*q2)[2], int j) {
@@ -88,8 +85,7 @@ template <typename OutT, typename TransposedOutT> struct dual_cvt {
                                            const uint8_t (*q2)[2],
                                            int j,
                                            int k) {
-        if constexpr (kMixed)
-            return q2[j][k];
+        if constexpr (kMixed) return q2[j][k];
         return q[j][k];
     }
 };
@@ -183,8 +179,7 @@ __global__ void quantize_strided_kernel(QuantParams p) {
                         (unsigned short)(q[j][0] | (q[j][1] << 8));
                 else {
                     o[0] = q[j][0];
-                    if (c + 1 < p.cols)
-                        o[s_c] = q[j][1];
+                    if (c + 1 < p.cols) o[s_c] = q[j][1];
                 }
             }
     }
@@ -205,8 +200,7 @@ __global__ void quantize_strided_kernel(QuantParams p) {
                     tile[threadIdx.y * 8 + i][threadIdx.x];
         }
     }
-    if (p.ring_state != nullptr)
-        publish_amax<kQuantWarps>(p, local_amax);
+    if (p.ring_state != nullptr) publish_amax<kQuantWarps>(p, local_amax);
 }
 
 } // namespace quant

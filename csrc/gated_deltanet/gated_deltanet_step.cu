@@ -40,12 +40,18 @@ constexpr int kMaxKeyDim = 128;
 using astrai::ElemTrait;
 
 template <typename T>
-__global__ void gated_deltanet_step_kernel(const T* __restrict__ q, const T* __restrict__ k,
-                                           const T* __restrict__ v, const float* __restrict__ g,
+__global__ void gated_deltanet_step_kernel(const T* __restrict__ q,
+                                           const T* __restrict__ k,
+                                           const T* __restrict__ v,
+                                           const float* __restrict__ g,
                                            const float* __restrict__ beta,
-                                           const float* __restrict__ state, T* __restrict__ out,
-                                           float* __restrict__ next_state, int heads, int key_dim,
-                                           int value_dim, float scale) {
+                                           const float* __restrict__ state,
+                                           T* __restrict__ out,
+                                           float* __restrict__ next_state,
+                                           int heads,
+                                           int key_dim,
+                                           int value_dim,
+                                           float scale) {
     extern __shared__ float smem[];
     float* s_q = smem;             // key_dim
     float* s_k = s_q + key_dim;    // key_dim
@@ -103,10 +109,13 @@ __global__ void gated_deltanet_step_kernel(const T* __restrict__ q, const T* __r
 namespace astrai {
 namespace gdn {
 
-std::tuple<torch::Tensor, torch::Tensor> gated_deltanet_step(torch::Tensor q, torch::Tensor k,
-                                                             torch::Tensor v, torch::Tensor g,
+std::tuple<torch::Tensor, torch::Tensor> gated_deltanet_step(torch::Tensor q,
+                                                             torch::Tensor k,
+                                                             torch::Tensor v,
+                                                             torch::Tensor g,
                                                              torch::Tensor beta,
-                                                             torch::Tensor state, double scale) {
+                                                             torch::Tensor state,
+                                                             double scale) {
     TensorCheck(q, "q").cuda().dim(3).contiguous();
     const DType dtype = to_float_dtype(q.scalar_type(), "gated_deltanet_step");
     TensorCheck(k, "k").same_device(q).same_dtype(q).same_shape(q).contiguous();

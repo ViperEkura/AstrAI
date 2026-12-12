@@ -156,7 +156,7 @@ Headers under `csrc/include` contain declarations and device templates;
 | `gemm/plan/table.h` / `gemm/plan/table.cpp` | Private host row contract, parsing, row sources, configuration and row selection |
 | `gemm/plan/planner.cpp` | Recipe vocabulary, model ranking and raster selection |
 | `api/torch/gemm.h` | Tensor-based `gemm_impl` and `ScalarType`-based `plan_probe`; imports native result types and contains no Python interfaces or kernel instantiations |
-| `gemm/entry.cu` | Typed host dispatch using the launcher header: one dtype-pair visitor feeds launch and probe; the schedule visitor selects the compiled architecture variant. Holds no `py::` type |
+| `gemm/entry.cpp` | Pure host dispatch via `api/native/gemm_launch.h`: dtype-pair and schedule selection feeding launch and probe. Holds no `.cuh` device headers or `py::` types |
 | `gemm/fp8/linear.cu` | Composed fp8 training linear (forward and backward) in one C++ `autograd::Function` |
 | `gemm/fp8/runtime.cu` / `gemm/fp8/linear.h` | Single `State` owner, checkpoint/debug and pybind interface; internal declarations connecting the runtime to the autograd entry |
 | `gemm/fp8/ring.h` / `gemm/fp8/cache.h` / `gemm/fp8/state.h` | Scale-ring lifecycle; reusable weight/activation casts; typed metadata registry and checkpoint snapshots |
@@ -266,7 +266,7 @@ in `api/native/gemm.h`. Private packing types never enter the native API.
 | Location | Responsibility |
 |---|---|
 | `gemm/bindings.cpp` | Python arguments and planner dictionaries |
-| `gemm/entry.cu` | Device guard, metadata validation, operand/output ownership, dtype/schedule selection and probe |
+| `gemm/entry.cpp` | Device guard, metadata validation, operand/output ownership, dtype/schedule selection and probe |
 | `gemm/plan/` | Ordinary C++ planner, row table and generated builtin rows |
 | `gemm/fp8/` | Training autograd, scale rings, cast caches and runtime state |
 | `gemm/instantiations/` | One heavy CUDA compilation unit per dtype pair; CMake compiles each schedule |
@@ -666,7 +666,7 @@ output orientation (out_layout Dual) produced from one read.
   Scales are preloaded per K-tile in `GemmCollectiveMainloop` under a
   compile-time `kMxScale` specialization so per-tensor FP8 incurs zero overhead.
 - **Automatic Split-K**: for small-M decode and high-K shapes (`K >= 1024`,
-  `batch * M * N <= 1024^2`, and 2D tiles under-subscribing SMs), `gemm/entry.cu`
+  `batch * M * N <= 1024^2`, and 2D tiles under-subscribing SMs), `gemm/entry.cpp`
   partitions K-tiles across `grid.z = batch * split_k`, writes FP32 partials via
   `GemmCollectiveEpilogue::write_split_k`, and reduces them with fused bias in
   `split_k_reduce_kernel`.

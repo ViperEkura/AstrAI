@@ -31,16 +31,24 @@ to_tuple(const astrai::quant::QuantizeOutputs& outs) {
 }
 
 std::tuple<c10::optional<Tensor>, c10::optional<Tensor>, c10::optional<Tensor>>
-quantize_op(const Tensor& x, const Tensor& inv_scale, c10::optional<at::ScalarType> dtype,
+quantize_op(const Tensor& x,
+            const Tensor& inv_scale,
+            c10::optional<at::ScalarType> dtype,
             c10::optional<at::ScalarType> tdtype) {
     return to_tuple(astrai::quant::quantize(x, inv_scale, dtype, tdtype));
 }
 
 std::tuple<c10::optional<Tensor>, c10::optional<Tensor>, c10::optional<Tensor>>
-quantize_scaled_op(const Tensor& x, const Tensor& inv_scale, const Tensor& ring_state,
-                   int64_t hist_len, int64_t hist_idx, c10::optional<at::ScalarType> dtype,
-                   c10::optional<at::ScalarType> tdtype, int64_t margin,
-                   c10::optional<double> quant_max, const c10::optional<Tensor>& next_scale,
+quantize_scaled_op(const Tensor& x,
+                   const Tensor& inv_scale,
+                   const Tensor& ring_state,
+                   int64_t hist_len,
+                   int64_t hist_idx,
+                   c10::optional<at::ScalarType> dtype,
+                   c10::optional<at::ScalarType> tdtype,
+                   int64_t margin,
+                   c10::optional<double> quant_max,
+                   const c10::optional<Tensor>& next_scale,
                    const c10::optional<Tensor>& next_inv_scale) {
     TORCH_CHECK(dtype.has_value() || tdtype.has_value(),
                 "quantize_scaled requires dtype or tdtype");

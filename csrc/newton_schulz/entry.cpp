@@ -18,8 +18,11 @@
 namespace astrai::newton_schulz {
 namespace {
 
-void syrk(const Choice& choice, const torch::Tensor& x, torch::Tensor& output,
-          const c10::optional<torch::Tensor>& addend = c10::nullopt, float alpha = 1.0f,
+void syrk(const Choice& choice,
+          const torch::Tensor& x,
+          torch::Tensor& output,
+          const c10::optional<torch::Tensor>& addend = c10::nullopt,
+          float alpha = 1.0f,
           float beta = 0.0f) {
     if (std::get<0>(choice)) {
         symmetric::syrk_out(x, output, addend, alpha, beta, std::get<1>(choice));
@@ -39,8 +42,11 @@ void syrk(const Choice& choice, const torch::Tensor& x, torch::Tensor& output,
     }
 }
 
-void symm(const Choice& choice, const torch::Tensor& symmetric_matrix, const torch::Tensor& x,
-          torch::Tensor& output, float beta) {
+void symm(const Choice& choice,
+          const torch::Tensor& symmetric_matrix,
+          const torch::Tensor& x,
+          torch::Tensor& output,
+          float beta) {
     if (std::get<0>(choice)) {
         symmetric::symm_out(symmetric_matrix, x, output, x, 1.0f, beta, std::get<1>(choice),
                             std::get<2>(choice));
@@ -53,9 +59,17 @@ void symm(const Choice& choice, const torch::Tensor& symmetric_matrix, const tor
 
 } // namespace
 
-torch::Tensor iterate(torch::Tensor x, torch::Tensor gram, torch::Tensor polynomial,
-                      torch::Tensor work, torch::Tensor spare, c10::optional<torch::Tensor> final,
-                      int steps, float a, float b, float c, std::vector<Choice> choices) {
+torch::Tensor iterate(torch::Tensor x,
+                      torch::Tensor gram,
+                      torch::Tensor polynomial,
+                      torch::Tensor work,
+                      torch::Tensor spare,
+                      c10::optional<torch::Tensor> final,
+                      int steps,
+                      float a,
+                      float b,
+                      float c,
+                      std::vector<Choice> choices) {
     TORCH_CHECK(steps > 0 && steps < 100 && choices.size() == 6,
                 "invalid Newton-Schulz iteration plan");
     TORCH_CHECK(std::isfinite(a) && std::isfinite(b) && std::isfinite(c),
@@ -89,7 +103,9 @@ bool dense_matrix(const torch::Tensor& x) {
            (x.stride(-2) == 1 && x.stride(-1) == x.size(-2));
 }
 
-void check_bf16_matrix(const torch::Tensor& t, const torch::Tensor& ref, const char* name,
+void check_bf16_matrix(const torch::Tensor& t,
+                       const torch::Tensor& ref,
+                       const char* name,
                        bool require_aligned) {
     TensorCheck(t, name).cuda().same_device(ref).dtype(at::kBFloat16);
     TORCH_CHECK((t.dim() == 2 || t.dim() == 3) && t.dim() == ref.dim(), name,
@@ -110,8 +126,13 @@ void check_dims(int64_t rows, int64_t cols) {
                 "matrix dimensions exceed the kernel limit");
 }
 
-void resolve_addend(const torch::Tensor& output, const c10::optional<torch::Tensor>& addend,
-                    float alpha, float beta, const void*& ptr, int64_t& s0, int64_t& s1) {
+void resolve_addend(const torch::Tensor& output,
+                    const c10::optional<torch::Tensor>& addend,
+                    float alpha,
+                    float beta,
+                    const void*& ptr,
+                    int64_t& s0,
+                    int64_t& s1) {
     TORCH_CHECK(std::isfinite(alpha) && std::isfinite(beta), "coefficients must be finite");
     TORCH_CHECK(beta == 0.0f || addend.has_value(), "nonzero beta requires an addend");
     ptr = nullptr;
@@ -129,8 +150,12 @@ void resolve_addend(const torch::Tensor& output, const c10::optional<torch::Tens
 
 } // namespace
 
-void syrk_out(torch::Tensor x, torch::Tensor output, c10::optional<torch::Tensor> addend,
-              float alpha, float beta, std::string tile) {
+void syrk_out(torch::Tensor x,
+              torch::Tensor output,
+              c10::optional<torch::Tensor> addend,
+              float alpha,
+              float beta,
+              std::string tile) {
     check_bf16_matrix(x, x, "x", true);
     check_bf16_matrix(output, x, "output", false);
     const int64_t rows = x.size(-2), cols = x.size(-1);
@@ -158,8 +183,13 @@ void syrk_out(torch::Tensor x, torch::Tensor output, c10::optional<torch::Tensor
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void symm_out(torch::Tensor symmetric, torch::Tensor x, torch::Tensor output,
-              c10::optional<torch::Tensor> addend, float alpha, float beta, std::string tile,
+void symm_out(torch::Tensor symmetric,
+              torch::Tensor x,
+              torch::Tensor output,
+              c10::optional<torch::Tensor> addend,
+              float alpha,
+              float beta,
+              std::string tile,
               int raster) {
     check_bf16_matrix(x, x, "x", true);
     check_bf16_matrix(symmetric, x, "symmetric", true);

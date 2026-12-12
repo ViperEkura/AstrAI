@@ -28,7 +28,9 @@ cudaDataType_t cublas_dtype(at::ScalarType dtype) {
     return dtype == at::kBFloat16 ? CUDA_R_16BF : dtype == at::kHalf ? CUDA_R_16F : CUDA_R_32F;
 }
 
-void accumulate_hidden(const torch::Tensor& dz, const torch::Tensor& weight, torch::Tensor& dx,
+void accumulate_hidden(const torch::Tensor& dz,
+                       const torch::Tensor& weight,
+                       torch::Tensor& dx,
                        bool first) {
     auto handle = at::cuda::getCurrentCUDABlasHandle();
     const auto dtype = cublas_dtype(weight.scalar_type());
@@ -43,7 +45,9 @@ void accumulate_hidden(const torch::Tensor& dz, const torch::Tensor& weight, tor
     TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS, "CE hidden-gradient GEMM failed: ", int(status));
 }
 
-void accumulate_weight(const torch::Tensor& dz, const torch::Tensor& hidden, torch::Tensor& dw,
+void accumulate_weight(const torch::Tensor& dz,
+                       const torch::Tensor& hidden,
+                       torch::Tensor& dw,
                        bool first) {
     auto handle = at::cuda::getCurrentCUDABlasHandle();
     const auto dtype = cublas_dtype(hidden.scalar_type());
@@ -58,8 +62,11 @@ void accumulate_weight(const torch::Tensor& dz, const torch::Tensor& hidden, tor
     TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS, "CE weight-gradient GEMM failed: ", int(status));
 }
 
-DType check_head_inputs(const torch::Tensor& hidden, const torch::Tensor& weight,
-                        const torch::Tensor& targets, int64_t chunk_size, bool allow_empty_rows) {
+DType check_head_inputs(const torch::Tensor& hidden,
+                        const torch::Tensor& weight,
+                        const torch::Tensor& targets,
+                        int64_t chunk_size,
+                        bool allow_empty_rows) {
     TensorCheck(hidden, "hidden").cuda().dim(2).contiguous();
     const DType dtype = to_float_dtype(hidden.scalar_type(), "cross_entropy");
     TORCH_CHECK((allow_empty_rows || hidden.size(0) > 0) && hidden.size(1) > 0,
@@ -75,7 +82,8 @@ DType check_head_inputs(const torch::Tensor& hidden, const torch::Tensor& weight
     return dtype;
 }
 
-torch::Tensor select_active_rows(const torch::Tensor& hidden, const torch::Tensor& weight,
+torch::Tensor select_active_rows(const torch::Tensor& hidden,
+                                 const torch::Tensor& weight,
                                  const torch::Tensor& mask) {
     // Large masked heads can avoid projecting ignored tokens. Dynamic nonzero
     // synchronizes its row count, so graph capture keeps the fixed-shape path.
@@ -89,10 +97,14 @@ torch::Tensor select_active_rows(const torch::Tensor& hidden, const torch::Tenso
 }
 
 template <typename RowKernel>
-std::tuple<torch::Tensor, torch::Tensor>
-run_chunked_head_grad(const torch::Tensor& hidden, const torch::Tensor& weight,
-                      const torch::Tensor& valid_rows, int64_t rows, int64_t chunk_size,
-                      bool need_hidden, bool need_weight, RowKernel&& row_kernel) {
+std::tuple<torch::Tensor, torch::Tensor> run_chunked_head_grad(const torch::Tensor& hidden,
+                                                               const torch::Tensor& weight,
+                                                               const torch::Tensor& valid_rows,
+                                                               int64_t rows,
+                                                               int64_t chunk_size,
+                                                               bool need_hidden,
+                                                               bool need_weight,
+                                                               RowKernel&& row_kernel) {
     const auto options = hidden.options().dtype(at::kFloat);
     const int64_t chunk = std::min(chunk_size, rows);
     auto dx = need_hidden ? (valid_rows.defined() ? torch::zeros(hidden.sizes(), options)
@@ -121,10 +133,14 @@ run_chunked_head_grad(const torch::Tensor& hidden, const torch::Tensor& weight,
     return {dx, dw};
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
-linear_forward(const torch::Tensor& hidden, const torch::Tensor& weight,
-               const torch::Tensor& targets, int64_t ignore_index, double smoothing,
-               int64_t chunk_size, bool need_hidden, bool need_weight) {
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> linear_forward(const torch::Tensor& hidden,
+                                                                       const torch::Tensor& weight,
+                                                                       const torch::Tensor& targets,
+                                                                       int64_t ignore_index,
+                                                                       double smoothing,
+                                                                       int64_t chunk_size,
+                                                                       bool need_hidden,
+                                                                       bool need_weight) {
     const DType dtype = check_head_inputs(hidden, weight, targets, chunk_size, false);
     TORCH_CHECK(std::isfinite(smoothing) && smoothing >= 0.0 && smoothing <= 1.0,
                 "label_smoothing must be in [0, 1]");
@@ -190,7 +206,8 @@ std::tuple<torch::Tensor, torch::Tensor> linear_backward(const torch::Tensor& dx
 std::tuple<torch::Tensor, torch::Tensor> logprobs_forward(const torch::Tensor& hidden,
                                                           const torch::Tensor& weight,
                                                           const torch::Tensor& targets,
-                                                          double temperature, int64_t chunk_size) {
+                                                          double temperature,
+                                                          int64_t chunk_size) {
     const DType dtype = check_head_inputs(hidden, weight, targets, chunk_size, true);
     TORCH_CHECK(std::isfinite(temperature) && temperature > 0.0,
                 "temperature must be finite and positive");
@@ -217,11 +234,15 @@ std::tuple<torch::Tensor, torch::Tensor> logprobs_forward(const torch::Tensor& h
     return {logprobs, lse};
 }
 
-std::tuple<torch::Tensor, torch::Tensor>
-logprobs_backward(const torch::Tensor& hidden, const torch::Tensor& weight,
-                  const torch::Tensor& targets, const torch::Tensor& lse,
-                  const torch::Tensor& grad_logprobs, double temperature, int64_t chunk_size,
-                  bool need_hidden, bool need_weight) {
+std::tuple<torch::Tensor, torch::Tensor> logprobs_backward(const torch::Tensor& hidden,
+                                                           const torch::Tensor& weight,
+                                                           const torch::Tensor& targets,
+                                                           const torch::Tensor& lse,
+                                                           const torch::Tensor& grad_logprobs,
+                                                           double temperature,
+                                                           int64_t chunk_size,
+                                                           bool need_hidden,
+                                                           bool need_weight) {
     const DType dtype = check_head_inputs(hidden, weight, targets, chunk_size, true);
     TORCH_CHECK(std::isfinite(temperature) && temperature > 0.0,
                 "temperature must be finite and positive");
@@ -269,9 +290,13 @@ logprobs_backward(const torch::Tensor& hidden, const torch::Tensor& weight,
 }
 
 struct LinearCEAutograd : public torch::autograd::Function<LinearCEAutograd> {
-    static torch::Tensor forward(torch::autograd::AutogradContext* ctx, const torch::Tensor& hidden,
-                                 const torch::Tensor& weight, const torch::Tensor& targets,
-                                 int64_t ignore_index, double smoothing, int64_t chunk_size) {
+    static torch::Tensor forward(torch::autograd::AutogradContext* ctx,
+                                 const torch::Tensor& hidden,
+                                 const torch::Tensor& weight,
+                                 const torch::Tensor& targets,
+                                 int64_t ignore_index,
+                                 double smoothing,
+                                 int64_t chunk_size) {
         const bool need_hidden = hidden.requires_grad();
         const bool need_weight = weight.requires_grad();
         ctx->saved_data["need_hidden"] = need_hidden;
@@ -304,9 +329,12 @@ struct LinearCEAutograd : public torch::autograd::Function<LinearCEAutograd> {
 };
 
 struct LinearLogprobsAutograd : public torch::autograd::Function<LinearLogprobsAutograd> {
-    static torch::Tensor forward(torch::autograd::AutogradContext* ctx, const torch::Tensor& hidden,
-                                 const torch::Tensor& weight, const torch::Tensor& targets,
-                                 double temperature, int64_t chunk_size) {
+    static torch::Tensor forward(torch::autograd::AutogradContext* ctx,
+                                 const torch::Tensor& hidden,
+                                 const torch::Tensor& weight,
+                                 const torch::Tensor& targets,
+                                 double temperature,
+                                 int64_t chunk_size) {
         ctx->saved_data["need_hidden"] = hidden.requires_grad();
         ctx->saved_data["need_weight"] = weight.requires_grad();
         ctx->saved_data["temperature"] = temperature;
@@ -339,29 +367,39 @@ struct LinearLogprobsAutograd : public torch::autograd::Function<LinearLogprobsA
 
 } // namespace
 
-torch::Tensor linear_ce_cuda(const torch::Tensor& hidden, const torch::Tensor& weight,
-                             const torch::Tensor& targets, int64_t ignore_index, double smoothing,
+torch::Tensor linear_ce_cuda(const torch::Tensor& hidden,
+                             const torch::Tensor& weight,
+                             const torch::Tensor& targets,
+                             int64_t ignore_index,
+                             double smoothing,
                              int64_t chunk_size) {
     return std::get<0>(
         linear_forward(hidden, weight, targets, ignore_index, smoothing, chunk_size, false, false));
 }
 
-torch::Tensor linear_ce_autograd(const torch::Tensor& hidden, const torch::Tensor& weight,
-                                 const torch::Tensor& targets, int64_t ignore_index,
-                                 double smoothing, int64_t chunk_size) {
+torch::Tensor linear_ce_autograd(const torch::Tensor& hidden,
+                                 const torch::Tensor& weight,
+                                 const torch::Tensor& targets,
+                                 int64_t ignore_index,
+                                 double smoothing,
+                                 int64_t chunk_size) {
     return dispatch_autograd<LinearCEAutograd>(linear_ce_cuda, any_requires_grad(hidden, weight),
                                                hidden, weight, targets, ignore_index, smoothing,
                                                chunk_size);
 }
 
-torch::Tensor linear_logprobs_cuda(const torch::Tensor& hidden, const torch::Tensor& weight,
-                                   const torch::Tensor& targets, double temperature,
+torch::Tensor linear_logprobs_cuda(const torch::Tensor& hidden,
+                                   const torch::Tensor& weight,
+                                   const torch::Tensor& targets,
+                                   double temperature,
                                    int64_t chunk_size) {
     return std::get<0>(logprobs_forward(hidden, weight, targets, temperature, chunk_size));
 }
 
-torch::Tensor linear_logprobs_autograd(const torch::Tensor& hidden, const torch::Tensor& weight,
-                                       const torch::Tensor& targets, double temperature,
+torch::Tensor linear_logprobs_autograd(const torch::Tensor& hidden,
+                                       const torch::Tensor& weight,
+                                       const torch::Tensor& targets,
+                                       double temperature,
                                        int64_t chunk_size) {
     return dispatch_autograd<LinearLogprobsAutograd>(linear_logprobs_cuda,
                                                      any_requires_grad(hidden, weight), hidden,

@@ -27,10 +27,14 @@ template <typename T>
 constexpr float projection_scale_v = std::is_same_v<T, fp16> ? 32768.0f : 1.0f;
 
 template <typename T, bool ComputeGradient>
-__global__ void ce_forward_rows_kernel(T* __restrict__ logits, const int64_t* __restrict__ targets,
-                                       float* __restrict__ maxima, float* __restrict__ log_sums,
-                                       float* __restrict__ losses, int64_t vocab,
-                                       int64_t ignore_index, float smoothing) {
+__global__ void ce_forward_rows_kernel(T* __restrict__ logits,
+                                       const int64_t* __restrict__ targets,
+                                       float* __restrict__ maxima,
+                                       float* __restrict__ log_sums,
+                                       float* __restrict__ losses,
+                                       int64_t vocab,
+                                       int64_t ignore_index,
+                                       float smoothing) {
     const int64_t row = blockIdx.x;
     const int64_t target = targets[row];
     assert(target == ignore_index || (target >= 0 && target < vocab));
@@ -102,7 +106,8 @@ __global__ void ce_forward_rows_kernel(T* __restrict__ logits, const int64_t* __
 
 template <typename T>
 __global__ void scale_precomputed_kernel(const float* __restrict__ raw,
-                                         const float* __restrict__ scale, T* __restrict__ output,
+                                         const float* __restrict__ scale,
+                                         T* __restrict__ output,
                                          int64_t elements) {
     const float factor = scale[0] / projection_scale_v<T>;
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
@@ -115,8 +120,10 @@ __global__ void scale_precomputed_kernel(const float* __restrict__ raw,
 template <typename T>
 __global__ void logprobs_forward_rows_kernel(const T* __restrict__ logits,
                                              const int64_t* __restrict__ targets,
-                                             float* __restrict__ logprobs, float* __restrict__ lse,
-                                             int64_t vocab, float inv_temp) {
+                                             float* __restrict__ logprobs,
+                                             float* __restrict__ lse,
+                                             int64_t vocab,
+                                             float inv_temp) {
     const int64_t row = blockIdx.x;
     const int64_t target = targets[row];
     assert(target >= 0 && target < vocab);
@@ -152,7 +159,8 @@ __global__ void logprobs_backward_rows_kernel(T* __restrict__ logits,
                                               const int64_t* __restrict__ targets,
                                               const float* __restrict__ lse,
                                               const float* __restrict__ grad_logprobs,
-                                              const float* __restrict__ max_abs_grad, int64_t vocab,
+                                              const float* __restrict__ max_abs_grad,
+                                              int64_t vocab,
                                               float inv_temp) {
     const int64_t row = blockIdx.x;
     const int64_t target = targets[row];

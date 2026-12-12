@@ -19,8 +19,7 @@ struct KVPartition {
         const int block_n = p.head_dim <= 64 ? 256 : (p.head_dim <= 128 ? 128 : 64);
         const int blocks = 1 + (length - 1) / block_n;
         const int limit = min(p.num_splits, blocks);
-        if (limit == 1)
-            return {blocks, 1};
+        if (limit == 1) return {blocks, 1};
         const int lane = threadIdx.x % 32;
         constexpr int groups = MAX_SPLITS / 32;
         float efficiency[groups];
@@ -50,8 +49,7 @@ struct KVPartition {
         return {width, 1 + (blocks - 1) / width};
     }
 
-    template <int TileK>
-    DEVICE_FORCEINLINE int tile_width(const AttentionParams& p) const {
+    template <int TileK> DEVICE_FORCEINLINE int tile_width(const AttentionParams& p) const {
         const int block_n = p.head_dim <= 64 ? 256 : (p.head_dim <= 128 ? 128 : 64);
         return blocks_per_split * (block_n / TileK);
     }
@@ -104,8 +102,7 @@ struct QueryRows {
 };
 
 // Bottom-right causality aligns the last query with the last key.
-template <bool Causal>
-struct VisibleKeys {
+template <bool Causal> struct VisibleKeys {
     int kv_len, q_len;
     DEVICE_FORCEINLINE int count(int token) const {
         if constexpr (Causal) {
@@ -116,8 +113,7 @@ struct VisibleKeys {
     }
 };
 
-template <class Layout, bool HasMask>
-struct AttentionMask {
+template <class Layout, bool HasMask> struct AttentionMask {
     const bool* mask;
     int base[2], end[2], columns[2];
 
@@ -140,29 +136,25 @@ struct AttentionMask {
         }
     }
 
-    template <int N>
-    DEVICE_FORCEINLINE void apply(float (&scores)[N][4], int kv0) const {
+    template <int N> DEVICE_FORCEINLINE void apply(float (&scores)[N][4], int kv0) const {
 #pragma unroll
         for (int n = 0; n < N; ++n) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int key = kv0 + Layout::kN * n + columns[i & 1];
                 const int r = i / 2;
-                if (key >= end[r] || (HasMask && !mask[base[r] + key]))
-                    scores[n][i] = -FLT_MAX;
+                if (key >= end[r] || (HasMask && !mask[base[r] + key])) scores[n][i] = -FLT_MAX;
             }
         }
     }
 };
 
-template <typename Traits>
-struct AttentionStorage {
+template <typename Traits> struct AttentionStorage {
     alignas(16) typename Traits::Elem k[Traits::STAGES * Traits::BC * Traits::LD];
     alignas(16) typename Traits::Elem v[Traits::STAGES * Traits::BC * Traits::LD];
 };
 
-template <typename Traits>
-struct AttentionTile {
+template <typename Traits> struct AttentionTile {
     QueryRows query;
     AttentionAccumulator<Traits> accum;
 };
@@ -173,12 +165,10 @@ __global__ void attention_kernel(const AttentionParams p) {
     using Traits = typename Mainloop::Traits;
     __shared__ AttentionStorage<Traits> storage;
     AttentionTile<Traits> tile;
-    if (Mainloop::run(p, storage, tile))
-        Epilogue::store(p, tile);
+    if (Mainloop::run(p, storage, tile)) Epilogue::store(p, tile);
 }
 
-template <typename T, bool Fp8 = false>
-__global__ void append_kv(AttentionParams p) {
+template <typename T, bool Fp8 = false> __global__ void append_kv(AttentionParams p) {
     int batch = blockIdx.y;
     int token = blockIdx.x;
     int local = token, count = p.q_len;
@@ -193,20 +183,17 @@ __global__ void append_kv(AttentionParams p) {
         }
         batch = lo;
         const int begin = p.cu_seqlens_q[batch], end = p.cu_seqlens_q[batch + 1];
-        if (begin < 0 || begin > token || token >= end || end > p.q_len)
-            __trap();
+        if (begin < 0 || begin > token || token >= end || end > p.q_len) __trap();
         local = token - begin;
         count = end - begin;
     } else {
         token += batch * count;
     }
     const int past = p.cache_seqlens[batch];
-    if (past < 0 || past > p.kv_len - count)
-        __trap();
+    if (past < 0 || past > p.kv_len - count) __trap();
     const int pos = past + local;
     const int page = p.page_table[(int64_t)batch * p.table_stride + pos / p.page_size];
-    if (page < 0 || page >= p.num_pages)
-        __trap();
+    if (page < 0 || page >= p.num_pages) __trap();
     const int64_t slot = (int64_t)page * p.page_size + pos % p.page_size;
     const auto* nk = static_cast<const T*>(p.new_k_ptr);
     const auto* nv = static_cast<const T*>(p.new_v_ptr);

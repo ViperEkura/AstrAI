@@ -11,7 +11,8 @@ struct SplitWorkspace {
 
 static SplitWorkspace resolve_split_buffers(const c10::optional<torch::Tensor>& o_part_buf,
                                             const c10::optional<torch::Tensor>& ml_part_buf,
-                                            AttentionParams& p, bool direct_output,
+                                            AttentionParams& p,
+                                            bool direct_output,
                                             const torch::Tensor& q) {
     const bool has_o = o_part_buf.has_value() && o_part_buf->defined();
     const bool has_ml = ml_part_buf.has_value() && ml_part_buf->defined();
@@ -53,13 +54,21 @@ static SplitWorkspace resolve_split_buffers(const c10::optional<torch::Tensor>& 
     return workspace;
 }
 
-torch::Tensor attention_with_kvcache(torch::Tensor q, torch::Tensor kc, torch::Tensor vc,
-                                     torch::Tensor k, torch::Tensor v, torch::Tensor past,
-                                     torch::Tensor pages, c10::optional<torch::Tensor> qs,
-                                     c10::optional<torch::Tensor> mask, bool causal, int64_t split,
+torch::Tensor attention_with_kvcache(torch::Tensor q,
+                                     torch::Tensor kc,
+                                     torch::Tensor vc,
+                                     torch::Tensor k,
+                                     torch::Tensor v,
+                                     torch::Tensor past,
+                                     torch::Tensor pages,
+                                     c10::optional<torch::Tensor> qs,
+                                     c10::optional<torch::Tensor> mask,
+                                     bool causal,
+                                     int64_t split,
                                      c10::optional<torch::Tensor> op,
                                      c10::optional<torch::Tensor> ml,
-                                     c10::optional<torch::Tensor> output, double k_scale,
+                                     c10::optional<torch::Tensor> output,
+                                     double k_scale,
                                      double v_scale) {
     const at::cuda::OptionalCUDAGuard guard(device_of(q));
     TORCH_CHECK(!at::GradMode::is_enabled() ||

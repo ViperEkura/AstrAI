@@ -9,16 +9,16 @@
 #include <utility>
 
 #include <ATen/cuda/CUDAContext.h>
-#include <api/torch/gemm.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
-#include <datatype/element.cuh>
+
+#include <api/native/gemm_launch.h>
+#include <api/torch/gemm.h>
 #include <gemm_build.h>
-#include <launcher/gemm_dispatch.cuh>
 #include <policy/gemm/config.h>
 #include <utils/device.cuh>
 
 using namespace astrai;
-using namespace astrai::quant;
 
 namespace astrai {
 namespace gemm {
@@ -77,7 +77,9 @@ struct QuantScale {
     int n = 0;
 };
 
-QuantScale resolve_quant_scale(const torch::Tensor& s, int64_t extent, const char* name,
+QuantScale resolve_quant_scale(const torch::Tensor& s,
+                               int64_t extent,
+                               const char* name,
                                const c10::Device& device) {
     TORCH_CHECK(s.defined(), name, " is required");
     TORCH_CHECK(s.is_cuda() && s.scalar_type() == torch::kFloat32 && s.is_contiguous(), name,
@@ -106,9 +108,12 @@ void check_gemm_geometry(int64_t m, int64_t n, int64_t k, int64_t batch) {
 }
 
 /* Check problem, scales and bias before materializing operand storage. */
-PreparedGemm prepare_gemm(const torch::Tensor& a, const torch::Tensor& b,
+PreparedGemm prepare_gemm(const torch::Tensor& a,
+                          const torch::Tensor& b,
                           const c10::optional<torch::Tensor>& a_scale,
-                          const c10::optional<torch::Tensor>& b_scale, bool trans_a, bool trans_b,
+                          const c10::optional<torch::Tensor>& b_scale,
+                          bool trans_a,
+                          bool trans_b,
                           const c10::optional<torch::Tensor>& bias) {
     const auto dt_a = a.scalar_type(), dt_b = b.scalar_type();
     const int64_t m = trans_a ? a.size(-1) : a.size(-2);
@@ -219,7 +224,9 @@ PreparedGemm prepare_gemm(const torch::Tensor& a, const torch::Tensor& b,
 /* The launcher header binds these addresses to per-pair compiled specializations. */
 using GemmDispatchFn = void (*)(const GemmParams&, cudaStream_t, bool, bool, const DeviceFacts*);
 
-using GemmProbeFn = std::pair<PlanDecision, PlanQuery> (*)(const GemmParams&, bool, bool,
+using GemmProbeFn = std::pair<PlanDecision, PlanQuery> (*)(const GemmParams&,
+                                                           bool,
+                                                           bool,
                                                            const DeviceFacts&);
 
 /* One selection binds both operations to the same dtype, schedule and device. */
@@ -237,37 +244,40 @@ struct GemmVariant {
     }
 };
 
-template <typename A, typename B> GemmVariant select_schedule(const DeviceFacts& dev) {
-    constexpr bool fp8 = sizeof(A) == 1 && !std::is_same_v<A, int8_t>;
+template <DType A, DType B> GemmVariant select_schedule(const DeviceFacts& dev) {
+    constexpr bool fp8 = A == DType::kFloat8E4M3 || A == DType::kFloat8E5M2;
     if constexpr (fp8) TORCH_CHECK(dev.cc >= 89, "FP8 MMA requires compute capability 8.9+");
     const GemmCapabilities caps = capabilities_for(dev);
     TORCH_CHECK(fp8 ? caps.fp8 : caps.mma, "GEMM kernels were not built for this device/dtype (SM",
                 caps.cc, ", compiled targets: ", caps.targets, ")");
-    auto make = [&]<typename Schedule>() {
-        return GemmVariant{&gemm_dispatch<A, B, __nv_bfloat16, Schedule>,
-                           &plan_probe_for<A, B, Schedule>, dev};
+    auto make = [&]<GemmSchedule S>() {
+        return GemmVariant{&gemm_dispatch_inst<A, B, S>, &plan_probe_inst<A, B, S>, dev};
     };
 #if ASTRAI_BUILD_MX
     if constexpr (fp8) {
-        if (caps.mx && !gemm_mx_cell_disabled()) return make.template operator()<Sm120Mma>();
+        if (caps.mx && !gemm_mx_cell_disabled())
+            return make.template operator()<GemmSchedule::kSm120Mma>();
     }
 #endif
 #if ASTRAI_BUILD_TMA
-    if (caps.tma && !gemm_tma_staging_disabled()) return make.template operator()<TmaMma>();
+    if (caps.tma && !gemm_tma_staging_disabled())
+        return make.template operator()<GemmSchedule::kTmaMma>();
 #endif
-    return make.template operator()<MmaSync>();
+    return make.template operator()<GemmSchedule::kMmaSync>();
 }
 
 GemmVariant select_gemm_variant(c10::ScalarType a, c10::ScalarType b) {
     const DeviceFacts dev = device_facts();
-    if (a == at::kBFloat16 && b == at::kBFloat16) return select_schedule<bf16, bf16>(dev);
-    if (a == at::kBFloat16 && b == at::kChar) return select_schedule<bf16, int8_t>(dev);
-    if (a == at::kChar && b == at::kChar) return select_schedule<int8_t, int8_t>(dev);
+    if (a == at::kBFloat16 && b == at::kBFloat16)
+        return select_schedule<DType::kBFloat16, DType::kBFloat16>(dev);
+    if (a == at::kBFloat16 && b == at::kChar)
+        return select_schedule<DType::kBFloat16, DType::kInt8>(dev);
+    if (a == at::kChar && b == at::kChar) return select_schedule<DType::kInt8, DType::kInt8>(dev);
 #if ASTRAI_BUILD_FP8
     if (a == at::kFloat8_e4m3fn && b == at::kFloat8_e4m3fn)
-        return select_schedule<fp8_e4m3, fp8_e4m3>(dev);
+        return select_schedule<DType::kFloat8E4M3, DType::kFloat8E4M3>(dev);
     if (a == at::kFloat8_e5m2 && b == at::kFloat8_e5m2)
-        return select_schedule<fp8_e5m2, fp8_e5m2>(dev);
+        return select_schedule<DType::kFloat8E5M2, DType::kFloat8E5M2>(dev);
 #endif
     TORCH_CHECK(false, "unsupported operand dtype pair ", c10::toString(a), " x ",
                 c10::toString(b));
@@ -282,8 +292,14 @@ GemmVariant select_gemm_variant(c10::ScalarType a, c10::ScalarType b) {
  * rows (plan/table.cpp), keeping the override tier authoritative.
  */
 
-PlanProbe plan_probe(int64_t m, int64_t n, int64_t k, at::ScalarType dt_a, at::ScalarType dt_b,
-                     bool trans_a, bool trans_b, int64_t batch) {
+PlanProbe plan_probe(int64_t m,
+                     int64_t n,
+                     int64_t k,
+                     at::ScalarType dt_a,
+                     at::ScalarType dt_b,
+                     bool trans_a,
+                     bool trans_b,
+                     int64_t batch) {
     check_gemm_geometry(m, n, k, batch);
     GemmParams p{}; // Contiguous operands with aligned base addresses for the probe.
     p.m = static_cast<int>(m);
@@ -320,21 +336,6 @@ PlanProbe plan_probe(int64_t m, int64_t n, int64_t k, at::ScalarType dt_a, at::S
 }
 
 namespace {
-__global__ void split_k_reduce_kernel(const float* __restrict__ partials,
-                                      const __nv_bfloat16* __restrict__ bias,
-                                      __nv_bfloat16* __restrict__ out, int split_k, int64_t mn,
-                                      int n) {
-    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= mn) return;
-    const int b = blockIdx.y;
-    const float* base = partials + (int64_t)b * split_k * mn + idx;
-    float sum = 0.0f;
-    for (int s = 0; s < split_k; ++s)
-        sum += base[(int64_t)s * mn];
-    if (bias) sum += __bfloat162float(bias[idx % n]);
-    out[(int64_t)b * mn + idx] = __float2bfloat16(sum);
-}
-
 int choose_split_k(const GemmParams& p, const DeviceFacts& dev) {
     if (p.k < 1024 || (int64_t)p.batch * p.m * p.n > 1024 * 1024) return 1;
     const int64_t tiles_2d = ((p.m + 63) / 64) * ((p.n + 63) / 64) * p.batch;
@@ -357,9 +358,14 @@ int choose_consistent_split_k(int64_t n, int64_t k, const DeviceFacts& dev) {
 } // namespace
 
 /* Torch entry owns the device guard, prepared storage and selected variant. */
-torch::Tensor gemm_impl(torch::Tensor a, torch::Tensor b, c10::optional<torch::Tensor> bias,
-                        c10::optional<torch::Tensor> a_scale, c10::optional<torch::Tensor> b_scale,
-                        bool trans_a, bool trans_b, int split_k) {
+torch::Tensor gemm_impl(torch::Tensor a,
+                        torch::Tensor b,
+                        c10::optional<torch::Tensor> bias,
+                        c10::optional<torch::Tensor> a_scale,
+                        c10::optional<torch::Tensor> b_scale,
+                        bool trans_a,
+                        bool trans_b,
+                        int split_k) {
     TORCH_CHECK(a.is_cuda() && b.is_cuda(), "CUDA tensors required");
     TORCH_CHECK((a.dim() == 2 || a.dim() == 3) && (b.dim() == 2 || b.dim() == 3),
                 "a and b must be 2D or 3D (batched)");
@@ -382,17 +388,6 @@ torch::Tensor gemm_impl(torch::Tensor a, torch::Tensor b, c10::optional<torch::T
         prepared.params.split_k_buf = split_ws.data_ptr<float>();
     }
     variant.launch(prepared, stream);
-    if (sk > 1) {
-        const int64_t mn = (int64_t)prepared.params.m * prepared.params.n;
-        constexpr int kThreads = 256;
-        dim3 grid(static_cast<unsigned>((mn + kThreads - 1) / kThreads),
-                  static_cast<unsigned>(prepared.params.batch));
-        split_k_reduce_kernel<<<grid, kThreads, 0, stream>>>(
-            prepared.params.split_k_buf,
-            reinterpret_cast<const __nv_bfloat16*>(prepared.params.bias_ptr),
-            reinterpret_cast<__nv_bfloat16*>(prepared.output.data_ptr()), sk, mn,
-            prepared.params.n);
-    }
     C10_CUDA_CHECK(cudaGetLastError());
     return prepared.output;
 }

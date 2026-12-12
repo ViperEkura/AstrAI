@@ -31,8 +31,10 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <optional>
+#include <type_traits>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -190,33 +192,28 @@ tma_spec(const void* ptr, int64_t rows, int64_t k, int64_t ld, int batch, int64_
 }
 
 /*
- * Kernel-parameter carrier for one descriptor.
+ * Kernel-parameter carrier for one TMA descriptor.
  *
- * cp.async.bulk.tensor reads the map out of const/param space and requires at
- * least 64B alignment. cuda.h gives CUtensorMap that alignment only when
- * __cplusplus reports the real standard (8B otherwise), and passing the raw type
- * as a kernel parameter lets it land wherever the preceding arguments left the
- * param buffer — GemmParams is not a multiple of 64 — so every copy fails at
- * launch with cudaErrorMisalignedAddress.
- *
- * /Zc:__cplusplus would make the type 128B aligned, and that is worse on MSVC:
- * it then rejects the kernel parameter outright (C2719, measured on 19.52 with
- * CUDA 13.4), which is why cmake/windows.cmake leaves the switch off. The
- * carrier pins the boundary instead, so neither the header's default alignment
- * nor a future one can move it.
- *
- * The asserts state the contract rather than a literal value: the instruction
- * needs 64B and consecutive descriptor parameters have to stay aligned, so "at
- * least 64 and a multiple of it" is what has to hold. cuda.h happens to use 128
- * today, and a future 256B descriptor would still satisfy this.
+ * cp.async.bulk.tensor reads the map from const/param space and needs 64B
+ * alignment, while MSVC rejects by-value parameters aligned past 64B (C2719)
+ * when CUtensorMap carries alignas(128). Storing the raw 128B opaque payload
+ * with alignas(64) satisfies the GPU hardware on every platform without
+ * triggering MSVC C2719 or Linux alignment-reduction warnings.
  */
 struct alignas(64) TmaMapParam {
-    CUtensorMap map;
+    cuuint64_t opaque[CU_TENSOR_MAP_NUM_QWORDS];
+
+    static TmaMapParam from(const CUtensorMap& map) {
+        TmaMapParam param{};
+        std::memcpy(param.opaque, &map, sizeof(map));
+        return param;
+    }
 };
-static_assert(alignof(TmaMapParam) >= 64,
-              "the TMA descriptor parameter must be at least 64B aligned");
-static_assert(sizeof(TmaMapParam) % 64 == 0,
-              "keep consecutive descriptor parameters aligned");
+static_assert(sizeof(TmaMapParam) == sizeof(CUtensorMap),
+              "TmaMapParam must match CUtensorMap size");
+static_assert(alignof(TmaMapParam) == 64, "TmaMapParam must be 64B aligned for GPU and MSVC");
+static_assert(std::is_trivially_copyable_v<TmaMapParam>,
+              "TmaMapParam must be trivially copyable for __grid_constant__");
 
 using TmaEncodeFn = CUresult (*)(CUtensorMap*,
                                  CUtensorMapDataType,
@@ -239,8 +236,7 @@ inline TmaEncodeFn tma_encode_fn() {
 
 inline bool tma_encode(const TmaMapSpec& s, CUtensorMap* map) {
     const TmaEncodeFn fn = tma_encode_fn();
-    if (fn == nullptr || !s.aligned16() || s.box1 == 0 || s.dim1 == 0)
-        return false;
+    if (fn == nullptr || !s.aligned16() || s.box1 == 0 || s.dim1 == 0) return false;
     const bool rank3 = s.batch > 1 && s.batch_stride > 0;
     const cuuint64_t dims[3] = {s.dim0, s.dim1, rank3 ? (cuuint64_t)s.batch : 1};
     const cuuint64_t strides[2] = {s.stride1, rank3 ? s.batch_stride : (cuuint64_t)16};
@@ -251,13 +247,11 @@ inline bool tma_encode(const TmaMapSpec& s, CUtensorMap* map) {
      * SWIZZLE_NONE would conflict with their XOR map and silently reorder
      * fragments, so the caller must fall back to the cp.async twin.
      */
-    if (s.swizzle_bits != 3 && s.swizzle_bits != 2)
-        return false;
+    if (s.swizzle_bits != 3 && s.swizzle_bits != 2) return false;
     const CUtensorMapSwizzle swz =
         s.swizzle_bits == 3 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B;
     /* The box's inner extent must equal the full swizzle span (16B << bits). */
-    if (s.box0 != (16u << s.swizzle_bits))
-        return false;
+    if (s.box0 != (16u << s.swizzle_bits)) return false;
     const CUresult r =
         fn(map, CU_TENSOR_MAP_DATA_TYPE_UINT8, rank3 ? 3 : 2, const_cast<void*>(s.ptr), dims,
            strides, box, elem_strides, CU_TENSOR_MAP_INTERLEAVE_NONE, swz,
@@ -274,11 +268,9 @@ class TmaMapCache {
     std::optional<CUtensorMap> lookup(const TmaMapSpec& s) {
         const std::lock_guard<std::mutex> lock(mu_);
         for (Entry& e : entries_)
-            if (e.used && matches(e, s))
-                return e.map;
+            if (e.used && matches(e, s)) return e.map;
         Entry& e = entries_[next_];
-        if (!tma_encode(s, &e.map))
-            return std::nullopt;
+        if (!tma_encode(s, &e.map)) return std::nullopt;
         e.used = true;
         e.spec = s;
         next_ = (next_ + 1) % kCap;

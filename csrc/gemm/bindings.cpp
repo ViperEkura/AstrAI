@@ -23,8 +23,8 @@ namespace gemm {
 namespace {
 
 using IntTable = c10::List<c10::List<int64_t>>;
-using ConfigTuple = std::tuple<std::string, int64_t, bool, bool, int64_t, std::string, int64_t,
-                               std::string, bool, bool>;
+using ConfigTuple = std::
+    tuple<std::string, int64_t, bool, bool, int64_t, std::string, int64_t, std::string, bool, bool>;
 using CapTuple = std::tuple<int64_t, std::string, bool, bool, bool, bool>;
 using InfoTuple =
     std::tuple<c10::Dict<std::string, int64_t>, CapTuple, std::vector<std::string>, IntTable>;
@@ -44,9 +44,14 @@ IntTable to_int_table(const std::vector<std::vector<int>>& rows) {
     return out;
 }
 
-torch::Tensor gemm_op(torch::Tensor a, torch::Tensor b, c10::optional<torch::Tensor> bias,
-                      c10::optional<torch::Tensor> a_scale, c10::optional<torch::Tensor> b_scale,
-                      bool trans_a, bool trans_b, int64_t split_k) {
+torch::Tensor gemm_op(torch::Tensor a,
+                      torch::Tensor b,
+                      c10::optional<torch::Tensor> bias,
+                      c10::optional<torch::Tensor> a_scale,
+                      c10::optional<torch::Tensor> b_scale,
+                      bool trans_a,
+                      bool trans_b,
+                      int64_t split_k) {
     return gemm_impl(a, b, bias, a_scale, b_scale, trans_a, trans_b, static_cast<int>(split_k));
 }
 
@@ -63,9 +68,12 @@ ConfigTuple to_config_tuple(const GemmConfigState& s) {
             s.staging_mx};
 }
 
-ConfigTuple gemm_config_op(c10::optional<std::string> planner, c10::optional<bool> log,
-                           c10::optional<bool> tma, c10::optional<bool> mx,
-                           c10::optional<bool> table_off, c10::optional<std::string> rows,
+ConfigTuple gemm_config_op(c10::optional<std::string> planner,
+                           c10::optional<bool> log,
+                           c10::optional<bool> tma,
+                           c10::optional<bool> mx,
+                           c10::optional<bool> table_off,
+                           c10::optional<std::string> rows,
                            c10::optional<std::string> tier) {
     if (!planner.has_value() && !log.has_value() && !tma.has_value() && !mx.has_value() &&
         !table_off.has_value() && !rows.has_value() && !tier.has_value()) {
@@ -146,8 +154,14 @@ InfoTuple gemm_info_op() {
             to_int_table(astrai::gemm::tile_vocabulary())};
 }
 
-ProbeTuple gemm_probe_op(int64_t m, int64_t n, int64_t k, at::ScalarType dt_a, at::ScalarType dt_b,
-                         bool trans_a, bool trans_b, int64_t batch) {
+ProbeTuple gemm_probe_op(int64_t m,
+                         int64_t n,
+                         int64_t k,
+                         at::ScalarType dt_a,
+                         at::ScalarType dt_b,
+                         bool trans_a,
+                         bool trans_b,
+                         int64_t batch) {
     const PlanProbe r = plan_probe(m, n, k, dt_a, dt_b, trans_a, trans_b, batch);
     return {r.source,
             static_cast<int64_t>(r.cta),

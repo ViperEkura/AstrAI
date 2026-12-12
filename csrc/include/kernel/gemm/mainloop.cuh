@@ -114,23 +114,8 @@ template <typename Policy> struct GemmCollectiveMainloop {
           a_mx_ld(a_mx_ld), b_mx_ld(b_mx_ld), tid(tid), block_m(block.x), block_n(block.y),
           warp_m((tid >> 5) / Traits::kWarpsN), warp_n((tid >> 5) % Traits::kWarpsN),
           a_row0(warp_m * Traits::kWarpM), b_row0(warp_n * Traits::kWarpN),
-          tile_begin(split_k > 1
-                         ? ((int64_t)split_id *
-                            ((((k + (kTile > 64 ? kTile : 64) - 1) / (kTile > 64 ? kTile : 64)) +
-                              split_k - 1) /
-                             split_k) *
-                            ((kTile > 64 ? kTile : 64) / kTile))
-                         : 0),
-          tile_count(split_k > 1 ? max((int64_t)0,
-                                       min((k + kTile - 1) / kTile,
-                                           (int64_t)(split_id + 1) *
-                                               ((((k + (kTile > 64 ? kTile : 64) - 1) /
-                                                  (kTile > 64 ? kTile : 64)) +
-                                                 split_k - 1) /
-                                                split_k) *
-                                               ((kTile > 64 ? kTile : 64) / kTile)) -
-                                           tile_begin)
-                                 : (k + kTile - 1) / kTile),
+          tile_begin(split_k_begin(k, split_id, split_k)),
+          tile_count(split_k_count(k, split_id, split_k, tile_begin)),
           use_interior_copy(split_k == 1 && !A::kRegisterLoad && !B::kRegisterLoad &&
                             ((int64_t)block.x * kBlockM + kBlockM <= m) &&
                             ((int64_t)block.y * kBlockN + kBlockN <= n) && A::aligned(a, a_ld) &&
@@ -170,27 +155,26 @@ template <typename Policy> struct GemmCollectiveMainloop {
             if (tid == 0) {
 #pragma unroll
                 for (int stage = 0; stage < kStages; ++stage) {
-                    if (stage < tile_count)
-                        tma_issue_stage(tma, stage);
+                    if (stage < tile_count) tma_issue_stage(tma, stage);
                 }
             }
-            return;
-        }
-        const astrai::PipelineSync<kStages> pipe;
+        } else {
+            const astrai::PipelineSync<kStages> pipe;
 #pragma unroll
-        for (int stage = 0; stage < kStages; ++stage) {
-            if (stage < tile_count) {
-                const auto tile_a = stage_of(ring_a, stage);
-                const auto tile_b = stage_of(ring_b, stage);
-                const int64_t k_base = (tile_begin + (int64_t)stage) * kTile;
-                if (use_interior_copy)
-                    copy_async<true>(tile_a, tile_b, k_base);
-                else
-                    copy_async(tile_a, tile_b, k_base);
-                A::prime_registers(tile_a, a, m, k, a_ld, tid, k_base, block_m * kBlockM);
-                B::prime_registers(tile_b, b, n, k, b_ld, tid, k_base, block_n * kBlockN);
+            for (int stage = 0; stage < kStages; ++stage) {
+                if (stage < tile_count) {
+                    const auto tile_a = stage_of(ring_a, stage);
+                    const auto tile_b = stage_of(ring_b, stage);
+                    const int64_t k_base = (tile_begin + (int64_t)stage) * kTile;
+                    if (use_interior_copy)
+                        copy_async<true>(tile_a, tile_b, k_base);
+                    else
+                        copy_async(tile_a, tile_b, k_base);
+                    A::prime_registers(tile_a, a, m, k, a_ld, tid, k_base, block_m * kBlockM);
+                    B::prime_registers(tile_b, b, n, k, b_ld, tid, k_base, block_n * kBlockN);
+                }
+                pipe.producer_commit();
             }
-            pipe.producer_commit();
         }
     }
 
@@ -244,8 +228,7 @@ template <typename Policy> struct GemmCollectiveMainloop {
              * phase, so global latency overlaps tensor-pipe work).
              */
             if constexpr (kTma) {
-                if (prefetch && tid == 0)
-                    tma_issue_stage(tma, (int)(tile_index + kStages));
+                if (prefetch && tid == 0) tma_issue_stage(tma, (int)(tile_index + kStages));
             } else if (prefetch) {
                 if constexpr (A::kRegisterLoad)
                     sync_a.issue(a, m, k, a_ld, tid, (tile_begin + tile_index + kStages) * kTile,
@@ -323,40 +306,22 @@ template <typename Policy> struct GemmCollectiveMainloop {
 #pragma unroll
                     for (int mt = 0; mt < kMt; ++mt)
                         load_a_frags_at(a_frag[mt], a_tile, k_seg, mt, lane);
-                } else if constexpr (A::kTranspose || A::kPacked) {
-                    astrai::ldmatrix_x4_lane<true>(a_frag[0], a_seg[k_seg]);
                 } else {
-                    astrai::ldmatrix_x4_lane(a_frag[0], a_seg[k_seg]);
+                    load_a_smem(a_frag[0], a_seg[k_seg], 0);
                 }
 #pragma unroll
                 for (int mt = 0; mt < kMt; ++mt) {
                     if constexpr (!kDequantA) {
-                        if (mt + 1 < kMt) {
-                            const unsigned a_next =
-                                (A::kTranspose || A::kPacked)
-                                    ? (a_seg[k_seg] ^ (unsigned)((mt + 1) * kMtXor))
-                                    : (a_seg[k_seg] + (mt + 1) * kMtStep);
-                            if constexpr (A::kTranspose || A::kPacked)
-                                astrai::ldmatrix_x4_lane<true>(a_frag[mt + 1], a_next);
-                            else
-                                astrai::ldmatrix_x4_lane(a_frag[mt + 1], a_next);
-                        }
+                        if (mt + 1 < kMt) load_a_smem(a_frag[mt + 1], a_seg[k_seg], mt + 1);
                     }
 #pragma unroll
                     for (int nt = 0; nt < kNt; ++nt) {
+                        const auto& bf = pick_b_frag(b_frag[bcur], b_frag4[bcur], nt);
                         if constexpr (kMxScale) {
-                            if constexpr (kPairB)
-                                MmaOp::fma(*acc(mt, nt), a_frag[mt],
-                                           b_frag4[bcur][nt >> 1].cell(nt & 1), *acc(mt, nt),
-                                           sfa_tile[mt][k_seg], sfb_tile[nt][k_seg]);
-                            else
-                                MmaOp::fma(*acc(mt, nt), a_frag[mt], b_frag[bcur][nt], *acc(mt, nt),
-                                           sfa_tile[mt][k_seg], sfb_tile[nt][k_seg]);
-                        } else if constexpr (kPairB) {
-                            MmaOp::fma(*acc(mt, nt), a_frag[mt],
-                                       b_frag4[bcur][nt >> 1].cell(nt & 1), *acc(mt, nt));
+                            MmaOp::fma(*acc(mt, nt), a_frag[mt], bf, *acc(mt, nt),
+                                       sfa_tile[mt][k_seg], sfb_tile[nt][k_seg]);
                         } else {
-                            MmaOp::fma(*acc(mt, nt), a_frag[mt], b_frag[bcur][nt], *acc(mt, nt));
+                            MmaOp::fma(*acc(mt, nt), a_frag[mt], bf, *acc(mt, nt));
                         }
                     }
                 }
@@ -365,10 +330,8 @@ template <typename Policy> struct GemmCollectiveMainloop {
                  * first k_seg's MMA batch, B's after the last.
                  */
                 if constexpr (kInterior && !kTma) {
-                    if (k_seg == 0)
-                        carry_a.emit(prefetch);
-                    if (k_seg == kSegs - 1)
-                        carry_b.emit(prefetch);
+                    if (k_seg == 0) carry_a.emit(prefetch);
+                    if (k_seg == kSegs - 1) carry_b.emit(prefetch);
                 }
             }
             /*
@@ -395,24 +358,32 @@ template <typename Policy> struct GemmCollectiveMainloop {
              * Unconditional commit: empty in the tail, pads the group sequence
              * so the fixed wait stays correct. TMA commits via tma_issue_stage.
              */
-            if constexpr (!kTma)
-                pipe.producer_commit();
+            if constexpr (!kTma) pipe.producer_commit();
             /*
              * TMA consumer release: this thread's reads are done; the empty
              * barrier trips once every thread arrives, gating the overwrite.
              */
-            if constexpr (kTma)
-                astrai::mbarrier_arrive(tma.empty((int)(tile_index % A::kDepth)));
+            if constexpr (kTma) astrai::mbarrier_arrive(tma.empty((int)(tile_index % A::kDepth)));
             a_rd += (unsigned)A::kStageBytes;
-            if (a_rd == a_rd_end)
-                a_rd = a_rd0;
+            if (a_rd == a_rd_end) a_rd = a_rd0;
             b_rd += (unsigned)B::kStageBytes;
-            if (b_rd == b_rd_end)
-                b_rd = b_rd0;
+            if (b_rd == b_rd_end) b_rd = b_rd0;
             if constexpr (kInterior && !kTma) {
                 carry_a.advance();
                 carry_b.advance();
             }
+        }
+    }
+
+    template <bool kMxScale, bool kRank3A, bool kRank3B>
+    DEVICE_FORCEINLINE void dispatch_loop(AccTensor& acc,
+                                          const GemmTmaContext<kRank3A, kRank3B>& tma) const {
+        if constexpr (kUseTma) {
+            run_loop<false, true, kRank3A, kRank3B, kMxScale>(acc, tma);
+        } else if (use_interior_copy) {
+            run_loop<true, false, false, false, kMxScale>(acc);
+        } else {
+            run_loop<false, false, false, false, kMxScale>(acc);
         }
     }
 
@@ -421,37 +392,52 @@ template <typename Policy> struct GemmCollectiveMainloop {
                                        const GemmTmaContext<kRank3A, kRank3B>& tma = {}) const {
         if constexpr (Traits::kMxCell) {
             if (a_mx != nullptr && b_mx != nullptr) {
-                if constexpr (kUseTma)
-                    run_loop<false, true, kRank3A, kRank3B, true>(acc, tma);
-                else if (use_interior_copy)
-                    run_loop<true, false, false, false, true>(acc);
-                else
-                    run_loop<false, false, false, false, true>(acc);
+                dispatch_loop<true>(acc, tma);
                 return;
             }
         }
-        if constexpr (kUseTma) {
-            run_loop<false, true, kRank3A, kRank3B, false>(acc, tma);
-        } else {
-            if (use_interior_copy)
-                run_loop<true, false, false, false, false>(acc);
-            else
-                run_loop<false, false, false, false, false>(acc);
-        }
+        dispatch_loop<false>(acc, tma);
     }
 
   private:
-    /*
-     * One ldmatrix.x4 payload covering two adjacent n8 B fragments (the
-     * kPairB fold): cell(i) picks the fragment nt consumes — the pairing
-     * lives in the type, not fma-seam pointer arithmetic. (Not "half":
-     * nvcc reserves that name for the fp16 type.)
-     */
+    static DEVICE_FORCEINLINE int64_t split_k_begin(int64_t k, int split_id, int split_k) {
+        if (split_k <= 1) return 0;
+        constexpr int kAlign = kTile > 64 ? kTile : 64;
+        const int64_t chunks = ((k + kAlign - 1) / kAlign + split_k - 1) / split_k;
+        return int64_t(split_id) * chunks * (kAlign / kTile);
+    }
+
+    static DEVICE_FORCEINLINE int64_t split_k_count(int64_t k,
+                                                    int split_id,
+                                                    int split_k,
+                                                    int64_t begin) {
+        const int64_t total = (k + kTile - 1) / kTile;
+        if (split_k <= 1) return total;
+        return max(int64_t{0}, min(total, split_k_begin(k, split_id + 1, split_k)) - begin);
+    }
+
     struct BFragPair : ArrayEngine<unsigned, 4> {
         DEVICE_FORCEINLINE typename MmaOp::BFrag cell(int i) const {
             return {storage[2 * i + 0], storage[2 * i + 1]};
         }
     };
+
+    static DEVICE_FORCEINLINE typename MmaOp::BFrag pick_b_frag(
+        const typename MmaOp::BFrag (&frag2)[kNt], const BFragPair (&frag4)[kNt / 2], int nt) {
+        if constexpr (kPairB)
+            return frag4[nt >> 1].cell(nt & 1);
+        else
+            return frag2[nt];
+    }
+
+    static DEVICE_FORCEINLINE void
+    load_a_smem(typename MmaOp::AFrag& frag, unsigned seg_base, int mt) {
+        constexpr bool kTrans = A::kTranspose || A::kPacked;
+        const unsigned addr =
+            mt == 0 ? seg_base
+                    : (kTrans ? (seg_base ^ unsigned(mt * kMtXor)) : (seg_base + mt * kMtStep));
+        astrai::ldmatrix_x4_lane<kTrans>(frag, addr);
+    }
 
     /* Lane offsets derive from staging layouts and feed ldmatrix byte addresses. */
     template <typename SmemLayoutT, typename ElemT>
@@ -538,11 +524,8 @@ template <typename Policy> struct GemmCollectiveMainloop {
     }
 
     /* Convert packed INT8 A pairs to BF16 in ldmatrix register order. */
-    DEVICE_FORCEINLINE void load_a_frags_at(typename MmaOp::AFrag& frag,
-                                            typename A::Tile stage,
-                                            int k_seg,
-                                            int mt,
-                                            int lane) const {
+    DEVICE_FORCEINLINE void load_a_frags_at(
+        typename MmaOp::AFrag& frag, typename A::Tile stage, int k_seg, int mt, int lane) const {
         const int q = lane >> 2, c2 = (lane & 3) * 2;
         const int row = a_row0 + mt * 16 + q;
         const ElemA* p0 = stage(row, k_seg * 16 + c2);

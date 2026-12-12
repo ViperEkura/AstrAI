@@ -5,9 +5,13 @@ namespace astrai {
 namespace attention {
 
 // Contiguous-KV parameter packing
-static void pack_dense(torch::Tensor q, torch::Tensor k, torch::Tensor v,
-                       c10::optional<torch::Tensor> mask, c10::optional<double> scale,
-                       AttentionParams& p, bool is_causal) {
+static void pack_dense(torch::Tensor q,
+                       torch::Tensor k,
+                       torch::Tensor v,
+                       c10::optional<torch::Tensor> mask,
+                       c10::optional<double> scale,
+                       AttentionParams& p,
+                       bool is_causal) {
     const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
 
     check_qkv_dtype(q, k, v);
@@ -59,9 +63,13 @@ static void pack_dense(torch::Tensor q, torch::Tensor k, torch::Tensor v,
     pack_mask(mask, p, q.device());
 }
 
-torch::Tensor attention(torch::Tensor q, torch::Tensor k, torch::Tensor v,
-                        c10::optional<torch::Tensor> mask, c10::optional<double> scale,
-                        bool is_causal, int64_t kv_split_size) {
+torch::Tensor attention(torch::Tensor q,
+                        torch::Tensor k,
+                        torch::Tensor v,
+                        c10::optional<torch::Tensor> mask,
+                        c10::optional<double> scale,
+                        bool is_causal,
+                        int64_t kv_split_size) {
     const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
     auto stream = at::cuda::getCurrentCUDAStream();
 

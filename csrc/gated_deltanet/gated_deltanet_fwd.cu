@@ -31,11 +31,18 @@ constexpr int kQkvSharedBytes = 3 * kHeadDim * kPitch * sizeof(__nv_bfloat16) +
                                 (2 * kQuarters * kTile + 2 * kTile) * sizeof(float);
 
 // One block per (b, h, token tile).
-__global__ void gated_deltanet_fwd_qkv_kernel(
-    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v, __nv_bfloat16* __restrict__ q_out,
-    __nv_bfloat16* __restrict__ k_out, __nv_bfloat16* __restrict__ v_out, int64_t stride_qb,
-    int64_t stride_kb, int64_t stride_vb, int seq, int heads, float eps) {
+__global__ void gated_deltanet_fwd_qkv_kernel(const __nv_bfloat16* __restrict__ q,
+                                              const __nv_bfloat16* __restrict__ k,
+                                              const __nv_bfloat16* __restrict__ v,
+                                              __nv_bfloat16* __restrict__ q_out,
+                                              __nv_bfloat16* __restrict__ k_out,
+                                              __nv_bfloat16* __restrict__ v_out,
+                                              int64_t stride_qb,
+                                              int64_t stride_kb,
+                                              int64_t stride_vb,
+                                              int seq,
+                                              int heads,
+                                              float eps) {
     extern __shared__ unsigned char smem[];
     auto* q_s = reinterpret_cast<__nv_bfloat16*>(smem);
     auto* k_s = q_s + kHeadDim * kPitch;
@@ -141,7 +148,9 @@ __global__ void gated_deltanet_fwd_qkv_kernel(
 __global__ void gated_deltanet_fwd_gates_kernel(const float* __restrict__ g,
                                                 const float* __restrict__ beta,
                                                 float* __restrict__ g_out,
-                                                float* __restrict__ beta_out, int seq, int heads,
+                                                float* __restrict__ beta_out,
+                                                int seq,
+                                                int heads,
                                                 int chunk) {
     extern __shared__ float scan[];
     const int i = threadIdx.x;
@@ -182,8 +191,13 @@ namespace astrai {
 namespace gdn {
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-gated_deltanet_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g,
-                   torch::Tensor beta, double eps, int64_t chunk) {
+gated_deltanet_fwd(torch::Tensor q,
+                   torch::Tensor k,
+                   torch::Tensor v,
+                   torch::Tensor g,
+                   torch::Tensor beta,
+                   double eps,
+                   int64_t chunk) {
     TensorCheck(q, "q").cuda().dtype(at::kBFloat16).dim(4);
     TensorCheck(k, "k").same_device(q).dtype(at::kBFloat16).same_shape(q);
     TensorCheck(v, "v").same_device(q).dtype(at::kBFloat16).same_shape(q);

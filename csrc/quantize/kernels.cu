@@ -40,8 +40,8 @@ template <typename Fn> void dispatch_out_dtype(DType dt, Fn&& fn) {
 
 } // namespace
 
-void launch_quantize_op(const QuantParams& p, DType in_dt, DType out_dt, DType tout_dt,
-                        cudaStream_t stream) {
+void launch_quantize_op(
+    const QuantParams& p, DType in_dt, DType out_dt, DType tout_dt, cudaStream_t stream) {
     dispatch_in_dtype(in_dt, [&]<typename InT>() {
         dispatch_out_dtype(out_dt, [&]<typename OutT>() {
             dispatch_out_dtype(
@@ -50,8 +50,13 @@ void launch_quantize_op(const QuantParams& p, DType in_dt, DType out_dt, DType t
     });
 }
 
-void launch_mxfp8_quantize_op(const void* x, void* q, uint8_t* scales, int64_t num_blocks,
-                              DType in_dt, DType out_dt, cudaStream_t stream) {
+void launch_mxfp8_quantize_op(const void* x,
+                              void* q,
+                              uint8_t* scales,
+                              int64_t num_blocks,
+                              DType in_dt,
+                              DType out_dt,
+                              cudaStream_t stream) {
     constexpr int kThreads = 256;
     const int64_t blocks = (num_blocks * 8 + kThreads - 1) / kThreads;
     dispatch_in_dtype(in_dt, [&]<typename InT>() {

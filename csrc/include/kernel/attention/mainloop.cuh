@@ -35,8 +35,7 @@ DEVICE_FORCEINLINE void process_kv_tile(const typename Traits::QueryFragment& qu
         Mma::scores_fp8(query, reinterpret_cast<const uint8_t*>(bK), lane, scores);
     else
         Mma::scores(query, bK, lane, scores);
-    if (apply_mask)
-        mask.apply(scores, kv0);
+    if (apply_mask) mask.apply(scores, kv0);
     accum.template update_softmax<Reduction>(scores, scale_log2, row_count);
     if constexpr (IsFp8)
         Mma::values_fp8(scores, reinterpret_cast<const uint8_t*>(bV), lane, accum.output);
@@ -87,8 +86,7 @@ struct PrefillMainloop {
         const int q_len = QSchedule::q_len(p, batch);
         if constexpr (KV::kPaged || std::is_same_v<QSchedule, VarlenQSchedule>) {
             // The final work tile may extend past this query segment.
-            if (packed0 >= G * q_len)
-                return false;
+            if (packed0 >= G * q_len) return false;
         }
         const int warp_begin = packed0 + warp * Traits::BR;
         tile.query =
@@ -106,23 +104,21 @@ struct PrefillMainloop {
 
         // Load tile via predicated cp.async and KV policy
         auto load_tile = [&](int ti, int buf) {
-            KVTileLoader<Traits, KV::kFp8Cache>::load(storage.k, storage.v, ti, buf, seq_len,
-                                       [&](int kc, int d, bool valid) {
-                                           int token = KV::resolve_token(p, kctx, kc, valid);
-                                           return KV::kv_addr_from_token(p, kctx, token, d);
-                                       });
+            KVTileLoader<Traits, KV::kFp8Cache>::load(
+                storage.k, storage.v, ti, buf, seq_len, [&](int kc, int d, bool valid) {
+                    int token = KV::resolve_token(p, kctx, kc, valid);
+                    return KV::kv_addr_from_token(p, kctx, token, d);
+                });
         };
 
         auto run_tiles = [&](int begin, int end, AttentionAccumulator<Traits>& accum) {
-            if (begin >= end)
-                return;
+            if (begin >= end) return;
             load_tile(begin, begin & 1);
             for (int ti = begin; ti < end; ++ti) {
                 const int buf = ti & 1;
                 astrai::cp_async_wait_group<0>();
                 __syncthreads();
-                if (ti + 1 < end)
-                    load_tile(ti + 1, (ti + 1) & 1);
+                if (ti + 1 < end) load_tile(ti + 1, (ti + 1) & 1);
 
                 const T* bK = storage.k + buf * Traits::BC * Traits::LD;
                 const T* bV = storage.v + buf * Traits::BC * Traits::LD;
@@ -141,8 +137,7 @@ struct PrefillMainloop {
             const int split_tiles = p.kv_split_size / Traits::BC;
             if (tiles > split_tiles) {
                 for (int begin = 0; begin < tiles; begin += split_tiles) {
-                    if (begin)
-                        __syncthreads(); // Drain readers before reusing the K/V buffers.
+                    if (begin) __syncthreads(); // Drain readers before reusing the K/V buffers.
                     AttentionAccumulator<Traits> partial;
                     run_tiles(begin, min(begin + split_tiles, tiles), partial);
                     tile.accum.merge(partial, scale_log2);
@@ -152,16 +147,14 @@ struct PrefillMainloop {
         }
         if constexpr (SplitKV) {
             const auto part = KVPartition::from(p, seq_len);
-            if (blockIdx.y >= part.count)
-                return false;
+            if (blockIdx.y >= part.count) return false;
             const int width = part.template tile_width<Traits::BC>(p);
             const int first = blockIdx.y * width;
             run_tiles(first, first + min(width, max(0, tiles - first)), tile.accum);
         } else {
             run_tiles(0, tiles, tile.accum);
         }
-        if constexpr (!FixedSplits)
-            tile.accum.finish_sum();
+        if constexpr (!FixedSplits) tile.accum.finish_sum();
         return true;
     }
 };
@@ -214,13 +207,11 @@ struct DecodeMainloop {
             chunk = p.kv_split_size / Traits::BC;
         } else {
             const auto part = KVPartition::from(p, seq_len);
-            if (split >= part.count)
-                return false;
+            if (split >= part.count) return false;
             chunk = part.template tile_width<Traits::BC>(p);
         }
         const int first = split * chunk;
-        if (first >= tiles_total)
-            return false;
+        if (first >= tiles_total) return false;
         const int ntiles = min(chunk, tiles_total - first);
         auto tile_index = [&](int i) { return first + i; };
 
@@ -233,13 +224,16 @@ struct DecodeMainloop {
             return 0;
         };
         auto load_tile = [&](int ti, int buf, int tokens) {
-            KVTileLoader<Traits, KV::kFp8Cache>::load(sK, sV, ti, buf, seq_len, [&](int kc, int d, bool valid) {
-                int token = valid ? kc : -1;
-                if constexpr (KV::kPaged)
-                    token = __shfl_sync(0xffffffff, tokens, kc % Traits::BC);
-                return KV::template decode_addr<Traits::VEC>(p, kctx, batch, kv_head, seq_len, kc,
-                                                             d, token, pass == 0);
-            }, p.v_scale);
+            KVTileLoader<Traits, KV::kFp8Cache>::load(
+                sK, sV, ti, buf, seq_len,
+                [&](int kc, int d, bool valid) {
+                    int token = valid ? kc : -1;
+                    if constexpr (KV::kPaged)
+                        token = __shfl_sync(0xffffffff, tokens, kc % Traits::BC);
+                    return KV::template decode_addr<Traits::VEC>(p, kctx, batch, kv_head, seq_len,
+                                                                 kc, d, token, pass == 0);
+                },
+                p.v_scale);
         };
 
         // Wait for the oldest copy group while newer loads overlap compute.

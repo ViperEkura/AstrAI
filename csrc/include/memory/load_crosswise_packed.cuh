@@ -77,11 +77,9 @@ template <typename SmemLayout, typename ElemT, int kThreads, bool kOn> struct Pa
                                   int tid,
                                   int64_t k_base,
                                   int64_t block_row) {
-        if constexpr (!kFits)
-            return;
+        if constexpr (!kFits) return;
         active = tid < kUnits;
-        if (!active)
-            return;
+        if (!active) return;
         jrow = tid / kGroups;
         grp = tid % kGroups;
         const int64_t r0 = block_row + grp * 16;
@@ -133,8 +131,7 @@ template <typename SmemLayout, typename ElemT, int kThreads, bool kOn> struct Pa
                                                                     ld, tid, k_base, block_row);
             return;
         }
-        if (!active)
-            return;
+        if (!active) return;
         if (fast) {
             const unsigned* a = reinterpret_cast<const unsigned*>(v);
             const unsigned* b = a + 4;

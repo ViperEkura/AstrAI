@@ -3,9 +3,13 @@
 
 namespace astrai::attention {
 
-static AttentionParams pack_varlen(const torch::Tensor& q, const torch::Tensor& k,
-                                   const torch::Tensor& v, const torch::Tensor& qs,
-                                   const torch::Tensor& ks, bool causal, double scale) {
+static AttentionParams pack_varlen(const torch::Tensor& q,
+                                   const torch::Tensor& k,
+                                   const torch::Tensor& v,
+                                   const torch::Tensor& qs,
+                                   const torch::Tensor& ks,
+                                   bool causal,
+                                   double scale) {
     check_qkv_dtype(q, k, v);
     TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && k.sizes() == v.sizes() && q.size(2) == k.size(2) &&
                     k.size(1) > 0 && q.size(1) > 0 && q.size(1) % k.size(1) == 0,
@@ -48,8 +52,12 @@ static AttentionParams pack_varlen(const torch::Tensor& q, const torch::Tensor& 
     return p;
 }
 
-torch::Tensor attention_varlen(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor qs,
-                               c10::optional<torch::Tensor> ks, bool causal,
+torch::Tensor attention_varlen(torch::Tensor q,
+                               torch::Tensor k,
+                               torch::Tensor v,
+                               torch::Tensor qs,
+                               c10::optional<torch::Tensor> ks,
+                               bool causal,
                                c10::optional<double> scale) {
     const at::cuda::OptionalCUDAGuard guard(device_of(q));
     TORCH_CHECK(!at::GradMode::is_enabled() ||

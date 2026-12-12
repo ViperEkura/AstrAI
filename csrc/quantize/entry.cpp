@@ -26,8 +26,10 @@ void check_scalar(const torch::Tensor& t, c10::Device device, const char* name) 
     TORCH_CHECK(t.numel() == 1, name, " must be a scalar");
 }
 
-void check_inputs(const torch::Tensor& x, const torch::Tensor& inv_scale,
-                  c10::optional<at::ScalarType> dtype, c10::optional<at::ScalarType> tdtype,
+void check_inputs(const torch::Tensor& x,
+                  const torch::Tensor& inv_scale,
+                  c10::optional<at::ScalarType> dtype,
+                  c10::optional<at::ScalarType> tdtype,
                   QuantParams& p) {
     TensorCheck(x, "x").cuda();
     TORCH_CHECK(x.dim() >= 1, "quantize requires a 1D+ input");
@@ -77,8 +79,10 @@ void check_inputs(const torch::Tensor& x, const torch::Tensor& inv_scale,
     p.out_col_stride = 1;
 }
 
-void prepare_and_launch(const torch::Tensor& x, c10::optional<at::ScalarType> dtype,
-                        c10::optional<at::ScalarType> tdtype, QuantParams& p,
+void prepare_and_launch(const torch::Tensor& x,
+                        c10::optional<at::ScalarType> dtype,
+                        c10::optional<at::ScalarType> tdtype,
+                        QuantParams& p,
                         QuantizeOutputs& outs) {
     auto input = x.contiguous();
     p.input_ptr = input.data_ptr();
@@ -100,7 +104,8 @@ void prepare_and_launch(const torch::Tensor& x, c10::optional<at::ScalarType> dt
 
 } // namespace
 
-QuantizeOutputs quantize(const torch::Tensor& x, const torch::Tensor& inv_scale,
+QuantizeOutputs quantize(const torch::Tensor& x,
+                         const torch::Tensor& inv_scale,
                          c10::optional<at::ScalarType> dtype,
                          c10::optional<at::ScalarType> tdtype) {
     const at::cuda::OptionalCUDAGuard guard(x.device());
@@ -111,11 +116,16 @@ QuantizeOutputs quantize(const torch::Tensor& x, const torch::Tensor& inv_scale,
     return outs;
 }
 
-QuantizeOutputs quantize_scaled(const torch::Tensor& x, const torch::Tensor& inv_scale,
-                                const torch::Tensor& ring_state, int64_t hist_len, int64_t hist_idx,
+QuantizeOutputs quantize_scaled(const torch::Tensor& x,
+                                const torch::Tensor& inv_scale,
+                                const torch::Tensor& ring_state,
+                                int64_t hist_len,
+                                int64_t hist_idx,
                                 c10::optional<at::ScalarType> dtype,
-                                c10::optional<at::ScalarType> tdtype, int64_t margin,
-                                double quant_max, const torch::Tensor& next_scale,
+                                c10::optional<at::ScalarType> tdtype,
+                                int64_t margin,
+                                double quant_max,
+                                const torch::Tensor& next_scale,
                                 const torch::Tensor& next_inv_scale) {
     const at::cuda::OptionalCUDAGuard guard(x.device());
     QuantParams p{};

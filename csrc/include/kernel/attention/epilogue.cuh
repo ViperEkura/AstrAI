@@ -6,16 +6,14 @@
 namespace astrai::attention {
 
 // Prefill retains packed stores; decode retains scalar stores and its register footprint.
-template <typename Traits, bool Vectorized = false>
-struct OutputEpilogue {
+template <typename Traits, bool Vectorized = false> struct OutputEpilogue {
     static DEVICE_FORCEINLINE void store(const AttentionParams& p,
                                          const AttentionTile<Traits>& tile) {
         using T = typename Traits::Elem;
         const int column = Traits::FragmentLayout::column(threadIdx.x % 32);
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            if (!tile.query.row[r].valid)
-                continue;
+            if (!tile.query.row[r].valid) continue;
             T* out = static_cast<T*>(p.o_ptr) + tile.query.row[r].offset;
             const float sum = tile.accum.rows[r].l;
             const float inv = sum > 1e-20f ? p.v_scale / sum : 0.0f;
@@ -36,15 +34,13 @@ struct OutputEpilogue {
 };
 
 // Split-KV keeps FP32 unnormalized accumulators until the combine pass.
-template <typename Traits, bool MultiQ = false>
-struct SplitEpilogue {
+template <typename Traits, bool MultiQ = false> struct SplitEpilogue {
     static DEVICE_FORCEINLINE void store(const AttentionParams& p,
                                          const AttentionTile<Traits>& tile) {
         const int column = Traits::FragmentLayout::column(threadIdx.x % 32);
 #pragma unroll
         for (int row = 0; row < 2; ++row) {
-            if (!tile.query.row[row].valid)
-                continue;
+            if (!tile.query.row[row].valid) continue;
             const int head = tile.query.row[row].head;
             const size_t token =
                 MultiQ ? size_t(tile.query.batch) * p.q_len + tile.query.row[row].token
@@ -104,8 +100,7 @@ __global__ void split_kv_combine(const AttentionParams p) {
         float acc = 0.0f;
         for (int s = 0; s < splits; ++s) {
             const SoftmaxState part{mlp[2 * s], mlp[2 * s + 1]};
-            if (part.l == 0.0f)
-                continue;
+            if (part.l == 0.0f) continue;
             float alpha, beta;
             merge_softmax(total, part, alpha, beta, scale_log2);
             acc = merge_output(acc, op[s * D + d], alpha, beta);
@@ -125,14 +120,12 @@ __global__ void split_kv_combine(const AttentionParams p) {
     }
     // Avoid warp reductions when merging two splits.
     if (active_splits <= 2) {
-        if (d >= D)
-            return;
+        if (d >= D) return;
         SoftmaxState st;
         float acc = 0.0f;
         for (int s = 0; s < active_splits; s++) {
             const float mi = mlp[s * 2];
-            if (mi <= -FLT_MAX)
-                continue;
+            if (mi <= -FLT_MAX) continue;
             const float li = mlp[s * 2 + 1];
             float corr, e;
             softmax_step(st, mi, li, corr, e, scale_log2);

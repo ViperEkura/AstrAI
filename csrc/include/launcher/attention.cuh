@@ -77,8 +77,8 @@ inline void launch_attention_split_q_dim(AttentionParams& p, cudaStream_t stream
 }
 
 template <typename KV, int D, typename Allocate>
-inline void launch_attention_split_kv_dim(AttentionParams& p, cudaStream_t stream,
-                                          Allocate& allocate) {
+inline void
+launch_attention_split_kv_dim(AttentionParams& p, cudaStream_t stream, Allocate& allocate) {
     using Traits = KernelTraits<D, 16, 1, 2, typename KV::Elem>;
     using Epilogue = SplitOrDirectEpilogue<Traits, false, false>;
     ASTRAI_ATTN_BOOL_SWITCH(p.mask != nullptr, Mask, {
@@ -172,8 +172,8 @@ template <typename T> inline void launch_attention_varlen(AttentionParams& p, cu
 }
 
 template <typename T, typename Allocate>
-inline void launch_attention_with_kvcache(AttentionParams& p, cudaStream_t stream,
-                                          Allocate allocate) {
+inline void
+launch_attention_with_kvcache(AttentionParams& p, cudaStream_t stream, Allocate allocate) {
     if (!p.cu_seqlens_q && p.q_len == 1)
         return launch_attention_split_kv<PagedKV<T>>(p, stream, allocate);
 
@@ -187,8 +187,8 @@ inline void launch_attention_with_kvcache(AttentionParams& p, cudaStream_t strea
 }
 
 template <typename T, typename Allocate>
-inline void launch_attention_with_kvcache_fp8(AttentionParams& p, cudaStream_t stream,
-                                              Allocate allocate) {
+inline void
+launch_attention_with_kvcache_fp8(AttentionParams& p, cudaStream_t stream, Allocate allocate) {
     const dim3 append_grid(p.q_len, p.cu_seqlens_q ? 1 : p.batch);
     append_kv<T, true><<<append_grid, 128, 0, stream>>>(p);
     ASTRAI_LAUNCH_CHECK();
@@ -200,7 +200,9 @@ inline void launch_attention_with_kvcache_fp8(AttentionParams& p, cudaStream_t s
 
 /* Per-head_dim explicit instantiation body used by csrc/attention/instantiations/d*.cu. */
 template <int D, typename T>
-inline void launch_kvcache_body_dim(AttentionParams& p, bool fp8_cache, cudaStream_t stream,
+inline void launch_kvcache_body_dim(AttentionParams& p,
+                                    bool fp8_cache,
+                                    cudaStream_t stream,
                                     SplitAllocHook alloc) {
     auto allocate = [alloc](bool direct) -> int {
         alloc.allocate(alloc.ctx, direct);

@@ -71,8 +71,7 @@ DEVICE_FORCEINLINE void load_operand_tile(Tensor<PtrEngine<ElemT>, SmemLayout> t
     const auto slice = Map::get_slice(tid);
     const int r = slice.row();
     const int c0 = slice.column();
-    if (!slice.active())
-        return; // no chunks for this thread on this bus
+    if (!slice.active()) return; // no chunks for this thread on this bus
     /*
      * The mirror is three axes: the tile line sources from block_row
      * (canonical) or k_base (transposed) rows; the 16B run starts at
@@ -177,8 +176,8 @@ template <bool kAsync, typename RingT, int kThreads, bool kTrans = false> struct
             const int r = active ? slice.row() : 0;
             const int c0 = slice.column();
             const auto stage = astrai::stage_of(ring, firstTile);
-            const unsigned laneOff = static_cast<unsigned>(
-                (const char*)stage(r, c0) - (const char*)stage.engine.ptr);
+            const unsigned laneOff =
+                static_cast<unsigned>((const char*)stage(r, c0) - (const char*)stage.engine.ptr);
             const unsigned base = __cvta_generic_to_shared(ring.engine.ptr) + laneOff;
             wr = base + (unsigned)((int64_t)(firstTile % RingT::Layout::kSlots) *
                                    RingT::Layout::kStageBytes);
@@ -203,8 +202,7 @@ template <bool kAsync, typename RingT, int kThreads, bool kTrans = false> struct
      */
     DEVICE_FORCEINLINE void emit(bool pf) const {
         if constexpr (kAsync) {
-            if (!active)
-                return;
+            if (!active) return;
 #pragma unroll
             for (int j = 0; j < Map::kPerThread; ++j)
                 astrai::cp_async<16>(wr ^ (unsigned)(j << 4), src + j * 16, pf ? 16 : 0);
@@ -214,8 +212,7 @@ template <bool kAsync, typename RingT, int kThreads, bool kTrans = false> struct
     DEVICE_FORCEINLINE void advance() {
         if constexpr (kAsync) {
             wr += (unsigned)RingT::Layout::kStageBytes;
-            if (wr == wrEnd)
-                wr = wr0;
+            if (wr == wrEnd) wr = wr0;
             src += srcStep;
         }
     }

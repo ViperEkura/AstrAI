@@ -96,8 +96,8 @@ inline bool recipe_scan(int cta, int k_stages, int k_tile, int ba, int bb, GemmR
     return found;
 }
 
-inline std::optional<GemmRecipe> recipe_of(int cta, int k_stages, int k_tile, bool crosswise,
-                                           int ba, int bb) {
+inline std::optional<GemmRecipe>
+recipe_of(int cta, int k_stages, int k_tile, bool crosswise, int ba, int bb) {
     GemmRecipe out{};
     const bool found = with_manifest(crosswise, ba, bb, [&](auto manifest) {
         return recipe_scan<decltype(manifest)>(cta, k_stages, k_tile, ba, bb, out);
@@ -117,8 +117,8 @@ inline void log_dispatch(const PlanQuery& q, const PlanDecision& d) {
 }
 
 // Validate table recipes against the compiled manifest and device limits.
-std::optional<PlanDecision> row_plan(const PlanQuery& q, std::optional<TableRow> row,
-                                     const char* source) {
+std::optional<PlanDecision>
+row_plan(const PlanQuery& q, std::optional<TableRow> row, const char* source) {
     if (!row) return std::nullopt;
     const auto recipe =
         recipe_of((int)row->cta, row->k_stages, row->k_tile, q.crosswise > 0, q.ba, q.bb);
@@ -129,8 +129,8 @@ std::optional<PlanDecision> row_plan(const PlanQuery& q, std::optional<TableRow>
 }
 
 // Geometry scoring uses the resolved kernel's tile and occupancy.
-KernelResources geometry_resources(const GemmRecipe& named, const PlanQuery& q,
-                                   int fallback_resident) {
+KernelResources
+geometry_resources(const GemmRecipe& named, const PlanQuery& q, int fallback_resident) {
     KernelResources resource{};
     if (q.resources) {
         resource = q.resources(named, q);

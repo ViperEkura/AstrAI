@@ -14,11 +14,9 @@ template <auto Kernel, typename Policy> KernelResources kernel_resources(const P
     using T = typename Policy::Traits;
     static thread_local std::map<int, KernelResources> cache;
     const auto found = cache.find(q.dev.ordinal);
-    if (found != cache.end())
-        return found->second;
+    if (found != cache.end()) return found->second;
     KernelResources result{};
-    if (Policy::kSmemBytes > q.dev.smem_max)
-        return result;
+    if (Policy::kSmemBytes > q.dev.smem_max) return result;
     if (Policy::kSmemBytes > 48 * 1024)
         ASTRAI_CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                Policy::kSmemBytes));

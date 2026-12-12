@@ -34,8 +34,8 @@ inline void check_int32_offset(const torch::Tensor& tensor, const char* name, in
 }
 
 /* Kernels use one dtype for Q/K/V/O, dispatched from Q's scalar type. */
-inline void check_qkv_dtype(const torch::Tensor& q, const torch::Tensor& k,
-                            const torch::Tensor& v) {
+inline void
+check_qkv_dtype(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v) {
     TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda(), "Q/K/V must be CUDA tensors");
     TORCH_CHECK(q.device() == k.device() && q.device() == v.device(),
                 "Q/K/V must be on the same CUDA device");
@@ -87,8 +87,10 @@ inline void set_kv_split_size(AttentionParams& p, int64_t size) {
  * Head/q dimensions with size 1 broadcast (stride set to 0).
  */
 
-inline void pack_mask(const c10::optional<torch::Tensor>& mask, AttentionParams& p,
-                      const torch::Device& device, bool paged = false) {
+inline void pack_mask(const c10::optional<torch::Tensor>& mask,
+                      AttentionParams& p,
+                      const torch::Device& device,
+                      bool paged = false) {
     p.mask = nullptr;
     p.mask_q_size = 1;
     p.mask_k_size = 0;
@@ -158,8 +160,8 @@ inline void dispatch_attention_varlen(AttentionParams& p, DType dtype, cudaStrea
     });
 }
 
-inline void dispatch_attention_kvcache(AttentionParams& p, DType dtype, bool fp8_cache,
-                                       cudaStream_t stream, SplitAllocHook alloc) {
+inline void dispatch_attention_kvcache(
+    AttentionParams& p, DType dtype, bool fp8_cache, cudaStream_t stream, SplitAllocHook alloc) {
     if (fp8_cache || p.cu_seqlens_q || p.q_len != 1) {
         launch_append_kv_op(p, dtype, fp8_cache, stream);
     }

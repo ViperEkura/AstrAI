@@ -14,17 +14,14 @@ namespace gemm {
 inline int geometry_raster(const PlanQuery& q, int bm, int bn) {
     const int64_t m_tiles = (q.m + bm - 1) / bm;
     const int64_t n_tiles = (q.n + bn - 1) / bn;
-    if (m_tiles < n_tiles)
-        return -8;
-    if (q.n * q.k * (int64_t)q.bb <= q.dev.l2_bytes * 7 / 10)
-        return 1;
+    if (m_tiles < n_tiles) return -8;
+    if (q.n * q.k * (int64_t)q.bb <= q.dev.l2_bytes * 7 / 10) return 1;
     const double reserve = 0.12 + 0.28 * (double)q.bb / (double)q.ba;
     const double budget = (1.0 - std::min(reserve, 0.5)) * (double)q.dev.l2_bytes;
     const int64_t ub = (int64_t)(budget / ((double)bm * (double)q.k * q.ba));
     const int64_t lb = (q.dev.sms + n_tiles - 1) / n_tiles;
     int64_t g = std::min(ub, m_tiles);
-    if (ub >= lb)
-        g = std::min(std::max(g, lb), m_tiles);
+    if (ub >= lb) g = std::min(std::max(g, lb), m_tiles);
     return (int)std::max(g, (int64_t)1);
 }
 

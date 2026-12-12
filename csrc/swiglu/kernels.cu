@@ -39,8 +39,10 @@ DEVICE_FORCEINLINE float2 silu_bwd(float dy, float u, float g) {
 }
 
 template <typename T, int Width>
-__global__ void swiglu_forward_kernel(const T* __restrict__ up, const T* __restrict__ gate,
-                                      T* __restrict__ out, int64_t n) {
+__global__ void swiglu_forward_kernel(const T* __restrict__ up,
+                                      const T* __restrict__ gate,
+                                      T* __restrict__ out,
+                                      int64_t n) {
     using Packed = Pack<T, Width>;
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x * Width;
     for (int64_t i = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * Width; i < n;
@@ -58,9 +60,12 @@ __global__ void swiglu_forward_kernel(const T* __restrict__ up, const T* __restr
 }
 
 template <typename T, int Width>
-__global__ void swiglu_backward_kernel(const T* __restrict__ grad, const T* __restrict__ up,
-                                       const T* __restrict__ gate, T* __restrict__ grad_up,
-                                       T* __restrict__ grad_gate, int64_t n) {
+__global__ void swiglu_backward_kernel(const T* __restrict__ grad,
+                                       const T* __restrict__ up,
+                                       const T* __restrict__ gate,
+                                       T* __restrict__ grad_up,
+                                       T* __restrict__ grad_gate,
+                                       int64_t n) {
     using Packed = Pack<T, Width>;
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x * Width;
     for (int64_t i = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * Width; i < n;

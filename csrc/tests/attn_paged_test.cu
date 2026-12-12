@@ -52,8 +52,7 @@ static void cpu_paged_decode_ref(const float* Q,
             float mv = -INFINITY, sv = 0.0f;
             float accum[256] = {0.0f};
             for (int kj = 0; kj < seq_len; kj++) {
-                if (mask && !mask[b * mask_b_stride + kj])
-                    continue;
+                if (mask && !mask[b * mask_b_stride + kj]) continue;
                 int slot = req_to_token[req_idx * max_ctx_len + kj];
                 float dot = 0.0f;
                 for (int d = 0; d < D; d++)
@@ -217,8 +216,7 @@ struct PagedRig {
         CUDA_CHECK(cudaMalloc(&d_v, kv_elems * sizeof(bf16)));
         CUDA_CHECK(cudaMalloc(&d_rtt, (size_t)num_reqs * max_ctx * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_past, (size_t)B * sizeof(int)));
-        if (ragged)
-            CUDA_CHECK(cudaMalloc(&d_qoi, (B + 1) * sizeof(int)));
+        if (ragged) CUDA_CHECK(cudaMalloc(&d_qoi, (B + 1) * sizeof(int)));
         if (split_partials) {
             CUDA_CHECK(cudaMalloc(&d_op, (size_t)B * Hq * MAX_SPLITS * D * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_ml, (size_t)B * Hq * MAX_SPLITS * 2 * sizeof(float)));
@@ -236,14 +234,10 @@ struct PagedRig {
         cudaFree(d_v);
         cudaFree(d_rtt);
         cudaFree(d_past);
-        if (d_qoi)
-            cudaFree(d_qoi);
-        if (d_mask)
-            cudaFree(d_mask);
-        if (d_op)
-            cudaFree(d_op);
-        if (d_ml)
-            cudaFree(d_ml);
+        if (d_qoi) cudaFree(d_qoi);
+        if (d_mask) cudaFree(d_mask);
+        if (d_op) cudaFree(d_op);
+        if (d_ml) cudaFree(d_ml);
     }
 
     PagedRig(const PagedRig&) = delete;
@@ -335,8 +329,7 @@ struct PagedRig {
         float max_err = 0.0f;
         for (size_t i = 0; i < q_elems; i++) {
             float e = fabsf(bf2f(h_o[i]) - ref[i]);
-            if (e > max_err)
-                max_err = e;
+            if (e > max_err) max_err = e;
             if (e > atol + rtol * fabsf(ref[i])) {
                 pass = false;
                 break;
@@ -366,7 +359,8 @@ static int run_decode_test(int B,
         seq_lens[b] = fixed_seq_len ? fixed_seq_len : 8 + rand() % (max_seq - 8);
 
     PagedRig rig(B, Hq, Hkv, HEAD_DIM, std::vector<int>(B, 1), seq_lens,
-                 /*ragged=*/false, /*split_partials=*/true, context_capacity);
+                 /*ragged=*/false,
+                 /*split_partials=*/true, context_capacity);
     rig.fill_data();
     rig.fill_indices();
 
@@ -405,7 +399,8 @@ static int run_decode_mask_test(int B, int Hq, int Hkv, int max_seq, int seed) {
         seq_lens[b] = 8 + rand() % (max_seq - 8);
 
     PagedRig rig(B, Hq, Hkv, HEAD_DIM, std::vector<int>(B, 1), seq_lens,
-                 /*ragged=*/false, /*split_partials=*/true);
+                 /*ragged=*/false,
+                 /*split_partials=*/true);
     rig.fill_data();
     rig.fill_indices();
     rig.alloc_mask(B, rig.max_sl);
@@ -460,7 +455,8 @@ static int run_prefill_test(int B,
                             int causal,
                             int seed) {
     PagedRig rig(B, Hq, Hkv, HEAD_DIM, q_lens, kv_lens,
-                 /*ragged=*/true, /*split_partials=*/false);
+                 /*ragged=*/true,
+                 /*split_partials=*/false);
     srand(seed);
     rig.fill_data();
     rig.fill_indices();
@@ -493,12 +489,12 @@ static int run_prefill_test(int B,
 /*
  * PREFILL WITH MASK TEST (regression: 4D causal mask on single request)
  */
-template <int HEAD_DIM>
-static int run_prefill_mask_test(int Hq, int Hkv, int q_len, int seed) {
+template <int HEAD_DIM> static int run_prefill_mask_test(int Hq, int Hkv, int q_len, int seed) {
     srand(seed);
     std::vector<int> ql = {q_len}, kl = {q_len};
     PagedRig rig(1, Hq, Hkv, HEAD_DIM, ql, kl,
-                 /*ragged=*/true, /*split_partials=*/false);
+                 /*ragged=*/true,
+                 /*split_partials=*/false);
     rig.fill_data();
     rig.fill_indices();
     rig.alloc_mask(q_len, q_len);
@@ -543,13 +539,13 @@ static int run_prefill_mask_test(int Hq, int Hkv, int q_len, int seed) {
 /*
  * BENCH
  */
-template <int HEAD_DIM>
-static void bench_decode(int B, int Hq, int Hkv, int seq_len) {
+template <int HEAD_DIM> static void bench_decode(int B, int Hq, int Hkv, int seq_len) {
     PagedRig rig(B, Hq, Hkv, HEAD_DIM, std::vector<int>(B, 1), std::vector<int>(B, seq_len),
                  /*ragged=*/false,
                  /*split_partials=*/true,
                  /*ctx=*/max(16384, seq_len + 16),
-                 /*pool=*/B * (seq_len + 16), /*reqs=*/B);
+                 /*pool=*/B * (seq_len + 16),
+                 /*reqs=*/B);
     rig.fill_data();
     rig.fill_indices();
 
@@ -573,7 +569,10 @@ template <int HEAD_DIM>
 static void bench_prefill(int B, int Hq, int Hkv, int q_len, int kv_len, int causal) {
     PagedRig rig(B, Hq, Hkv, HEAD_DIM, std::vector<int>(B, q_len), std::vector<int>(B, kv_len),
                  /*ragged=*/true,
-                 /*split_partials=*/false, /*ctx=*/0, /*pool=*/0, /*reqs=*/B);
+                 /*split_partials=*/false,
+                 /*ctx=*/0,
+                 /*pool=*/0,
+                 /*reqs=*/B);
     rig.fill_data();
     rig.fill_indices();
 

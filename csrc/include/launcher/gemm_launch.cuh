@@ -32,8 +32,7 @@ inline void log_gemm_plan(const GemmParams& p,
                           int smem,
                           bool tma,
                           bool mx = false) {
-    if (!gemm_plan_log_enabled())
-        return;
+    if (!gemm_plan_log_enabled()) return;
     std::fprintf(stderr,
                  "[gemm-plan] %lldx%lldx%lld b=%d -> tile %dx%d s%d%s%s "
                  "grid %dx%dx%d raster %d smem %d\n",
@@ -100,14 +99,12 @@ bool tma_maps_for(const GemmParams& p, CUtensorMap* ma, CUtensorMap* mb) {
     const auto a = astrai::tma_map_cache().lookup(
         astrai::tma_spec<typename Operands::A::Elem, typename Operands::A::Canonical,
                          Operands::A::kRows>(p.a_ptr, p.m, p.k, p.a_ld, p.batch, p.a_batch_stride));
-    if (!a)
-        return false;
+    if (!a) return false;
     *ma = *a;
     const auto b = astrai::tma_map_cache().lookup(
         astrai::tma_spec<typename Operands::B::Elem, typename Operands::B::Canonical,
                          Operands::B::kRows>(p.b_ptr, p.n, p.k, p.b_ld, p.batch, p.b_batch_stride));
-    if (!b)
-        return false;
+    if (!b) return false;
     *mb = *b;
     return true;
 }
@@ -115,12 +112,10 @@ bool tma_maps_for(const GemmParams& p, CUtensorMap* ma, CUtensorMap* mb) {
 /* Keep the broadcast and strided-batch kernel variants in one routing ladder. */
 template <typename F> decltype(auto) with_tma_ranks(bool rank3a, bool rank3b, F&& fn) {
     if (rank3a) {
-        if (rank3b)
-            return fn(std::true_type{}, std::true_type{});
+        if (rank3b) return fn(std::true_type{}, std::true_type{});
         return fn(std::true_type{}, std::false_type{});
     }
-    if (rank3b)
-        return fn(std::false_type{}, std::true_type{});
+    if (rank3b) return fn(std::false_type{}, std::true_type{});
     return fn(std::false_type{}, std::false_type{});
 }
 
@@ -130,18 +125,15 @@ template <typename F> decltype(auto) with_tma_ranks(bool rank3a, bool rank3b, F&
  */
 template <typename Policy>
 bool launch_policy_tma(const GemmParams& p, cudaStream_t stream, int smem_max = -1) {
-    if (smem_max < 0)
-        smem_max = device_facts().smem_max;
+    if (smem_max < 0) smem_max = device_facts().smem_max;
     using Traits = typename Policy::Traits;
     /*
      * The planner prices rings only; TMA's pad + barriers can tip past
      * the opt-in ceiling on the fattest pair — fall back, not fail.
      */
-    if (Policy::kSmemBytes > smem_max)
-        return false;
+    if (Policy::kSmemBytes > smem_max) return false;
     CUtensorMap ma{}, mb{};
-    if (!tma_maps_for<Policy>(p, &ma, &mb))
-        return false;
+    if (!tma_maps_for<Policy>(p, &ma, &mb)) return false;
     dim3 grid = gemm_grid<Traits>(p);
     log_gemm_plan(p, grid, Traits::kBlockM, Traits::kBlockN, Traits::kStages, Policy::kSmemBytes,
                   /*tma=*/true, Traits::kMxCell);
@@ -152,12 +144,24 @@ bool launch_policy_tma(const GemmParams& p, cudaStream_t stream, int smem_max = 
      */
     auto launch_rank = [&](auto rank3a, auto rank3b) {
         launch_with_smem<gemm_kernel_tma<Policy, decltype(rank3a)::value, decltype(rank3b)::value>>(
-            Policy::kSmemBytes, grid, dim3(Traits::kCtaThreads), stream, p, TmaMapParam{ma},
-            TmaMapParam{mb});
+            Policy::kSmemBytes, grid, dim3(Traits::kCtaThreads), stream, p, TmaMapParam::from(ma),
+            TmaMapParam::from(mb));
     };
     with_tma_ranks(p.batch > 1 && p.a_batch_stride > 0, p.batch > 1 && p.b_batch_stride > 0,
                    launch_rank);
     return true;
+}
+
+template <typename OutT = __nv_bfloat16>
+inline void launch_split_k_reduce(const GemmParams& p, cudaStream_t stream) {
+    const int64_t mn = int64_t(p.m) * p.n;
+    constexpr int kThreads = 256;
+    const dim3 grid(static_cast<unsigned>((mn + kThreads - 1) / kThreads),
+                    static_cast<unsigned>(p.batch));
+    split_k_reduce_kernel<OutT><<<grid, kThreads, 0, stream>>>(
+        p.split_k_buf, reinterpret_cast<const __nv_bfloat16*>(p.bias_ptr),
+        reinterpret_cast<OutT*>(p.out_ptr), p.split_k, mn, p.n);
+    ASTRAI_LAUNCH_CHECK();
 }
 
 } // namespace gemm

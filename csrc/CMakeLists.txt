@@ -12,7 +12,7 @@
 # Host bindings/validation/autograd live in pure .cpp files (never routed
 # through nvcc); device kernels live in zero-Torch .cu files.
 
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.25.2)
 project(astrai_kernels LANGUAGES CXX CUDA)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
@@ -130,9 +130,11 @@ if(_build_gemm)
         gemm/plan/planner.cpp
         gemm/plan/table.cpp)
 
-    astrai_gemm_objects(gemm_base MmaSync "${ASTRAI_CUDA_ARCH_LIST}" "${GEMM_BASE_SOURCES}")
-    if(ASTRAI_FP8_ARCHES)
-        astrai_gemm_objects(gemm_fp8 MmaSync "${ASTRAI_FP8_ARCHES}" "${GEMM_FP8_SOURCES}")
+    if(ASTRAI_MMA_BASE_ARCHES)
+        astrai_gemm_objects(gemm_base MmaSync "${ASTRAI_MMA_BASE_ARCHES}" "${GEMM_BASE_SOURCES}")
+    endif()
+    if(ASTRAI_MMA_FP8_ARCHES)
+        astrai_gemm_objects(gemm_fp8 MmaSync "${ASTRAI_MMA_FP8_ARCHES}" "${GEMM_FP8_SOURCES}")
     endif()
     if(ASTRAI_TMA_ARCHES)
         astrai_gemm_objects(gemm_tma TmaMma "${ASTRAI_TMA_ARCHES}"

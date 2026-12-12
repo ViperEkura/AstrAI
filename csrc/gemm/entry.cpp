@@ -5,6 +5,7 @@
 #include <c10/util/StringUtil.h>
 #include <climits>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -244,26 +245,38 @@ struct GemmVariant {
     }
 };
 
-template <DType A, DType B> GemmVariant select_schedule(const DeviceFacts& dev) {
-    constexpr bool fp8 = A == DType::kFloat8E4M3 || A == DType::kFloat8E5M2;
-    if constexpr (fp8) TORCH_CHECK(dev.cc >= 89, "FP8 MMA requires compute capability 8.9+");
-    const GemmCapabilities caps = capabilities_for(dev);
-    TORCH_CHECK(fp8 ? caps.fp8 : caps.mma, "GEMM kernels were not built for this device/dtype (SM",
-                caps.cc, ", compiled targets: ", caps.targets, ")");
-    auto make = [&]<GemmSchedule S>() {
-        return GemmVariant{&gemm_dispatch_inst<A, B, S>, &plan_probe_inst<A, B, S>, dev};
-    };
-#if ASTRAI_BUILD_MX
-    if constexpr (fp8) {
-        if (caps.mx && !gemm_mx_cell_disabled())
-            return make.template operator()<GemmSchedule::kSm120Mma>();
+template <DType A, DType B>
+inline constexpr bool kIsFp8Pair = (A == DType::kFloat8E4M3 || A == DType::kFloat8E5M2);
+
+template <DType A, DType B, GemmSchedule S>
+inline constexpr bool kScheduleBuilt = [] {
+    if constexpr (S == GemmSchedule::kSm120Mma) return kIsFp8Pair<A, B> && bool(ASTRAI_BUILD_MX);
+    if constexpr (S == GemmSchedule::kTmaMma) return bool(ASTRAI_BUILD_TMA);
+    return kIsFp8Pair<A, B> ? bool(ASTRAI_BUILD_MMA_FP8) : bool(ASTRAI_BUILD_MMA_BASE);
+}();
+
+template <DType A, DType B, GemmSchedule S>
+std::optional<GemmVariant> try_schedule(const DeviceFacts& dev, bool enabled) {
+    if constexpr (kScheduleBuilt<A, B, S>) {
+        if (enabled)
+            return GemmVariant{&gemm_dispatch_inst<A, B, S>, &plan_probe_inst<A, B, S>, dev};
     }
-#endif
-#if ASTRAI_BUILD_TMA
-    if (caps.tma && !gemm_tma_staging_disabled())
-        return make.template operator()<GemmSchedule::kTmaMma>();
-#endif
-    return make.template operator()<GemmSchedule::kMmaSync>();
+    return std::nullopt;
+}
+
+template <DType A, DType B> GemmVariant select_schedule(const DeviceFacts& dev) {
+    if constexpr (kIsFp8Pair<A, B>)
+        TORCH_CHECK(dev.cc >= 89, "FP8 MMA requires compute capability 8.9+");
+    const GemmCapabilities caps = capabilities_for(dev);
+    if (auto v =
+            try_schedule<A, B, GemmSchedule::kSm120Mma>(dev, caps.mx && !gemm_mx_cell_disabled()))
+        return *v;
+    if (auto v = try_schedule<A, B, GemmSchedule::kTmaMma>(dev, caps.tma)) return *v;
+    if (auto v =
+            try_schedule<A, B, GemmSchedule::kMmaSync>(dev, kIsFp8Pair<A, B> ? caps.fp8 : caps.mma))
+        return *v;
+    TORCH_CHECK(false, "GEMM kernels were not built for this device/dtype (SM", caps.cc,
+                ", compiled targets: ", caps.targets, ")");
 }
 
 GemmVariant select_gemm_variant(c10::ScalarType a, c10::ScalarType b) {
@@ -273,12 +286,12 @@ GemmVariant select_gemm_variant(c10::ScalarType a, c10::ScalarType b) {
     if (a == at::kBFloat16 && b == at::kChar)
         return select_schedule<DType::kBFloat16, DType::kInt8>(dev);
     if (a == at::kChar && b == at::kChar) return select_schedule<DType::kInt8, DType::kInt8>(dev);
-#if ASTRAI_BUILD_FP8
-    if (a == at::kFloat8_e4m3fn && b == at::kFloat8_e4m3fn)
-        return select_schedule<DType::kFloat8E4M3, DType::kFloat8E4M3>(dev);
-    if (a == at::kFloat8_e5m2 && b == at::kFloat8_e5m2)
-        return select_schedule<DType::kFloat8E5M2, DType::kFloat8E5M2>(dev);
-#endif
+    if constexpr (bool(ASTRAI_BUILD_FP8)) {
+        if (a == at::kFloat8_e4m3fn && b == at::kFloat8_e4m3fn)
+            return select_schedule<DType::kFloat8E4M3, DType::kFloat8E4M3>(dev);
+        if (a == at::kFloat8_e5m2 && b == at::kFloat8_e5m2)
+            return select_schedule<DType::kFloat8E5M2, DType::kFloat8E5M2>(dev);
+    }
     TORCH_CHECK(false, "unsupported operand dtype pair ", c10::toString(a), " x ",
                 c10::toString(b));
 }

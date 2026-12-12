@@ -125,6 +125,13 @@ class _CMakeBuildExt(_build_ext):
         cmake = str(venv_cmake) if venv_cmake.is_file() else shutil.which("cmake")
         if cmake is None:
             raise RuntimeError("cmake not found on PATH; install it to build kernels")
+        cmake_ver = _cmake_version(cmake)
+        if cmake_ver is not None and cmake_ver < (3, 25, 2):
+            ver_str = ".".join(str(x) for x in cmake_ver)
+            raise RuntimeError(
+                f"CMake >= 3.25.2 is required for CUDA C++20 (found {ver_str} at {cmake}). "
+                "Install a newer CMake into your environment (e.g. `uv pip install cmake`)."
+            )
 
         arch = os.environ.get("ASTRAI_CUDA_ARCH", "").strip()
         if not arch:
@@ -285,6 +292,19 @@ def _cuda_toolkit_version():
             if "release" in line:
                 ver = line.split("release")[1].split(",")[0].strip()
                 return tuple(int(x) for x in ver.split("."))
+    except Exception:
+        pass
+    return None
+
+
+def _cmake_version(cmake: str):
+    try:
+        out = subprocess.check_output(
+            [cmake, "--version"], stderr=subprocess.STDOUT, text=True
+        )
+        match = re.search(r"cmake version (\d+)\.(\d+)(?:\.(\d+))?", out, re.IGNORECASE)
+        if match:
+            return tuple(int(g or 0) for g in match.groups())
     except Exception:
         pass
     return None

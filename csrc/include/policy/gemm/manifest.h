@@ -82,7 +82,7 @@ using Tile_128x128x32_W32x32_S2 = GemmTileConfig<Shape<128, 128, 32>, Shape<32, 
  * 1-byte operands only: the ring is 147KB for a 2-byte pair (past the smem
  * opt-in ceiling) against 74KB for a 1-byte one.
  */
-using Tile_128x256x64_W64x32_S2 = GemmTileConfig<Shape<128, 256, 64>, Shape<64, 32>, 2>;
+using Tile_128x256x64_W64x64_S2 = GemmTileConfig<Shape<128, 256, 64>, Shape<64, 64>, 2>;
 using Tile_128x128x128_W64x32_S2 = GemmTileConfig<Shape<128, 128, 128>, Shape<64, 32>, 2>;
 
 /*
@@ -146,7 +146,7 @@ template <typename Tile> constexpr bool cta_matches_class() {
 static_assert(cta_matches_class<Tile_64x64x64_W16x32_S2>() &&
                   cta_matches_class<Tile_128x64x64_W32x32_S2>() &&
                   cta_matches_class<Tile_128x128x64_W64x32_S2>() &&
-                  cta_matches_class<Tile_128x256x64_W64x32_S2>() &&
+                  cta_matches_class<Tile_128x256x64_W64x64_S2>() &&
                   cta_matches_class<Tile_64x128x32_W32x32_S2>(),
               "kTileClassCta must mirror the tiles' CTA shapes");
 
@@ -194,7 +194,7 @@ using TileManifest = tuple_cat_t<TileManifestCross,
  */
 using TileManifestByte = tuple_cat_t<
     TileManifestCross,
-    std::tuple<Tile_128x256x64_W64x32_S2, Tile_128x128x128_W64x32_S2, Tile_128x128x32_W64x32_S3>>;
+    std::tuple<Tile_128x256x64_W64x64_S2, Tile_128x128x128_W64x32_S2, Tile_128x128x32_W64x32_S3>>;
 
 /*
  * How many operands take that direct path (0 = dual-congruous NT). The

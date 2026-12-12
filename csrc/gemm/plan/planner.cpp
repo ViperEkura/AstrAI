@@ -149,8 +149,8 @@ geometry_resources(const GemmRecipe& named, const PlanQuery& q, int fallback_res
 bool same_model_query(const PlanQuery& a, const PlanQuery& b) {
     auto key = [](const PlanQuery& p) {
         return std::tie(p.m, p.n, p.k, p.batch, p.perf_class, p.crosswise, p.ba, p.bb,
-                        p.out_elem_bytes, p.mma_k, p.tma, p.resources, p.rank3a, p.rank3b,
-                        p.contiguous, p.dev.threads_per_sm, p.dev.ordinal, p.dev.sms,
+                        p.out_elem_bytes, p.mma_k, p.tma, p.mx_scale, p.resources, p.rank3a,
+                        p.rank3b, p.contiguous, p.dev.threads_per_sm, p.dev.ordinal, p.dev.sms,
                         p.dev.smem_max, p.dev.smem_per_sm, p.dev.regs_per_sm, p.dev.l2_bytes,
                         p.dev.cc);
     };

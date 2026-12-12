@@ -8,6 +8,7 @@
 #include <api/native/gemm.h>
 #include <api/native/gemm_launch.h>
 #include <api/native/gemm_plan.h>
+#include <kernel/gemm/gemv.cuh>
 #include <launcher/gemm_tiles.cuh>
 #include <memory/tma.cuh>
 #include <mma/mma.cuh>
@@ -88,6 +89,7 @@ PlanQuery plan_query(const GemmParams& p, const DeviceFacts* dev = nullptr) {
                                   (p.batch > 1 ? p.a_batch_stride : 0) * sizeof(ElemA)) &&
             astrai::tma_aligned16(p.b_ptr, p.b_ld * sizeof(ElemB),
                                   (p.batch > 1 ? p.b_batch_stride : 0) * sizeof(ElemB));
+    q.mx_scale = p.a_mx_scale != nullptr && p.b_mx_scale != nullptr;
     q.contiguous = q.crosswise == 0 && p.a_ld == p.k && p.b_ld == p.k &&
                    (reinterpret_cast<uintptr_t>(p.a_ptr) % 32) == 0 &&
                    (reinterpret_cast<uintptr_t>(p.b_ptr) % 32) == 0 &&
@@ -129,6 +131,12 @@ auto with_gemm_layout(const GemmParams& p, bool trans_a, bool trans_b, F&& fn) {
             swapped.b_ld = p.a_ld;
             swapped.a_batch_stride = p.b_batch_stride;
             swapped.b_batch_stride = p.a_batch_stride;
+            swapped.a_mx_scale = p.b_mx_scale;
+            swapped.b_mx_scale = p.a_mx_scale;
+            swapped.a_mx_scale_ld = p.b_mx_scale_ld;
+            swapped.b_mx_scale_ld = p.a_mx_scale_ld;
+            swapped.a_mx_batch_stride = p.b_mx_batch_stride;
+            swapped.b_mx_batch_stride = p.a_mx_batch_stride;
             swapped.out_ld = p.n;
             return fn(swapped, ColMajor{}, ColMajor{}, ColMajor{});
         }
@@ -154,6 +162,9 @@ void gemm_dispatch(const GemmParams& p,
                    bool trans_a,
                    bool trans_b,
                    const DeviceFacts* dev = nullptr) {
+    if (p.allow_gemv && !trans_a && trans_b && p.split_k <= 1 &&
+        launch_gemv_small_m<ElemA, ElemB, OutT, Schedule::kMx>(p, stream))
+        return;
     DeviceFacts local_dev;
     if (dev == nullptr) {
         local_dev = device_facts();

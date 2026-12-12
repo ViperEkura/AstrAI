@@ -71,10 +71,15 @@ template <typename T> struct MxMmaOp : MmaOpImpl<T> {
         fma<Arch>(d.storage, a.storage, b.storage, c.storage);
     }
 
-    template <int Arch = kMmaDeviceArch>
-    static DEVICE_FORCEINLINE void
-    fma(CFrag& d, const AFrag& a, const BFrag& b, const CFrag& c, unsigned sfa, unsigned sfb) {
-        fma<Arch>(d.storage, a.storage, b.storage, c.storage, sfa, sfb);
+    template <int kByteId = 0, int Arch = kMmaDeviceArch>
+    static DEVICE_FORCEINLINE void fma(CFrag& d,
+                                       const AFrag& a,
+                                       const BFrag& b,
+                                       const CFrag& c,
+                                       unsigned sfa,
+                                       unsigned sfb,
+                                       std::integral_constant<int, kByteId> byte_id = {}) {
+        fma<kByteId, Arch>(d.storage, a.storage, b.storage, c.storage, sfa, sfb, byte_id);
     }
 
     template <int Arch = kMmaDeviceArch>
@@ -85,16 +90,17 @@ template <typename T> struct MxMmaOp : MmaOpImpl<T> {
         mma::BlockScaledMma<T>::fma(d, a, b, c);
     }
 
-    template <int Arch = kMmaDeviceArch>
+    template <int kByteId = 0, int Arch = kMmaDeviceArch>
     static DEVICE_FORCEINLINE void fma(float d[4],
                                        const unsigned a[4],
                                        const unsigned b[2],
                                        const float c[4],
                                        unsigned sfa,
-                                       unsigned sfb) {
+                                       unsigned sfb,
+                                       std::integral_constant<int, kByteId> byte_id = {}) {
         static_assert(Arch == 0 || mma::kSm120BlockScaled,
                       "block-scaled MMA requires an SM120 architecture or family target");
-        mma::BlockScaledMma<T>::fma(d, a, b, c, sfa, sfb);
+        mma::BlockScaledMma<T>::fma(d, a, b, c, sfa, sfb, byte_id);
     }
 };
 

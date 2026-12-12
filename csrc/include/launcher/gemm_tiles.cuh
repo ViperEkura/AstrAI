@@ -107,11 +107,22 @@ struct GemmTileDispatch {
             using T = typename P::Tile;
             if constexpr (UseTma) {
                 result = with_tma_ranks(q.rank3a, q.rank3b, [&](auto a, auto b) {
+                    if constexpr (P::Traits::kMxCell) {
+                        if (q.mx_scale)
+                            return kernel_resources<
+                                gemm_kernel_tma<P, decltype(a)::value, decltype(b)::value, true>,
+                                P>(q);
+                    }
                     return kernel_resources<
-                        gemm_kernel_tma<P, decltype(a)::value, decltype(b)::value>, P>(q);
+                        gemm_kernel_tma<P, decltype(a)::value, decltype(b)::value, false>, P>(q);
                 });
             } else {
-                result = kernel_resources<gemm_kernel<P>, P>(q);
+                if constexpr (P::Traits::kMxCell) {
+                    result = q.mx_scale ? kernel_resources<gemm_kernel<P, true>, P>(q)
+                                        : kernel_resources<gemm_kernel<P, false>, P>(q);
+                } else {
+                    result = kernel_resources<gemm_kernel<P, false>, P>(q);
+                }
             }
             result.effective = {static_cast<int>(tile_class<T>()),
                                 T::kStages,

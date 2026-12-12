@@ -25,8 +25,13 @@ constexpr int min_ctas_for_ring(int bytes) {
     return bytes <= 48 * 1024 ? 2 : 1;
 }
 
+/*
+ * TMA dynamic shared memory begins at CTA offset 0 (aligned via __align__(1024)
+ * with zero static smem) and every stage is a multiple of 1024B, so no runtime
+ * 1024B alignment pad is needed — keeping 48 KiB rings at 2 CTAs/SM on SM120.
+ */
 constexpr int tma_smem_bytes(int ring, int k_stages) {
-    return ring + 1024 + 2 * (k_stages + 1) * 8;
+    return ring + 2 * (k_stages + 1) * 8;
 }
 
 /* Crosswise staging uses ColMajor A or RowMajor B; the other layouts stage as-is. */

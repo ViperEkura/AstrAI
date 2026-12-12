@@ -66,32 +66,50 @@ template <typename Policy> struct GemmCollectiveEpilogue {
         const int local_col0 = warp_n * Traits::kWarpN + thread_in_group * 2;
         const int64_t col0 = block_n * kBlockN;
         const int64_t row0 = block_m * kBlockM;
+        float f_row0[kMt], f_row8[kMt];
+        float b_row0[WithBias && t_out ? kMt : 1];
+        float b_row8[WithBias && t_out ? kMt : 1];
+#pragma unroll
+        for (int mt = 0; mt < kMt; ++mt) {
+            const int r0 = warp_m * Traits::kWarpM + group + mt * 16;
+            const int64_t grow = row0 + r0;
+            f_row0[mt] = t_out ? col_factor(grow, m) : row_factor(grow, m);
+            f_row8[mt] = t_out ? col_factor(grow + 8, m) : row_factor(grow + 8, m);
+            if constexpr (WithBias && t_out) {
+                b_row0[mt] = bias_at(grow, m);
+                b_row8[mt] = bias_at(grow + 8, m);
+            }
+        }
 #pragma unroll
         for (int nt = 0; nt < kNt; ++nt) {
             const int col = local_col0 + nt * 8;
             const int64_t gcol = col0 + col;
-            const float f_col0 = t_out ? row_factor(gcol, n) : col_factor(gcol, n);
-            const float f_col1 = t_out ? row_factor(gcol + 1, n) : col_factor(gcol + 1, n);
+            const float f_col0 = output_scale * (t_out ? row_factor(gcol, n) : col_factor(gcol, n));
+            const float f_col1 =
+                output_scale * (t_out ? row_factor(gcol + 1, n) : col_factor(gcol + 1, n));
             const float b_col0 = (!t_out && WithBias) ? bias_at(gcol, n) : 0.0f;
             const float b_col1 = (!t_out && WithBias) ? bias_at(gcol + 1, n) : 0.0f;
 #pragma unroll
             for (int mt = 0; mt < kMt; ++mt) {
                 const int r0 = warp_m * Traits::kWarpM + group + mt * 16;
                 const int64_t grow = row0 + r0;
-                const float f_row0 = t_out ? col_factor(grow, m) : row_factor(grow, m);
-                const float f_row8 = t_out ? col_factor(grow + 8, m) : row_factor(grow + 8, m);
-                const float b_row0 = (t_out && WithBias) ? bias_at(grow, m) : 0.0f;
-                const float b_row8 = (t_out && WithBias) ? bias_at(grow + 8, m) : 0.0f;
                 const auto& cell = *acc(mt, nt);
-                float v0 = float(cell[0]) * output_scale * f_row0 * f_col0;
-                float v1 = float(cell[1]) * output_scale * f_row0 * f_col1;
-                float v2 = float(cell[2]) * output_scale * f_row8 * f_col0;
-                float v3 = float(cell[3]) * output_scale * f_row8 * f_col1;
+                float v0 = float(cell[0]) * (f_row0[mt] * f_col0);
+                float v1 = float(cell[1]) * (f_row0[mt] * f_col1);
+                float v2 = float(cell[2]) * (f_row8[mt] * f_col0);
+                float v3 = float(cell[3]) * (f_row8[mt] * f_col1);
                 if constexpr (WithBias) {
-                    v0 += t_out ? b_row0 : b_col0;
-                    v1 += t_out ? b_row0 : b_col1;
-                    v2 += t_out ? b_row8 : b_col0;
-                    v3 += t_out ? b_row8 : b_col1;
+                    if constexpr (t_out) {
+                        v0 += b_row0[mt];
+                        v1 += b_row0[mt];
+                        v2 += b_row8[mt];
+                        v3 += b_row8[mt];
+                    } else {
+                        v0 += b_col0;
+                        v1 += b_col1;
+                        v2 += b_col0;
+                        v3 += b_col1;
+                    }
                 }
                 fn(r0, col, grow, gcol, v0, v1, v2, v3);
             }

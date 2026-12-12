@@ -387,12 +387,33 @@ torch::Tensor gemm_impl(torch::Tensor a,
     const auto variant = select_gemm_variant(a.scalar_type(), b.scalar_type());
     auto prepared = prepare_gemm(a, b, a_scale, b_scale, trans_a, trans_b, bias);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    auto aligned16 = [](const void* ptr, int64_t ld_bytes, int64_t bs_bytes) {
+        return ((reinterpret_cast<uintptr_t>(ptr) | static_cast<uint64_t>(ld_bytes) |
+                 static_cast<uint64_t>(bs_bytes)) &
+                15) == 0;
+    };
+    const int ba = static_cast<int>(a.element_size());
+    const int bb = static_cast<int>(b.element_size());
+    const int max_gemv_m = prepared.params.a_mx_scale != nullptr
+                               ? 4
+                               : (variant.device.cc >= 120 ? 8 : (ba == 2 ? 4 : 2));
+    const bool use_gemv = (split_k == 0) && !prepared.a.transposed && prepared.b.transposed &&
+                          prepared.params.m >= 1 && prepared.params.m <= max_gemv_m &&
+                          prepared.params.k >= 64 && (prepared.params.k % 32) == 0 &&
+                          int64_t(prepared.params.batch) * prepared.params.n >= 256 &&
+                          aligned16(prepared.params.a_ptr, int64_t(prepared.params.a_ld) * ba,
+                                    prepared.params.a_batch_stride * ba) &&
+                          aligned16(prepared.params.b_ptr, int64_t(prepared.params.b_ld) * bb,
+                                    prepared.params.b_batch_stride * bb);
+    if (use_gemv) prepared.params.allow_gemv = true;
     const int sk =
-        (split_k > 0)
-            ? std::min(split_k, std::max(1, static_cast<int>((prepared.params.k + 63) / 64)))
-            : (split_k < 0
-                   ? choose_consistent_split_k(prepared.params.n, prepared.params.k, variant.device)
-                   : choose_split_k(prepared.params, variant.device));
+        use_gemv
+            ? 1
+            : ((split_k > 0)
+                   ? std::min(split_k, std::max(1, static_cast<int>((prepared.params.k + 63) / 64)))
+                   : (split_k < 0 ? choose_consistent_split_k(prepared.params.n, prepared.params.k,
+                                                              variant.device)
+                                  : choose_split_k(prepared.params, variant.device)));
     torch::Tensor split_ws;
     if (sk > 1) {
         split_ws = torch::empty({prepared.params.batch, sk, prepared.params.m, prepared.params.n},

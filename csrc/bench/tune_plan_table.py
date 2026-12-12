@@ -235,7 +235,7 @@ def candidate_recipes(combo: str) -> Tuple[str, ...]:
     def fits(recipe: str) -> bool:
         cta, k_stages, k_tile = RECIPES[recipe]
         ring = ring_smem_bytes(k_stages, cta, k_tile, ba, bb)
-        staged = ring + 1024 + 16 * (k_stages + 1) if tma else ring
+        staged = ring + 16 * (k_stages + 1) if tma else ring
         return staged <= facts["smem_max"]
 
     return tuple(r for r in REACHABLE[ladder_for_widths(ba, bb)] if fits(r)) + (

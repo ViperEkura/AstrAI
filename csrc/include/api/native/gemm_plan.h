@@ -42,6 +42,7 @@ struct PlanQuery {
     int out_elem_bytes = 2; // bf16 output by default
     int mma_k = 16;         // promoted MMA instruction K extent
     bool tma = true;        // effective staging selected for this launch
+    bool mx_scale = false;  // MXFP8 block-scaled operands active
     DeviceFacts dev{};
     bool rank3a = false, rank3b = false;
     bool contiguous = false; // congruous rows and sector-aligned base pointers
@@ -114,7 +115,7 @@ struct GemmConfigPatch {
     // All row tiers off: the planner chain falls through to model/degraded.
     std::optional<bool> table_off;
     /*
-     * 0/1/2/3 = table / hybrid / model / heuristic; -1 = unset (env seed decides, hybrid
+     * 0/1/2/3 = table / hybrid / model / heuristic; -1 = unset (env seed decides, model
      * unseeded).
      */
     std::optional<int> planner_mode;

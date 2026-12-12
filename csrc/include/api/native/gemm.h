@@ -85,6 +85,8 @@ struct GemmParams {
     /* Split-K: grid.z = batch * split_k; partials accumulate in FP32 split_k_buf. */
     int split_k = 1;
     float* split_k_buf = nullptr;
+    /* Enable single-launch warp-reduce path for auto-dispatched decode (M <= 8, NT). */
+    bool allow_gemv = false;
 };
 
 } // namespace gemm

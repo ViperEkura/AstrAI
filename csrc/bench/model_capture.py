@@ -106,7 +106,7 @@ def priced(
     # added its own thread cap and simulated picks the kernel never makes,
     # which is how a rule that scored +2.6pp here regressed 8 cells
     # end-to-end. Fidelity is now checked against the binding (--check).
-    staged = ring + 1024 + 16 * (g["k_stages"] + 1) if tma else ring
+    staged = ring + 16 * (g["k_stages"] + 1) if tma else ring
     resident = min(dev["smem"] // staged, 2 if ring <= 48 * 1024 else 1)
     ok = resident > 0 and staged <= dev["smem_max"]
     blocks = batch * ((m + g["bm"] - 1) // g["bm"]) * ((n + g["bn"] - 1) // g["bn"])

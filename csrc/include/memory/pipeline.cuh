@@ -115,6 +115,28 @@ DEVICE_FORCEINLINE void mbarrier_init(uint64_t* bar, uint32_t count) {
 #endif
 }
 
+DEVICE_FORCEINLINE void fence_mbarrier_init_release_cluster() {
+#if ASTRAI_MBAR_ENABLED
+    asm volatile("fence.mbarrier_init.release.cluster;");
+#endif
+}
+
+/* Elect one active lane in the warp (uniform single-lane predicate for TMA/mbarrier). */
+DEVICE_FORCEINLINE bool elect_one_sync() {
+#if ASTRAI_MBAR_ENABLED
+    uint32_t pred = 0;
+    asm volatile("{\n"
+                 ".reg .pred P;\n"
+                 "elect.sync _|P, 0xffffffff;\n"
+                 "selp.b32 %0, 1, 0, P;\n"
+                 "}"
+                 : "=r"(pred));
+    return pred != 0;
+#else
+    return (threadIdx.x & 31) == 0;
+#endif
+}
+
 /*
  * Plain arrival (no transaction expectation): the TMA pipeline's
  * consumer-side release — every thread arrives on the stage's empty
@@ -155,15 +177,16 @@ DEVICE_FORCEINLINE void mbarrier_arrive_expect_tx(uint64_t* bar, uint32_t bytes)
 DEVICE_FORCEINLINE void mbarrier_wait_parity(uint64_t* bar, uint32_t parity) {
 #if ASTRAI_MBAR_ENABLED
     const uint32_t addr = __cvta_generic_to_shared(bar);
+    constexpr uint32_t kTicks = 10000000u;
     asm volatile("{\n"
                  ".reg .pred P;\n"
                  "LAB_WAIT:\n"
-                 "mbarrier.try_wait.parity.shared::cta.b64 P, [%0], %1;\n"
+                 "mbarrier.try_wait.parity.shared::cta.b64 P, [%0], %1, %2;\n"
                  "@P bra DONE;\n"
                  "bra LAB_WAIT;\n"
                  "DONE:\n"
                  "}" ::"r"(addr),
-                 "r"(parity));
+                 "r"(parity), "r"(kTicks));
 #else
     (void)bar;
     (void)parity;

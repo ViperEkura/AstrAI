@@ -7,6 +7,7 @@
  */
 
 #include <type_traits>
+#include <utility>
 
 #include <api/native/gemm.h>
 #include <datatype/dequant.cuh>
@@ -34,7 +35,7 @@ template <bool kRank3A = false, bool kRank3B = false> struct GemmTmaContext {
     DEVICE_FORCEINLINE uint64_t* empty(int slot) const { return bars + depth + slot; }
 };
 
-template <typename Policy> struct GemmCollectiveMainloop {
+template <typename Policy, bool kMxScale = false> struct GemmCollectiveMainloop {
     using Traits = typename Policy::Traits;
     using Operands = GemmOperands<Policy>;
     using A = typename Operands::A;
@@ -135,16 +136,21 @@ template <typename Policy> struct GemmCollectiveMainloop {
      */
     template <bool kRank3A, bool kRank3B>
     DEVICE_FORCEINLINE void tma_issue_stage(const GemmTmaContext<kRank3A, kRank3B>& tma,
-                                            int tile) const {
-        const int slot = tile % A::kDepth;
-        if (tile >= A::kDepth)
-            astrai::mbarrier_wait_parity(tma.empty(slot), (uint32_t)(((tile / A::kDepth) - 1) & 1));
+                                            int tile,
+                                            int slot,
+                                            bool wait_empty,
+                                            uint32_t empty_phase) const {
+        if (wait_empty) astrai::mbarrier_wait_parity(tma.empty(slot), empty_phase);
         uint64_t* bar = tma.full(slot);
         mbarrier_arrive_expect_tx(bar, (uint32_t)((uint64_t)A::kStageBytes + B::kStageBytes));
         const int x = (int)((tile_begin + (int64_t)tile) * kTile);
-        astrai::tma_load<kRank3A>(tma.map_a, bar, astrai::stage_of(ring_a, tile).engine.ptr,
+        astrai::tma_load<kRank3A>(tma.map_a, bar,
+                                  ring_a.engine.ptr + (size_t)slot * A::Ring::Layout::kStageChunks *
+                                                          (16 / (int)sizeof(ElemA)),
                                   x * (int)sizeof(ElemA), (int)(block_m * kBlockM), tma.z);
-        astrai::tma_load<kRank3B>(tma.map_b, bar, astrai::stage_of(ring_b, tile).engine.ptr,
+        astrai::tma_load<kRank3B>(tma.map_b, bar,
+                                  ring_b.engine.ptr + (size_t)slot * B::Ring::Layout::kStageChunks *
+                                                          (16 / (int)sizeof(ElemB)),
                                   x * (int)sizeof(ElemB), (int)(block_n * kBlockN), tma.z);
     }
 
@@ -152,10 +158,10 @@ template <typename Policy> struct GemmCollectiveMainloop {
     template <bool kRank3A = false, bool kRank3B = false>
     DEVICE_FORCEINLINE void prologue(const GemmTmaContext<kRank3A, kRank3B>& tma = {}) const {
         if constexpr (kUseTma) {
-            if (tid == 0) {
+            if ((tid >> 5) == 0 && astrai::elect_one_sync()) {
 #pragma unroll
                 for (int stage = 0; stage < kStages; ++stage) {
-                    if (stage < tile_count) tma_issue_stage(tma, stage);
+                    if (stage < tile_count) tma_issue_stage(tma, stage, stage, false, 0u);
                 }
             }
         } else {
@@ -183,11 +189,12 @@ template <typename Policy> struct GemmCollectiveMainloop {
               bool kTma = false,
               bool kRank3A = false,
               bool kRank3B = false,
-              bool kMxScale = false>
+              bool kMxInterior = false>
     DEVICE_FORCEINLINE void run_loop(AccTensor& acc,
                                      const GemmTmaContext<kRank3A, kRank3B>& tma = {}) const {
         const astrai::PipelineSync<kStages> pipe;
         const int lane = tid & 31;
+        const int warp_id = tid >> 5;
         /* Carry staged load and read pointers across k tiles. */
         typename A::template Prefetch<!kTma> carry_a(ring_a, a, a_ld, block_m * kBlockM, tid,
                                                      kStages);
@@ -195,19 +202,85 @@ template <typename Policy> struct GemmCollectiveMainloop {
                                                      kStages);
         typename A::RegisterCarry sync_a;
         typename B::RegisterCarry sync_b;
-        const unsigned a_rd0 =
-            __cvta_generic_to_shared(ring_a.engine.ptr) +
-            (A::kPacked ? a_pack_lane_off(lane)
-                        : (A::kTranspose ? a_trans_lane_off(lane) : a_lane_off(lane)));
-        const unsigned b_rd0 =
+        unsigned a_rd = __cvta_generic_to_shared(ring_a.engine.ptr) +
+                        (A::kPacked ? a_pack_lane_off(lane)
+                                    : (A::kTranspose ? a_trans_lane_off(lane) : a_lane_off(lane)));
+        unsigned b_rd =
             __cvta_generic_to_shared(ring_b.engine.ptr) +
             (B::kPacked ? b_pack_lane_off(lane)
                         : (B::kTranspose ? b_trans_lane_off(lane)
                                          : (kPairB ? b4_lane_off(lane) : b_lane_off(lane))));
-        const unsigned a_rd_end = a_rd0 + (unsigned)(A::kDepth * A::kStageBytes);
-        const unsigned b_rd_end = b_rd0 + (unsigned)(B::kDepth * B::kStageBytes);
-        unsigned a_rd = a_rd0, b_rd = b_rd0;
+        const unsigned a_rd_end = a_rd + (unsigned)(A::kDepth * A::kStageBytes);
+        const unsigned b_rd_end = b_rd + (unsigned)(B::kDepth * B::kStageBytes);
+        int cur_slot = 0;
+        uint32_t cur_phase = 0u;
+        int prod_slot = kStages;
+        uint32_t prod_empty_phase = 0u;
+        bool prod_wait_empty = false;
+
+        const int mx_group = lane >> 2;
+        const int mx_tidg = lane & 3;
+        const bool a_mx_lane = mx_tidg < 2;
+        const bool b_mx_lane = mx_tidg == 0;
+        const int64_t a_mx_row0 = block_m * kBlockM + a_row0 + mx_group + (mx_tidg & 1) * 8;
+        const int64_t b_mx_col0 = block_n * kBlockN + b_row0 + mx_group;
+        const int64_t kblk_init = tile_begin * kSegs;
+        const int64_t a_mx_step = int64_t(16) * a_mx_ld;
+        const int64_t b_mx_step = int64_t(8) * b_mx_ld;
+        const uint8_t* a_mx_cur = kMxScale ? (a_mx + a_mx_row0 * a_mx_ld + kblk_init) : nullptr;
+        const uint8_t* b_mx_cur = kMxScale ? (b_mx + b_mx_col0 * b_mx_ld + kblk_init) : nullptr;
+        unsigned sfa_pack[kMxScale ? kMt : 1];
+        unsigned sfb_pack[kMxScale ? kNt : 1];
+
+        /*
+         * Prime tile 0's UE8M0 block scales before entering the loop so global
+         * L1/L2 latency overlaps the initial TMA/cp.async stage fill. Inside the
+         * loop, dead scale registers are overwritten in-place during the last
+         * k_seg of the preceding tile (zero extra registers, single predicated LDG).
+         */
+        if constexpr (kMxScale && kMxInterior) {
+            if (tile_count > 0) {
+                if (a_mx_lane) {
+#pragma unroll
+                    for (int mt = 0; mt < kMt; ++mt)
+                        sfa_pack[mt] = load_mx_interior(a_mx_cur + int64_t(mt) * a_mx_step);
+                }
+                if (b_mx_lane) {
+#pragma unroll
+                    for (int nt = 0; nt < kNt; ++nt)
+                        sfb_pack[nt] = load_mx_interior(b_mx_cur + int64_t(nt) * b_mx_step);
+                }
+                constexpr int kStride = kSegs == 2 ? 4 : kSegs;
+                a_mx_cur += kStride;
+                b_mx_cur += kStride;
+            }
+        }
+
         for (int64_t tile_index = 0; tile_index < tile_count; ++tile_index) {
+            if constexpr (kMxScale && !kMxInterior) {
+                const int64_t kblk = kblk_init + tile_index * kSegs;
+                const int64_t rem_a = a_mx_ld - kblk;
+                const int64_t rem_b = b_mx_ld - kblk;
+#pragma unroll
+                for (int mt = 0; mt < kMt; ++mt) {
+                    if (a_mx_lane && a_mx_row0 + mt * 16 < m) {
+                        sfa_pack[mt] = load_mx_tail(a_mx_cur + int64_t(mt) * a_mx_step, rem_a);
+                    } else {
+                        sfa_pack[mt] = 0x7f7f7f7fu;
+                    }
+                }
+#pragma unroll
+                for (int nt = 0; nt < kNt; ++nt) {
+                    if (b_mx_lane && b_mx_col0 + nt * 8 < n) {
+                        sfb_pack[nt] = load_mx_tail(b_mx_cur + int64_t(nt) * b_mx_step, rem_b);
+                    } else {
+                        sfb_pack[nt] = 0x7f7f7f7fu;
+                    }
+                }
+                a_mx_cur += kSegs;
+                b_mx_cur += kSegs;
+            }
+
             /*
              * Steady state: exactly kStages-1 younger groups in flight when
              * this fires; the tail's unconditional empty commits keep it true.
@@ -215,8 +288,7 @@ template <typename Policy> struct GemmCollectiveMainloop {
             const bool prefetch = tile_index + kStages < tile_count;
             /* TMA waits full slots; cp.async joins the CTA before slot reuse. */
             if constexpr (kTma) {
-                astrai::mbarrier_wait_parity(tma.full((int)(tile_index % A::kDepth)),
-                                             static_cast<uint32_t>((tile_index / A::kDepth) & 1));
+                astrai::mbarrier_wait_parity(tma.full(cur_slot), cur_phase);
             } else {
                 pipe.consumer_wait();
             }
@@ -228,8 +300,29 @@ template <typename Policy> struct GemmCollectiveMainloop {
              * phase, so global latency overlaps tensor-pipe work).
              */
             if constexpr (kTma) {
-                if (prefetch && tid == 0) tma_issue_stage(tma, (int)(tile_index + kStages));
+                if (prefetch && warp_id == 0 && astrai::elect_one_sync()) {
+                    tma_issue_stage(tma, (int)(tile_index + kStages), prod_slot, prod_wait_empty,
+                                    prod_empty_phase);
+                    if (++prod_slot == A::kDepth) {
+                        prod_slot = 0;
+                        if (prod_wait_empty)
+                            prod_empty_phase ^= 1u;
+                        else
+                            prod_wait_empty = true;
+                    }
+                }
             } else if (prefetch) {
+                /*
+                 * Slot (tile_index + kStages) % kDepth was released before this
+                 * tile's consumer_wait() __syncthreads(), so generic cp.async
+                 * copies and 8-bit crosswise LDG.128 runs both fire before MMA
+                 * to maximize global-memory latency overlap.
+                 */
+                if constexpr (!kInterior) {
+                    copy_async(astrai::stage_of(ring_a, tile_index + kStages),
+                               astrai::stage_of(ring_b, tile_index + kStages),
+                               (tile_begin + tile_index + kStages) * kTile);
+                }
                 if constexpr (A::kRegisterLoad)
                     sync_a.issue(a, m, k, a_ld, tid, (tile_begin + tile_index + kStages) * kTile,
                                  block_m * kBlockM);
@@ -255,95 +348,111 @@ template <typename Policy> struct GemmCollectiveMainloop {
                                                          : (b_addr ^ (unsigned)(s * kSegXorB));
             }
 
-            unsigned sfa_tile[kMxScale ? kMt : 1][kMxScale ? kSegs : 1];
-            unsigned sfb_tile[kMxScale ? kNt : 1][kMxScale ? kSegs : 1];
-            if constexpr (kMxScale) {
-                const int mx_group = lane >> 2;
-                const int mx_tidg = lane & 3;
-                const int64_t kblk0 = (tile_begin + tile_index) * kSegs;
-#pragma unroll
-                for (int mt = 0; mt < kMt; ++mt) {
-                    const int64_t row =
-                        block_m * kBlockM + a_row0 + mt * 16 + mx_group + (mx_tidg & 1) * 8;
-                    const uint8_t* a_row_ptr = (row < m) ? (a_mx + row * a_mx_ld + kblk0) : nullptr;
-#pragma unroll
-                    for (int s = 0; s < kSegs; ++s)
-                        sfa_tile[mt][s] = (a_row_ptr && (kblk0 + s) < a_mx_ld)
-                                              ? static_cast<unsigned>(a_row_ptr[s])
-                                              : 127u;
-                }
-#pragma unroll
-                for (int nt = 0; nt < kNt; ++nt) {
-                    const int64_t col = block_n * kBlockN + b_row0 + nt * 8 + mx_group;
-                    const uint8_t* b_col_ptr = (col < n) ? (b_mx + col * b_mx_ld + kblk0) : nullptr;
-#pragma unroll
-                    for (int s = 0; s < kSegs; ++s)
-                        sfb_tile[nt][s] = (b_col_ptr && (kblk0 + s) < b_mx_ld)
-                                              ? static_cast<unsigned>(b_col_ptr[s])
-                                              : 127u;
-                }
-            }
-
-            /* Prefetch B fragments by K segment and pair adjacent N cells where valid. */
+            /* Prefetch B fragments by K segment and double-buffer A across k_seg. */
             typename MmaOp::BFrag b_frag[2][kNt];
             BFragPair b_frag4[2][kNt / 2];
-            /*
-             * Staged tensor hoisted out of the k_seg/mt loops: the slot pick
-             * is a modulo and regressed the dequant readers' register budget.
-             */
-            const auto b_tile = astrai::stage_of(ring_b, tile_index);
+            typename MmaOp::AFrag a_frag[kDequantA ? kMt : 2];
+            typename B::Tile b_tile{nullptr};
+            if constexpr (kDequantB) b_tile = astrai::stage_of(ring_b, tile_index);
             load_b_frags_at(b_frag[0], b_frag4[0], b_tile, 0, b_seg[0], lane);
-#pragma unroll
-            for (int k_seg = 0; k_seg < kSegs; ++k_seg) {
-                const int bcur = k_seg & 1, bnext = bcur ^ 1;
-                if (k_seg + 1 < kSegs)
+            if constexpr (!kDequantA) load_a_smem(a_frag[0], a_seg[0], 0);
+            const bool mx_next = kMxScale && kMxInterior && (tile_index + 1 < tile_count) &&
+                                 (kSegs != 2 || (tile_index & 1) == 1);
+            const bool mx_load_a = a_mx_lane && mx_next;
+            const bool mx_load_b = b_mx_lane && mx_next;
+            static_for<kSegs>([&](auto k_seg_c) {
+                constexpr int k_seg = k_seg_c.value;
+                constexpr int bcur = k_seg & 1, bnext = bcur ^ 1;
+                if constexpr (k_seg + 1 < kSegs)
                     load_b_frags_at(b_frag[bnext], b_frag4[bnext], b_tile, k_seg + 1,
                                     b_seg[k_seg + 1], lane);
-                /* Load the next A fragment ahead; dequantized A needs all row fragments first. */
-                typename MmaOp::AFrag a_frag[kMt + 1];
                 if constexpr (kDequantA) {
                     const auto a_tile = astrai::stage_of(ring_a, tile_index);
 #pragma unroll
                     for (int mt = 0; mt < kMt; ++mt)
                         load_a_frags_at(a_frag[mt], a_tile, k_seg, mt, lane);
-                } else {
-                    load_a_smem(a_frag[0], a_seg[k_seg], 0);
                 }
-#pragma unroll
-                for (int mt = 0; mt < kMt; ++mt) {
+                static_for<kMt>([&](auto mt_c) {
+                    constexpr int mt = mt_c.value;
+                    constexpr int a_slot = kDequantA ? mt : ((k_seg * kMt + mt) & 1);
+                    constexpr int a_next = a_slot ^ 1;
                     if constexpr (!kDequantA) {
-                        if (mt + 1 < kMt) load_a_smem(a_frag[mt + 1], a_seg[k_seg], mt + 1);
+                        if constexpr (mt + 1 < kMt)
+                            load_a_smem(a_frag[a_next], a_seg[k_seg], mt + 1);
+                        else if constexpr (k_seg + 1 < kSegs)
+                            load_a_smem(a_frag[a_next], a_seg[k_seg + 1], 0);
                     }
-#pragma unroll
-                    for (int nt = 0; nt < kNt; ++nt) {
+                    static_for<kNt>([&](auto nt_c) {
+                        constexpr int nt = nt_c.value;
                         const auto& bf = pick_b_frag(b_frag[bcur], b_frag4[bcur], nt);
                         if constexpr (kMxScale) {
-                            MmaOp::fma(*acc(mt, nt), a_frag[mt], bf, *acc(mt, nt),
-                                       sfa_tile[mt][k_seg], sfb_tile[nt][k_seg]);
+                            MmaOp::fma(*acc(mt, nt), a_frag[a_slot], bf, *acc(mt, nt), sfa_pack[mt],
+                                       sfb_pack[nt], k_seg_c);
                         } else {
-                            MmaOp::fma(*acc(mt, nt), a_frag[mt], bf, *acc(mt, nt));
+                            MmaOp::fma(*acc(mt, nt), a_frag[a_slot], bf, *acc(mt, nt));
                         }
+                        if constexpr (kMxScale && kMxInterior && k_seg == kSegs - 1 &&
+                                      mt == kMt - 1) {
+                            if (mx_load_b)
+                                sfb_pack[nt] = load_mx_interior(b_mx_cur + int64_t(nt) * b_mx_step);
+                        }
+                        /*
+                         * Early TMA consumer release: once the final SMEM fragments
+                         * are consumed by MMA (guaranteed landed in registers by the
+                         * hardware scoreboard), 1 elected lane per warp arrives on
+                         * empty[cur_slot] while the remaining MMAs execute.
+                         */
+                        if constexpr (kTma && k_seg == kSegs - 1 && mt == kMt - 1 &&
+                                      nt == (kMt > 1 ? 0 : kNt - 1)) {
+                            __syncwarp();
+                            if (astrai::elect_one_sync())
+                                astrai::mbarrier_arrive(tma.empty(cur_slot));
+                        }
+                    });
+                    if constexpr (kMxScale && kMxInterior && k_seg == kSegs - 1) {
+                        if (mx_load_a)
+                            sfa_pack[mt] = load_mx_interior(a_mx_cur + int64_t(mt) * a_mx_step);
                     }
-                }
+                    if constexpr (kInterior && !kTma && kSegs == 1 && mt == 0) {
+                        carry_a.emit(prefetch);
+                        carry_b.emit(prefetch);
+                    }
+                });
                 /*
-                 * Next tile's LDGSTS chunks inside the MMA phase: A's after the
-                 * first k_seg's MMA batch, B's after the last.
+                 * Next tile's LDGSTS chunks inside the MMA phase: space A and B
+                 * across k_seg boundaries so LDGSTS never stalls initial LDSM->MMA
+                 * issue while still hiding global latency behind trailing MMAs.
                  */
-                if constexpr (kInterior && !kTma) {
-                    if (k_seg == 0) carry_a.emit(prefetch);
-                    if (k_seg == kSegs - 1) carry_b.emit(prefetch);
+                if constexpr (kInterior && !kTma && kSegs > 1) {
+                    if constexpr (k_seg == 0) carry_a.emit(prefetch);
+                    if constexpr (k_seg == (kSegs > 2 ? kSegs - 2 : kSegs - 1))
+                        carry_b.emit(prefetch);
+                }
+            });
+            if constexpr (kMxScale && kMxInterior) {
+                if constexpr (kSegs == 2) {
+                    if ((tile_index & 1) == 0) {
+#pragma unroll
+                        for (int mt = 0; mt < kMt; ++mt)
+                            sfa_pack[mt] >>= 16;
+#pragma unroll
+                        for (int nt = 0; nt < kNt; ++nt)
+                            sfb_pack[nt] >>= 16;
+                    } else {
+                        a_mx_cur += 4;
+                        b_mx_cur += 4;
+                    }
+                } else {
+                    a_mx_cur += kSegs;
+                    b_mx_cur += kSegs;
                 }
             }
             /*
-             * Generic loop (no interleaved prefetch): the next tile's
-             * predicated loads run after the MMA phase — congruous cp.async
-             * chunks, 8-bit crosswise transpose + STS of the issued runs.
+             * Generic loop: commit 8-bit crosswise transpose + STS after the MMA
+             * phase (their LDG.128 runs and any congruous cp.async fired above).
              */
             if constexpr (!kInterior && !kTma) {
                 if (prefetch) {
-                    copy_async(astrai::stage_of(ring_a, tile_index + kStages),
-                               astrai::stage_of(ring_b, tile_index + kStages),
-                               (tile_begin + tile_index + kStages) * kTile);
                     if constexpr (A::kRegisterLoad)
                         sync_a.commit(astrai::stage_of(ring_a, tile_index + kStages), a, m, k, a_ld,
                                       tid, (tile_begin + tile_index + kStages) * kTile,
@@ -359,15 +468,16 @@ template <typename Policy> struct GemmCollectiveMainloop {
              * so the fixed wait stays correct. TMA commits via tma_issue_stage.
              */
             if constexpr (!kTma) pipe.producer_commit();
-            /*
-             * TMA consumer release: this thread's reads are done; the empty
-             * barrier trips once every thread arrives, gating the overwrite.
-             */
-            if constexpr (kTma) astrai::mbarrier_arrive(tma.empty((int)(tile_index % A::kDepth)));
+            if constexpr (kTma) {
+                if (++cur_slot == A::kDepth) {
+                    cur_slot = 0;
+                    cur_phase ^= 1u;
+                }
+            }
             a_rd += (unsigned)A::kStageBytes;
-            if (a_rd == a_rd_end) a_rd = a_rd0;
+            if (a_rd == a_rd_end) a_rd -= (unsigned)(A::kDepth * A::kStageBytes);
             b_rd += (unsigned)B::kStageBytes;
-            if (b_rd == b_rd_end) b_rd = b_rd0;
+            if (b_rd == b_rd_end) b_rd -= (unsigned)(B::kDepth * B::kStageBytes);
             if constexpr (kInterior && !kTma) {
                 carry_a.advance();
                 carry_b.advance();
@@ -375,31 +485,68 @@ template <typename Policy> struct GemmCollectiveMainloop {
         }
     }
 
-    template <bool kMxScale, bool kRank3A, bool kRank3B>
+    template <bool kMxInterior, bool kRank3A, bool kRank3B>
     DEVICE_FORCEINLINE void dispatch_loop(AccTensor& acc,
                                           const GemmTmaContext<kRank3A, kRank3B>& tma) const {
         if constexpr (kUseTma) {
-            run_loop<false, true, kRank3A, kRank3B, kMxScale>(acc, tma);
+            run_loop<false, true, kRank3A, kRank3B, kMxInterior>(acc, tma);
         } else if (use_interior_copy) {
-            run_loop<true, false, false, false, kMxScale>(acc);
+            run_loop<true, false, false, false, kMxInterior>(acc);
         } else {
-            run_loop<false, false, false, false, kMxScale>(acc);
+            run_loop<false, false, false, false, kMxInterior>(acc);
         }
     }
 
     template <bool kRank3A = false, bool kRank3B = false>
     DEVICE_FORCEINLINE void accumulate(AccTensor& acc,
                                        const GemmTmaContext<kRank3A, kRank3B>& tma = {}) const {
-        if constexpr (Traits::kMxCell) {
-            if (a_mx != nullptr && b_mx != nullptr) {
+        if constexpr (Traits::kMxCell && kMxScale) {
+            constexpr int kAlign = kSegs == 2 ? 4 : kSegs;
+            const bool mx_interior =
+                (block_m * kBlockM + kBlockM <= m) && (block_n * kBlockN + kBlockN <= n) &&
+                ((tile_begin + tile_count) * kSegs <= a_mx_ld) &&
+                ((tile_begin + tile_count) * kSegs <= b_mx_ld) &&
+                (kSegs != 2 || ((tile_begin & 1) == 0 && (tile_count & 1) == 0)) &&
+                ((a_mx_ld & (kAlign - 1)) == 0) && ((b_mx_ld & (kAlign - 1)) == 0) &&
+                ((reinterpret_cast<uintptr_t>(a_mx) & (kAlign - 1)) == 0) &&
+                ((reinterpret_cast<uintptr_t>(b_mx) & (kAlign - 1)) == 0);
+            if (mx_interior) {
                 dispatch_loop<true>(acc, tma);
-                return;
+            } else {
+                dispatch_loop<false>(acc, tma);
             }
+        } else {
+            dispatch_loop<false>(acc, tma);
         }
-        dispatch_loop<false>(acc, tma);
     }
 
   private:
+    template <int N, typename Fn> static DEVICE_FORCEINLINE void static_for(Fn&& fn) {
+        [&]<int... Is>(std::integer_sequence<int, Is...>) {
+            (fn(std::integral_constant<int, Is>{}), ...);
+        }(std::make_integer_sequence<int, N>{});
+    }
+
+    static DEVICE_FORCEINLINE unsigned load_mx_interior(const uint8_t* ptr) {
+        if constexpr (kSegs == 2 || kSegs == 4) {
+            return __ldg(reinterpret_cast<const uint32_t*>(ptr));
+        } else {
+            return static_cast<unsigned>(__ldg(ptr));
+        }
+    }
+
+    static DEVICE_FORCEINLINE unsigned load_mx_tail(const uint8_t* ptr, int64_t rem) {
+        unsigned packed = 0x7f7f7f7fu;
+#pragma unroll
+        for (int s = 0; s < kSegs; ++s) {
+            if (s < rem) {
+                const unsigned b = static_cast<unsigned>(__ldg(ptr + s));
+                packed = (packed & ~(0xffu << (s * 8))) | (b << (s * 8));
+            }
+        }
+        return packed;
+    }
+
     static DEVICE_FORCEINLINE int64_t split_k_begin(int64_t k, int split_id, int split_k) {
         if (split_k <= 1) return 0;
         constexpr int kAlign = kTile > 64 ? kTile : 64;
@@ -474,14 +621,14 @@ template <typename Policy> struct GemmCollectiveMainloop {
         return canonical_lane_off<typename B::Canonical, ElemB>(b_row0 + (lane & 7),
                                                                 (lane >> 3) & 1, lane);
     }
-    /* Paired B x4 needs a positive swizzle row shift; K=128 byte tiles use x2. */
+    /* Paired B x4 works across all 32B/64B/128B canonical swizzles (row+8 preserves row & 7). */
     static constexpr unsigned kMtStep = 16u * kTile * sizeof(ElemA); // m-tile row step
     static constexpr unsigned kNtStep = 8u * kTile * sizeof(ElemB);  // n-tile row step
     static constexpr unsigned kSegXorA = (unsigned)Traits::kMmaK * sizeof(ElemA);
     static constexpr unsigned kSegXorB = (unsigned)Traits::kMmaK * sizeof(ElemB);
-    static constexpr bool kPairB = !kDequantB && !B::kPacked && B::Canonical::kRowShift > 0;
-    static_assert(!kPairB || kTile * sizeof(ElemB) <= 64,
-                  "paired B x4 is unsupported for the kTile=128 byte layout");
+    static constexpr bool kPairB = !kDequantB && !B::kPacked && !B::kTranspose && (kNt % 2 == 0);
+    static_assert(!kPairB || kTile * sizeof(ElemB) <= 128,
+                  "paired B x4 requires canonical swizzle span <= 128 bytes");
     static_assert(!kPairB || kNt % 2 == 0, "B pairing needs even kNt");
     static_assert(!kPairB || !B::kTranspose, "2-byte crosswise B never pairs (chunk budget)");
     static constexpr unsigned kPairStep = 16u * kTile * sizeof(ElemB); // nt-pair row step

@@ -45,12 +45,20 @@ inline RecipeCost recipe_cost(CostModel model,
     const int operand_row_bytes = r.bm * q.ba + r.bn * q.bb;
 
     if (model == CostModel::kTraffic) {
+        const double mma = 64.0 * steps * (r.k_tile / q.mma_k) * (r.bm / 16) * (r.bn / 8);
+        const double ctas_per_sm = std::ceil(blocks / static_cast<double>(q.dev.sms));
+
         if (!q.tma) {
-            // cp.async copies complete K tiles. Ring size bounds concurrent CTAs.
-            const int slots_per_sm = q.dev.smem_per_sm / r.smem;
-            const double waves =
-                std::ceil(blocks / (static_cast<double>(q.dev.sms) * slots_per_sm));
-            const double work = (steps * r.k_tile * operand_row_bytes + output_bytes) * waves;
+            // Roofline work on the busiest SM using actual bounded residency (not raw smem
+            // ratio) so small tiles cannot claim impossible concurrency, while 2-CTA/SM
+            // occupancy still gets a latency-hiding bonus when the grid fills SMs.
+            const double traffic = 0.75 * (steps * r.k_tile * operand_row_bytes + output_bytes);
+            const double cta_work = std::max(traffic, mma);
+            const double active_res = std::min(static_cast<double>(resident_ctas),
+                                               blocks / static_cast<double>(q.dev.sms));
+            const double occ_bonus = active_res >= 1.5 ? 1.15 : 1.0;
+            const double k_tiebreak = 1.0 + 0.01 * (64.0 / r.k_tile);
+            const double work = cta_work * ctas_per_sm * k_tiebreak / occ_bonus;
 
             // Extra prefetch only breaks ties on long, single-wave BF16 crosswise grids.
             constexpr int kMinPrefetchTiles = 16;
@@ -64,15 +72,14 @@ inline RecipeCost recipe_cost(CostModel model,
             return {work, prefer_prefetch ? r.k_stages : 0};
         }
 
-        // TMA overlaps copies and MMA. These fitted weights are in equivalent bytes.
-        const double cells = static_cast<double>(r.bm) * r.bn;
-        const double loop = q.ba == 1 && q.bb == 1 ? 0.0 : 8.0 * cells * steps;
-        const double memory = static_cast<double>(q.k) * operand_row_bytes + output_bytes + loop;
-        const double mma = 64.0 * steps * (r.k_tile / q.mma_k) * (r.bm / 16) * (r.bn / 8);
-        const double waves = std::ceil(blocks / (static_cast<double>(q.dev.sms) * resident_ctas));
-        const double weight =
-            q.ba == 2 && q.bb == 2 ? waves * resident_ctas : std::ceil(blocks / q.dev.sms);
-        return {std::max(memory, mma) * weight};
+        // TMA overlaps copies and MMA with minimal per-step loop overhead (warp-level
+        // mbarriers + elect.sync). Pricing by ctas_per_sm captures partial tail waves:
+        // BF16 avoids 170-SM wave quantization via 128x64, while MXFP8's scale-perimeter
+        // factor steers saturated grids to the 8-warp 128x256 tile.
+        const double traffic_scale = q.mx_scale ? 1.5 : (q.ba == 2 && q.bb == 2 ? 0.69 : 1.0);
+        const double memory =
+            traffic_scale * static_cast<double>(q.k) * operand_row_bytes + output_bytes;
+        return {std::max(memory, mma) * ctas_per_sm};
     }
 
     // Geometry mode ranks five work estimates in log space using actual CTA residency.

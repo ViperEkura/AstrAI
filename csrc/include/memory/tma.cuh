@@ -243,13 +243,13 @@ inline bool tma_encode(const TmaMapSpec& s, CUtensorMap* map) {
     const cuuint32_t box[3] = {s.box0, s.box1, 1};
     const cuuint32_t elem_strides[3] = {1, 1, 1};
     /*
-     * This encoder accepts only 64B and 128B swizzles. Reject narrower layouts:
-     * SWIZZLE_NONE would conflict with their XOR map and silently reorder
-     * fragments, so the caller must fall back to the cp.async twin.
+     * Accept all three hardware TMA swizzle widths: 32B (bits=1), 64B (bits=2),
+     * and 128B (bits=3). Reject unsupported widths so the caller falls back.
      */
-    if (s.swizzle_bits != 3 && s.swizzle_bits != 2) return false;
-    const CUtensorMapSwizzle swz =
-        s.swizzle_bits == 3 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B;
+    if (s.swizzle_bits < 1 || s.swizzle_bits > 3) return false;
+    const CUtensorMapSwizzle swz = s.swizzle_bits == 3   ? CU_TENSOR_MAP_SWIZZLE_128B
+                                   : s.swizzle_bits == 2 ? CU_TENSOR_MAP_SWIZZLE_64B
+                                                         : CU_TENSOR_MAP_SWIZZLE_32B;
     /* The box's inner extent must equal the full swizzle span (16B << bits). */
     if (s.box0 != (16u << s.swizzle_bits)) return false;
     const CUresult r =

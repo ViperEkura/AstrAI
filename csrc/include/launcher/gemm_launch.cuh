@@ -65,8 +65,15 @@ template <typename Policy> void launch_policy(GemmParams p, cudaStream_t stream)
     dim3 grid = gemm_grid<Traits>(p);
     log_gemm_plan(p, grid, Traits::kBlockM, Traits::kBlockN, Traits::kStages, Policy::kSmemBytes,
                   /*tma=*/false, Traits::kMxCell);
-    launch_with_smem<gemm_kernel<Policy>>(Policy::kSmemBytes, grid, dim3(Traits::kCtaThreads),
-                                          stream, p);
+    if constexpr (Traits::kMxCell) {
+        if (p.a_mx_scale != nullptr && p.b_mx_scale != nullptr) {
+            launch_with_smem<gemm_kernel<Policy, true>>(Policy::kSmemBytes, grid,
+                                                        dim3(Traits::kCtaThreads), stream, p);
+            return;
+        }
+    }
+    launch_with_smem<gemm_kernel<Policy, false>>(Policy::kSmemBytes, grid,
+                                                 dim3(Traits::kCtaThreads), stream, p);
 }
 
 /*
@@ -143,7 +150,17 @@ bool launch_policy_tma(const GemmParams& p, cudaStream_t stream, int smem_max = 
      * compiles away.
      */
     auto launch_rank = [&](auto rank3a, auto rank3b) {
-        launch_with_smem<gemm_kernel_tma<Policy, decltype(rank3a)::value, decltype(rank3b)::value>>(
+        if constexpr (Traits::kMxCell) {
+            if (p.a_mx_scale != nullptr && p.b_mx_scale != nullptr) {
+                launch_with_smem<gemm_kernel_tma<Policy, decltype(rank3a)::value,
+                                                 decltype(rank3b)::value, true>>(
+                    Policy::kSmemBytes, grid, dim3(Traits::kCtaThreads), stream, p,
+                    TmaMapParam::from(ma), TmaMapParam::from(mb));
+                return;
+            }
+        }
+        launch_with_smem<
+            gemm_kernel_tma<Policy, decltype(rank3a)::value, decltype(rank3b)::value, false>>(
             Policy::kSmemBytes, grid, dim3(Traits::kCtaThreads), stream, p, TmaMapParam::from(ma),
             TmaMapParam::from(mb));
     };
@@ -155,8 +172,9 @@ bool launch_policy_tma(const GemmParams& p, cudaStream_t stream, int smem_max = 
 template <typename OutT = __nv_bfloat16>
 inline void launch_split_k_reduce(const GemmParams& p, cudaStream_t stream) {
     const int64_t mn = int64_t(p.m) * p.n;
+    const int64_t vec_mn = (mn + 3) / 4;
     constexpr int kThreads = 256;
-    const dim3 grid(static_cast<unsigned>((mn + kThreads - 1) / kThreads),
+    const dim3 grid(static_cast<unsigned>((vec_mn + kThreads - 1) / kThreads),
                     static_cast<unsigned>(p.batch));
     split_k_reduce_kernel<OutT><<<grid, kThreads, 0, stream>>>(
         p.split_k_buf, reinterpret_cast<const __nv_bfloat16*>(p.bias_ptr),

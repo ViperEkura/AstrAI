@@ -156,7 +156,7 @@ constexpr bool tile_ok() {
      * fragment array is declared unconditionally, so even where the pairing
      * is off a warp tile must span at least two n8 cells to instantiate.
      */
-    constexpr bool kPairB = !gemm_mma_traits<EA, EB>::kDequantB && KK * (int)sizeof(EB) / 16 <= 4;
+    constexpr bool kPairB = !gemm_mma_traits<EA, EB>::kDequantB && KK * (int)sizeof(EB) <= 128;
     /*
      * Warp count per CTA is pinned to 4 or 8 (128/256 threads): the band
      * every production tile except the 16-warp manifest entries sits in

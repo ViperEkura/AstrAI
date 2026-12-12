@@ -153,12 +153,13 @@ template <bool kAsync, typename RingT, int kThreads, bool kTrans = false> struct
     // Carried state is in BYTES: both pointers advance by the stage stride.
     static constexpr int kK = kTrans ? SmemLayout::kRows : SmemLayout::kChunks * Map::kChunkElems;
     static constexpr unsigned kKBytes = (unsigned)kK * sizeof(ElemT);
+    static constexpr bool kAllActive = Map::kTotal >= kThreads;
+    struct Empty {};
     unsigned wr = 0;           // current stage's swizzled destination offset
-    unsigned wr0 = 0;          // slot-0 wrap base
     unsigned wrEnd = 0;        // one-past-the-ring sentinel
     const char* src = nullptr; // current tile's global source bytes
-    int64_t srcStep = 0;       // per-tile source advance (bytes)
-    bool active = true;        // false: bus under-subscribed, no chunks
+    std::conditional_t<kTrans, int64_t, Empty> srcStep{};
+    std::conditional_t<kAllActive, Empty, bool> active{};
 
     DEVICE_FORCEINLINE PrefetchCarry(const RingT& ring,
                                      const ElemT* operand,
@@ -168,12 +169,13 @@ template <bool kAsync, typename RingT, int kThreads, bool kTrans = false> struct
                                      int firstTile) {
         if constexpr (kAsync) {
             const auto slice = Map::get_slice(tid);
-            active = slice.active();
+            const bool is_active = kAllActive ? true : slice.active();
+            if constexpr (!kAllActive) active = is_active;
             /*
              * An inactive thread's (r, c0) maps to no staged chunk; the carried
              * offsets are computed at a clamped r and never dereferenced.
              */
-            const int r = active ? slice.row() : 0;
+            const int r = is_active ? slice.row() : 0;
             const int c0 = slice.column();
             const auto stage = astrai::stage_of(ring, firstTile);
             const unsigned laneOff =
@@ -181,7 +183,6 @@ template <bool kAsync, typename RingT, int kThreads, bool kTrans = false> struct
             const unsigned base = __cvta_generic_to_shared(ring.engine.ptr) + laneOff;
             wr = base + (unsigned)((int64_t)(firstTile % RingT::Layout::kSlots) *
                                    RingT::Layout::kStageBytes);
-            wr0 = base;
             wrEnd = base + (unsigned)RingT::Layout::kTotalBytes;
             if constexpr (kTrans) {
                 src = reinterpret_cast<const char*>(operand + ((int64_t)firstTile * kK + r) * ld +
@@ -190,7 +191,6 @@ template <bool kAsync, typename RingT, int kThreads, bool kTrans = false> struct
             } else {
                 src = reinterpret_cast<const char*>(operand + (blockRow + r) * ld + c0) +
                       (int64_t)firstTile * kKBytes;
-                srcStep = kKBytes; // k advances the contiguous columns
             }
         }
     }
@@ -202,7 +202,9 @@ template <bool kAsync, typename RingT, int kThreads, bool kTrans = false> struct
      */
     DEVICE_FORCEINLINE void emit(bool pf) const {
         if constexpr (kAsync) {
-            if (!active) return;
+            if constexpr (!kAllActive) {
+                if (!active) return;
+            }
 #pragma unroll
             for (int j = 0; j < Map::kPerThread; ++j)
                 astrai::cp_async<16>(wr ^ (unsigned)(j << 4), src + j * 16, pf ? 16 : 0);
@@ -212,8 +214,11 @@ template <bool kAsync, typename RingT, int kThreads, bool kTrans = false> struct
     DEVICE_FORCEINLINE void advance() {
         if constexpr (kAsync) {
             wr += (unsigned)RingT::Layout::kStageBytes;
-            if (wr == wrEnd) wr = wr0;
-            src += srcStep;
+            if (wr == wrEnd) wr -= (unsigned)RingT::Layout::kTotalBytes;
+            if constexpr (kTrans)
+                src += srcStep;
+            else
+                src += kKBytes;
         }
     }
 };

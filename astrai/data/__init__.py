@@ -14,6 +14,7 @@ from astrai.data.dataset import (
     load_bin,
     prompt_collate_fn,
     save_bin,
+    seq_collate_fn,
     sft_collate_fn,
 )
 from astrai.data.io import detect_format, iter_json_records, read_jsonl, save_shard
@@ -60,5 +61,6 @@ __all__ = [
     "render_item",
     "save_bin",
     "save_shard",
+    "seq_collate_fn",
     "sft_collate_fn",
 ]

@@ -11,6 +11,7 @@ from astrai.data import (
     dpo_collate_fn,
     grpo_collate_fn,
     prompt_collate_fn,
+    seq_collate_fn,
     sft_collate_fn,
 )
 from astrai.data.dataset.dataset import PromptDataset
@@ -234,7 +235,7 @@ def test_resolve_collate_uses_dataset_class_metadata():
     )
     assert (
         resolve_collate(ComponentSpec(type="packed", params={"train_type": "seq"}))
-        is None
+        is seq_collate_fn
     )
 
 

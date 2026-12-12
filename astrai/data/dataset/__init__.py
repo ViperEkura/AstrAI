@@ -4,6 +4,7 @@ from astrai.data.dataset.collate import (
     dpo_collate_fn,
     grpo_collate_fn,
     prompt_collate_fn,
+    seq_collate_fn,
     sft_collate_fn,
 )
 from astrai.data.dataset.dataset import BaseDataset, DatasetFactory
@@ -30,5 +31,6 @@ __all__ = [
     "load_bin",
     "prompt_collate_fn",
     "save_bin",
+    "seq_collate_fn",
     "sft_collate_fn",
 ]

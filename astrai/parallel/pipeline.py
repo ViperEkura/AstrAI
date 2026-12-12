@@ -3,7 +3,7 @@
 from collections import OrderedDict
 from contextlib import contextmanager
 from functools import partial
-from typing import List
+from typing import List, Optional
 
 import torch
 import torch.distributed as dist
@@ -19,6 +19,11 @@ from astrai.optimization.optimizer.precision import _gather_tensor_tree
 from astrai.parallel.executor.base import BaseExecutor
 from astrai.parallel.executor.gradients import MainGradientAccumulator
 from astrai.parallel.setup import get_current_device
+from astrai.trainer.strategy.ops import (
+    _is_packed,
+    make_cu_seqlens,
+    make_doc_boundary_mask,
+)
 
 
 class DecoderStage(nn.Module):
@@ -67,9 +72,30 @@ class DecoderStage(nn.Module):
             self.lm_head = lm.lm_head
         else:
             self.model.norm = nn.Identity()
+        self._pending_position_ids: Optional[List[Tensor]] = None
 
-    def forward(self, inputs: Tensor) -> Tensor:
-        return self.model(inputs)["hidden_states"]
+    def _supports_varlen(self) -> bool:
+        layer_types = getattr(self.model, "layer_types", None)
+        return layer_types is not None and "gdn" not in layer_types
+
+    def forward(self, inputs: Tensor, position_ids: Optional[Tensor] = None) -> Tensor:
+        if position_ids is None and self._pending_position_ids:
+            position_ids = self._pending_position_ids.pop(0)
+        if position_ids is None:
+            return self.model(inputs)["hidden_states"]
+        input_mask = None
+        cu_seqlens = None
+        if _is_packed(position_ids):
+            if self._supports_varlen():
+                cu_seqlens = make_cu_seqlens(position_ids)
+            else:
+                input_mask = make_doc_boundary_mask(position_ids)
+        return self.model(
+            inputs,
+            input_mask=input_mask,
+            position_ids=position_ids,
+            cu_seqlens=cu_seqlens,
+        )["hidden_states"]
 
 
 def _sequence_loss_sum(
@@ -108,6 +134,7 @@ class PipelineUpdate:
         self.dp = mesh["dp"].get_group()
         self.index = pp.get_local_rank()
         self.last = self.index == pp.size() - 1
+        self.microbatches = microbatches
         self.local_batch = microbatch_size * microbatches
         self.seq_len = seq_len
         self.normalizer = self.local_batch * seq_len
@@ -148,18 +175,33 @@ class PipelineUpdate:
             module, synchronize=lambda: False
         )
 
-    def backward(self, inputs: Tensor, targets: Tensor) -> Tensor:
+    def backward(
+        self,
+        inputs: Tensor,
+        targets: Tensor,
+        position_ids: Optional[Tensor] = None,
+    ) -> Tensor:
         expected = (self.local_batch, self.seq_len)
         if inputs.shape != expected or targets.shape != expected:
             raise ValueError(f"pipeline sequence batches must have shape {expected}")
+        if position_ids is not None and position_ids.shape != expected:
+            raise ValueError(f"pipeline position_ids must have shape {expected}")
         losses = []
         args = (inputs,) if self.index == 0 else ()
-        self.schedule.step(
-            *args,
-            target=targets if self.last else None,
-            losses=losses,
-            return_outputs=False,
+        self.module._pending_position_ids = (
+            list(position_ids.chunk(self.microbatches, dim=0))
+            if position_ids is not None
+            else None
         )
+        try:
+            self.schedule.step(
+                *args,
+                target=targets if self.last else None,
+                losses=losses,
+                return_outputs=False,
+            )
+        finally:
+            self.module._pending_position_ids = None
         if any(p.main_grad is None for p in self.gradients.parameters):
             raise RuntimeError("a pipeline parameter did not receive a gradient")
         size = dist.get_world_size(self.dp)
@@ -253,20 +295,64 @@ class PipelineExecutor(BaseExecutor):
         return stage
 
     def _prepare_window(self, model, chunks):
-        """Pad only dummy rows so every 1F1B stage keeps fixed message shapes."""
+        """Pad sequence length and dummy rows so 1F1B stages keep fixed shapes."""
         device = next(model.parameters()).device
-        inputs = torch.cat([batch["input_ids"][:count] for batch, count in chunks])
-        targets = torch.cat([batch["target_ids"][:count] for batch, count in chunks])
+        has_positions = any("position_ids" in batch for batch, _ in chunks)
+        max_len = max(batch["input_ids"].shape[1] for batch, _ in chunks)
+        if self.pipeline is not None:
+            target_len = self.pipeline.seq_len
+            if max_len > target_len:
+                raise ValueError(
+                    f"pipeline sequence length {max_len} exceeds schedule length {target_len}"
+                )
+        else:
+            window_size = getattr(getattr(self.cfg, "data", None), "window_size", 0)
+            target_len = (
+                max(max_len, window_size) if has_positions and window_size else max_len
+            )
+
+        input_parts, target_parts, pos_parts = [], [], []
+        for batch, count in chunks:
+            x = batch["input_ids"][:count]
+            y = batch["target_ids"][:count]
+            pad_len = target_len - x.shape[1]
+            if pad_len:
+                x = F.pad(x, (0, pad_len))
+                y = F.pad(y, (0, pad_len), value=-100)
+            input_parts.append(x)
+            target_parts.append(y)
+            if has_positions:
+                if "position_ids" in batch:
+                    pos = batch["position_ids"][:count]
+                else:
+                    pos = (
+                        torch.arange(batch["input_ids"].shape[1], device=x.device)
+                        .unsqueeze(0)
+                        .expand(count, -1)
+                    )
+                if pad_len:
+                    pos = F.pad(pos, (0, pad_len))
+                pos_parts.append(pos)
+
+        inputs = torch.cat(input_parts)
+        targets = torch.cat(target_parts)
+        position_ids = torch.cat(pos_parts) if has_positions else None
         local_batch = self.cfg.batch_per_device * self.cfg.grad_accum_steps
         if len(inputs) < local_batch:
             # Keep 1F1B message shapes fixed for partially filled final updates.
             missing = local_batch - len(inputs)
             inputs = F.pad(inputs, (0, 0, 0, missing))
             targets = F.pad(targets, (0, 0, 0, missing), value=-100)
-        return inputs.to(device), targets.to(device)
+            if position_ids is not None:
+                position_ids = F.pad(position_ids, (0, 0, 0, missing))
+        return (
+            inputs.to(device),
+            targets.to(device),
+            position_ids.to(device) if position_ids is not None else None,
+        )
 
     def backward_window(self, model, chunks, window_samples):
-        inputs, targets = self._prepare_window(model, chunks)
+        inputs, targets, position_ids = self._prepare_window(model, chunks)
         if self.pipeline is None:
             self.pipeline = PipelineUpdate(
                 model,
@@ -277,10 +363,11 @@ class PipelineExecutor(BaseExecutor):
                 gradients=self._grad_accumulator,
                 **self.loss_options,
             )
-        self.pipeline.normalizer = (
-            window_samples * inputs.shape[1] / self.topology.dp_size
-        )
-        return self.pipeline.backward(inputs, targets).item()
+        valid_tokens = (targets != -100).sum(dtype=torch.float32)
+        if self.topology.dp_size > 1:
+            dist.all_reduce(valid_tokens, group=self.topology.dp_group)
+        self.pipeline.normalizer = max(valid_tokens.item(), 1.0) / self.topology.dp_size
+        return self.pipeline.backward(inputs, targets, position_ids=position_ids).item()
 
     def clip_grad_norm(self, model, max_norm):
         return self.pipeline.clip_grad_norm(max_norm).item()
@@ -290,17 +377,20 @@ class PipelineExecutor(BaseExecutor):
         rank = self.topology.pp_rank
         param = next(model.parameters())
         targets = batch["target_ids"].to(param.device)
+        position_ids = (
+            batch["position_ids"].to(param.device) if "position_ids" in batch else None
+        )
         if rank == 0:
             inputs = batch["input_ids"].to(param.device)
         else:
             inputs = param.new_empty((*targets.shape, model.model.config.hidden_size))
             dist.recv(inputs, group=pp, group_src=rank - 1)
-        hidden = model(inputs)
+        hidden = model(inputs, position_ids=position_ids)
         last = self.cfg.parallel.pp_size - 1
         if rank == last:
             # Validation is valid before the first training schedule is built.
             loss = _sequence_loss_sum(model, hidden, targets, **self.loss_options)
-            loss = loss / targets.numel()
+            loss = loss / (targets != -100).sum().clamp(min=1)
         else:
             dist.send(hidden.contiguous(), group=pp, group_dst=rank + 1)
             loss = torch.empty((), device=param.device)

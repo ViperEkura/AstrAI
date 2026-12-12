@@ -86,6 +86,7 @@ class TrainContext:
     param_path: Optional[str] = field(default=None)
 
     _stop_event: threading.Event = field(default_factory=threading.Event)
+    _stop_signal: Optional[int] = None
     #: Named cleanup steps, run by the session before any observer writes.
     _shutdown_hooks: Dict[str, Callable[[], None]] = field(default_factory=dict)
 
@@ -114,10 +115,15 @@ class TrainContext:
 
     @property
     def stop_requested(self) -> bool:
-        return self._stop_event.is_set()
+        return self._stop_signal is not None or self._stop_event.is_set()
 
     def request_stop(self) -> None:
         self._stop_event.set()
+
+    def request_stop_from_signal(self, signum: int) -> None:
+        """Lock-free stop request safe to call inside a Unix signal handler."""
+        if self._stop_signal is None:
+            self._stop_signal = signum
 
     def on_shutdown(self, name: str, hook: Callable[[], None]) -> None:
         """Register a cleanup step for the session to run at shutdown.

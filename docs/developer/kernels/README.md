@@ -139,24 +139,11 @@ in parallel. Both `quantize` and `gemm` link the shared `quantize_entry` object
 library.
 
 **The CUDA dialect is pinned, not inherited.** `CMAKE_CUDA_STANDARD 20` with
-`CMAKE_CUDA_STANDARD_REQUIRED ON`: nvcc otherwise falls back to the host
-compiler's default, which on MSVC is C++14, and the downgrade is silent.
-
-`/Zc:__cplusplus` is **deliberately not set**, even though it would make
-`__cplusplus` honest on MSVC (it reads `199711L` under `/std:c++20` otherwise).
-The switch is not cosmetic here: `cuda.h` only declares its 128-byte alignment on
-`CUtensorMap` when `__cplusplus` tells the truth, so enabling it changes the type
-the TMA kernels take by value —
-
-```
-alignof(CUtensorMap) = 8    without /Zc:__cplusplus
-alignof(CUtensorMap) = 128  with    /Zc:__cplusplus
-```
-
-— and MSVC then rejects those kernel parameters in the GEMM entry
-(`C2719: a 128-byte aligned formal parameter will not be aligned`). Nothing in the
-tree tests `__cplusplus`, so the lie is free; `memory/tma.cuh` carries the same
-warning from the other side.
+`CMAKE_CUDA_STANDARD_REQUIRED ON` (requires CMake >= 3.25.2 for NVCC `CUDA20`):
+nvcc otherwise falls back to the host compiler's default, which on MSVC is C++14,
+and the downgrade is silent. TMA kernel parameters pass `alignas(64) TmaMapParam`
+(wrapping the raw `CUtensorMap` qwords) so 64-byte alignment holds portably on
+both Linux and MSVC without tripping MSVC's 128-byte formal parameter restriction.
 
 Device flags:
 
@@ -450,10 +437,9 @@ csrc/
 │   ├── api/torch/          # Tensor interfaces and dtype dispatch
 │   ├── policy/             # Tile geometry, recipes and configuration
 │   ├── launcher/           # GEMM and quantization launch templates
-│   ├── kernel/             # Device kernels, grouped by operator
-│   ├── memory/             # Operand addressing and staged loads
+│   ├── kernel/             # Device kernels, epilogues, schedulers, grouped by operator
+│   ├── memory/             # Operand staging, cp.async pipelines, and TMA descriptors
 │   ├── mma/                # Tensor-core instructions and fragments
-│   ├── epilogue/           # Output transforms and stores
 │   └── arith/, datatype/, utils/  # Shared primitives
 ├── attention/              # Pure host bindings/entries (.cpp) + per-(hdim, dtype) CUDA instantiations
 ├── mla/                    # One module: fused decode preparation
@@ -480,8 +466,9 @@ GEMM benchmark entry points:
 
 Three conventions the tree encodes. (1) **Stages, not families**: device
 headers live under `csrc/include/<stage>/` by what they do (kernel / memory /
-mma / epilogue / arith / datatype / utils); `kernel/` groups by operator and
-`csrc/<operator>/` holds translation units and private implementation headers.
+mma / arith / datatype / utils); `kernel/` groups operator-specific mainloops,
+epilogues, schedulers, and layout policies by operator, and `csrc/<operator>/`
+holds translation units and private implementation headers.
 The caller contracts remain together in `api/`, with a framework boundary:
 `api/torch/` may depend on `api/native/`, never the reverse. Native contracts,
 planners and shared device headers must not transitively include Torch, ATen,
@@ -506,12 +493,11 @@ Dtype validation and conversion use the native `DType` enum in
 `to_float_dtype` helpers in `api/torch/check.h` (pure host C++, no CUDA
 headers). Operator host entries (`entry.cpp`) validate tensors and dispatch
 into pure CUDA kernel translation units (`kernels.cu` or `instantiations/*.cu`).
-GEMM's Torch entry includes `launcher/gemm_dispatch.cuh` for native launch and
-probe, with no local forward declarations. That header owns definitions,
-defaults, and the external instantiations selected by the extension's
-`gemm_build.h` manifest. The per-pair/schedule units still emit the kernels for
-their CUDA architecture images; standalone native callers instantiate directly.
-The instantiation macro shares the signature between these build paths.
+GEMM's Torch entry (`csrc/gemm/entry.cpp`) includes pure-host
+`api/native/gemm_launch.h` for native launch and probe, with no local forward
+declarations or `.cuh` device headers. `launcher/gemm_dispatch.cuh` owns the
+typed device dispatch templates instantiated in `csrc/gemm/instantiations/*.cu`
+and selected via the generated `gemm_build.h` capability manifest.
 
 Check extension family registration and compile the host planners independently:
 
@@ -531,9 +517,10 @@ A fourth convention, the mirror of the header fan-in rule: **implementation
 code lives in the TU territory of its consumers**. An implementation header
 whose every includer sits in one family directory lives beside them
 (`attention/entry.h`, `gemm/fp8/state.h` — quoted same-directory include);
-an implementation shared across modules becomes a .cu listed in each
-module's CMake sources (`quantize/entry.cu`, compiled once and linked into both the
-quantize and gemm modules), with its Tensor declaration in `api/torch/`.
+an implementation shared across modules becomes a shared object library listed
+in each module's CMake sources (`quantize/entry.cpp` + `quantize/kernels.cu`,
+compiled once and linked into both the quantize and gemm modules), with its
+Tensor declaration in `api/torch/`.
 `launcher/` owns GEMM CUDA dispatch. `api/native/gemm_plan.h` carries the shared query
 and launch decision; `policy/gemm/config.h` owns internal configuration helpers. `gemm/plan/planner.cpp` ranks recipes, while `gemm/plan/table.cpp`
 owns mutable row state and parsing.

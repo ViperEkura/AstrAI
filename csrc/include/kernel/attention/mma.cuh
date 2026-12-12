@@ -6,7 +6,7 @@
 
 #include <datatype/element.cuh>
 #include <kernel/attention/kernel.cuh>
-#include <memory/layout_policies.cuh>
+#include <kernel/attention/layout_policies.cuh>
 #include <mma/ldmatrix.cuh>
 #include <mma/mma.cuh>
 #include <utils/define.cuh>

@@ -256,42 +256,58 @@ inline constexpr bool kScheduleBuilt = [] {
 }();
 
 template <DType A, DType B, GemmSchedule S>
-std::optional<GemmVariant> try_schedule(const DeviceFacts& dev, bool enabled) {
+bool pick_schedule(std::optional<GemmVariant>& out, const DeviceFacts& dev, bool enabled) {
     if constexpr (kScheduleBuilt<A, B, S>) {
-        if (enabled)
-            return GemmVariant{&gemm_dispatch_inst<A, B, S>, &plan_probe_inst<A, B, S>, dev};
+        if (enabled) {
+            out = GemmVariant{&gemm_dispatch_inst<A, B, S>, &plan_probe_inst<A, B, S>, dev};
+            return true;
+        }
     }
-    return std::nullopt;
+    return false;
 }
 
 template <DType A, DType B> GemmVariant select_schedule(const DeviceFacts& dev) {
     if constexpr (kIsFp8Pair<A, B>)
         TORCH_CHECK(dev.cc >= 89, "FP8 MMA requires compute capability 8.9+");
     const GemmCapabilities caps = capabilities_for(dev);
-    if (auto v =
-            try_schedule<A, B, GemmSchedule::kSm120Mma>(dev, caps.mx && !gemm_mx_cell_disabled()))
-        return *v;
-    if (auto v = try_schedule<A, B, GemmSchedule::kTmaMma>(dev, caps.tma)) return *v;
-    if (auto v =
-            try_schedule<A, B, GemmSchedule::kMmaSync>(dev, kIsFp8Pair<A, B> ? caps.fp8 : caps.mma))
-        return *v;
+    std::optional<GemmVariant> out;
+    if (pick_schedule<A, B, GemmSchedule::kSm120Mma>(out, dev,
+                                                     caps.mx && !gemm_mx_cell_disabled()) ||
+        pick_schedule<A, B, GemmSchedule::kTmaMma>(out, dev, caps.tma) ||
+        pick_schedule<A, B, GemmSchedule::kMmaSync>(out, dev,
+                                                    kIsFp8Pair<A, B> ? caps.fp8 : caps.mma))
+        return *out;
     TORCH_CHECK(false, "GEMM kernels were not built for this device/dtype (SM", caps.cc,
                 ", compiled targets: ", caps.targets, ")");
 }
 
+template <at::ScalarType SA, at::ScalarType SB, DType DA, DType DB, bool Built = true>
+bool match_pair(std::optional<GemmVariant>& out,
+                at::ScalarType a,
+                at::ScalarType b,
+                const DeviceFacts& dev) {
+    if constexpr (Built) {
+        if (a == SA && b == SB) {
+            out = select_schedule<DA, DB>(dev);
+            return true;
+        }
+    }
+    return false;
+}
+
 GemmVariant select_gemm_variant(c10::ScalarType a, c10::ScalarType b) {
     const DeviceFacts dev = device_facts();
-    if (a == at::kBFloat16 && b == at::kBFloat16)
-        return select_schedule<DType::kBFloat16, DType::kBFloat16>(dev);
-    if (a == at::kBFloat16 && b == at::kChar)
-        return select_schedule<DType::kBFloat16, DType::kInt8>(dev);
-    if (a == at::kChar && b == at::kChar) return select_schedule<DType::kInt8, DType::kInt8>(dev);
-    if constexpr (bool(ASTRAI_BUILD_FP8)) {
-        if (a == at::kFloat8_e4m3fn && b == at::kFloat8_e4m3fn)
-            return select_schedule<DType::kFloat8E4M3, DType::kFloat8E4M3>(dev);
-        if (a == at::kFloat8_e5m2 && b == at::kFloat8_e5m2)
-            return select_schedule<DType::kFloat8E5M2, DType::kFloat8E5M2>(dev);
-    }
+    constexpr bool kFp8 = bool(ASTRAI_BUILD_FP8);
+    std::optional<GemmVariant> out;
+    if (match_pair<at::kBFloat16, at::kBFloat16, DType::kBFloat16, DType::kBFloat16>(out, a, b,
+                                                                                     dev) ||
+        match_pair<at::kBFloat16, at::kChar, DType::kBFloat16, DType::kInt8>(out, a, b, dev) ||
+        match_pair<at::kChar, at::kChar, DType::kInt8, DType::kInt8>(out, a, b, dev) ||
+        match_pair<at::kFloat8_e4m3fn, at::kFloat8_e4m3fn, DType::kFloat8E4M3, DType::kFloat8E4M3,
+                   kFp8>(out, a, b, dev) ||
+        match_pair<at::kFloat8_e5m2, at::kFloat8_e5m2, DType::kFloat8E5M2, DType::kFloat8E5M2,
+                   kFp8>(out, a, b, dev))
+        return *out;
     TORCH_CHECK(false, "unsupported operand dtype pair ", c10::toString(a), " x ",
                 c10::toString(b));
 }
@@ -368,6 +384,29 @@ int choose_consistent_split_k(int64_t n, int64_t k, const DeviceFacts& dev) {
     sk = std::min(sk, max_sk);
     return sk >= 2 ? sk : 1;
 }
+bool aligned16(const void* ptr, int64_t ld_bytes, int64_t bs_bytes) {
+    return ((reinterpret_cast<uintptr_t>(ptr) | static_cast<uint64_t>(ld_bytes) |
+             static_cast<uint64_t>(bs_bytes)) &
+            15) == 0;
+}
+
+bool is_gemv_eligible(
+    const PreparedGemm& prep, int ba, int bb, int split_k, const DeviceFacts& dev) {
+    if (split_k != 0 || prep.a.transposed || !prep.b.transposed) return false;
+    const GemmParams& p = prep.params;
+    const int max_m = p.a_mx_scale != nullptr ? 4 : (dev.cc >= 120 ? 8 : (ba == 2 ? 4 : 2));
+    return p.m >= 1 && p.m <= max_m && p.k >= 64 && (p.k % 32) == 0 &&
+           int64_t(p.batch) * p.n >= 256 &&
+           aligned16(p.a_ptr, int64_t(p.a_ld) * ba, p.a_batch_stride * ba) &&
+           aligned16(p.b_ptr, int64_t(p.b_ld) * bb, p.b_batch_stride * bb);
+}
+
+int resolve_split_k(const GemmParams& p, int split_k, bool use_gemv, const DeviceFacts& dev) {
+    if (use_gemv) return 1;
+    if (split_k > 0) return std::min(split_k, std::max(1, static_cast<int>((p.k + 63) / 64)));
+    if (split_k < 0) return choose_consistent_split_k(p.n, p.k, dev);
+    return choose_split_k(p, dev);
+}
 } // namespace
 
 /* Torch entry owns the device guard, prepared storage and selected variant. */
@@ -387,33 +426,11 @@ torch::Tensor gemm_impl(torch::Tensor a,
     const auto variant = select_gemm_variant(a.scalar_type(), b.scalar_type());
     auto prepared = prepare_gemm(a, b, a_scale, b_scale, trans_a, trans_b, bias);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    auto aligned16 = [](const void* ptr, int64_t ld_bytes, int64_t bs_bytes) {
-        return ((reinterpret_cast<uintptr_t>(ptr) | static_cast<uint64_t>(ld_bytes) |
-                 static_cast<uint64_t>(bs_bytes)) &
-                15) == 0;
-    };
-    const int ba = static_cast<int>(a.element_size());
-    const int bb = static_cast<int>(b.element_size());
-    const int max_gemv_m = prepared.params.a_mx_scale != nullptr
-                               ? 4
-                               : (variant.device.cc >= 120 ? 8 : (ba == 2 ? 4 : 2));
-    const bool use_gemv = (split_k == 0) && !prepared.a.transposed && prepared.b.transposed &&
-                          prepared.params.m >= 1 && prepared.params.m <= max_gemv_m &&
-                          prepared.params.k >= 64 && (prepared.params.k % 32) == 0 &&
-                          int64_t(prepared.params.batch) * prepared.params.n >= 256 &&
-                          aligned16(prepared.params.a_ptr, int64_t(prepared.params.a_ld) * ba,
-                                    prepared.params.a_batch_stride * ba) &&
-                          aligned16(prepared.params.b_ptr, int64_t(prepared.params.b_ld) * bb,
-                                    prepared.params.b_batch_stride * bb);
-    if (use_gemv) prepared.params.allow_gemv = true;
-    const int sk =
-        use_gemv
-            ? 1
-            : ((split_k > 0)
-                   ? std::min(split_k, std::max(1, static_cast<int>((prepared.params.k + 63) / 64)))
-                   : (split_k < 0 ? choose_consistent_split_k(prepared.params.n, prepared.params.k,
-                                                              variant.device)
-                                  : choose_split_k(prepared.params, variant.device)));
+    const bool use_gemv =
+        is_gemv_eligible(prepared, static_cast<int>(a.element_size()),
+                         static_cast<int>(b.element_size()), split_k, variant.device);
+    prepared.params.allow_gemv = use_gemv;
+    const int sk = resolve_split_k(prepared.params, split_k, use_gemv, variant.device);
     torch::Tensor split_ws;
     if (sk > 1) {
         split_ws = torch::empty({prepared.params.batch, sk, prepared.params.m, prepared.params.n},

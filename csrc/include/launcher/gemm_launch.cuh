@@ -60,20 +60,24 @@ void launch_with_smem(int smem_bytes, dim3 grid, dim3 block, cudaStream_t stream
     ASTRAI_LAUNCH_CHECK();
 }
 
+template <typename F> decltype(auto) with_bool(bool flag, F&& fn) {
+    return flag ? fn(std::true_type{}) : fn(std::false_type{});
+}
+
+template <typename Policy, typename F> decltype(auto) with_mx_scale(bool active, F&& fn) {
+    if constexpr (Policy::Traits::kMxCell) return with_bool(active, std::forward<F>(fn));
+    return fn(std::false_type{});
+}
+
 template <typename Policy> void launch_policy(GemmParams p, cudaStream_t stream) {
     using Traits = typename Policy::Traits;
     dim3 grid = gemm_grid<Traits>(p);
     log_gemm_plan(p, grid, Traits::kBlockM, Traits::kBlockN, Traits::kStages, Policy::kSmemBytes,
                   /*tma=*/false, Traits::kMxCell);
-    if constexpr (Traits::kMxCell) {
-        if (p.a_mx_scale != nullptr && p.b_mx_scale != nullptr) {
-            launch_with_smem<gemm_kernel<Policy, true>>(Policy::kSmemBytes, grid,
-                                                        dim3(Traits::kCtaThreads), stream, p);
-            return;
-        }
-    }
-    launch_with_smem<gemm_kernel<Policy, false>>(Policy::kSmemBytes, grid,
-                                                 dim3(Traits::kCtaThreads), stream, p);
+    with_mx_scale<Policy>(p.a_mx_scale != nullptr && p.b_mx_scale != nullptr, [&](auto mx) {
+        launch_with_smem<gemm_kernel<Policy, decltype(mx)::value>>(
+            Policy::kSmemBytes, grid, dim3(Traits::kCtaThreads), stream, p);
+    });
 }
 
 /*
@@ -118,12 +122,8 @@ bool tma_maps_for(const GemmParams& p, CUtensorMap* ma, CUtensorMap* mb) {
 
 /* Keep the broadcast and strided-batch kernel variants in one routing ladder. */
 template <typename F> decltype(auto) with_tma_ranks(bool rank3a, bool rank3b, F&& fn) {
-    if (rank3a) {
-        if (rank3b) return fn(std::true_type{}, std::true_type{});
-        return fn(std::true_type{}, std::false_type{});
-    }
-    if (rank3b) return fn(std::false_type{}, std::true_type{});
-    return fn(std::false_type{}, std::false_type{});
+    return with_bool(rank3a,
+                     [&](auto a) { return with_bool(rank3b, [&](auto b) { return fn(a, b); }); });
 }
 
 /*
@@ -150,19 +150,12 @@ bool launch_policy_tma(const GemmParams& p, cudaStream_t stream, int smem_max = 
      * compiles away.
      */
     auto launch_rank = [&](auto rank3a, auto rank3b) {
-        if constexpr (Traits::kMxCell) {
-            if (p.a_mx_scale != nullptr && p.b_mx_scale != nullptr) {
-                launch_with_smem<gemm_kernel_tma<Policy, decltype(rank3a)::value,
-                                                 decltype(rank3b)::value, true>>(
-                    Policy::kSmemBytes, grid, dim3(Traits::kCtaThreads), stream, p,
-                    TmaMapParam::from(ma), TmaMapParam::from(mb));
-                return;
-            }
-        }
-        launch_with_smem<
-            gemm_kernel_tma<Policy, decltype(rank3a)::value, decltype(rank3b)::value, false>>(
-            Policy::kSmemBytes, grid, dim3(Traits::kCtaThreads), stream, p, TmaMapParam::from(ma),
-            TmaMapParam::from(mb));
+        with_mx_scale<Policy>(p.a_mx_scale != nullptr && p.b_mx_scale != nullptr, [&](auto mx) {
+            launch_with_smem<gemm_kernel_tma<Policy, decltype(rank3a)::value,
+                                             decltype(rank3b)::value, decltype(mx)::value>>(
+                Policy::kSmemBytes, grid, dim3(Traits::kCtaThreads), stream, p,
+                TmaMapParam::from(ma), TmaMapParam::from(mb));
+        });
     };
     with_tma_ranks(p.batch > 1 && p.a_batch_stride > 0, p.batch > 1 && p.b_batch_stride > 0,
                    launch_rank);

@@ -31,27 +31,19 @@ DEVICE_FORCEINLINE float ue8m0_to_float(uint8_t e) {
 }
 
 template <typename T> DEVICE_FORCEINLINE float4 unpack_4x1b(uint32_t w) {
-    if constexpr (std::is_same_v<T, __nv_fp8_e4m3>) {
+    if constexpr (std::is_same_v<T, __nv_fp8_e4m3> || std::is_same_v<T, __nv_fp8_e5m2>) {
+        constexpr auto kFmt = std::is_same_v<T, __nv_fp8_e4m3> ? __NV_E4M3 : __NV_E5M2;
         const __half2 h0 =
-            __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w & 0xffffu), __NV_E4M3);
+            __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w & 0xffffu), kFmt);
         const __half2 h1 =
-            __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w >> 16), __NV_E4M3);
-        const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
-        return make_float4(f0.x, f0.y, f1.x, f1.y);
-    } else if constexpr (std::is_same_v<T, __nv_fp8_e5m2>) {
-        const __half2 h0 =
-            __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w & 0xffffu), __NV_E5M2);
-        const __half2 h1 =
-            __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w >> 16), __NV_E5M2);
+            __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w >> 16), kFmt);
         const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
         return make_float4(f0.x, f0.y, f1.x, f1.y);
     } else {
-        const int8_t b0 = static_cast<int8_t>(w & 0xffu);
-        const int8_t b1 = static_cast<int8_t>((w >> 8) & 0xffu);
-        const int8_t b2 = static_cast<int8_t>((w >> 16) & 0xffu);
-        const int8_t b3 = static_cast<int8_t>((w >> 24) & 0xffu);
-        return make_float4(static_cast<float>(b0), static_cast<float>(b1), static_cast<float>(b2),
-                           static_cast<float>(b3));
+        return make_float4(static_cast<float>(static_cast<int8_t>(w)),
+                           static_cast<float>(static_cast<int8_t>(w >> 8)),
+                           static_cast<float>(static_cast<int8_t>(w >> 16)),
+                           static_cast<float>(static_cast<int8_t>(w >> 24)));
     }
 }
 
@@ -59,8 +51,114 @@ DEVICE_FORCEINLINE float dot_f4(float4 a, float4 b) {
     return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
 }
 
+/* Per-dtype vectorized B-load and A·B dot policy (shared by the single decode loop). */
+template <typename ElemA, typename ElemB> struct GemvDot;
+
+template <> struct GemvDot<__nv_bfloat16, __nv_bfloat16> {
+    static constexpr int kVec = 8;
+    using AccT = float;
+    struct BVec {
+        float2 b0, b1, b2, b3;
+    };
+
+    static DEVICE_FORCEINLINE BVec load_b(const __nv_bfloat16* p) {
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(p));
+        return {ElemTrait<__nv_bfloat16>::unpack2(v.x), ElemTrait<__nv_bfloat16>::unpack2(v.y),
+                ElemTrait<__nv_bfloat16>::unpack2(v.z), ElemTrait<__nv_bfloat16>::unpack2(v.w)};
+    }
+
+    static DEVICE_FORCEINLINE void fma(const __nv_bfloat16* p, const BVec& b, float& acc) {
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(p));
+        const float2 a0 = ElemTrait<__nv_bfloat16>::unpack2(v.x);
+        const float2 a1 = ElemTrait<__nv_bfloat16>::unpack2(v.y);
+        const float2 a2 = ElemTrait<__nv_bfloat16>::unpack2(v.z);
+        const float2 a3 = ElemTrait<__nv_bfloat16>::unpack2(v.w);
+        acc = fmaf(a0.x, b.b0.x, acc);
+        acc = fmaf(a0.y, b.b0.y, acc);
+        acc = fmaf(a1.x, b.b1.x, acc);
+        acc = fmaf(a1.y, b.b1.y, acc);
+        acc = fmaf(a2.x, b.b2.x, acc);
+        acc = fmaf(a2.y, b.b2.y, acc);
+        acc = fmaf(a3.x, b.b3.x, acc);
+        acc = fmaf(a3.y, b.b3.y, acc);
+    }
+};
+
+template <> struct GemvDot<int8_t, int8_t> {
+    static constexpr int kVec = 16;
+    using AccT = int;
+    using BVec = int4;
+
+    static DEVICE_FORCEINLINE BVec load_b(const int8_t* p) {
+        return __ldg(reinterpret_cast<const int4*>(p));
+    }
+
+    static DEVICE_FORCEINLINE void fma(const int8_t* p, const BVec& b, int& acc) {
+        const int4 a = __ldg(reinterpret_cast<const int4*>(p));
+        acc = __dp4a(a.x, b.x, acc);
+        acc = __dp4a(a.y, b.y, acc);
+        acc = __dp4a(a.z, b.z, acc);
+        acc = __dp4a(a.w, b.w, acc);
+    }
+};
+
+template <typename Fp8> struct GemvDotFp8 {
+    static constexpr int kVec = 16;
+    using AccT = float;
+    struct BVec {
+        float4 b0, b1, b2, b3;
+    };
+
+    static DEVICE_FORCEINLINE BVec load_b(const Fp8* p) {
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(p));
+        return {unpack_4x1b<Fp8>(v.x), unpack_4x1b<Fp8>(v.y), unpack_4x1b<Fp8>(v.z),
+                unpack_4x1b<Fp8>(v.w)};
+    }
+
+    static DEVICE_FORCEINLINE float dot(const Fp8* p, const BVec& b) {
+        const uint4 a = __ldg(reinterpret_cast<const uint4*>(p));
+        return dot_f4(unpack_4x1b<Fp8>(a.x), b.b0) + dot_f4(unpack_4x1b<Fp8>(a.y), b.b1) +
+               dot_f4(unpack_4x1b<Fp8>(a.z), b.b2) + dot_f4(unpack_4x1b<Fp8>(a.w), b.b3);
+    }
+
+    static DEVICE_FORCEINLINE void fma(const Fp8* p, const BVec& b, float& acc) {
+        acc += dot(p, b);
+    }
+};
+
+template <> struct GemvDot<__nv_fp8_e4m3, __nv_fp8_e4m3> : GemvDotFp8<__nv_fp8_e4m3> {};
+template <> struct GemvDot<__nv_fp8_e5m2, __nv_fp8_e5m2> : GemvDotFp8<__nv_fp8_e5m2> {};
+
+template <> struct GemvDot<__nv_bfloat16, int8_t> {
+    static constexpr int kVec = 16;
+    using AccT = float;
+    struct BVec {
+        float4 b0, b1, b2, b3;
+    };
+
+    static DEVICE_FORCEINLINE BVec load_b(const int8_t* p) {
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(p));
+        return {unpack_4x1b<int8_t>(v.x), unpack_4x1b<int8_t>(v.y), unpack_4x1b<int8_t>(v.z),
+                unpack_4x1b<int8_t>(v.w)};
+    }
+
+    static DEVICE_FORCEINLINE float dot4(uint32_t lo, uint32_t hi, float4 b) {
+        const float2 a0 = ElemTrait<__nv_bfloat16>::unpack2(lo);
+        const float2 a1 = ElemTrait<__nv_bfloat16>::unpack2(hi);
+        return a0.x * b.x + a0.y * b.y + a1.x * b.z + a1.y * b.w;
+    }
+
+    static DEVICE_FORCEINLINE void fma(const __nv_bfloat16* p, const BVec& b, float& acc) {
+        const uint4 a0 = __ldg(reinterpret_cast<const uint4*>(p));
+        const uint4 a1 = __ldg(reinterpret_cast<const uint4*>(p + 8));
+        acc += dot4(a0.x, a0.y, b.b0) + dot4(a0.z, a0.w, b.b1) + dot4(a1.x, a1.y, b.b2) +
+               dot4(a1.z, a1.w, b.b3);
+    }
+};
+
 template <typename ElemA, typename ElemB, typename OutT, int kMaxM, bool kMxScale>
 __global__ void __launch_bounds__(128) gemv_small_m_kernel(GemmParams p) {
+    using Dot = GemvDot<ElemA, ElemB>;
     constexpr int kWarpsPerBlock = 4;
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -73,147 +171,42 @@ __global__ void __launch_bounds__(128) gemv_small_m_kernel(GemmParams p) {
     const ElemB* b_row = reinterpret_cast<const ElemB*>(p.b_ptr) +
                          int64_t(batch_id) * p.b_batch_stride + int64_t(col) * p.b_ld;
     OutT* out_base = reinterpret_cast<OutT*>(p.out_ptr) + int64_t(batch_id) * p.out_batch_stride;
+    const uint8_t* a_mx_base =
+        kMxScale ? (p.a_mx_scale + int64_t(batch_id) * p.a_mx_batch_stride) : nullptr;
+    const uint8_t* b_mx_row = kMxScale ? (p.b_mx_scale + int64_t(batch_id) * p.b_mx_batch_stride +
+                                          int64_t(col) * p.b_mx_scale_ld)
+                                       : nullptr;
 
-    const uint8_t* a_mx_base = (kMxScale && p.a_mx_scale)
-                                   ? (p.a_mx_scale + int64_t(batch_id) * p.a_mx_batch_stride)
-                                   : nullptr;
-    const uint8_t* b_mx_row = (kMxScale && p.b_mx_scale)
-                                  ? (p.b_mx_scale + int64_t(batch_id) * p.b_mx_batch_stride +
-                                     int64_t(col) * p.b_mx_scale_ld)
-                                  : nullptr;
-
+    typename Dot::AccT acc[kMaxM]{};
     const int m = p.m;
-    const int k = p.k;
-
-    float acc[kMaxM];
+    for (int64_t k_off = int64_t(lane) * Dot::kVec; k_off < p.k; k_off += int64_t(32) * Dot::kVec) {
+        const auto bv = Dot::load_b(b_row + k_off);
+        const int64_t k_blk = k_off >> 5;
+        const float sb_mx = kMxScale ? ue8m0_to_float(__ldg(b_mx_row + k_blk)) : 1.0f;
 #pragma unroll
-    for (int r = 0; r < kMaxM; ++r)
-        acc[r] = 0.0f;
-
-    if constexpr (std::is_same_v<ElemA, __nv_bfloat16> && std::is_same_v<ElemB, __nv_bfloat16>) {
-        // 8 BF16 elements (16B uint4) per lane -> 256 elements (512B) per warp step.
-        constexpr int kVec = 8;
-        for (int64_t k_off = int64_t(lane) * kVec; k_off < k; k_off += int64_t(32) * kVec) {
-            const uint4 bv = __ldg(reinterpret_cast<const uint4*>(b_row + k_off));
-            const float2 b0 = ElemTrait<__nv_bfloat16>::unpack2(bv.x);
-            const float2 b1 = ElemTrait<__nv_bfloat16>::unpack2(bv.y);
-            const float2 b2 = ElemTrait<__nv_bfloat16>::unpack2(bv.z);
-            const float2 b3 = ElemTrait<__nv_bfloat16>::unpack2(bv.w);
-#pragma unroll
-            for (int r = 0; r < kMaxM; ++r) {
-                if (kMaxM == 1 || r < m) {
-                    const uint4 av =
-                        __ldg(reinterpret_cast<const uint4*>(a_base + int64_t(r) * p.a_ld + k_off));
-                    const float2 a0 = ElemTrait<__nv_bfloat16>::unpack2(av.x);
-                    const float2 a1 = ElemTrait<__nv_bfloat16>::unpack2(av.y);
-                    const float2 a2 = ElemTrait<__nv_bfloat16>::unpack2(av.z);
-                    const float2 a3 = ElemTrait<__nv_bfloat16>::unpack2(av.w);
-                    acc[r] = fmaf(a0.x, b0.x, acc[r]);
-                    acc[r] = fmaf(a0.y, b0.y, acc[r]);
-                    acc[r] = fmaf(a1.x, b1.x, acc[r]);
-                    acc[r] = fmaf(a1.y, b1.y, acc[r]);
-                    acc[r] = fmaf(a2.x, b2.x, acc[r]);
-                    acc[r] = fmaf(a2.y, b2.y, acc[r]);
-                    acc[r] = fmaf(a3.x, b3.x, acc[r]);
-                    acc[r] = fmaf(a3.y, b3.y, acc[r]);
-                }
-            }
-        }
-    } else if constexpr (std::is_same_v<ElemA, int8_t> && std::is_same_v<ElemB, int8_t>) {
-        // 16 INT8 elements (16B uint4) per lane using native __dp4a.
-        constexpr int kVec = 16;
-        int iacc[kMaxM];
-#pragma unroll
-        for (int r = 0; r < kMaxM; ++r)
-            iacc[r] = 0;
-        for (int64_t k_off = int64_t(lane) * kVec; k_off < k; k_off += int64_t(32) * kVec) {
-            const int4 bv = __ldg(reinterpret_cast<const int4*>(b_row + k_off));
-#pragma unroll
-            for (int r = 0; r < kMaxM; ++r) {
-                if (kMaxM == 1 || r < m) {
-                    const int4 av =
-                        __ldg(reinterpret_cast<const int4*>(a_base + int64_t(r) * p.a_ld + k_off));
-                    iacc[r] = __dp4a(av.x, bv.x, iacc[r]);
-                    iacc[r] = __dp4a(av.y, bv.y, iacc[r]);
-                    iacc[r] = __dp4a(av.z, bv.z, iacc[r]);
-                    iacc[r] = __dp4a(av.w, bv.w, iacc[r]);
-                }
-            }
-        }
-#pragma unroll
-        for (int r = 0; r < kMaxM; ++r)
-            acc[r] = static_cast<float>(iacc[r]);
-    } else if constexpr (sizeof(ElemA) == 1 && sizeof(ElemB) == 1) {
-        // 16 FP8 elements (16B uint4) per lane; 2 lanes cover one 32-element MX block.
-        constexpr int kVec = 16;
-        for (int64_t k_off = int64_t(lane) * kVec; k_off < k; k_off += int64_t(32) * kVec) {
-            const uint4 bv = __ldg(reinterpret_cast<const uint4*>(b_row + k_off));
-            const float4 b0 = unpack_4x1b<ElemB>(bv.x);
-            const float4 b1 = unpack_4x1b<ElemB>(bv.y);
-            const float4 b2 = unpack_4x1b<ElemB>(bv.z);
-            const float4 b3 = unpack_4x1b<ElemB>(bv.w);
-            float sb_mx = 1.0f;
-            const int64_t k_blk = k_off >> 5;
-            if constexpr (kMxScale) sb_mx = ue8m0_to_float(__ldg(b_mx_row + k_blk));
-#pragma unroll
-            for (int r = 0; r < kMaxM; ++r) {
-                if (kMaxM == 1 || r < m) {
-                    const uint4 av =
-                        __ldg(reinterpret_cast<const uint4*>(a_base + int64_t(r) * p.a_ld + k_off));
-                    float dot = dot_f4(unpack_4x1b<ElemA>(av.x), b0) +
-                                dot_f4(unpack_4x1b<ElemA>(av.y), b1) +
-                                dot_f4(unpack_4x1b<ElemA>(av.z), b2) +
-                                dot_f4(unpack_4x1b<ElemA>(av.w), b3);
-                    if constexpr (kMxScale) {
-                        const float sa_mx =
-                            ue8m0_to_float(__ldg(a_mx_base + int64_t(r) * p.a_mx_scale_ld + k_blk));
-                        dot *= sa_mx * sb_mx;
-                    }
-                    acc[r] += dot;
-                }
-            }
-        }
-    } else {
-        // W8A16: BF16 A x INT8 B, 16 elements per lane (1 uint4 of B, 2 uint4 of A).
-        constexpr int kVec = 16;
-        for (int64_t k_off = int64_t(lane) * kVec; k_off < k; k_off += int64_t(32) * kVec) {
-            const uint4 bv = __ldg(reinterpret_cast<const uint4*>(b_row + k_off));
-            const float4 b0 = unpack_4x1b<ElemB>(bv.x);
-            const float4 b1 = unpack_4x1b<ElemB>(bv.y);
-            const float4 b2 = unpack_4x1b<ElemB>(bv.z);
-            const float4 b3 = unpack_4x1b<ElemB>(bv.w);
-#pragma unroll
-            for (int r = 0; r < kMaxM; ++r) {
-                if (kMaxM == 1 || r < m) {
-                    const uint4 av0 =
-                        __ldg(reinterpret_cast<const uint4*>(a_base + int64_t(r) * p.a_ld + k_off));
-                    const uint4 av1 = __ldg(
-                        reinterpret_cast<const uint4*>(a_base + int64_t(r) * p.a_ld + k_off + 8));
-                    const float2 a0 = ElemTrait<__nv_bfloat16>::unpack2(av0.x);
-                    const float2 a1 = ElemTrait<__nv_bfloat16>::unpack2(av0.y);
-                    const float2 a2 = ElemTrait<__nv_bfloat16>::unpack2(av0.z);
-                    const float2 a3 = ElemTrait<__nv_bfloat16>::unpack2(av0.w);
-                    const float2 a4 = ElemTrait<__nv_bfloat16>::unpack2(av1.x);
-                    const float2 a5 = ElemTrait<__nv_bfloat16>::unpack2(av1.y);
-                    const float2 a6 = ElemTrait<__nv_bfloat16>::unpack2(av1.z);
-                    const float2 a7 = ElemTrait<__nv_bfloat16>::unpack2(av1.w);
-                    acc[r] += a0.x * b0.x + a0.y * b0.y + a1.x * b0.z + a1.y * b0.w + a2.x * b1.x +
-                              a2.y * b1.y + a3.x * b1.z + a3.y * b1.w + a4.x * b2.x + a4.y * b2.y +
-                              a5.x * b2.z + a5.y * b2.w + a6.x * b3.x + a6.y * b3.y + a7.x * b3.z +
-                              a7.y * b3.w;
+        for (int r = 0; r < kMaxM; ++r) {
+            if (kMaxM == 1 || r < m) {
+                const ElemA* ap = a_base + int64_t(r) * p.a_ld + k_off;
+                if constexpr (kMxScale) {
+                    const float sa_mx =
+                        ue8m0_to_float(__ldg(a_mx_base + int64_t(r) * p.a_mx_scale_ld + k_blk));
+                    acc[r] += Dot::dot(ap, bv) * (sa_mx * sb_mx);
+                } else {
+                    Dot::fma(ap, bv, acc[r]);
                 }
             }
         }
     }
 
+    float out_v[kMaxM];
 #pragma unroll
     for (int r = 0; r < kMaxM; ++r) {
         if (kMaxM == 1 || r < m) {
-            float v = acc[r];
+            float v = static_cast<float>(acc[r]);
 #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1)
                 v += __shfl_down_sync(0xffffffffu, v, offset);
-            acc[r] = v;
+            out_v[r] = v;
         }
     }
 
@@ -227,7 +220,7 @@ __global__ void __launch_bounds__(128) gemv_small_m_kernel(GemmParams p) {
             if (kMaxM == 1 || r < m) {
                 const float a_sc = p.a_scale ? (p.a_scale_m > 0 ? p.a_scale[r] : *p.a_scale) : 1.0f;
                 out_base[int64_t(r) * p.out_ld + col] =
-                    ElemTrait<OutT>::from_float(acc[r] * (a_sc * b_sc) + bias_v);
+                    ElemTrait<OutT>::from_float(out_v[r] * (a_sc * b_sc) + bias_v);
             }
         }
     }
@@ -237,32 +230,33 @@ __global__ void __launch_bounds__(128) gemv_small_m_kernel(GemmParams p) {
 
 template <typename ElemA, typename ElemB, typename OutT, bool kAllowMx>
 inline bool launch_gemv_small_m(const GemmParams& p, cudaStream_t stream) {
+    constexpr bool kCanMx =
+        kAllowMx && (std::is_same_v<ElemA, __nv_fp8_e4m3> || std::is_same_v<ElemA, __nv_fp8_e5m2>);
+    const bool has_mx = p.a_mx_scale != nullptr || p.b_mx_scale != nullptr;
+    if (has_mx && !kCanMx) return false;
+
     constexpr int kWarpsPerBlock = 4;
     const dim3 grid(static_cast<unsigned>((p.n + kWarpsPerBlock - 1) / kWarpsPerBlock),
                     static_cast<unsigned>(p.batch));
     const dim3 block(kWarpsPerBlock * 32);
-    auto dispatch_m = [&](auto mx_tag) {
+
+    auto launch = [&](auto mx_tag) {
         constexpr bool kMx = decltype(mx_tag)::value;
-        if (p.m == 1) {
+        if (p.m == 1)
             detail::gemv_small_m_kernel<ElemA, ElemB, OutT, 1, kMx><<<grid, block, 0, stream>>>(p);
-        } else if (p.m <= 4) {
+        else if (p.m <= 4)
             detail::gemv_small_m_kernel<ElemA, ElemB, OutT, 4, kMx><<<grid, block, 0, stream>>>(p);
-        } else {
+        else
             detail::gemv_small_m_kernel<ElemA, ElemB, OutT, 8, kMx><<<grid, block, 0, stream>>>(p);
-        }
+        ASTRAI_LAUNCH_CHECK();
     };
-    const bool has_mx = p.a_mx_scale != nullptr || p.b_mx_scale != nullptr;
-    if (has_mx) {
-        if constexpr (kAllowMx && (std::is_same_v<ElemA, __nv_fp8_e4m3> ||
-                                   std::is_same_v<ElemA, __nv_fp8_e5m2>)) {
-            dispatch_m(std::true_type{});
-            ASTRAI_LAUNCH_CHECK();
+    if constexpr (kCanMx) {
+        if (has_mx) {
+            launch(std::true_type{});
             return true;
         }
-        return false;
     }
-    dispatch_m(std::false_type{});
-    ASTRAI_LAUNCH_CHECK();
+    launch(std::false_type{});
     return true;
 }
 

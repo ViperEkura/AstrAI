@@ -161,25 +161,18 @@ template <typename Policy> struct GemmCollectiveEpilogue {
     DEVICE_FORCEINLINE void write_split_k(AccTensor& acc, float* dst) const {
         for_each_cell<false>(
             acc, [&](int, int, int64_t grow, int64_t gcol, float v0, float v1, float v2, float v3) {
-                if constexpr (!t_out) {
-                    if (grow < m) {
-                        if (gcol < n) dst[grow * n + gcol] = v0;
-                        if (gcol + 1 < n) dst[grow * n + gcol + 1] = v1;
+                auto store_pair = [&](int64_t r, float a, float b) {
+                    if (r >= m) return;
+                    if constexpr (!t_out) {
+                        if (gcol < n) dst[r * n + gcol] = a;
+                        if (gcol + 1 < n) dst[r * n + gcol + 1] = b;
+                    } else {
+                        if (gcol < n) dst[gcol * m + r] = a;
+                        if (gcol + 1 < n) dst[(gcol + 1) * m + r] = b;
                     }
-                    if (grow + 8 < m) {
-                        if (gcol < n) dst[(grow + 8) * n + gcol] = v2;
-                        if (gcol + 1 < n) dst[(grow + 8) * n + gcol + 1] = v3;
-                    }
-                } else {
-                    if (grow < m) {
-                        if (gcol < n) dst[gcol * m + grow] = v0;
-                        if (gcol + 1 < n) dst[(gcol + 1) * m + grow] = v1;
-                    }
-                    if (grow + 8 < m) {
-                        if (gcol < n) dst[gcol * m + grow + 8] = v2;
-                        if (gcol + 1 < n) dst[(gcol + 1) * m + grow + 8] = v3;
-                    }
-                }
+                };
+                store_pair(grow, v0, v1);
+                store_pair(grow + 8, v2, v3);
             });
     }
 

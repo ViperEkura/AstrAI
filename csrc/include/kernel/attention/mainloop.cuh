@@ -6,8 +6,8 @@
 #include <api/native/attention.h>
 #include <arith/softmax.cuh>
 #include <kernel/attention/kernel.cuh>
+#include <kernel/attention/layout_policies.cuh>
 #include <kernel/attention/mma.cuh>
-#include <memory/layout_policies.cuh>
 
 namespace astrai {
 namespace attention {

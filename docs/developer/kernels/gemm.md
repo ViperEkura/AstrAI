@@ -145,10 +145,11 @@ Headers under `csrc/include` contain declarations and device templates;
 | `policy/gemm.cuh` | `GemmPolicy`: the kernel's composed dtype, layout, tile, staging, and output policy |
 | `policy/gemm/config.h` | Internal runtime configuration owner and helpers; imports the native planner contract |
 | `memory/load_async.cuh` / `load_crosswise.cuh` / `load_crosswise_packed.cuh` | Operand staging by access pattern: cp.async (congruous and 16-bit transposed) with `PrefetchCarry`; direct 8-bit crosswise LDG+PRMT with `CrosswiseCarry`; packed k-pair crosswise with `PairPackCarry` |
-| `scheduler.cuh` | CTA id → (block_m, block_n) grouped/plain raster (runtime `raster` knob) |
-| `kernel/gemm/mainloop.cuh` | `GemmCollectiveMainloop`: stage rings, stage loads, fragment addressing (ldmatrix + dequantized scalar paths), pipelined mma.sync loop |
-| `epilogue/writer.cuh` | `GemmCollectiveEpilogue`: fused bias + per-row/per-channel scale folding + bf16/fp32 smem scatter + coalesced copy-out |
-| `kernel/gemm/kernel.cuh` | Device entry kernels for cp.async and TMA staging; they compose the mainloop and epilogue |
+| `kernel/gemm/scheduler.cuh` | CTA id → (block_m, block_n) grouped/plain raster (runtime `raster` knob) |
+| `kernel/gemm/mainloop.cuh` | `GemmMainloopBase`, `GemmCollectiveMainloop` (`cp.async` + crosswise staging), and `GemmTmaMainloop` (SM90+ TMA + warp-level mbarrier staging); SM120 `MxScalePipe` lives alongside `BlockScaledMma` in `mma/sm120.cuh` |
+| `kernel/gemm/epilogue.cuh` | `GemmCollectiveEpilogue`: fused bias + per-row/per-channel scale folding + bf16/fp32 smem scatter + coalesced copy-out |
+| `kernel/gemm/gemv.cuh` | Single-launch vectorized warp-reduce decode kernel for small-M (`M <= 8`, NT) across BF16/FP8/MXFP8/INT8/W8A16 |
+| `kernel/gemm/kernel.cuh` | Device entry kernels for cp.async, TMA staging, and vectorized Split-K reduce |
 | `launcher/gemm_launch.cuh` | Typed CUDA launch and TMA descriptor setup |
 | `launcher/gemm_tiles.cuh` | Manifest tile selection, output-reclaim fallback, and launch from the resolved staging decision |
 | `launcher/gemm_dispatch.cuh` | Heavy definitions: typed query construction, layout canonicalization and routing shared by launch and probe |
@@ -157,7 +158,7 @@ Headers under `csrc/include` contain declarations and device templates;
 | `gemm/plan/planner.cpp` | Recipe vocabulary, model ranking and raster selection |
 | `api/torch/gemm.h` | Tensor-based `gemm_impl` and `ScalarType`-based `plan_probe`; imports native result types and contains no Python interfaces or kernel instantiations |
 | `gemm/entry.cpp` | Pure host dispatch via `api/native/gemm_launch.h`: dtype-pair and schedule selection feeding launch and probe. Holds no `.cuh` device headers or `py::` types |
-| `gemm/fp8/linear.cu` | Composed fp8 training linear (forward and backward) in one C++ `autograd::Function` |
+| `gemm/fp8/linear.cpp` | Composed fp8 training linear (forward and backward) in one C++ `autograd::Function` |
 | `gemm/fp8/runtime.cu` / `gemm/fp8/linear.h` | Single `State` owner, checkpoint/debug and pybind interface; internal declarations connecting the runtime to the autograd entry |
 | `gemm/fp8/ring.h` / `gemm/fp8/cache.h` / `gemm/fp8/state.h` | Scale-ring lifecycle; reusable weight/activation casts; typed metadata registry and checkpoint snapshots |
 | `gemm/bindings.cpp` | Quantized GEMM and planner pybind surface: None-tolerant argument marshalling, state/config dict contracts and `PYBIND11_MODULE`; calls `bind_fp8` from `gemm/fp8/runtime.cu` |
@@ -431,19 +432,19 @@ compiles away; the launcher dispatches the four rank combinations. One
 elected thread arms a per-slot mbarrier with `arrive.expect_tx` and issues
 the boxes; OOB coordinates zero-fill, which absorbs the k tail and edge
 tiles the cp.async zfill iterators predicated per chunk. Three TMA-specific
-invariants: the swizzle applies to the ABSOLUTE shared address, so the ring
-base rounds up to 1024B (budgeted in `Policy::kSmemBytes` together with the
-barrier array); `CUtensorMap` must keep its 128B alignment in param space
-(`cuda.h` applies `alignas(128)` when `__cplusplus >= 201103L`, which requires
-`/Zc:__cplusplus` on MSVC and is pinned by `static_assert(alignof(CUtensorMap) == 128)` in `tma.cuh`,
-otherwise the descriptor falls back to 8B alignment behind `GemmParams` and
-every `cp.async.bulk.tensor` fails with `cudaErrorMisalignedAddress`); and the
-pipeline is the CUTLASS `PipelineTmaAsync`
-handshake — `full[slot]` (count 1, expect_tx) for arrival, `empty[slot]`
-(count = CTA threads, every consumer arrives after its last fragment read)
-for release — which replaces the per-k-tile `__syncthreads`: warps skew
-freely across slots and the producer's overwrite gate is the empty phase
-alone. Descriptors are host-encoded (`cuTensorMapEncodeTiled` via dlsym —
+invariants: the swizzle applies to the ABSOLUTE shared address, so dynamic smem
+starts at CTA offset 0 (`extern __shared__ __align__(1024) char gemm_tma_smem[]`
+with zero static smem and every stage a multiple of 1024B, avoiding a 1024B pad
+that would drop 48 KiB rings from 2 to 1 CTA/SM on SM120); descriptors are
+passed by value through `alignas(64) TmaMapParam` (`tma.cuh`), preserving the
+64B parameter-space alignment required by `cp.async.bulk.tensor` portably on both
+Linux and MSVC without needing `/Zc:__cplusplus`; and the pipeline is the
+CUTLASS `PipelineTmaAsync` handshake — `full[slot]` (count 1, `expect_tx`,
+issued via `elect.sync`) for arrival, `empty[slot]` (count = `kNumWarps`, one
+elected lane per warp arrives early right after the final SMEM fragment is
+consumed by MMA) for release — which replaces the per-k-tile `__syncthreads`:
+warps skew freely across slots and the producer's overwrite gate is the empty
+phase alone. Descriptors are host-encoded (`cuTensorMapEncodeTiled` via dlsym —
 no link-line changes) and cached exact-match, so steady-state calls pay the
 few-microsecond encode once. The planner gates TMA on the device's compute
 capability, dual-congruous layouts, 1-/2-byte dtypes and descriptor
@@ -657,16 +658,26 @@ NVRTC JIT, and MoE gather/grouped GEMM. Supported beyond the base design:
 strided-batch operands with broadcast, fp32 output, and the transposed
 output orientation (out_layout Dual) produced from one read.
 
-## SM120 Native MXFP8 and Split-K GEMM
+## SM120 Native MXFP8, Small-M Decode, and Split-K GEMM
 
 - **OCP MXFP8 block scaling (`sm_120a`)**: passing contiguous `uint8` UE8M0
   block-scale tensors (`[M, K/32]` and `[N, K/32]`, produced by
   `quantize_mxfp8`) as `a_scale` / `b_scale` to `gemm` automatically
   dispatches to `Sm120Mma` (`mma.sync.aligned.kind::mxf8f6f4.block_scale`).
-  Scales are preloaded per K-tile in `GemmCollectiveMainloop` under a
-  compile-time `kMxScale` specialization so per-tensor FP8 incurs zero overhead.
-- **Automatic Split-K**: for small-M decode and high-K shapes (`K >= 1024`,
+  `GemmTmaMainloop<Policy, kMxScale>` / `MxScalePipe` specialize on `kMxScale` at
+  compile time so per-tensor FP8 incurs zero overhead; interior CTAs prefetch
+  the next tile's UE8M0 scales in-place into dead scale registers during the
+  final `k_seg` (single predicated `LDG.E.CONSTANT`, zero extra registers),
+  and saturated MXFP8 grids dispatch to the 8-warp `128x256x64_W64x64_S2` tile.
+- **Small-M decode (`gemv.cuh`)**: for auto-dispatched NT decode shapes
+  (`split_k == 0`, 16B aligned, `K % 32 == 0`, `M <= 4` for MXFP8 / `M <= 8`
+  on SM120 / `M <= 4` BF16 or `M <= 2` FP8 on SM89), `gemm_dispatch` launches
+  a single vectorized `uint4` warp-reduce kernel that loads each weight row
+  once across all `M` tokens and avoids Split-K workspace allocation and
+  reduction launches. Consistent mode (`split_k < 0`) and explicit `split_k > 0`
+  always stay on the MMA path.
+- **Automatic Split-K**: for remaining small-M and high-K shapes (`K >= 1024`,
   `batch * M * N <= 1024^2`, and 2D tiles under-subscribing SMs), `gemm/entry.cpp`
   partitions K-tiles across `grid.z = batch * split_k`, writes FP32 partials via
   `GemmCollectiveEpilogue::write_split_k`, and reduces them with fused bias in
-  `split_k_reduce_kernel`.
+  the vectorized `float4`/`bf16x4` `split_k_reduce_kernel`.

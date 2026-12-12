@@ -15,11 +15,11 @@
 #include <limits>
 #include <vector>
 
-#include <epilogue/writer.cuh>
+#include <kernel/gemm/epilogue.cuh>
 #include <kernel/gemm/mainloop.cuh>
+#include <kernel/gemm/scheduler.cuh>
 #include <launcher/kernel_resources.cuh>
 #include <policy/gemm/cost.h>
-#include <scheduler.cuh>
 #include <utils/device.cuh>
 
 namespace {

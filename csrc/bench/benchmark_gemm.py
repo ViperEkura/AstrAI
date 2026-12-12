@@ -51,8 +51,8 @@ FP8_FORMATS = (
     ("f8e5m2", torch.float8_e5m2, 57344.0),
 )
 
-# Every dtype pairing the gemm dispatch instantiates (find_gemm_dispatch in
-# csrc/gemm/entry.cu): each row names the cell, then the activation
+# Every dtype pairing the gemm dispatch instantiates (select_gemm_variant in
+# csrc/gemm/entry.cpp): each row names the cell, then the activation
 # and weight kinds. Asymmetric low-bit mixes — int8 x fp8, mismatched fp8
 # formats, quantized acts against bf16 weights — have no kernel and no row.
 GEMM_COMBOS = (

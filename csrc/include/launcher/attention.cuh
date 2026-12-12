@@ -11,8 +11,8 @@
 #include <api/native/attention_launch.h>
 #include <kernel/attention/epilogue.cuh>
 #include <kernel/attention/kernel.cuh>
+#include <kernel/attention/layout_policies.cuh>
 #include <kernel/attention/mainloop.cuh>
-#include <memory/layout_policies.cuh>
 #include <utils/device.cuh>
 #include <utils/launch.cuh>
 

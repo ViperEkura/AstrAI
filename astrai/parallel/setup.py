@@ -4,7 +4,6 @@ import os
 import signal
 import socket
 import sys
-import threading
 import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
@@ -16,7 +15,11 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from astrai.signal_handler import install_early_signal_handlers
+from astrai.signal_handler import (
+    clear_stop_signal,
+    install_early_signal_handlers,
+    received_stop_signal,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -269,35 +272,47 @@ class LocalStrategy(LaunchStrategy):
             join=False,
         )
 
-        parent_stop = threading.Event()
-        received: list = []
+        parent_stop_signal: Optional[int] = received_stop_signal()
+        parent_forwarded = False
         original_handlers = {}
 
         def _parent_handler(signum, frame):
-            sig = signal.Signals(signum)
-            logger.warning(
-                "Parent (pid=%d) received %s, forwarding to children...",
-                os.getpid(),
-                sig.name,
-            )
-            received.append(signum)
-            parent_stop.set()
-            for p in ctx.processes:
-                if p.is_alive():
-                    p.terminate()
+            # Keep the signal handler lock-free and idempotent: defer logging
+            # and child forwarding to the main join loop so echoed rank signals
+            # cannot cause a SIGTERM storm or re-enter logging locks.
+            nonlocal parent_stop_signal
+            if parent_stop_signal is None:
+                parent_stop_signal = signum
 
         for sig in (signal.SIGTERM, signal.SIGINT):
             prev = signal.signal(sig, _parent_handler)
             if prev not in (signal.SIG_DFL, signal.SIG_IGN, None, _parent_handler):
                 original_handlers[sig] = prev
 
+        def _forward_stop_once() -> None:
+            nonlocal parent_forwarded
+            if parent_stop_signal is None or parent_forwarded:
+                return
+            parent_forwarded = True
+            sig = signal.Signals(parent_stop_signal)
+            logger.warning(
+                "Parent (pid=%d) received %s, forwarding to children...",
+                os.getpid(),
+                sig.name,
+            )
+            for p in ctx.processes:
+                if p.is_alive():
+                    p.terminate()
+
         try:
             # Keep joining after a stop signal: a rank may need more than the
             # failure-cleanup grace period to finish its step and checkpoint.
             # A failed rank still makes join raise and enters bounded cleanup.
             while True:
-                if ctx.join(timeout=1.0, grace_period=SHUTDOWN_GRACE_SECONDS):
+                _forward_stop_once()
+                if ctx.join(timeout=0.2, grace_period=SHUTDOWN_GRACE_SECONDS):
                     break
+            _forward_stop_once()
         except BaseException:
             logger.warning(
                 "Parent received unexpected exception, terminating children..."
@@ -309,10 +324,11 @@ class LocalStrategy(LaunchStrategy):
         finally:
             for sig, handler in original_handlers.items():
                 signal.signal(sig, handler)
+            clear_stop_signal()
             _reap(ctx.processes, SHUTDOWN_GRACE_SECONDS)
 
-        if parent_stop.is_set():
-            raise SystemExit(128 + (received[0] if received else signal.SIGTERM))
+        if parent_stop_signal is not None:
+            raise SystemExit(128 + parent_stop_signal)
 
 
 def _is_external_launcher() -> bool:

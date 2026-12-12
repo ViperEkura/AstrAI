@@ -10,6 +10,7 @@ from astrai.config import TrainConfig
 from astrai.data import GlobalBatchSampler
 from astrai.parallel.executor.gradients import parameter_gradient
 from astrai.parallel.setup import agree_stop, get_rank, spawn_parallel_fn
+from astrai.signal_handler import flush_stop_log
 from astrai.trainer.callbacks import (
     CheckpointCallback,
     GradientCheckpointingCallback,
@@ -251,12 +252,14 @@ class Trainer:
 
     def _should_stop(self, context: TrainContext) -> bool:
         """Online training stops between rounds; sync training at an agreed step."""
+        flush_stop_log()
         if context.config.rollout.mode == "async_round":
             return context.stop_requested
         return context.stop_agreed
 
     def _agree_stop(self, context: TrainContext) -> bool:
         """Agree on a stop with every rank, so none leaves a peer mid-collective."""
+        flush_stop_log()
         if context.config.rollout.mode == "async_round":
             return context.stop_requested
         device = next(context.model.parameters()).device

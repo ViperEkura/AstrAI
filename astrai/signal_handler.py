@@ -1,14 +1,15 @@
 import logging
 import os
 import signal
-import threading
 from contextlib import contextmanager
+from typing import Optional
 
 from astrai import envs
 
 logger = logging.getLogger(__name__)
 
-_early_stop = threading.Event()
+_stop_signal: Optional[int] = None
+_stop_logged = False
 _active_context = None
 _previous_handlers = None
 _parent_notified = False
@@ -50,16 +51,50 @@ def _notify_parent(signum: int) -> None:
         pass
 
 
-def _early_handler(signum: int, frame):
-    sig = signal.Signals(signum)
+def received_stop_signal() -> Optional[int]:
+    """Return the first graceful-stop signal number received, if any."""
+    return _stop_signal
+
+
+def clear_stop_signal() -> None:
+    """Reset recorded stop signal state (used after launcher cleanup)."""
+    global _stop_signal, _stop_logged, _parent_notified
+    _stop_signal = None
+    _stop_logged = False
+    _parent_notified = False
+
+
+def flush_stop_log() -> None:
+    """Log the graceful-stop warning safely outside signal handler context."""
+    global _stop_logged
+    sig_num = _stop_signal
+    if sig_num is None or _stop_logged:
+        return
+    _stop_logged = True
+    try:
+        name = signal.Signals(sig_num).name
+    except ValueError:
+        name = str(sig_num)
     logger.warning(
         "Received %s (pid=%d), requesting graceful training stop...",
-        sig.name,
+        name,
         os.getpid(),
     )
-    _early_stop.set()
-    if _active_context is not None:
-        _active_context.request_stop()
+
+
+def _early_handler(signum: int, frame):
+    """Async-signal-safe handler: set lock-free stop state without logging."""
+    global _stop_signal
+    if _stop_signal is not None:
+        return
+    _stop_signal = signum
+    ctx = _active_context
+    if ctx is not None:
+        request = getattr(ctx, "request_stop_from_signal", None)
+        if request is not None:
+            request(signum)
+        else:
+            ctx.request_stop()
     if envs.ASTRAI_RANK_CHILD:
         _notify_parent(signum)
 
@@ -93,13 +128,23 @@ def register_signal_handlers(context):
         _active_context = None
         raise
     _previous_handlers = previous
-    if _early_stop.is_set():
-        context.request_stop()
+    if _stop_signal is not None:
+        request = getattr(context, "request_stop_from_signal", None)
+        if request is not None:
+            request(_stop_signal)
+        else:
+            context.request_stop()
+        flush_stop_log()
         logger.warning("Signal was received during initialization, stopping...")
 
 
 def unregister_signal_handlers():
-    global _active_context, _previous_handlers, _parent_notified
+    global \
+        _active_context, \
+        _previous_handlers, \
+        _parent_notified, \
+        _stop_signal, \
+        _stop_logged
     try:
         if _previous_handlers is not None:
             for sig, handler in _previous_handlers.items():
@@ -108,4 +153,5 @@ def unregister_signal_handlers():
         _previous_handlers = None
         _active_context = None
         _parent_notified = False
-        _early_stop.clear()
+        _stop_signal = None
+        _stop_logged = False

@@ -1,10 +1,43 @@
-"""Batch collate functions for SFT, DPO, GRPO, and online RL prompt datasets."""
+"""Batch collate functions for SEQ, SFT, DPO, GRPO, and online RL prompt datasets."""
 
 from typing import Any, Dict, List, Sequence
 
 import torch
 from torch import Tensor
 from torch.nn.utils.rnn import pad_sequence
+
+
+def seq_collate_fn(batch: List[Dict[str, Tensor]]) -> Dict[str, Tensor]:
+    """Collate flat SEQ windows or packed BFD SEQ records with boundary masking."""
+    if "seq_lengths" not in batch[0]:
+        return {
+            key: torch.stack([sample[key] for sample in batch])
+            for key in ("input_ids", "target_ids")
+        }
+    rows = []
+    for sample in batch:
+        tokens = sample["input_ids"]
+        lengths = sample["seq_lengths"].tolist()
+        targets = torch.full_like(tokens, -100)
+        targets[:-1] = tokens[1:]
+        ends = sample["seq_lengths"].cumsum(0) - 1
+        targets[ends] = -100
+        positions = torch.cat([torch.arange(length) for length in lengths])
+        rows.append(
+            {
+                "input_ids": tokens,
+                "target_ids": targets,
+                "position_ids": positions,
+            }
+        )
+    return {
+        key: pad_sequence(
+            [row[key] for row in rows],
+            batch_first=True,
+            padding_value=-100 if key == "target_ids" else 0,
+        )
+        for key in ("input_ids", "target_ids", "position_ids")
+    }
 
 
 def sft_collate_fn(batch: List[Dict[str, Tensor]]) -> Dict[str, Tensor]:
@@ -115,4 +148,10 @@ def prompt_collate_fn(batch: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     return out
 
 
-__all__ = ["dpo_collate_fn", "grpo_collate_fn", "prompt_collate_fn", "sft_collate_fn"]
+__all__ = [
+    "dpo_collate_fn",
+    "grpo_collate_fn",
+    "prompt_collate_fn",
+    "seq_collate_fn",
+    "sft_collate_fn",
+]

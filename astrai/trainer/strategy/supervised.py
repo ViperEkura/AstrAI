@@ -167,6 +167,26 @@ class _CEStrategy(BaseStrategy):
             loss_sum,
         )
 
+    def _supports_varlen(self) -> bool:
+        inner = getattr(_unwrap_model(self.model), "model", _unwrap_model(self.model))
+        layer_types = getattr(inner, "layer_types", None)
+        return layer_types is not None and "gdn" not in layer_types
+
+    def _packed_attention_kwargs(
+        self, position_ids: Tensor
+    ) -> Dict[str, Optional[Tensor]]:
+        input_mask = None
+        cu_seqlens = None
+        if _is_packed(position_ids):
+            if self._supports_varlen():
+                cu_seqlens = make_cu_seqlens(position_ids)
+            else:
+                input_mask = make_doc_boundary_mask(position_ids)
+        kwargs: Dict[str, Optional[Tensor]] = {"input_mask": input_mask}
+        if cu_seqlens is not None:
+            kwargs["cu_seqlens"] = cu_seqlens
+        return kwargs
+
     def _ce_sum(self, forward: ForwardResult, targets: Tensor) -> Tensor:
         if forward.loss_sum is not None:
             return forward.loss_sum
@@ -194,26 +214,33 @@ class SEQStrategy(_CEStrategy):
         return batch
 
     def shard_spec(self, batch: Dict[str, Tensor]) -> Tuple[List[Tensor], List[int]]:
+        if _is_packed(batch["position_ids"]):
+            raise NotImplementedError(
+                "packed multi-document SEQ cannot shard across cp ranks: "
+                "the doc-boundary attention mask cannot ride the ring "
+                "attention kernels"
+            )
         return (
             [batch["input_ids"], batch["target_ids"], batch["position_ids"]],
             [1, 1, 1],
         )
 
     def forward_tokens(self, batch: Dict[str, Tensor]) -> ForwardResult:
-        return self._forward_ce(
-            batch["target_ids"],
-            input_ids=batch["input_ids"],
-            position_ids=batch["position_ids"],
-        )
+        position_ids = batch["position_ids"]
+        model_kwargs = {
+            "input_ids": batch["input_ids"],
+            "position_ids": position_ids,
+            **self._packed_attention_kwargs(position_ids),
+        }
+        return self._forward_ce(batch["target_ids"], **model_kwargs)
 
     def reduce_loss(
         self, forward: ForwardResult, batch: Dict[str, Tensor]
     ) -> TokenLoss:
+        ignore_index = -100
         target_ids = batch["target_ids"]
         loss_sum = self._ce_sum(forward, target_ids)
-        token_count = torch.tensor(
-            target_ids.numel(), dtype=torch.float32, device=target_ids.device
-        )
+        token_count = (target_ids != ignore_index).sum().to(dtype=torch.float32)
         return TokenLoss(loss_sum, token_count)
 
 
@@ -238,30 +265,16 @@ class SFTStrategy(_CEStrategy):
             [1, 1, 1, 1],
         )
 
-    def _supports_varlen(self) -> bool:
-        inner = getattr(_unwrap_model(self.model), "model", _unwrap_model(self.model))
-        layer_types = getattr(inner, "layer_types", None)
-        return layer_types is not None and "gdn" not in layer_types
-
     def forward_tokens(self, batch: Dict[str, Tensor]) -> ForwardResult:
         position_ids = batch["position_ids"]
-        input_mask = None
-        cu_seqlens = None
-        if _is_packed(position_ids):
-            if self._supports_varlen():
-                cu_seqlens = make_cu_seqlens(position_ids)
-            else:
-                input_mask = make_doc_boundary_mask(position_ids)
         targets = batch["target_ids"]
         if self.loss_backend == "cuda_linear_ce":
             targets = targets.masked_fill(~batch["loss_mask"], -100)
         model_kwargs = {
             "input_ids": batch["input_ids"],
             "position_ids": position_ids,
-            "input_mask": input_mask,
+            **self._packed_attention_kwargs(position_ids),
         }
-        if cu_seqlens is not None:
-            model_kwargs["cu_seqlens"] = cu_seqlens
         return self._forward_ce(targets, **model_kwargs)
 
     def reduce_loss(

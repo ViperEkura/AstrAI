@@ -12,6 +12,7 @@ from astrai.data.dataset.collate import (
     dpo_collate_fn,
     grpo_collate_fn,
     prompt_collate_fn,
+    seq_collate_fn,
     sft_collate_fn,
 )
 from astrai.data.dataset.storage import Store, StoreFactory
@@ -134,9 +135,37 @@ class SEQDataset(BaseDataset):
     """Dataset for sequential next-token prediction training."""
 
     required_keys = ("sequence",)
+    _RECORD_KEYS = ("sequence", "seq_lengths")
     uses_window = True
+    collate_fn = staticmethod(seq_collate_fn)
+
+    def __init__(self, store: Store):
+        self.record_mode = "seq_lengths" in store.keys
+        super().__init__(
+            store,
+            required_keys=self._RECORD_KEYS if self.record_mode else self.required_keys,
+        )
+        if self.record_mode:
+            store.validate_record_alignment(["sequence"])
+            store.validate_record_alignment(["seq_lengths"])
+
+    def __len__(self) -> int:
+        return self.store.num_records if self.record_mode else super().__len__()
 
     def __getitem__(self, index: int):
+        if self.record_mode:
+            record = self.store.fetch_record(index, list(self._RECORD_KEYS))
+            sequence = record["sequence"].long()
+            lengths = record["seq_lengths"].long()
+            if (
+                lengths.numel() == 0
+                or (lengths <= 0).any()
+                or lengths.sum().item() != sequence.numel()
+            ):
+                raise ValueError("Invalid SEQ record segment lengths")
+            if self.store.window_size and sequence.numel() > self.store.window_size:
+                raise ValueError("SEQ pack exceeds training window; preprocess again")
+            return {"input_ids": sequence, "seq_lengths": lengths}
         begin, end = self.store.sample_window(index)
         x = self.store.fetch(begin, end, "sequence")
         y = self.store.fetch(begin + 1, end + 1, "sequence")

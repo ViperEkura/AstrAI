@@ -184,6 +184,13 @@ class Pipeline:
             idx = shard_idx[domain]
 
             keys = prepare_sequences(dict(keys), self.config)
+            if "sequence" in keys and not keys["sequence"]:
+                logger.warning(
+                    "Skipping empty shard %s/shard_%04d after overflow filtering",
+                    domain,
+                    idx,
+                )
+                continue
             tensors = self._to_tensors(keys)
 
             self._validate_record_masks(tensors)

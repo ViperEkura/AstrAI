@@ -1,6 +1,7 @@
 """CPU regressions for pretraining SEQ doc_reset, BFD packing, and PP isolation."""
 
 import json
+import logging
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -14,6 +15,7 @@ from torch.utils.data import DataLoader
 from astrai.config import ModelConfig
 from astrai.config.preprocess_config import PipelineConfig
 from astrai.data import DatasetFactory, seq_collate_fn
+from astrai.data.preprocess.core import prepare_sequences
 from astrai.data.preprocess.pipeline import Pipeline
 from astrai.model import AutoRegressiveLM
 from astrai.parallel.pipeline import DecoderStage, PipelineExecutor
@@ -264,3 +266,52 @@ def test_pipeline_packed_seq_matches_reference():
         nprocs=4,
         join=True,
     )
+
+
+def test_seq_rejects_stream_position_ids_without_seq_lengths(tmp_path):
+    stream_dir = tmp_path / "stream_pos"
+    save_bin(
+        str(stream_dir),
+        {
+            "sequence": [torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.int32)],
+            "position_ids": [torch.tensor([0, 1, 2, 0, 1, 2], dtype=torch.int32)],
+        },
+    )
+    with pytest.raises(ValueError, match="stream position_ids"):
+        DatasetFactory.load("seq", str(stream_dir), window_size=4, stride=4)
+
+
+def test_prepare_sequences_warns_on_stream_doc_reset_pretrain(caplog):
+    stream_cfg = PipelineConfig.from_dict(
+        {
+            "input": {"sections": [{"field": "text", "action": "train"}]},
+            "preprocessing": {"max_seq_len": 8, "max_packed_len": 8},
+            "output": {"position_ids_mode": "doc_reset", "record_keys": []},
+        }
+    )
+    with caplog.at_level(logging.WARNING, logger="astrai.data.preprocess.core"):
+        out = prepare_sequences({"sequence": [[1, 2, 3], [4, 5]]}, stream_cfg)
+    assert "position_ids" in out
+    assert any("stream position_ids" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="astrai.data.preprocess.core"):
+        prepare_sequences(
+            {"sequence": [[1, 2, 3]], "loss_mask": [[0, 1, 1]]}, stream_cfg
+        )
+    assert not caplog.records
+
+    record_cfg = PipelineConfig.from_dict(
+        {
+            "input": {"sections": [{"field": "text", "action": "train"}]},
+            "preprocessing": {"max_seq_len": 8, "max_packed_len": 8},
+            "output": {
+                "position_ids_mode": "doc_reset",
+                "record_keys": ["sequence", "seq_lengths"],
+            },
+        }
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="astrai.data.preprocess.core"):
+        prepare_sequences({"sequence": [[1, 2, 3], [4, 5]]}, record_cfg)
+    assert not caplog.records

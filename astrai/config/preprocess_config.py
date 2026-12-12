@@ -14,7 +14,7 @@ from pydantic.dataclasses import dataclass
 from astrai.config.base import BaseConfig
 
 _PACKING_MODES = frozenset({"bfd", "none"})
-_OVERFLOW_MODES = frozenset({"truncate", "split"})
+_OVERFLOW_MODES = frozenset({"truncate", "split", "drop"})
 _TRUNCATION_MODES = frozenset({"keep_start", "keep_end"})
 _POSITION_IDS_MODES = frozenset({"none", "doc_reset", "continuous"})
 
@@ -71,7 +71,7 @@ class ProcessingConfig(BaseConfig):
         max_chars (int): Maximum number of characters to keep. Defaults to 2_000_000.
         max_items (Optional[int]): Maximum number of items to process, None=unlimited. Defaults to None.
         batch_size (int): Number of records tokenized together. Defaults to 256.
-        overflow (str): Handle long single-output samples: "truncate" or "split".
+        overflow (str): Handle long single-output samples: "truncate", "split", or "drop".
         packing (str): Merge single-output samples with "bfd", or keep "none".
         max_packed_len (int): Maximum length of a packed bin. Defaults to 8192.
         truncation_mode (str): How to truncate over-length sequences: 'keep_start' or 'keep_end'. Defaults to "keep_start".

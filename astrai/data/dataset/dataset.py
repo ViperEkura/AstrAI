@@ -141,6 +141,12 @@ class SEQDataset(BaseDataset):
 
     def __init__(self, store: Store):
         self.record_mode = "seq_lengths" in store.keys
+        if not self.record_mode and "position_ids" in store.keys:
+            raise ValueError(
+                "SEQDataset does not support stream position_ids; "
+                "pack with output.record_keys=['sequence', 'seq_lengths'] "
+                "or set position_ids_mode='none' for flat streams"
+            )
         super().__init__(
             store,
             required_keys=self._RECORD_KEYS if self.record_mode else self.required_keys,

@@ -1,6 +1,7 @@
 """CPU regressions for overflow, record packs and attention isolation."""
 
 import json
+import logging
 
 import pytest
 import torch
@@ -8,7 +9,7 @@ from torch.utils.data import DataLoader
 
 from astrai.config.preprocess_config import PipelineConfig
 from astrai.data import DatasetFactory, sft_collate_fn
-from astrai.data.preprocess.core import accumulate_record
+from astrai.data.preprocess.core import accumulate_record, to_per_record_tensors
 from astrai.data.preprocess.packing import pack_sequences, plan_bfd
 from astrai.data.preprocess.pipeline import Pipeline
 from astrai.model import AutoRegressiveLM
@@ -172,3 +173,102 @@ def test_reject_pack_larger_than_training_context(tmp_path):
     dataset = DatasetFactory.load("sft", str(tmp_path), window_size=4)
     with pytest.raises(ValueError, match="exceeds training window"):
         dataset[0]
+
+
+@pytest.mark.parametrize("packing", ["bfd", "none"])
+def test_overflow_drop_skips_over_length_samples(packing, caplog):
+    keys = {
+        "sequence": [list(range(13)), [20, 21, 22], [30, 31]],
+        "loss_mask": [[0] * 3 + [1] * 10, [0, 1, 1], [0, 1]],
+    }
+    with caplog.at_level(logging.INFO, logger="astrai.data.preprocess.packing"):
+        out = pack_sequences(keys, 8, 8, overflow="drop", packing=packing)
+    assert sum(map(len, out["sequence"])) == 5
+    assert len(out["sequence"]) == (1 if packing == "bfd" else 2)
+    assert any("skipped 1 over-length" in rec.message for rec in caplog.records)
+
+    all_dropped = pack_sequences(
+        {"sequence": [list(range(13))], "loss_mask": [[1] * 13]},
+        8,
+        8,
+        overflow="drop",
+        packing=packing,
+    )
+    assert all_dropped == {"sequence": [], "loss_mask": [], "seq_lengths": []}
+    assert to_per_record_tensors(all_dropped) == {
+        "sequence": [],
+        "loss_mask": [],
+        "seq_lengths": [],
+    }
+
+
+def test_overflow_drop_pipeline_skips_empty_shard_and_keeps_valid(
+    tmp_path, tokenizer_dir, caplog
+):
+    config = PipelineConfig.from_dict(
+        {
+            "input": {
+                "sections": [
+                    {"field": "text", "action": "train", "add_special_tokens": False}
+                ]
+            },
+            "preprocessing": {
+                "max_seq_len": 8,
+                "max_packed_len": 8,
+                "min_chars": 0,
+                "overflow": "drop",
+                "packing": "bfd",
+            },
+            "output": {"record_keys": ["sequence", "loss_mask", "seq_lengths"]},
+        }
+    )
+
+    empty_src = tmp_path / "all_long.jsonl"
+    empty_src.write_text(json.dumps({"text": "hello world " * 20}) + "\n")
+    empty_out = tmp_path / "out_empty"
+    with caplog.at_level(logging.WARNING, logger="astrai.data.preprocess.pipeline"):
+        Pipeline(config, [str(empty_src)], str(empty_out), tokenizer_dir).run()
+    assert any("Skipping empty shard" in rec.message for rec in caplog.records)
+    assert not list(empty_out.rglob("*.bin"))
+
+    mixed_src = tmp_path / "mixed.jsonl"
+    mixed_src.write_text(
+        json.dumps({"text": "hello world " * 20})
+        + "\n"
+        + json.dumps({"text": "hi"})
+        + "\n"
+    )
+    mixed_out = tmp_path / "out_mixed"
+    pipe = Pipeline(config, [str(mixed_src)], str(mixed_out), tokenizer_dir)
+    short_len = len(pipe.transform({"text": "hi"})["sequence"])
+    assert 0 < short_len <= 8
+    pipe.run()
+    dataset = DatasetFactory.load("sft", str(mixed_out), window_size=8)
+    assert len(dataset) == 1
+    assert dataset.token_count == short_len
+
+
+def test_overflow_truncate_warns_when_clipping_supervised_tokens(caplog):
+    keys = {
+        "sequence": [list(range(10))],
+        "loss_mask": [[0, 0, 0, 0, 1, 1, 1, 1, 1, 1]],
+    }
+    with caplog.at_level(logging.WARNING, logger="astrai.data.preprocess.packing"):
+        pack_sequences(keys, 6, 6, overflow="truncate", truncation_mode="keep_start")
+    assert any("clipped supervised tokens" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="astrai.data.preprocess.packing"):
+        pack_sequences(keys, 4, 4, overflow="truncate", truncation_mode="keep_end")
+    assert any("clipped supervised tokens" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    # keep_end keeps the last 6 tokens (all supervised), only clipping masked prompt tokens.
+    with caplog.at_level(logging.WARNING, logger="astrai.data.preprocess.packing"):
+        pack_sequences(keys, 6, 6, overflow="truncate", truncation_mode="keep_end")
+    assert not caplog.records
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="astrai.data.preprocess.packing"):
+        pack_sequences(keys, 10, 10, overflow="truncate", truncation_mode="keep_start")
+    assert not caplog.records

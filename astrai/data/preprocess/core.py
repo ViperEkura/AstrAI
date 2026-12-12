@@ -1,5 +1,6 @@
 """Shared preprocessing kernel used by :class:`Pipeline` and :class:`TokenizeTransform`."""
 
+import logging
 from itertools import chain
 from typing import Dict, List, Optional
 
@@ -8,6 +9,8 @@ import torch
 from astrai.config.preprocess_config import PipelineConfig
 from astrai.data.io import save_shard
 from astrai.data.preprocess.packing import pack_sequences
+
+logger = logging.getLogger(__name__)
 
 _STR_TO_DTYPE: Dict[str, torch.dtype] = {
     "bool": torch.bool,
@@ -46,6 +49,9 @@ def to_per_record_tensors(
     """Convert an accumulated ``{key: [per-record ids]}`` dict to tensors."""
     tensors: Dict[str, List[torch.Tensor]] = {}
     for key, ids_list in raw.items():
+        if not ids_list:
+            tensors[key] = []
+            continue
         dt = (
             _STR_TO_DTYPE.get(dtypes.get(key, "int32"), torch.int32)
             if dtypes is not None
@@ -145,6 +151,12 @@ def prepare_sequences(keys: Dict, config: PipelineConfig) -> Dict:
     lengths = packed.pop("seq_lengths")
     mode = config.output.position_ids_mode
     if mode == "doc_reset":
+        if "loss_mask" not in keys:
+            logger.warning(
+                "Emitting stream position_ids without seq_lengths; SEQDataset "
+                "requires output.record_keys=['sequence', 'seq_lengths'] for "
+                "doc-reset BFD packing"
+            )
         packed["position_ids"] = [
             [position for length in segments for position in range(length)]
             for segments in lengths

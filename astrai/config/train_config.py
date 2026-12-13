@@ -401,16 +401,14 @@ class TrainConfig(BaseConfig):
                 raise ValueError("pipeline layer settings require pp_size > 1")
             return self
         if (
-            self.strategy != "seq"
+            self.strategy not in ("seq", "sft")
             or p.cp_size != 1
             or p.tp_size != 1
             or p.dp_mode == "fsdp"
         ):
             raise ValueError(
-                "pipeline pretraining supports SEQ with none/DDP and CP=TP=1"
+                "pipeline training supports SEQ/SFT with none/DDP and CP=TP=1"
             )
-        if self.grad_accum_steps < p.pp_size:
-            raise ValueError("fixed-shape 1F1B requires grad_accum_steps >= pp_size")
         if p.pp_split_points and len(p.pp_split_points) != p.pp_size - 1:
             raise ValueError(
                 "pp_split_points needs one boundary between adjacent stages"

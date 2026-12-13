@@ -4,7 +4,7 @@ import contextlib
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -302,6 +302,98 @@ class BaseExecutor:
 
     def clip_grad_norm(self, model: nn.Module, max_norm: float) -> float:
         return float(clip_model_gradients(model, max_norm))
+
+    @staticmethod
+    def _reduce_microbatch_output(
+        strategy: Any, batch: Dict[str, Any], real_count: int
+    ) -> Dict[str, Any]:
+        outputs = list(strategy.loss_outputs(batch))
+        if not outputs:
+            raise RuntimeError("strategy update produced no loss")
+        count = float(outputs[0].get("normalizer", real_count))
+        if any(
+            float(output.get("normalizer", real_count)) != count for output in outputs
+        ):
+            raise RuntimeError("losses in one microbatch must share a normalizer")
+        metrics: Dict[str, float] = {}
+        for output in outputs:
+            for name, value in output["metrics"].items():
+                metrics[name] = metrics.get(name, 0.0) + float(value)
+        return {
+            "loss": sum(output["loss"] for output in outputs),
+            "metrics": metrics,
+            "normalizer": count,
+        }
+
+    def forward_backward_step(
+        self,
+        model: nn.Module,
+        strategy: Any,
+        chunks: Sequence[Tuple[Dict[str, Any], int]],
+        *,
+        topology: Any = None,
+        cp_size: int = 1,
+        on_microbatch_begin: Optional[Callable[[], None]] = None,
+        on_microbatch_end: Optional[Callable[[], None]] = None,
+    ) -> Tuple[float, Dict[str, float]]:
+        """Run forward/backward across microbatches and normalize gradients."""
+        local_count = 0.0
+        local_loss = 0.0
+        local_metrics: Dict[str, float] = {}
+        for index, (batch, real_count) in enumerate(chunks):
+            with self.accumulate_explicit(model, sync=index + 1 == len(chunks)):
+                if on_microbatch_begin is not None:
+                    on_microbatch_begin()
+                output = self._reduce_microbatch_output(strategy, batch, real_count)
+                count = (
+                    float(output.get("normalizer", real_count)) if real_count else 0.0
+                )
+                self.backward(output["loss"] * count)
+                local_count += count
+                reported_loss = float(output["loss"].detach().item())
+                if cp_size > 1:
+                    reported_loss = output["metrics"]["task_loss"]
+                local_loss += reported_loss * count
+                for name, value in output["metrics"].items():
+                    local_metrics[name] = local_metrics.get(name, 0.0) + value * count
+                if on_microbatch_end is not None:
+                    on_microbatch_end()
+
+        device = next(model.parameters()).device
+        totals = torch.tensor(
+            [local_count, local_loss, *local_metrics.values()],
+            dtype=torch.float64,
+            device=device,
+        )
+        dp_size = 1
+        if topology is not None:
+            topology.reduce_sum(totals)
+            dp_size = topology.dp_size
+        denominator = float(totals[0].item())
+        if denominator <= 0:
+            raise RuntimeError("global update contains no valid training targets")
+        self.scale_gradients(model, dp_size / denominator)
+        critic = getattr(strategy, "critic", None)
+        if critic is not None:
+            for parameter in critic.parameters():
+                gradient = parameter_gradient(parameter)
+                if gradient is not None:
+                    if topology is not None:
+                        topology.reduce_sum(gradient)
+                    gradient.mul_(1.0 / denominator)
+        loss = float(totals[1].item()) / denominator
+        metrics = {
+            name: float(totals[index + 2].item()) / denominator
+            for index, name in enumerate(local_metrics)
+        }
+        metrics["loss"] = loss
+        return loss, metrics
+
+    def eval_step(
+        self, model: nn.Module, strategy: Any, batch: Dict[str, Any]
+    ) -> torch.Tensor:
+        """Evaluate one validation batch and return its scalar loss tensor."""
+        return strategy(batch)["loss"]
 
 
 class ExecutorFactory(BaseFactory[BaseExecutor]):

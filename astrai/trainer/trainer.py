@@ -8,7 +8,6 @@ import torch
 
 from astrai.config import TrainConfig
 from astrai.data import GlobalBatchSampler
-from astrai.parallel.executor.gradients import parameter_gradient
 from astrai.parallel.setup import agree_stop, get_rank, spawn_parallel_fn
 from astrai.signal_handler import flush_stop_log
 from astrai.trainer.callbacks import (
@@ -268,29 +267,6 @@ class Trainer:
             context.stop_agreed = True
         return context.stop_agreed
 
-    @staticmethod
-    def _window_loss_output(strategy, batch, real_count: int):
-        """Combine losses for one update without changing their normalization."""
-        outputs = list(strategy.loss_outputs(batch))
-        if not outputs:
-            raise RuntimeError("global window strategy update has no loss")
-        count = float(outputs[0].get("normalizer", real_count))
-        if any(
-            float(output.get("normalizer", real_count)) != count for output in outputs
-        ):
-            raise RuntimeError(
-                "losses in one global window update must share a normalizer"
-            )
-        metrics = {}
-        for output in outputs:
-            for name, value in output["metrics"].items():
-                metrics[name] = metrics.get(name, 0.0) + float(value)
-        return {
-            "loss": sum(output["loss"] for output in outputs),
-            "metrics": metrics,
-            "normalizer": count,
-        }
-
     def _run_global_update(
         self,
         context: TrainContext,
@@ -301,15 +277,15 @@ class Trainer:
         rollout_metrics: Optional[Dict[str, float]] = None,
     ) -> None:
         """Reduce true objective numerators before committing one update."""
-        if context.config.parallel.pp_size > 1:
-            self._call_callbacks("on_batch_begin", context)
-            context.loss = context.executor.backward_window(
-                context.model, chunks, window_samples
-            )
-            context.metrics = {"loss": context.loss, "task_loss": context.loss}
-            self._call_callbacks("on_batch_end", context)
-        else:
-            self._backward_chunks(context, chunks)
+        context.loss, context.metrics = context.executor.forward_backward_step(
+            context.model,
+            context.strategy,
+            chunks,
+            topology=context.topology,
+            cp_size=context.config.parallel.cp_size,
+            on_microbatch_begin=lambda: self._call_callbacks("on_batch_begin", context),
+            on_microbatch_end=lambda: self._call_callbacks("on_batch_end", context),
+        )
         if final_update:
             context.pending_samples = window_samples
         records = self._commit_global_update(
@@ -319,56 +295,6 @@ class Trainer:
             context.epoch_sample_offset = window_end
             context.checkpoint_safe = True
         self._after_commit(context, records, agree_stop=final_update)
-
-    def _backward_chunks(self, context: TrainContext, chunks) -> None:
-        local_count = 0.0
-        local_loss = 0.0
-        local_metrics: Dict[str, float] = {}
-        for index, (batch, real_count) in enumerate(chunks):
-            with context.executor.accumulate_explicit(
-                context.model, sync=index + 1 == len(chunks)
-            ):
-                self._call_callbacks("on_batch_begin", context)
-                output = self._window_loss_output(context.strategy, batch, real_count)
-                count = (
-                    float(output.get("normalizer", real_count)) if real_count else 0.0
-                )
-                context.executor.backward(output["loss"] * count)
-                local_count += count
-                reported_loss = float(output["loss"].detach().item())
-                if context.config.parallel.cp_size > 1:
-                    reported_loss = output["metrics"]["task_loss"]
-                local_loss += reported_loss * count
-                for name, value in output["metrics"].items():
-                    local_metrics[name] = local_metrics.get(name, 0.0) + value * count
-                self._call_callbacks("on_batch_end", context)
-
-        device = next(context.model.parameters()).device
-        totals = torch.tensor(
-            [local_count, local_loss, *local_metrics.values()],
-            dtype=torch.float64,
-            device=device,
-        )
-        context.topology.reduce_sum(totals)
-        denominator = float(totals[0].item())
-        if denominator <= 0:
-            raise RuntimeError("global update contains no valid training targets")
-        # DDP averages gradients over replicas (and CP peers, whose token
-        # loss already carries the CP factor). Restore the global objective.
-        context.executor.scale_gradients(context.model, context.dp_size / denominator)
-        critic = getattr(context.strategy, "critic", None)
-        if critic is not None:
-            for parameter in critic.parameters():
-                gradient = parameter_gradient(parameter)
-                if gradient is not None:
-                    context.topology.reduce_sum(gradient)
-                    gradient.mul_(1.0 / denominator)
-        context.loss = float(totals[1].item()) / denominator
-        context.metrics = {
-            name: float(totals[index + 2].item()) / denominator
-            for index, name in enumerate(local_metrics)
-        }
-        context.metrics["loss"] = context.loss
 
     def _train_global_epoch(self, context: TrainContext, epoch: int) -> None:
         if context.epoch < epoch and context.epoch_sample_offset == context.dataset_len:

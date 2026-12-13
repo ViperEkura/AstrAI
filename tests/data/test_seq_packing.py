@@ -18,7 +18,7 @@ from astrai.data import DatasetFactory, seq_collate_fn
 from astrai.data.preprocess.core import prepare_sequences
 from astrai.data.preprocess.pipeline import Pipeline
 from astrai.model import AutoRegressiveLM
-from astrai.parallel.pipeline import DecoderStage, PipelineExecutor
+from astrai.parallel.pipeline import DecoderStage, PipelineExecutor, PipelineUpdate
 from astrai.parallel.setup import find_free_port
 from astrai.serialization import save_bin
 from astrai.trainer.strategy import SEQStrategy, make_cu_seqlens, make_doc_boundary_mask
@@ -319,17 +319,9 @@ def test_prepare_sequences_warns_on_stream_doc_reset_pretrain(caplog):
     assert not caplog.records
 
 
-def test_pipeline_prepare_window_pads_position_ids_as_single_segment():
-    """Padding short packs or dummy PP rows must not shatter into length-1 segments."""
-    cfg = SimpleNamespace(
-        batch_per_device=1,
-        grad_accum_steps=3,
-        data=SimpleNamespace(window_size=64),
-    )
-    executor = object.__new__(PipelineExecutor)
-    executor.cfg = cfg
-    executor.pipeline = None
-
+def test_pipeline_prepare_chunks_preserves_native_lengths():
+    """PipelineUpdate preserves native pack lengths without padding short packs."""
+    updater = object.__new__(PipelineUpdate)
     short_chunk = {
         "input_ids": torch.tensor([[1, 2, 3, 4, 5, 6, 7]]),
         "target_ids": torch.tensor([[2, 3, -100, 5, 6, 7, -100]]),
@@ -340,18 +332,15 @@ def test_pipeline_prepare_window_pads_position_ids_as_single_segment():
         "target_ids": torch.arange(2, 66).unsqueeze(0),
         "position_ids": torch.arange(64).unsqueeze(0),
     }
-    model = torch.nn.Linear(2, 2)
-    inputs, targets, position_ids = executor._prepare_window(
-        model, [(short_chunk, 1), (full_chunk, 1)]
-    )
-    assert inputs.shape == (3, 64)
-    assert targets.shape == (3, 64)
-    assert position_ids.shape == (3, 64)
+    mbs = updater._prepare_chunks([(short_chunk, 1), (full_chunk, 1), (full_chunk, 0)])
+    assert len(mbs) == 2
+    assert mbs[0][0]["input_ids"].shape == (1, 7) and mbs[0][1] == 1
+    assert mbs[1][0]["input_ids"].shape == (1, 64) and mbs[1][1] == 1
+    assert make_cu_seqlens(mbs[0][0]["position_ids"]).tolist() == [0, 3, 7]
+    assert make_cu_seqlens(mbs[1][0]["position_ids"]).tolist() == [0, 64]
 
-    # Row 0: 2 real docs (3 + 4) + 1 padding tail segment (57) -> 3 segments total
-    assert make_cu_seqlens(position_ids[0:1]).tolist() == [0, 3, 7, 64]
-    # Row 1: 1 full doc -> 1 segment
-    assert make_cu_seqlens(position_ids[1:2]).tolist() == [0, 64]
-    # Row 2: 1 dummy row for missing microbatch -> 1 segment (not 64)
-    assert make_cu_seqlens(position_ids[2:3]).tolist() == [0, 64]
-    assert (targets[2] == -100).all()
+    # Zero-sample flush tail reuses chunk schema with count=0 (zero dummy hardcoding)
+    empty_mbs = updater._prepare_chunks([(short_chunk, 0)])
+    assert len(empty_mbs) == 1
+    assert empty_mbs[0][1] == 0
+    assert empty_mbs[0][0]["input_ids"].shape == (1, 7)

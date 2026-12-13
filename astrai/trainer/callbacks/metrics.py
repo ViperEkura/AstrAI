@@ -136,10 +136,9 @@ class MetricCallback(TrainCallback):
 
         with torch.no_grad():
             for batch in context.val_dataloader:
-                if context.config.parallel.pp_size > 1:
-                    loss = context.executor.validation_loss(context.model, batch)
-                else:
-                    loss = context.strategy(batch)["loss"]
+                loss = context.executor.eval_step(
+                    context.model, context.strategy, batch
+                )
                 total_loss += loss.item()
                 num_batches += 1
 

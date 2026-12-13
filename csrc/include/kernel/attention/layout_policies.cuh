@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <datatype/element.cuh>
+#include <kernel/attention/common.cuh>
 #include <memory/pipeline.cuh>
 #include <utils/define.cuh>
 
@@ -16,16 +17,6 @@
 
 namespace astrai {
 namespace attention {
-
-/* One shared-memory layout is used by both the tile producer and MMA consumer. */
-template <int LeadingDim> struct SharedTileLayout {
-    static_assert(LeadingDim >= 16 && (LeadingDim & (LeadingDim - 1)) == 0,
-                  "shared attention tiles require a power-of-two leading dimension");
-    static constexpr int kMask = LeadingDim >= 64 ? 7 : LeadingDim / 8 - 1;
-    static DEVICE_FORCEINLINE int column(int d, int row) {
-        return (((d >> 3) ^ (row & kMask)) << 3) | (d & 7);
-    }
-};
 
 template <typename Traits, bool kFp8Cache = false> struct KVTileLoader {
     static DEVICE_FORCEINLINE typename Traits::Elem fp8_to_elem(uint8_t b, float scale) {
@@ -101,7 +92,8 @@ struct DenseQSchedule {
      * shift the head phase when block_m % G != 0). Dense tensors tile the
      * packed space G*q_len directly.
      */
-    static HOST_FORCEINLINE int packed_grid_x(const AttentionParams& p, int, int block_m) {
+    static HOST_DEVICE_FORCEINLINE int
+    packed_grid_x(const AttentionParams& p, int, int block_m) {
         const int G = p.q_head / p.kv_head;
         return (p.q_len * G + block_m - 1) / block_m;
     }
@@ -112,9 +104,10 @@ struct DenseQSchedule {
         return IsCausal ? count - 1 - physical : physical;
     }
 
-    static DEVICE_FORCEINLINE void
-    map_packed_block(const AttentionParams&, int block_m, int q_block, int& batch, int& packed0) {
-        batch = blockIdx.z;
+    static DEVICE_FORCEINLINE void map_packed_block(
+        const AttentionParams&, int block_m, int q_block, int grid_batch, int& batch,
+        int& packed0) {
+        batch = grid_batch;
         packed0 = q_block * block_m;
     }
 
@@ -170,11 +163,12 @@ struct VarlenQSchedule {
         return p.cu_seqlens_q[batch] * p.q_l_stride + q_head * p.q_h_stride;
     }
 
-    static HOST_FORCEINLINE int packed_grid_x(const AttentionParams& p, int, int rows) {
+    static HOST_DEVICE_FORCEINLINE int
+    packed_grid_x(const AttentionParams& p, int, int rows) {
         return int((int64_t)p.q_len * (p.q_head / p.kv_head) / rows) + p.batch;
     }
-    static DEVICE_FORCEINLINE void
-    map_packed_block(const AttentionParams& p, int rows, int tile, int& batch, int& packed0) {
+    static DEVICE_FORCEINLINE void map_packed_block(
+        const AttentionParams& p, int rows, int tile, int, int& batch, int& packed0) {
         const int group = p.q_head / p.kv_head;
         batch = segment_for_tile(p.cu_seqlens_q, p.batch, group, rows, tile);
         const int first = int((int64_t)p.cu_seqlens_q[batch] * group / rows) + batch;

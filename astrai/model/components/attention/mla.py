@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from astrai.extension.mla import mla_absorb_step, mla_attention
+from astrai.extension.attention import flash_mla_with_kvcache, mla_attention
 from astrai.extension.rotary import apply_rotary_emb
 from astrai.model.components.attention.common import (
     AttnFactory,
@@ -23,6 +23,8 @@ def split_kv_b_projection(
     n_heads: int,
     qk_nope_head_dim: int,
     v_head_dim: int,
+    *,
+    contiguous: bool = True,
 ) -> Tuple[Tensor, Tensor]:
     """Split ``kv_b_proj.weight`` into ``(w_uk [H, nope, lora], w_uv [H, v, lora])``."""
     per_head = qk_nope_head_dim + v_head_dim
@@ -32,10 +34,8 @@ def split_kv_b_projection(
             f"got {tuple(weight.shape)}"
         )
     grouped = weight.reshape(n_heads, per_head, weight.size(1))
-    return (
-        grouped[:, :qk_nope_head_dim].contiguous(),
-        grouped[:, qk_nope_head_dim:].contiguous(),
-    )
+    w_uk, w_uv = grouped[:, :qk_nope_head_dim], grouped[:, qk_nope_head_dim:]
+    return (w_uk.contiguous(), w_uv.contiguous()) if contiguous else (w_uk, w_uv)
 
 
 def _slice_prefill_mask(
@@ -178,6 +178,53 @@ class MLA(nn.Module):
             self._gated(out.reshape(*x.shape[:-1], self.n_heads * self.v_head_dim), x)
         )
 
+    def _split_kv_b_views(self) -> Tuple[Tensor, Tensor]:
+        """Return zero-copy strided views ``(w_uk [H, nope, lora], w_uv [H, v, lora])``."""
+        return split_kv_b_projection(
+            self.kv_b_proj.weight.detach(),
+            self.n_heads,
+            self.qk_nope_head_dim,
+            self.v_head_dim,
+            contiguous=False,
+        )
+
+    def _absorb_step(
+        self,
+        q_nope: Tensor,
+        w_uk: Tensor,
+        q_rope: Tensor,
+        k_rope: Tensor,
+        c_kv: Tensor,
+        cos_sin: Tensor,
+    ) -> Tuple[Tensor, Tensor]:
+        if (
+            q_nope.dtype in (torch.bfloat16, torch.float16)
+            and w_uk.dtype == q_nope.dtype
+        ):
+            absorbed = torch.bmm(q_nope.transpose(0, 1), w_uk).transpose(0, 1)
+        else:
+            absorbed = torch.einsum("bhd,hdk->bhk", q_nope.float(), w_uk.float()).to(
+                q_nope.dtype
+            )
+        table = cos_sin.unsqueeze(1)
+        rotated_q = apply_rotary_emb(q_rope.unsqueeze(1), table).squeeze(1)
+        rotated_k = (
+            apply_rotary_emb(k_rope[:, None, None, :], table).squeeze(1).squeeze(-2)
+        )
+        q_absorbed = torch.cat((absorbed, rotated_q), dim=-1)
+        latent = torch.cat((c_kv, rotated_k), dim=-1).view(c_kv.size(0), 1, 1, -1)
+        return q_absorbed, latent
+
+    def _project_absorbed_values(self, out: Tensor, w_uv: Tensor) -> Tensor:
+        if out.dtype in (torch.bfloat16, torch.float16) and w_uv.dtype == out.dtype:
+            bs = out.shape[0] * out.shape[1]
+            out_h = out.reshape(bs, self.n_heads, self.kv_lora_rank).transpose(0, 1)
+            values = torch.bmm(out_h, w_uv.transpose(1, 2)).transpose(0, 1)
+            return values.reshape(
+                out.shape[0], out.shape[1], self.n_heads, self.v_head_dim
+            )
+        return torch.einsum("bshk,hvk->bshv", out.float(), w_uv.float()).to(out.dtype)
+
     def _attend_absorbed(
         self,
         x3: Tensor,
@@ -193,7 +240,7 @@ class MLA(nn.Module):
             scale=self.head_dim**-0.5,
             mask=mask,
         )
-        values = torch.einsum("bshk,hvk->bshv", out.float(), w_uv.float()).to(out.dtype)
+        values = self._project_absorbed_values(out, w_uv)
         return self._project_output(values, x3)
 
     def _materialize(
@@ -276,26 +323,20 @@ class MLA(nn.Module):
             k, v = self._expand_kv(c_kv, k_rope_rot)
             if self.use_qk_norm:
                 q, k = self.q_norm(q), self.k_norm(k)
-            if offsets_q is not None and q.ndim == 3:
-                out = mla_attention(
-                    q.unsqueeze(0),
-                    k.unsqueeze(0),
-                    v.unsqueeze(0),
-                    is_causal=is_causal,
-                    scale=self.head_dim**-0.5,
-                    mask=attn_mask,
-                    cu_seqlens=offsets_q.tolist(),
-                ).squeeze(0)
-            else:
-                out = mla_attention(
-                    q,
-                    k,
-                    v,
-                    is_causal=is_causal,
-                    scale=self.head_dim**-0.5,
-                    mask=attn_mask,
-                    cu_seqlens=None if offsets_q is None else offsets_q.tolist(),
-                )
+            unbatched = offsets_q is not None and q.ndim == 3
+            if unbatched:
+                q, k, v = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
+            out = mla_attention(
+                q,
+                k,
+                v,
+                is_causal=is_causal,
+                scale=self.head_dim**-0.5,
+                mask=attn_mask,
+                cu_seqlens=None if offsets_q is None else offsets_q.tolist(),
+            )
+            if unbatched:
+                out = out.squeeze(0)
         else:
             pieces = []
             bounds = None if offsets_q is None else offsets_q.tolist()
@@ -355,13 +396,8 @@ class MLA(nn.Module):
         c_kv, k_rope = self._compress(x3)
 
         if not self.use_qk_norm:
-            w_uk, w_uv = split_kv_b_projection(
-                self.kv_b_proj.weight.detach(),
-                self.n_heads,
-                self.qk_nope_head_dim,
-                self.v_head_dim,
-            )
-            q_absorbed, latent = mla_absorb_step(
+            w_uk, w_uv = self._split_kv_b_views()
+            q_absorbed, latent = self._absorb_step(
                 q_nope[:, 0],
                 w_uk,
                 q_rope[:, 0],
@@ -369,15 +405,31 @@ class MLA(nn.Module):
                 c_kv[:, 0],
                 rot3[:, 0],
             )
-            lat_hist, mask = kv_cache.latent.write_decode_and_gather(
-                self.layer_id,
-                kv_cache.page_table,
-                kv_cache.cache_seqlens,
-                latent[:, 0],
-                capturing=capturing,
-                attn_mask=attn_mask,
-            )
-            out = self._attend_absorbed(x3, q_absorbed, lat_hist, w_uv, mask)
+            if attn_mask is None:
+                attn_out, _ = flash_mla_with_kvcache(
+                    q_absorbed.unsqueeze(1),
+                    kv_cache.latent.layer(self.layer_id),
+                    kv_cache.page_table,
+                    kv_cache.cache_seqlens,
+                    head_dim_v=self.kv_lora_rank,
+                    softmax_scale=self.head_dim**-0.5,
+                    causal=True,
+                    new_latent=latent[:, 0, 0],
+                    o_part=kv_cache.o_part,
+                    ml_part=kv_cache.ml_part,
+                )
+                values = self._project_absorbed_values(attn_out, w_uv)
+                out = self._project_output(values, x3)
+            else:
+                lat_hist, mask = kv_cache.latent.write_decode_and_gather(
+                    self.layer_id,
+                    kv_cache.page_table,
+                    kv_cache.cache_seqlens,
+                    latent[:, 0],
+                    capturing=capturing,
+                    attn_mask=attn_mask,
+                )
+                out = self._attend_absorbed(x3, q_absorbed, lat_hist, w_uv, mask)
         else:
             q_rope = apply_rotary_emb(q_rope, rot3)
             k_rope_rot = self._rotate_shared_key(k_rope, rot3)
@@ -457,17 +509,12 @@ class MLA(nn.Module):
             raise NotImplementedError(
                 "MLA absorbed decode_step does not support use_qk_norm"
             )
-        w_uk, w_uv = split_kv_b_projection(
-            self.kv_b_proj.weight.detach(),
-            self.n_heads,
-            self.qk_nope_head_dim,
-            self.v_head_dim,
-        )
+        w_uk, w_uv = self._split_kv_b_views()
         q_nope, q_rope = torch.split(
             self._query(x), (self.qk_nope_head_dim, self.qk_rope_head_dim), dim=-1
         )
         c_kv, k_rope = self._compress(x)
-        q_absorbed, latent = mla_absorb_step(
+        q_absorbed, latent = self._absorb_step(
             q_nope[:, 0],
             w_uk,
             q_rope[:, 0],

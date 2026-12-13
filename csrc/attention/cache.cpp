@@ -3,32 +3,18 @@
 
 namespace astrai::attention {
 
-/* Tensor owners are retained by the entry until both kernels are launched. */
-struct SplitWorkspace {
-    torch::Tensor o_part;
-    torch::Tensor ml_part;
-};
-
 static SplitWorkspace resolve_split_buffers(const c10::optional<torch::Tensor>& o_part_buf,
                                             const c10::optional<torch::Tensor>& ml_part_buf,
                                             AttentionParams& p,
                                             bool direct_output,
                                             const torch::Tensor& q) {
-    const bool has_o = o_part_buf.has_value() && o_part_buf->defined();
-    const bool has_ml = ml_part_buf.has_value() && ml_part_buf->defined();
-    TORCH_CHECK(has_o == has_ml, "split buffers must be provided together");
+    const bool has_o = validate_split_buffers(o_part_buf, ml_part_buf, q);
     SplitWorkspace workspace;
     p.split_stride = p.num_splits;
     const int64_t rows = q.size(0) * p.q_head;
     const int64_t o_needed = rows * p.split_stride * p.head_dim;
     const int64_t ml_needed = rows * p.split_stride * 2;
     if (has_o) {
-        for (const auto* buffer_ptr : {&*o_part_buf, &*ml_part_buf}) {
-            const auto& buffer = *buffer_ptr;
-            TORCH_CHECK(buffer.device() == q.device(), "split buffers must be on Q's device");
-            TORCH_CHECK(buffer.scalar_type() == torch::kFloat32 && buffer.is_contiguous(),
-                        "split buffers must be contiguous f32 tensors");
-        }
         if (o_part_buf->numel() >= o_needed && ml_part_buf->numel() >= ml_needed) {
             p.o_part = o_part_buf->data_ptr<float>();
             p.ml_part = ml_part_buf->data_ptr<float>();
@@ -43,13 +29,7 @@ static SplitWorkspace resolve_split_buffers(const c10::optional<torch::Tensor>& 
         }
     }
     if (!p.o_part && !direct_output) {
-        const auto options = q.options().dtype(torch::kFloat32);
-        workspace.o_part = torch::empty({rows, p.split_stride, p.head_dim}, options);
-        workspace.ml_part = torch::empty({rows, p.split_stride, 2}, options);
-    }
-    if (workspace.o_part.defined()) {
-        p.o_part = workspace.o_part.data_ptr<float>();
-        p.ml_part = workspace.ml_part.data_ptr<float>();
+        alloc_split_workspace(workspace, rows, p.split_stride, p.head_dim, q, p.o_part, p.ml_part);
     }
     return workspace;
 }
@@ -175,12 +155,7 @@ torch::Tensor attention_with_kvcache(torch::Tensor q,
     auto allocate = [&](bool direct_output) {
         workspace = resolve_split_buffers(op, ml, p, direct_output, q);
     };
-    SplitAllocHook hook{
-        [](void* ctx, bool direct_output) {
-            (*static_cast<decltype(&allocate)>(ctx))(direct_output);
-        },
-        &allocate,
-    };
+    auto hook = make_split_alloc_hook(allocate);
     if (fp8_cache) {
         p.k_scale = static_cast<float>(k_scale);
         p.v_scale = static_cast<float>(v_scale);

@@ -68,7 +68,7 @@ def forward(
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise ValueError("dense attention requires 4D Q/K/V")
     if (
-        k.shape != v.shape
+        k.shape[:-1] != v.shape[:-1]
         or q.size(0) != k.size(0)
         or q.size(-1) != k.size(-1)
         or k.size(2) == 0
@@ -87,7 +87,7 @@ def forward(
         out = F.scaled_dot_product_attention(
             grouped_q, k.transpose(1, 2), v.transpose(1, 2), scale=scale
         )
-        return out.reshape_as(q).contiguous()
+        return out.reshape(*q.shape[:-1], v.size(-1)).contiguous()
     k, v = repeat_kv(k, n_rep), repeat_kv(v, n_rep)
     mask = _mask_view(attn_mask)
     sdpa_causal = is_causal
@@ -109,8 +109,19 @@ def forward(
 
 
 def forward_varlen(q, k, v, qs, ks, is_causal, scale):
-    if q.ndim != 3 or k.ndim != 3 or k.shape != v.shape:
+    if (
+        q.ndim != 3
+        or k.ndim != 3
+        or v.ndim != 3
+        or k.shape[:-1] != v.shape[:-1]
+        or q.size(-1) != k.size(-1)
+        or k.size(1) == 0
+        or q.size(1) == 0
+        or q.size(1) % k.size(1)
+    ):
         raise ValueError("expected matching THD Q/K/V layouts")
+    if scale is not None and not math.isfinite(scale):
+        raise ValueError("attention scale must be finite")
     if ks is None and q.size(0) != k.size(0):
         raise ValueError("shared offsets require equal Q and KV token counts")
     ks = qs if ks is None else ks
@@ -139,6 +150,7 @@ def forward_varlen(q, k, v, qs, ks, is_causal, scale):
     if (
         q.is_cuda
         and q.dtype in (torch.float16, torch.bfloat16)
+        and v.size(-1) == q.size(-1)
         and 0 < q.size(-1) <= 256
         and q.size(-1) % 8 == 0
         and all(n > 0 for n in q_lens)
@@ -163,7 +175,7 @@ def forward_varlen(q, k, v, qs, ks, is_causal, scale):
         kr = k[koffs[i] : koffs[i + 1]]
         vr = v[koffs[i] : koffs[i + 1]]
         if not qr.size(0) or not kr.size(0):
-            result.append(torch.zeros_like(qr))
+            result.append(q.new_zeros((qr.size(0), qr.size(1), v.size(-1))))
         else:
             result.append(
                 forward(
@@ -342,7 +354,7 @@ def _try_batched_paged_decode(
         out = F.scaled_dot_product_attention(
             grouped_q, k[:, None].transpose(1, 2), v[:, None].transpose(1, 2)
         )
-        return out.reshape_as(q).contiguous()
+        return out.reshape(*q.shape[:-1], v.size(-1)).contiguous()
 
     if max_blocks == 1:
         first_pages = pages[:, 0].long()

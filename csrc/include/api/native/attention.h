@@ -1,6 +1,7 @@
 #pragma once
 
 // POD-only header; no CUDA or torch dependencies.
+#include <cstdint>
 
 namespace astrai {
 namespace attention {
@@ -82,6 +83,91 @@ struct AttentionParams {
     float k_inv_scale = 1.0f;
     float v_inv_scale = 1.0f;
     bool is_causal = false;
+};
+
+/* Dense varlen/fixed-len MLA prefill forward and training backward parameters. */
+struct MlaVarlenParams {
+    const void* q_ptr = nullptr;
+    const void* k_ptr = nullptr;
+    const void* v_ptr = nullptr;
+    void* o_ptr = nullptr;
+    float* lse_ptr = nullptr; // [q_head, total_qo] contiguous on token axis (natural log)
+
+    const void* do_ptr = nullptr;
+    void* dq_ptr = nullptr;
+    void* dk_ptr = nullptr;
+    void* dv_ptr = nullptr;
+    float* dq_acc_ptr = nullptr; // [total_qo, q_head, head_dim_qk] FP32 scratch
+    float* delta_ptr = nullptr;  // [q_head, total_qo] FP32 D_i = sum(O * dO)
+
+    const int* cu_seqlens_qo = nullptr;
+    const int* cu_seqlens_kv = nullptr;
+
+    int batch = 0;
+    int total_qo = 0;
+    int total_kv = 0;
+    int q_head = 0;
+    int kv_head = 0;
+    int head_dim_qk = 0;
+    int head_dim_vo = 0;
+    int max_seqlen_qo = 0;
+    int max_seqlen_kv = 0;
+
+    int64_t q_t_stride = 0;
+    int64_t q_h_stride = 0;
+    int64_t k_t_stride = 0;
+    int64_t k_h_stride = 0;
+    int64_t v_t_stride = 0;
+    int64_t v_h_stride = 0;
+    int64_t o_t_stride = 0;
+    int64_t o_h_stride = 0;
+    int64_t do_t_stride = 0;
+    int64_t do_h_stride = 0;
+    int64_t dq_t_stride = 0;
+    int64_t dq_h_stride = 0;
+    int64_t dk_t_stride = 0;
+    int64_t dk_h_stride = 0;
+    int64_t dv_t_stride = 0;
+    int64_t dv_h_stride = 0;
+
+    float scale = 1.0f;
+    bool is_causal = false;
+    bool is_varlen = true;
+};
+
+/* Multi-batch dense paged FlashMLA decode parameters (MQA h_k = 1). */
+struct MlaDecodeParams {
+    const void* q_ptr = nullptr;     // [batch, s_q, q_head, head_dim_k]
+    const void* k_ptr = nullptr;     // [num_pages, page_size, 1, head_dim_k]
+    const void* new_k_ptr = nullptr; // optional [batch, head_dim_k] in-place append
+    void* o_ptr = nullptr;           // [batch, s_q, q_head, head_dim_v]
+    float* lse_ptr = nullptr;        // [batch, q_head, s_q] natural log
+
+    float* o_part = nullptr;  // [batch, s_q, q_head, num_splits, head_dim_v]
+    float* ml_part = nullptr; // [batch, s_q, q_head, num_splits, 2]
+
+    const int* page_table = nullptr;    // [batch, max_pages]
+    const int* cache_seqlens = nullptr; // [batch]
+
+    int batch = 0;
+    int s_q = 1;
+    int q_head = 0;
+    int head_dim_k = 0;
+    int head_dim_v = 0;
+    int num_pages = 0;
+    int page_size = 1;
+    int max_pages = 0;
+    int num_splits = 1;
+
+    int64_t q_b_stride = 0;
+    int64_t q_s_stride = 0;
+    int64_t q_h_stride = 0;
+    int64_t new_k_b_stride = 0;
+    int64_t table_b_stride = 0;
+
+    float scale = 1.0f;
+    bool is_causal = false;
+    bool batch_invariant = false;
 };
 
 } // namespace attention

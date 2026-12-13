@@ -55,12 +55,17 @@ inline void match_kv_layout(torch::Tensor& k, torch::Tensor& v) {
     }
 }
 
+inline float check_positive_scale(double value, const char* name) {
+    TORCH_CHECK(std::isfinite(value) && value > 0.0 && std::isfinite(static_cast<float>(value)) &&
+                    static_cast<float>(value) > 0.0f,
+                name, " scale must be finite and positive");
+    return static_cast<float>(value);
+}
+
 /* Resolve the default scale; the entry fills output pointers after packing. */
 inline void finish_pack(c10::optional<double> scale, AttentionParams& p) {
-    const double value = scale.value_or(1.0 / std::sqrt((double)p.head_dim));
-    TORCH_CHECK(std::isfinite(value) && value > 0.0 && std::isfinite((float)value) &&
-                    (float)value > 0.0f,
-                "native attention scale must be finite and positive");
+    const float value = check_positive_scale(
+        scale.value_or(1.0 / std::sqrt(static_cast<double>(p.head_dim))), "native attention");
     TORCH_CHECK(p.batch > 0 && p.q_head > 0 && p.kv_head > 0 && p.q_len > 0,
                 "attention batch, heads, and query length must be positive");
     TORCH_CHECK(static_cast<int64_t>(p.batch) * p.q_head <= std::numeric_limits<int>::max(),
@@ -68,7 +73,7 @@ inline void finish_pack(c10::optional<double> scale, AttentionParams& p) {
     TORCH_CHECK(p.head_dim == 32 || p.head_dim == 64 || p.head_dim == 128 || p.head_dim == 256,
                 "attention head_dim ", p.head_dim,
                 " has no kernel instantiation (instantiated: 32 64 128 256)");
-    p.scale = (float)value;
+    p.scale = value;
     p.o_ptr = nullptr;
     p.o_part = nullptr;
     p.ml_part = nullptr;
@@ -124,8 +129,59 @@ inline void pack_mask(const c10::optional<torch::Tensor>& mask,
     }
 }
 
+template <typename Fn> inline void visit_half_dtype(DType dtype, Fn&& fn) {
+    if (dtype == DType::kBFloat16) {
+        fn(std::integral_constant<DType, DType::kBFloat16>{});
+    } else {
+        fn(std::integral_constant<DType, DType::kFloat16>{});
+    }
+}
+
+struct SplitWorkspace {
+    torch::Tensor o_part;
+    torch::Tensor ml_part;
+};
+
+inline bool validate_split_buffers(const c10::optional<torch::Tensor>& o_part_buf,
+                                   const c10::optional<torch::Tensor>& ml_part_buf,
+                                   const torch::Tensor& q) {
+    const bool has_o = o_part_buf.has_value() && o_part_buf->defined();
+    const bool has_ml = ml_part_buf.has_value() && ml_part_buf->defined();
+    TORCH_CHECK(has_o == has_ml, "split buffers must be provided together");
+    if (has_o) {
+        for (const auto* buffer_ptr : {&*o_part_buf, &*ml_part_buf}) {
+            const auto& buffer = *buffer_ptr;
+            TORCH_CHECK(buffer.device() == q.device(), "split buffers must be on Q's device");
+            TORCH_CHECK(buffer.scalar_type() == torch::kFloat32 && buffer.is_contiguous(),
+                        "split buffers must be contiguous f32 tensors");
+        }
+    }
+    return has_o;
+}
+
+inline void alloc_split_workspace(SplitWorkspace& ws,
+                                  int64_t rows,
+                                  int64_t num_splits,
+                                  int64_t head_dim_v,
+                                  const torch::Tensor& q,
+                                  float*& o_part_ptr,
+                                  float*& ml_part_ptr) {
+    const auto options = q.options().dtype(torch::kFloat32);
+    ws.o_part = torch::empty({rows, num_splits, head_dim_v}, options);
+    ws.ml_part = torch::empty({rows, num_splits, 2}, options);
+    o_part_ptr = ws.o_part.data_ptr<float>();
+    ml_part_ptr = ws.ml_part.data_ptr<float>();
+}
+
+template <typename Fn> inline SplitAllocHook make_split_alloc_hook(Fn& allocate) {
+    return SplitAllocHook{
+        [](void* ctx, bool direct_output) { (*static_cast<Fn*>(ctx))(direct_output); },
+        &allocate,
+    };
+}
+
 template <typename Fn> inline void visit_attention_inst(int head_dim, DType dtype, Fn&& fn) {
-    auto dispatch_dim = [&](auto dtype_tag) {
+    visit_half_dtype(dtype, [&](auto dtype_tag) {
         constexpr DType kDType = decltype(dtype_tag)::value;
         switch (head_dim) {
         case 32:
@@ -140,12 +196,7 @@ template <typename Fn> inline void visit_attention_inst(int head_dim, DType dtyp
             TORCH_CHECK(false, "attention head_dim ", head_dim,
                         " has no kernel instantiation (instantiated: 32 64 128 256)");
         }
-    };
-    if (dtype == DType::kBFloat16) {
-        dispatch_dim(std::integral_constant<DType, DType::kBFloat16>{});
-    } else {
-        dispatch_dim(std::integral_constant<DType, DType::kFloat16>{});
-    }
+    });
 }
 
 inline void dispatch_attention_dense(AttentionParams& p, DType dtype, cudaStream_t stream) {

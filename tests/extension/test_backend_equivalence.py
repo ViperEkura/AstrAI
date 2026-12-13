@@ -263,6 +263,8 @@ def test_paged_decode_appends_new_kv_in_kernel():
     task_cache.alloc([req_t1], [9])[0]
     task_cache.alloc([req_t2], [7])[0]
     kv_cache = bind_cache(task_cache, ws, [req_t1, req_t2])
+    kv_cache.k_buffer[0].zero_()
+    kv_cache.v_buffer[0].zero_()
 
     q = torch.randn(2, 2, D, device="cuda", dtype=torch.bfloat16)
     new_k = torch.randn(2, 1, D, device="cuda", dtype=torch.bfloat16)

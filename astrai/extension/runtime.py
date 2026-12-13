@@ -25,7 +25,14 @@ logger = logging.getLogger(__name__)
 _LIB_DIR = os.path.dirname(__file__)
 
 _REQUIRED_OPS: Dict[str, Tuple[str, ...]] = {
-    "attention": ("attention", "attention_varlen", "attention_with_kvcache"),
+    "attention": (
+        "attention",
+        "attention_varlen",
+        "attention_with_kvcache",
+        "mla_varlen_fwd",
+        "mla_varlen_bwd",
+        "mla_with_kvcache",
+    ),
     "rotary_emb": ("rotary_emb",),
     "swiglu": ("swiglu",),
     "cross_entropy": ("linear_cross_entropy", "linear_logprobs"),
@@ -34,7 +41,6 @@ _REQUIRED_OPS: Dict[str, Tuple[str, ...]] = {
         "gated_deltanet_step",
         "gated_deltanet_bwd",
     ),
-    "mla": ("mla_absorb_step",),
     "quantize": ("quantize", "quantize_scaled", "quantize_mxfp8"),
     "newton_schulz": (
         "ns_iterate",
@@ -131,7 +137,8 @@ _BUILTIN_OPERATIONS = (
     "gdn_step",
     "mla",
     "mla_attention",
-    "mla_absorb",
+    "mla_kvcache",
+    "mla_varlen",
     "rotary",
     "swiglu",
     "syrk",

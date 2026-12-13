@@ -1,7 +1,7 @@
 import logging
 from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, Optional, Set
+from typing import Dict, Mapping, Optional, Set
 
 import torch
 import torch.nn as nn
@@ -190,3 +190,32 @@ def load_lora(model: nn.Module, load_dir: str) -> LoRAConfig:
 
     logger.info("LoRA adapter loaded from %s", load_dir)
     return config
+
+
+def merged_lora_state_dict(
+    state_dict: Mapping[str, torch.Tensor], config: LoRAConfig
+) -> Dict[str, torch.Tensor]:
+    """Return a copy of *state_dict* with LoRA adapters folded into base weights.
+
+    Does not mutate the input tensors or the source model; strips ``.lora_A``
+    and ``.lora_B`` keys so non-LoRA consumers (e.g. a PPO value critic) can
+    load the effective policy trunk weights directly.
+    """
+    scaling = config.alpha / config.r
+    lora_prefixes = {
+        key[: -len(".lora_A")] for key in state_dict if key.endswith(".lora_A")
+    }
+    merged: Dict[str, torch.Tensor] = {}
+    for key, value in state_dict.items():
+        if key.endswith((".lora_A", ".lora_B")):
+            continue
+        if key.endswith(".weight"):
+            prefix = key[: -len(".weight")]
+            if prefix in lora_prefixes and f"{prefix}.lora_B" in state_dict:
+                lora_a = state_dict[f"{prefix}.lora_A"]
+                lora_b = state_dict[f"{prefix}.lora_B"]
+                delta = (lora_b.float() @ lora_a.float()) * scaling
+                merged[key] = (value.float() + delta).to(dtype=value.dtype)
+                continue
+        merged[key] = value
+    return merged

@@ -163,16 +163,101 @@ class MetricCallback(TrainCallback):
         eval mode itself, so no global mode switch is needed here; the
         replay cache and its cadence stay untouched by construction.
         """
-        totals: Dict[str, float] = {}
-        num_batches = 0
+        from astrai.trainer.rollout import RolloutEvaluator
+
+        evaluator = context.val_evaluator
+        evaluate_stats = getattr(evaluator, "evaluate_stats", None)
+        count = 0.0
+        reward_sum = 0.0
+        reward_sq_sum = 0.0
+        reward_max = float("-inf")
+        response_len_sum = 0.0
+        truncated_count = 0.0
+        finish_reason_count = 0.0
+        extra_weighted: Dict[str, float] = {}
+        extra_weights: Dict[str, float] = {}
+        known_keys = {
+            "reward_mean",
+            "reward_std",
+            "reward_max",
+            "response_len_mean",
+            "num_responses",
+            "truncation_rate",
+        }
+
         for batch in context.val_dataloader:
-            metrics = context.val_evaluator.evaluate(batch)
-            for name, value in metrics.items():
-                totals[name] = totals.get(name, 0.0) + value
-            num_batches += 1
-        if num_batches == 0:
-            return {}
-        return {name: total / num_batches for name, total in totals.items()}
+            if evaluate_stats is not None:
+                stats = evaluate_stats(batch)
+                count += stats["count"]
+                reward_sum += stats["reward_sum"]
+                reward_sq_sum += stats["reward_sq_sum"]
+                if stats["count"] > 0:
+                    reward_max = max(reward_max, stats["reward_max"])
+                response_len_sum += stats["response_len_sum"]
+                truncated_count += stats["truncated_count"]
+                finish_reason_count += stats["finish_reason_count"]
+            else:
+                metrics = evaluator.evaluate(batch)
+                batch_n = float(metrics.get("num_responses", 0.0))
+                if batch_n > 0:
+                    mean = float(metrics.get("reward_mean", 0.0))
+                    std = float(metrics.get("reward_std", 0.0))
+                    count += batch_n
+                    reward_sum += batch_n * mean
+                    reward_sq_sum += batch_n * (std * std + mean * mean)
+                    if "reward_max" in metrics:
+                        reward_max = max(reward_max, float(metrics["reward_max"]))
+                    response_len_sum += batch_n * float(
+                        metrics.get("response_len_mean", 0.0)
+                    )
+                    if "truncation_rate" in metrics:
+                        truncated_count += batch_n * float(metrics["truncation_rate"])
+                        finish_reason_count += batch_n
+                weight = batch_n if batch_n > 0 else 1.0
+                for name, value in metrics.items():
+                    if name not in known_keys:
+                        extra_weighted[name] = (
+                            extra_weighted.get(name, 0.0) + float(value) * weight
+                        )
+                        extra_weights[name] = extra_weights.get(name, 0.0) + weight
+
+        device = get_current_device()
+        sum_tensor = torch.tensor(
+            [
+                count,
+                reward_sum,
+                reward_sq_sum,
+                response_len_sum,
+                truncated_count,
+                finish_reason_count,
+            ],
+            dtype=torch.float64,
+            device=device,
+        )
+        sum_tensor = context.topology.reduce_sum(sum_tensor)
+        max_tensor = torch.tensor([reward_max], dtype=torch.float64, device=device)
+        max_tensor = context.topology.reduce_max(max_tensor)
+
+        reduced = {
+            "count": float(sum_tensor[0].item()),
+            "reward_sum": float(sum_tensor[1].item()),
+            "reward_sq_sum": float(sum_tensor[2].item()),
+            "reward_max": float(max_tensor[0].item()),
+            "response_len_sum": float(sum_tensor[3].item()),
+            "truncated_count": float(sum_tensor[4].item()),
+            "finish_reason_count": float(sum_tensor[5].item()),
+        }
+        result = RolloutEvaluator.summarize_stats(reduced)
+        for name in sorted(extra_weighted):
+            pair = torch.tensor(
+                [extra_weighted[name], extra_weights[name]],
+                dtype=torch.float64,
+                device=device,
+            )
+            pair = context.topology.reduce_sum(pair)
+            if pair[1].item() > 0:
+                result[name] = float((pair[0] / pair[1]).item())
+        return result
 
     def on_train_begin(self, context: TrainContext):
         if "grad_snr" in self.metrics:

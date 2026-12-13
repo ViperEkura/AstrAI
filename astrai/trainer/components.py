@@ -14,12 +14,14 @@ from torch.utils.data import DataLoader, Dataset, random_split
 
 from astrai.config.model_config import ModelConfig
 from astrai.config.train_config import ComponentSpec, PrecisionConfig, TrainConfig
+from astrai.config.types import LoRAConfig
 from astrai.data import (
     DatasetFactory,
     GlobalBatchSampler,
     RDSampler,
 )
 from astrai.model.automodel import ModelFactory
+from astrai.model.components.lora import inject_lora
 from astrai.optimization.optimizer import OptimizerFactory
 from astrai.optimization.optimizer.precision import PrecisionOptimizer
 from astrai.optimization.scheduler import SchedulerFactory
@@ -47,7 +49,11 @@ def resolve_component(path: str) -> Any:
 
 
 def build_model_component(
-    spec: ComponentSpec, compute_dtype: Optional[str], model_config: Dict
+    spec: ComponentSpec,
+    compute_dtype: Optional[str],
+    model_config: Dict,
+    *,
+    lora: Optional[LoRAConfig] = None,
 ) -> nn.Module:
     """Build one model from serializable settings inside the current rank."""
     params = dict(spec.params)
@@ -71,6 +77,13 @@ def build_model_component(
         raise TypeError(f"Model target {spec.type!r} must return nn.Module")
     if compute_dtype is not None:
         model = model.to(dtype=getattr(torch, compute_dtype))
+    if lora is not None:
+        inject_lora(
+            model,
+            r=lora.r,
+            alpha=lora.alpha,
+            target_modules=set(lora.target_modules),
+        )
     return model
 
 

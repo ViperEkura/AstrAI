@@ -157,6 +157,13 @@ class ParallelTopology:
             return values
         return self.reduce_sum(values) / self.dp_size
 
+    def reduce_max(self, values: Tensor) -> Tensor:
+        """Elementwise max of ``values`` across the dp dimension; single-process no-op."""
+        if self.dp_size <= 1 or not dist.is_initialized():
+            return values
+        dist.all_reduce(values, op=dist.ReduceOp.MAX, group=self.dp_group)
+        return values
+
 
 def build_topology(
     cp_size: int = 1, tp_size: int = 1, device_type: str = "cuda", pp_size: int = 1

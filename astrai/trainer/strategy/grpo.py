@@ -254,16 +254,16 @@ class GRPOStrategy(BaseStrategy):
     def supports_online(self) -> bool:
         return True
 
-    def loss_outputs(
+    def microbatch_chunks(
         self, batch: Dict[str, Tensor], microbatch_prompts: Optional[int] = None
-    ) -> Iterator[LossOutput]:
+    ) -> list[Tuple[Dict[str, Tensor], float]]:
         if microbatch_prompts is None:
-            yield self.compute_loss_output(batch)
-            return
+            return [(batch, 1.0)]
         total = batch["prompts"].shape[0]
         denominator = self._response_count(batch["masks"])
         if denominator == 0:
             raise RuntimeError("async GRPO round has no valid response tokens")
+        chunks: list[Tuple[Dict[str, Tensor], float]] = []
         for begin in range(0, total, microbatch_prompts):
             chunk = slice_batch(
                 batch, list(range(begin, min(begin + microbatch_prompts, total))), total
@@ -271,7 +271,16 @@ class GRPOStrategy(BaseStrategy):
             count = self._response_count(chunk["masks"])
             if count == 0:
                 continue
-            weight = count / denominator
+            chunks.append((chunk, count / denominator))
+        return chunks
+
+    def loss_outputs(
+        self, batch: Dict[str, Tensor], microbatch_prompts: Optional[int] = None
+    ) -> Iterator[LossOutput]:
+        if microbatch_prompts is None:
+            yield self.compute_loss_output(batch)
+            return
+        for chunk, weight in self.microbatch_chunks(batch, microbatch_prompts):
             output = self.compute_loss_output(chunk)
             yield {
                 "loss": output["loss"] * weight,

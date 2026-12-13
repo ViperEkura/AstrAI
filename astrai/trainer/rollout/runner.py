@@ -1,5 +1,6 @@
 """Score and evaluate online training rollouts."""
 
+import math
 from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Optional, Tuple
 
 import torch
@@ -169,22 +170,45 @@ class RolloutEvaluator:
         self.reward_model = reward_model
         self.params = params
 
-    def evaluate(self, batch: Dict) -> Dict[str, float]:
+    def evaluate_stats(self, batch: Dict) -> Dict[str, float]:
+        """Return sufficient statistics for exact multi-batch and DP reduction."""
         raw = self.generator.generate(batch, self.params)
-        rewards = score_rollout_rewards(self.reward_model, raw)
-        lengths = raw.response_mask.sum(dim=-1).to(torch.float32)
-        metrics = {
-            "reward_mean": rewards.mean().item(),
-            "reward_std": rewards.std(unbiased=False).item()
-            if rewards.numel() > 1
-            else 0.0,
-            "reward_max": rewards.max().item(),
-            "response_len_mean": lengths.mean().item(),
-            "num_responses": float(rewards.numel()),
-        }
+        rewards = score_rollout_rewards(self.reward_model, raw).to(torch.float64)
+        lengths = raw.response_mask.sum(dim=-1).to(torch.float64)
         flat_reasons = [r for group in raw.finish_reasons for r in group]
-        if flat_reasons:
-            metrics["truncation_rate"] = sum(r == "length" for r in flat_reasons) / len(
-                flat_reasons
+        count = float(rewards.numel())
+        return {
+            "count": count,
+            "reward_sum": float(rewards.sum().item()) if count > 0 else 0.0,
+            "reward_sq_sum": (
+                float((rewards * rewards).sum().item()) if count > 0 else 0.0
+            ),
+            "reward_max": (float(rewards.max().item()) if count > 0 else float("-inf")),
+            "response_len_sum": float(lengths.sum().item()) if count > 0 else 0.0,
+            "truncated_count": float(sum(r == "length" for r in flat_reasons)),
+            "finish_reason_count": float(len(flat_reasons)),
+        }
+
+    @staticmethod
+    def summarize_stats(stats: Dict[str, float]) -> Dict[str, float]:
+        """Compute exact rollout metrics from accumulated sufficient statistics."""
+        count = stats["count"]
+        if count <= 0:
+            return {}
+        mean = stats["reward_sum"] / count
+        variance = max(0.0, stats["reward_sq_sum"] / count - mean * mean)
+        metrics = {
+            "reward_mean": mean,
+            "reward_std": math.sqrt(variance) if count > 1 else 0.0,
+            "reward_max": stats["reward_max"],
+            "response_len_mean": stats["response_len_sum"] / count,
+            "num_responses": count,
+        }
+        if stats["finish_reason_count"] > 0:
+            metrics["truncation_rate"] = (
+                stats["truncated_count"] / stats["finish_reason_count"]
             )
         return metrics
+
+    def evaluate(self, batch: Dict) -> Dict[str, float]:
+        return self.summarize_stats(self.evaluate_stats(batch))

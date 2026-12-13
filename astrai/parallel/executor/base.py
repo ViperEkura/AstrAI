@@ -19,6 +19,7 @@ from astrai.parallel.executor.gradients import (
     parameter_gradient,
 )
 from astrai.parallel.setup import get_world_size
+from astrai.parallel.tp import gather_tp_state_dict, tp_process_group
 
 logger = logging.getLogger(__name__)
 
@@ -216,7 +217,9 @@ class BaseExecutor:
 
     def model_state_dict(self, model: nn.Module):
         """The checkpoint payload of *model*, without the compile prefix."""
-        return strip_compile_prefix(model.state_dict())
+        raw = getattr(model, "_orig_mod", model)
+        state_dict = strip_compile_prefix(raw.state_dict())
+        return gather_tp_state_dict(raw, state_dict)
 
     @property
     def checkpoint_group(self):
@@ -233,47 +236,63 @@ class BaseExecutor:
         self, model: nn.Module, *, optimizer, export_dtype, extra_optimizers=()
     ):
         """Gather export weights and original training weights at one step boundary."""
+        # Compile wraps the parallel module; gather its original public keys.
+        model = getattr(model, "_orig_mod", model)
+        tp_group = tp_process_group(model) if self.use_distributed else None
         if self.use_distributed:
             dist.barrier(group=self.checkpoint_group)
+            if tp_group is not None:
+                dist.barrier(group=tp_group)
         with contextlib.ExitStack() as stack:
             for component in dict.fromkeys((optimizer, *extra_optimizers)):
                 optimizer_context = getattr(component, "checkpoint_context", None)
                 if optimizer_context is not None:
                     stack.enter_context(optimizer_context())
-            # Compile wraps the parallel module; gather its original public keys.
-            model = getattr(model, "_orig_mod", model)
             state_dict = self._gather_state_dict(model)
             weight_extras = {}
-            if state_dict is not None and export_dtype is not None:
+            if export_dtype is not None:
                 masters = {}
                 master_state_dict = getattr(optimizer, "master_state_dict", None)
-                if master_state_dict is not None:
+                if master_state_dict is not None and (
+                    state_dict is not None
+                    or (tp_group is not None and self.writes_checkpoints)
+                ):
                     module = self.model_for_inference(model)
                     named_parameters = strip_compile_prefix(
                         dict(module.named_parameters(remove_duplicate=False))
                     )
                     masters = master_state_dict(named_parameters.items())
-                weight_extras["training_model"] = {
-                    name: value.detach().to(device="cpu", copy=True)
-                    for name, value in state_dict.items()
-                }
-                target = getattr(torch, export_dtype)
-                exported = {}
-                for name, value in state_dict.items():
-                    source = masters.get(name, value)
-                    exported[name] = source.to(
-                        device="cpu",
-                        dtype=target if source.is_floating_point() else source.dtype,
-                        copy=True,
-                    )
-                state_dict = exported
+                    if tp_group is not None and masters:
+                        masters = gather_tp_state_dict(module, masters)
+                if state_dict is not None:
+                    weight_extras["training_model"] = {
+                        name: value.detach().to(device="cpu", copy=True)
+                        for name, value in state_dict.items()
+                    }
+                    target = getattr(torch, export_dtype)
+                    exported = {}
+                    for name, value in state_dict.items():
+                        source = masters.get(name, value)
+                        exported[name] = source.to(
+                            device="cpu",
+                            dtype=target
+                            if source.is_floating_point()
+                            else source.dtype,
+                            copy=True,
+                        )
+                    state_dict = exported
             yield state_dict, weight_extras
         if self.use_distributed:
+            if tp_group is not None:
+                dist.barrier(group=tp_group)
             dist.barrier(group=self.checkpoint_group)
 
     def _gather_state_dict(self, model: nn.Module):
         state_dict = self.model_state_dict(model)
-        if not self.writes_checkpoints:
+        tp_group = tp_process_group(model) if self.use_distributed else None
+        if not self.writes_checkpoints or (
+            tp_group is not None and dist.get_rank(tp_group) != 0
+        ):
             return None
         return state_dict
 
@@ -393,7 +412,13 @@ class BaseExecutor:
         self, model: nn.Module, strategy: Any, batch: Dict[str, Any]
     ) -> torch.Tensor:
         """Evaluate one validation batch and return its scalar loss tensor."""
-        return strategy(batch)["loss"]
+        output = strategy(batch)
+        if getattr(strategy, "cp", None) is not None and "task_loss" in output.get(
+            "metrics", {}
+        ):
+            loss = output["loss"]
+            return loss.new_tensor(output["metrics"]["task_loss"])
+        return output["loss"]
 
 
 class ExecutorFactory(BaseFactory[BaseExecutor]):

@@ -250,3 +250,164 @@ def test_training_commits_small_epoch(
     meta = load_checkpoint_meta(final_checkpoint)
     assert meta["consumed_samples"] == 8
     assert meta["optimizer_step"] == expected_steps
+
+
+@pytest.mark.parametrize("strategy", ["dpo", "grpo"])
+def test_lora_offline_dpo_and_grpo_startup_and_step(
+    base_test_env, train_config_factory, monkeypatch, strategy
+):
+    from astrai.config import LoRAConfig
+
+    monkeypatch.setenv("LOCAL_DEVICE", base_test_env["device"])
+    lora = LoRAConfig(r=2, alpha=4, target_modules=("q_proj", "v_proj"))
+    strategy_kwargs = (
+        {"beta": 0.1}
+        if strategy == "dpo"
+        else {"clip_eps": 0.2, "kl_coef": 0.01, "group_size": 2}
+    )
+    config = train_config_factory(
+        dataset=RandomTokenDataset(length=4),
+        test_dir=base_test_env["test_dir"],
+        device=base_test_env["device"],
+        strategy=strategy,
+        strategy_kwargs=strategy_kwargs,
+        lora=lora,
+    )
+    context = TrainContextBuilder(config).build()
+    assert context.strategy.ref_model is not None
+    assert any(k.endswith(".lora_A") for k in context.strategy.ref_model.state_dict())
+    if strategy == "grpo":
+        assert context.strategy.old_model is not None
+        batch = {
+            "prompts": torch.randint(1, 50, (2, 4)),
+            "responses": torch.randint(1, 50, (2, 2, 4)),
+            "masks": torch.ones(2, 2, 4),
+            "rewards": torch.tensor([[1.0, 0.0], [0.0, 1.0]]),
+        }
+        out = context.strategy.compute_loss_output(batch)
+        out["loss"].backward()
+        context.optimizer.step()
+        context.strategy.after_update()
+    else:
+        batch = {
+            "chosen": torch.randint(1, 50, (2, 6)),
+            "chosen_mask": torch.ones(2, 6),
+            "rejected": torch.randint(1, 50, (2, 6)),
+            "rejected_mask": torch.ones(2, 6),
+        }
+        out = context.strategy.compute_loss_output(batch)
+        out["loss"].backward()
+        context.optimizer.step()
+
+
+def _rollout_val_dp_worker():
+    import torch.distributed as dist
+
+    from astrai.parallel.topology import ParallelTopology
+    from astrai.trainer.callbacks.metrics import MetricCallback
+    from astrai.trainer.rollout.runner import RolloutEvaluator
+    from astrai.trainer.rollout.types import RawRollout, SamplingParams
+
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+
+    class _StubGenerator:
+        def generate(self, batch, params):
+            return batch["raw"]
+
+    class _StubReward:
+        def score(self, messages, ground_truths=None, **kwargs):
+            return torch.tensor(messages, dtype=torch.float32)
+
+    def _make_batch(rewards_list, lengths_list, reasons_list):
+        max_len = max(lengths_list)
+        mask = torch.zeros(1, len(lengths_list), max_len, dtype=torch.bool)
+        for idx, length in enumerate(lengths_list):
+            mask[0, idx, :length] = True
+        raw = RawRollout(
+            prompts=torch.zeros(1, 2, dtype=torch.long),
+            prompt_mask=torch.ones(1, 2, dtype=torch.bool),
+            responses=torch.zeros(1, len(lengths_list), max_len, dtype=torch.long),
+            response_mask=mask,
+            logprobs_old=torch.zeros(1, len(lengths_list), max_len),
+            messages=[rewards_list],
+            finish_reasons=[reasons_list],
+        )
+        return {"raw": raw}
+
+    if rank == 0:
+        batches = [
+            _make_batch([1.0, 5.0], [4, 6], ["stop", "length"]),
+            _make_batch([3.0], [8], ["stop"]),
+        ]
+    else:
+        batches = [
+            _make_batch([2.0, 9.0, 4.0], [2, 10, 6], ["length", "length", "stop"]),
+        ]
+
+    evaluator = RolloutEvaluator(_StubGenerator(), _StubReward(), SamplingParams())
+    topology = ParallelTopology(world_size=world_size, device_type="cpu")
+    ctx = TrainContext(
+        world_size=world_size,
+        rank=rank,
+        topology=topology,
+        config=_config(),
+        val_dataloader=batches,
+        val_evaluator=evaluator,
+    )
+    cb = MetricCallback(metrics=[])
+    got = cb._run_rollout_validation(ctx)
+
+    all_rewards = torch.tensor([1.0, 5.0, 3.0, 2.0, 9.0, 4.0], dtype=torch.float64)
+    all_lengths = torch.tensor([4.0, 6.0, 8.0, 2.0, 10.0, 6.0], dtype=torch.float64)
+    assert got["num_responses"] == pytest.approx(6.0)
+    assert got["reward_max"] == pytest.approx(9.0)
+    assert got["reward_mean"] == pytest.approx(all_rewards.mean().item())
+    assert got["reward_std"] == pytest.approx(
+        all_rewards.std(unbiased=False).item(), rel=1e-6
+    )
+    assert got["response_len_mean"] == pytest.approx(all_lengths.mean().item())
+    assert got["truncation_rate"] == pytest.approx(0.5)
+
+    # Also verify fallback path when a custom evaluator only implements evaluate().
+    class _LegacyEvaluator:
+        def evaluate(self, batch):
+            return evaluator.evaluate(batch)
+
+    ctx.val_evaluator = _LegacyEvaluator()
+    legacy = cb._run_rollout_validation(ctx)
+    for key in got:
+        assert legacy[key] == pytest.approx(got[key], rel=1e-5, abs=1e-6)
+
+
+@pytest.mark.distributed
+def test_rollout_validation_multi_batch_and_dp_reduction():
+    from astrai.parallel.setup import spawn_parallel_fn
+
+    spawn_parallel_fn(
+        _rollout_val_dp_worker,
+        world_size=2,
+        backend="gloo",
+        device_type="cpu",
+        process_group_timeout=30.0,
+    )
+
+
+def test_sgdr_scheduler_warmup_ratio_one_terminates():
+    from astrai.trainer.components import build_scheduler_component
+
+    param = torch.nn.Parameter(torch.zeros(2))
+    opt = torch.optim.SGD([param], lr=0.1)
+    cfg = _config(
+        scheduler=ComponentSpec(type="sgdr", params={"warmup_ratio": 1.0}),
+        batch_per_device=2,
+        grad_accum_steps=1,
+        n_epoch=1,
+    )
+    scheduler = build_scheduler_component(cfg.scheduler, opt, dataset_len=4, cfg=cfg)
+    assert scheduler.cycle_length >= 1
+    for _ in range(5):
+        opt.step()
+        scheduler.step()
+        lrs = scheduler.get_last_lr()
+        assert len(lrs) == 1 and lrs[0] >= 0.0

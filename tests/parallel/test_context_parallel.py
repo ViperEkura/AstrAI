@@ -309,3 +309,69 @@ def _dp_reduce_worker():
 @skip_no_multi_device
 def test_dp_reduce_semantics():
     spawn_parallel_fn(_dp_reduce_worker, world_size=2)
+
+
+def test_cp_validation_logs_global_task_loss_not_local_scaled_loss(monkeypatch):
+    from astrai.parallel.executor import NoneExecutor
+    from astrai.trainer.callbacks.metrics import MetricCallback
+    from astrai.trainer.context import TrainContext
+
+    def fake_all_reduce(stats, **kwargs):
+        # Simulate cp_rank=0 having 0 local tokens while cp_rank=1 has loss_sum=9.0, count=4.0.
+        stats[0] = 9.0
+        stats[1] = 4.0
+
+    monkeypatch.setenv("LOCAL_DEVICE", "cpu")
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+
+    class FakeCP:
+        size = 2
+        topology = SimpleNamespace(cp_group=None)
+        mean_loss = CPState.mean_loss
+
+        def shard(self, buffers, seq_dims):
+            return nullcontext()
+
+    class Inner:
+        loss_reduction = LossReduction.TOKEN_MEAN
+
+        def prepare_batch(self, batch):
+            return batch
+
+        def shard_spec(self, batch):
+            return [], []
+
+        def forward_tokens(self, batch):
+            return None
+
+        def reduce_loss(self, forward, batch):
+            return SimpleNamespace(
+                loss_sum=torch.tensor(0.0),
+                token_count=torch.tensor(0.0),
+            )
+
+        def token_loss_output(self, scaled, mean, forward):
+            return {"loss": scaled, "metrics": {"task_loss": mean.item()}}
+
+    cp_strategy = CPStrategy(Inner(), FakeCP())
+    executor = NoneExecutor()
+    model = torch.nn.Linear(2, 2)
+
+    # Raw strategy output["loss"] is 0.0 (rank-local), while task_loss is 9.0/4.0 = 2.25.
+    raw = cp_strategy({})
+    assert raw["loss"].item() == pytest.approx(0.0)
+    assert raw["metrics"]["task_loss"] == pytest.approx(2.25)
+
+    # eval_step and MetricCallback._run_validation must report global task_loss (2.25).
+    assert executor.eval_step(model, cp_strategy, {}).item() == pytest.approx(2.25)
+
+    ctx = TrainContext(
+        world_size=1,
+        rank=0,
+        topology=ParallelTopology(world_size=1, device_type="cpu"),
+        model=model,
+        executor=executor,
+        strategy=cp_strategy,
+        val_dataloader=[{}, {}],
+    )
+    assert MetricCallback(metrics=[])._run_validation(ctx) == pytest.approx(2.25)

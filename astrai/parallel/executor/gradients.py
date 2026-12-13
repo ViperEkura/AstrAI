@@ -14,6 +14,8 @@ from torch.distributed.utils import (
     _verify_param_shape_across_processes,
 )
 
+from astrai.parallel.tp import tp_sharded_parameter_groups
+
 
 def parameter_gradient(parameter: nn.Parameter) -> Optional[torch.Tensor]:
     """Return the accumulated main gradient, or the native autograd gradient."""
@@ -23,20 +25,71 @@ def parameter_gradient(parameter: nn.Parameter) -> Optional[torch.Tensor]:
 
 def clip_model_gradients(model, max_norm):
     parameters = list(model.parameters())
-    if not any(getattr(p, "main_grad", None) is not None for p in parameters):
+    tp_groups = tp_sharded_parameter_groups(model) if dist.is_initialized() else {}
+    if not tp_groups and not any(
+        getattr(p, "main_grad", None) is not None for p in parameters
+    ):
         return torch.nn.utils.clip_grad_norm_(parameters, max_norm)
-    gradients = [g for p in parameters if (g := parameter_gradient(p)) is not None]
-    if not gradients:
-        return torch.tensor(0.0)
-    if all(g.dtype == torch.float32 for g in gradients):
-        total = torch.nn.utils.get_total_norm(gradients)
-    else:
-        total = torch.linalg.vector_norm(
-            torch.stack(
-                [torch.linalg.vector_norm(g, dtype=torch.float32) for g in gradients]
+
+    pairs = [(p, g) for p in parameters if (g := parameter_gradient(p)) is not None]
+    if not tp_groups:
+        gradients = [g for _, g in pairs]
+        if not gradients:
+            return torch.tensor(0.0)
+        if all(g.dtype == torch.float32 for g in gradients):
+            total = torch.nn.utils.get_total_norm(gradients)
+        else:
+            total = torch.linalg.vector_norm(
+                torch.stack(
+                    [
+                        torch.linalg.vector_norm(g, dtype=torch.float32)
+                        for g in gradients
+                    ]
+                )
             )
+        torch._foreach_mul_(gradients, (max_norm / (total + 1e-6)).clamp(max=1.0))
+        return total
+
+    # TP path: replicated gradients are counted once; sharded gradients are
+    # summed across their TP group before taking the global L2 root.
+    device = (
+        pairs[0][1].device
+        if pairs
+        else (parameters[0].device if parameters else torch.device("cpu"))
+    )
+    replicated_grads: List[torch.Tensor] = []
+    unique_groups: List[Any] = []
+    sharded_by_group: Dict[Any, List[torch.Tensor]] = {}
+    for group in tp_groups.values():
+        if group not in sharded_by_group:
+            sharded_by_group[group] = []
+            unique_groups.append(group)
+
+    for p, g in pairs:
+        group = tp_groups.get(id(p))
+        if group is None:
+            replicated_grads.append(g)
+        else:
+            sharded_by_group[group].append(g)
+
+    def _sq_norm(grads: List[torch.Tensor]) -> torch.Tensor:
+        if not grads:
+            return torch.zeros((), dtype=torch.float32, device=device)
+        norms = torch.stack(
+            [torch.linalg.vector_norm(g, dtype=torch.float32) for g in grads]
         )
-    torch._foreach_mul_(gradients, (max_norm / (total + 1e-6)).clamp(max=1.0))
+        return norms.square().sum()
+
+    sq_total = _sq_norm(replicated_grads)
+    for group in unique_groups:
+        local_sq = _sq_norm(sharded_by_group[group])
+        dist.all_reduce(local_sq, op=dist.ReduceOp.SUM, group=group)
+        sq_total = sq_total + local_sq
+
+    total = sq_total.sqrt()
+    gradients = [g for _, g in pairs]
+    if gradients:
+        torch._foreach_mul_(gradients, (max_norm / (total + 1e-6)).clamp(max=1.0))
     return total
 
 

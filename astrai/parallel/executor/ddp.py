@@ -14,6 +14,7 @@ from astrai.parallel.executor.base import (
 )
 from astrai.parallel.executor.gradients import GradientDataParallel
 from astrai.parallel.setup import get_rank, get_world_size
+from astrai.parallel.tp import gather_tp_state_dict
 
 logger = logging.getLogger(__name__)
 
@@ -111,17 +112,21 @@ class DDPExecutor(BaseExecutor):
         return model
 
     def _no_sync(self, model: nn.Module):
+        model = getattr(model, "_orig_mod", model)
         if isinstance(model, (DDP, GradientDataParallel)):
             return model.no_sync()
         return contextlib.nullcontext()
 
     def model_for_inference(self, model: nn.Module) -> nn.Module:
         model = super().model_for_inference(model)
+        model = getattr(model, "_orig_mod", model)
         if isinstance(model, (DDP, GradientDataParallel)):
-            return model.module
-        return model
+            model = model.module
+        return getattr(model, "_orig_mod", model)
 
     def model_state_dict(self, model: nn.Module):
-        if isinstance(model, (DDP, GradientDataParallel)):
-            return strip_compile_prefix(model.module.state_dict())
-        return strip_compile_prefix(model.state_dict())
+        model = getattr(model, "_orig_mod", model)
+        raw = model.module if isinstance(model, (DDP, GradientDataParallel)) else model
+        raw = getattr(raw, "_orig_mod", raw)
+        state_dict = strip_compile_prefix(raw.state_dict())
+        return gather_tp_state_dict(raw, state_dict)

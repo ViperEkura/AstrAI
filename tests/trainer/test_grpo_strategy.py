@@ -374,3 +374,122 @@ def test_grpo_rejects_invalid_stability_options(grpo_strategy, kwargs, match):
             executor=FakeExecutor(),
             **kwargs,
         )
+
+
+def _async_grpo_ddp_asymmetric_worker():
+    import torch.distributed as dist
+
+    from astrai.config import (
+        ComponentSpec,
+        ParallelConfig,
+        RolloutConfig,
+        TrainConfig,
+    )
+    from astrai.parallel.executor import DDPExecutor
+    from astrai.parallel.topology import ParallelTopology
+    from astrai.trainer.context import TrainContext
+    from astrai.trainer.rollout import RolloutResult
+    from astrai.trainer.trainer import Trainer
+
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    torch.manual_seed(17)
+    raw_model, _ = make_model("cpu")
+    ref_model = make_frozen(raw_model, "cpu")
+    executor = DDPExecutor(grad_accum_dtype="model")
+    model = executor._prepare_model(raw_model)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
+
+    strategy = GRPOStrategy(
+        model=model,
+        device="cpu",
+        old_model=None,
+        ref_model=ref_model,
+        clip_eps=0.2,
+        kl_coef=0.01,
+        group_size=2,
+        executor=executor,
+    )
+
+    from tests.support.rollout import LengthRewardModel
+
+    cfg = TrainConfig(
+        strategy="online_grpo",
+        model=ComponentSpec(type="autoregressive_lm"),
+        dataset=ComponentSpec(type="tests.support.rollout:RandomTokenDataset"),
+        optimizer=ComponentSpec(type="torch.optim:AdamW", params={"lr": 1e-2}),
+        scheduler=ComponentSpec(type="constant"),
+        parallel=ParallelConfig(device_type="cuda", dp_mode="ddp", dp_size=world_size),
+        rollout=RolloutConfig(
+            mode="async_round",
+            devices=("cuda:2", "cuda:3"),
+            async_train_microbatch_prompts=1,
+            max_tokens=4,
+            temperature=1.0,
+        ),
+        reward_model_fn=LengthRewardModel,
+        batch_per_device=2,
+    )
+
+    class _StubRollout:
+        policy_version = 0
+
+        def apply_weight_update(self, _model, update):
+            update(self.policy_version + 1)
+            self.policy_version += 1
+
+    context = TrainContext(
+        world_size=world_size,
+        rank=rank,
+        topology=ParallelTopology(world_size=world_size, device_type="cpu"),
+        config=cfg,
+        model=model,
+        optimizer=optimizer,
+        executor=executor,
+        strategy=strategy,
+        rollout=_StubRollout(),
+    )
+
+    torch.manual_seed(100 + rank)
+    prompts = torch.randint(1, 50, (2, 4))
+    prompt_mask = torch.ones(2, 4, dtype=torch.bool)
+    responses = torch.randint(1, 50, (2, 2, 4))
+    response_mask = torch.ones(2, 2, 4, dtype=torch.bool)
+    if rank == 1:
+        # Rank 1's first prompt microbatch has zero valid response tokens -> skipped.
+        response_mask[0].zero_()
+    rewards = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+    logprobs = torch.full((2, 2, 4), -1.0)
+    batch = RolloutResult(
+        prompts=prompts,
+        prompt_mask=prompt_mask,
+        responses=responses,
+        response_mask=response_mask,
+        rewards=rewards,
+        logprobs_old=logprobs,
+        finish_reasons=[["stop", "stop"], ["stop", "stop"]],
+    )
+
+    trainer = Trainer(cfg)
+    trainer.callbacks = []
+    trainer._train_batch(context, batch)
+    assert context.optimizer_step == 1
+
+    # Verify DDP stayed synchronized: rank 0 and rank 1 parameters match identically.
+    for param in model.module.parameters():
+        peer = param.detach().clone()
+        dist.broadcast(peer, src=0)
+        torch.testing.assert_close(param.detach(), peer, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.distributed
+def test_grpo_async_round_ddp_asymmetric_empty_microbatches_no_deadlock():
+    from astrai.parallel.setup import spawn_parallel_fn
+
+    spawn_parallel_fn(
+        _async_grpo_ddp_asymmetric_worker,
+        world_size=2,
+        backend="gloo",
+        device_type="cpu",
+        process_group_timeout=30.0,
+    )

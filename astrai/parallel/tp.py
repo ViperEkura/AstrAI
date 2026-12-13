@@ -31,10 +31,12 @@ data-parallel reducers must average over the dp dimension only (the topology
 hands out that group; executors must not fall back to the world group).
 """
 
+from __future__ import annotations
+
 import fnmatch
 import logging
 from contextlib import contextmanager
-from typing import Dict, Generator, Optional
+from typing import TYPE_CHECKING, Any, Dict, Generator, Optional
 
 import torch
 import torch.distributed as dist
@@ -42,8 +44,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from astrai.model.components.linear import Linear
 from astrai.parallel.topology import ParallelTopology
+
+if TYPE_CHECKING:
+    from astrai.model.components.linear import Linear
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +202,8 @@ class TPState:
                 f"tp plan split styles must be one of {_SPLIT_STYLES}, got {bad_styles}"
             )
 
+        from astrai.model.components.linear import Linear
+
         hits = {key: 0 for key in resolved}
         sharded = 0
         for name, module in model.named_modules():
@@ -277,3 +283,102 @@ class TPState:
             module.n_kv_heads = n_kv_heads // self.size
             if hasattr(module, "n_rep"):
                 module.n_rep = module.n_heads // module.n_kv_heads
+
+
+def tp_process_group(model: nn.Module):
+    """Return the active TP process group on *model*, or ``None`` if unsharded."""
+    for module in model.modules():
+        split = getattr(module, "tp_split", None)
+        group = getattr(module, "tp_group", None)
+        if split in _SPLIT_STYLES and group is not None:
+            return group
+    return None
+
+
+def tp_sharded_parameter_groups(model: nn.Module) -> Dict[int, Any]:
+    """Map ``id(param)`` -> ``tp_group`` for parameters sharded across TP ranks.
+
+    Rowwise biases are replicated across TP ranks (scaled by ``1 / tp_size``
+    with full gradients) and therefore excluded from sharded norm sums.
+    """
+    groups: Dict[int, Any] = {}
+    for module in model.modules():
+        split = getattr(module, "tp_split", None)
+        group = getattr(module, "tp_group", None)
+        if split not in _SPLIT_STYLES or group is None:
+            continue
+        weight = getattr(module, "weight", None)
+        if weight is not None:
+            groups[id(weight)] = group
+        bias = getattr(module, "bias", None)
+        if split == "colwise" and bias is not None:
+            groups[id(bias)] = group
+    return groups
+
+
+def _canonical_module_name(name: str) -> str:
+    while True:
+        if name in ("_orig_mod", "module"):
+            return ""
+        if name.startswith("_orig_mod."):
+            name = name[len("_orig_mod.") :]
+        elif name.startswith("module."):
+            name = name[len("module.") :]
+        else:
+            return name
+
+
+def gather_tp_state_dict(
+    model: nn.Module, state_dict: Optional[Dict[str, Tensor]]
+) -> Optional[Dict[str, Tensor]]:
+    """Reconstruct unsharded tensors for TP-sharded Linears in *state_dict*.
+
+    Collective over each sharded module's ``tp_group``: every rank in the TP
+    group must call this together whenever ``state_dict`` is not ``None``.
+    """
+    if state_dict is None or not dist.is_initialized():
+        return state_dict
+
+    specs = []
+    for raw_name, module in model.named_modules():
+        split = getattr(module, "tp_split", None)
+        group = getattr(module, "tp_group", None)
+        if split not in _SPLIT_STYLES or group is None:
+            continue
+        name = _canonical_module_name(raw_name)
+        weight_key = f"{name}.weight" if name else "weight"
+        specs.append((weight_key, split, group, False))
+        if getattr(module, "bias", None) is not None:
+            bias_key = f"{name}.bias" if name else "bias"
+            specs.append((bias_key, split, group, True))
+
+    if not specs:
+        return state_dict
+
+    gathered = dict(state_dict)
+    for key, split, group, is_bias in specs:
+        if key not in gathered:
+            continue
+        tensor = gathered[key]
+        tp_size = dist.get_world_size(group)
+        if tp_size <= 1:
+            continue
+        if is_bias and split == "rowwise":
+            # Undo the 1/tp_size scaling applied during rowwise sharding.
+            gathered[key] = tensor.detach() * tp_size
+            continue
+        orig_device = tensor.device
+        comm_device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if orig_device.type == "cpu" and dist.get_backend(group) == "nccl"
+            else orig_device
+        )
+        local = tensor.detach().to(device=comm_device).contiguous()
+        shards = [torch.empty_like(local) for _ in range(tp_size)]
+        dist.all_gather(shards, local, group=group)
+        dim = 0 if (split == "colwise" or is_bias) else 1
+        full = torch.cat(shards, dim=dim)
+        gathered[key] = (
+            full.to(device=orig_device) if comm_device != orig_device else full
+        )
+    return gathered

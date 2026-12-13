@@ -223,31 +223,55 @@ class Trainer:
             )
             rollout_metrics = reduce_rollout_metrics(context, totals)
         executor = context.executor
-        with executor.accumulate_explicit(context.model, sync=True):
-            self._call_callbacks("on_batch_begin", context)
-            prepared = context.strategy.prepare_from_rollout(batch)
-            update_loss = None
-            update_metrics = {}
-            for output in context.strategy.loss_outputs(
-                prepared, context.config.rollout.async_train_microbatch_prompts
-            ):
-                loss = output["loss"]
-                executor.backward(loss)
+        self._call_callbacks("on_batch_begin", context)
+        prepared = context.strategy.prepare_from_rollout(batch)
+        microbatch_prompts = context.config.rollout.async_train_microbatch_prompts
+        update_loss = None
+        update_metrics: Dict[str, float] = {}
+        if hasattr(context.strategy, "microbatch_chunks"):
+            chunks = context.strategy.microbatch_chunks(prepared, microbatch_prompts)
+            for index, (chunk, weight) in enumerate(chunks):
+                with executor.accumulate_explicit(
+                    context.model, sync=index + 1 == len(chunks)
+                ):
+                    output = context.strategy.compute_loss_output(chunk)
+                    loss = output["loss"] * weight if weight != 1.0 else output["loss"]
+                    executor.backward(loss)
                 detached = loss.detach()
                 update_loss = (
                     detached if update_loss is None else update_loss + detached
                 )
                 for name, value in output["metrics"].items():
-                    update_metrics[name] = update_metrics.get(name, 0.0) + float(value)
-            if update_loss is None:
-                raise RuntimeError("training update has no valid loss")
-            context.loss = float(update_loss.item())
-            context.metrics = update_metrics
-            records = self._commit_online_update(
-                context, batch, new_data=True, rollout_metrics=rollout_metrics
-            )
-            self._after_commit(context, records, agree_stop=False)
-            self._call_callbacks("on_batch_end", context)
+                    scalar = float(
+                        value.detach() if isinstance(value, torch.Tensor) else value
+                    )
+                    update_metrics[name] = update_metrics.get(name, 0.0) + (
+                        scalar * weight if weight != 1.0 else scalar
+                    )
+        else:
+            with executor.accumulate_explicit(context.model, sync=True):
+                for output in context.strategy.loss_outputs(
+                    prepared, microbatch_prompts
+                ):
+                    loss = output["loss"]
+                    executor.backward(loss)
+                    detached = loss.detach()
+                    update_loss = (
+                        detached if update_loss is None else update_loss + detached
+                    )
+                    for name, value in output["metrics"].items():
+                        update_metrics[name] = update_metrics.get(name, 0.0) + float(
+                            value
+                        )
+        if update_loss is None:
+            raise RuntimeError("training update has no valid loss")
+        context.loss = float(update_loss.item())
+        context.metrics = update_metrics
+        records = self._commit_online_update(
+            context, batch, new_data=True, rollout_metrics=rollout_metrics
+        )
+        self._after_commit(context, records, agree_stop=False)
+        self._call_callbacks("on_batch_end", context)
 
     def _should_stop(self, context: TrainContext) -> bool:
         """Online training stops between rounds; sync training at an agreed step."""

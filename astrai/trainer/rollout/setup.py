@@ -127,6 +127,7 @@ def configure_rollout(
             cfg.model,
             cfg.precision.compute_dtype,
             getattr(context, "model_config", {}),
+            lora=cfg.lora,
         )
     validate(context.executor)
 

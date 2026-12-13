@@ -102,6 +102,12 @@ class BaseStrategy(ABC):
     def __call__(self, batch: Dict[str, Tensor]) -> LossOutput:
         return self.compute_loss_output(batch)
 
+    def microbatch_chunks(
+        self, batch: Dict[str, Tensor], microbatch_prompts: Optional[int] = None
+    ) -> List[tuple[Dict[str, Tensor], float]]:
+        """Return ``(chunk, weight)`` pairs evaluated for one optimizer update."""
+        return [(batch, 1.0)]
+
     def loss_outputs(
         self, batch: Dict[str, Tensor], microbatch_prompts: Optional[int] = None
     ) -> Iterator[LossOutput]:

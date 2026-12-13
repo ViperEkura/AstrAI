@@ -678,3 +678,58 @@ def test_online_ddp_flushes_tail_with_empty_rank(online_env):
     assert checkpoint.meta["policy_version"] == 3
     assert checkpoint.consumed_samples == 5
     assert checkpoint.meta["epoch_sample_offset"] == 5
+
+
+@pytest.mark.parametrize(
+    ("strategy", "strategy_kwargs", "with_critic"), _ONLINE_STRATEGIES
+)
+def test_lora_online_rl_end_to_end(online_env, strategy, strategy_kwargs, with_critic):
+    """LoRA works end-to-end across online GRPO, DPO, and PPO (ref + critic + ckpt)."""
+    import pickle
+
+    from astrai.config import LoRAConfig
+    from astrai.trainer.components import build_model_component
+
+    test_dir = online_env["test_dir"]
+    model_config = online_env["transformer_config"]
+    lora = LoRAConfig(r=2, alpha=4, target_modules=("q_proj", "v_proj"))
+
+    config_kwargs = {
+        "strategy": strategy,
+        "strategy_kwargs": strategy_kwargs,
+        "lora": lora,
+    }
+    if with_critic:
+        config_kwargs["critic_model_fn"] = partial(
+            make_online_value_model, model_config
+        )
+        config_kwargs["critic_optimizer_fn"] = make_online_optimizer
+    train_config = _online_config(
+        online_env, dataset_length=2, rollout_temperature=0.8, **config_kwargs
+    )
+
+    trainer = Trainer(train_config)
+    trainer.train(param_path=test_dir)
+
+    checkpoint_dir = os.path.join(test_dir, "ckpt", "epoch_0_step_1")
+    assert os.path.isdir(checkpoint_dir)
+    checkpoint = Checkpoint.load(checkpoint_dir)
+    assert any(k.endswith(".lora_A") for k in checkpoint.state_dict)
+    assert "reference_model" in checkpoint.extra
+    assert any(k.endswith(".lora_A") for k in checkpoint.extra["reference_model"])
+    if with_critic:
+        assert "value_model" in checkpoint.extra
+        assert not any(
+            k.endswith((".lora_A", ".lora_B")) for k in checkpoint.extra["value_model"]
+        )
+
+    # Verify async_round worker model_factory is pickleable and matches LoRA layout.
+    factory = partial(
+        build_model_component,
+        train_config.model,
+        train_config.precision.compute_dtype,
+        model_config.to_dict(),
+        lora=lora,
+    )
+    replica = pickle.loads(pickle.dumps(factory))()
+    assert set(replica.state_dict()) == set(checkpoint.state_dict)

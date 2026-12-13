@@ -13,7 +13,11 @@ from torch.optim import Optimizer
 from astrai.config.train_config import TrainConfig, _TrainRuntimeDependencies
 from astrai.inference.core.loop import EngineLoop
 from astrai.model.automodel import validate_model_state_dict
-from astrai.model.components.lora import LoRALinear, inject_lora
+from astrai.model.components.lora import (
+    LoRALinear,
+    inject_lora,
+    merged_lora_state_dict,
+)
 from astrai.parallel.cp import CPState, CPStrategy, LossReduction
 from astrai.parallel.executor import (
     BaseExecutor,
@@ -65,6 +69,14 @@ class TrainContextBuilder:
     def _instantiate_model(self, model_config: Dict) -> nn.Module:
         return build_model_component(
             self.config.model, self.config.precision.compute_dtype, model_config
+        )
+
+    def _instantiate_policy_model(self, model_config: Dict) -> nn.Module:
+        return build_model_component(
+            self.config.model,
+            self.config.precision.compute_dtype,
+            model_config,
+            lora=self.config.lora,
         )
 
     def _instantiate_optimizer(self, model: nn.Module):
@@ -358,7 +370,7 @@ class TrainContextBuilder:
             kwargs["rollout_temperature"] = cfg.rollout.temperature
         if capabilities.reference_model:
             kwargs["ref_model"] = create_ref_model(
-                lambda: self._instantiate_model(context.model_config),
+                lambda: self._instantiate_policy_model(context.model_config),
                 executor=executor,
                 model=context.model,
                 device=get_current_device(),
@@ -366,7 +378,7 @@ class TrainContextBuilder:
         if capabilities.old_model:
             kwargs["old_model"] = (
                 create_ref_model(
-                    lambda: self._instantiate_model(context.model_config),
+                    lambda: self._instantiate_policy_model(context.model_config),
                     executor=executor,
                     model=context.model,
                     device=get_current_device(),
@@ -496,6 +508,8 @@ class TrainContextBuilder:
         critic = self.runtime.critic_model_fn()
         if state_dict is not None:
             state_dict = strip_compile_prefix(state_dict)
+            if cfg.lora is not None:
+                state_dict = merged_lora_state_dict(state_dict, cfg.lora)
             result = critic.load_state_dict(state_dict, strict=False)
             if result.unexpected_keys:
                 raise ValueError(

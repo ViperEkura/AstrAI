@@ -508,3 +508,311 @@ def test_mla_multibatch_paged_decode_and_cuda_graph_match_prefill():
         torch.testing.assert_close(
             graph_out, dense[:, seq_len - 1 : seq_len], rtol=2e-2, atol=2e-2
         )
+
+
+# ---------------------------------------------------------------------------
+# 4. Regression Tests (edge cases, workspaces, MTP configs, masked/mixed decode)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_torch_varlen_causal_q_longer_than_k_finite_grads(device):
+    """_torch_varlen_func must produce zero outputs and finite zero grads when causal q > k."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    torch.manual_seed(601)
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    cu_q = torch.tensor([0, 12], device=device, dtype=torch.int32)
+    cu_k = torch.tensor([0, 5], device=device, dtype=torch.int32)
+    q = (torch.randn(12, 4, 128, device=device, dtype=dtype) * 0.5).requires_grad_(True)
+    k = (torch.randn(5, 2, 128, device=device, dtype=dtype) * 0.5).requires_grad_(True)
+    v = (torch.randn(5, 2, 64, device=device, dtype=dtype) * 0.5).requires_grad_(True)
+
+    with op_backend(mla="torch"):
+        out, lse = flash_attn_varlen_func(q, k, v, cu_q, cu_k, 12, 5, causal=True)
+    assert (out[:7] == 0).all()
+    assert torch.isneginf(lse[:7]).all()
+    out.sum().backward()
+    assert torch.isfinite(q.grad).all() and (q.grad[:7] == 0).all()
+    assert torch.isfinite(k.grad).all() and torch.isfinite(v.grad).all()
+
+
+@pytest.mark.cuda
+@skip_no_cuda_attn
+def test_varlen_zero_segments_max_seqlen_zero_and_validation():
+    """Zero-length varlen segments, max_seqlen_qo==0 zeroing, and cu_seqlens validation."""
+    torch.manual_seed(602)
+    cu_q = torch.tensor([0, 11, 11, 25], device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor([0, 11, 11, 25], device="cuda", dtype=torch.int32)
+    q0 = torch.randn(25, 4, 192, device="cuda", dtype=torch.bfloat16) * 0.5
+    k0 = torch.randn(25, 4, 192, device="cuda", dtype=torch.bfloat16) * 0.5
+    v0 = torch.randn(25, 4, 128, device="cuda", dtype=torch.bfloat16) * 0.5
+    q_c, k_c, v_c = [t.clone().requires_grad_(True) for t in (q0, k0, v0)]
+    q_r, k_r, v_r = [t.clone().requires_grad_(True) for t in (q0, k0, v0)]
+
+    out_c, lse_c = flash_attn_varlen_func(
+        q_c, k_c, v_c, cu_q, cu_k, 14, 14, causal=True
+    )
+    with op_backend(mla="torch"):
+        out_r, lse_r = flash_attn_varlen_func(
+            q_r, k_r, v_r, cu_q, cu_k, 14, 14, causal=True
+        )
+    torch.testing.assert_close(out_c.float(), out_r.float(), rtol=2.5e-2, atol=2.5e-2)
+    torch.testing.assert_close(lse_c, lse_r, rtol=2e-3, atol=5e-3)
+    do = torch.randn_like(out_c)
+    out_c.backward(do)
+    out_r.backward(do)
+    torch.testing.assert_close(q_c.grad.float(), q_r.grad.float(), rtol=4e-2, atol=4e-2)
+    torch.testing.assert_close(k_c.grad.float(), k_r.grad.float(), rtol=4e-2, atol=4e-2)
+    torch.testing.assert_close(v_c.grad.float(), v_r.grad.float(), rtol=4e-2, atol=4e-2)
+
+    # max_seqlen_qo == 0 must zero preallocated output and set -inf lse.
+    out_z = torch.ones(25, 4, 128, device="cuda", dtype=torch.bfloat16)
+    lse_z = torch.ones(4, 25, device="cuda", dtype=torch.float32).T
+    mla_backend._flash_attn_varlen_forward(
+        q0, k0, v0, cu_q, cu_k, 0, 14, out=out_z, lse=lse_z, causal=True
+    )
+    assert (out_z == 0).all()
+    assert torch.isneginf(lse_z).all()
+
+    # Torch backend rejects malformed cu_seqlens and undersized max_seqlen.
+    with op_backend(mla="torch"):
+        bad_start = torch.tensor([1, 25], device="cuda", dtype=torch.int32)
+        with pytest.raises(ValueError, match="start at 0"):
+            flash_attn_varlen_func(q0, k0, v0, bad_start, bad_start, 25, 25)
+        bad_order = torch.tensor([0, 20, 10, 25], device="cuda", dtype=torch.int32)
+        with pytest.raises(ValueError, match="non-decreasing"):
+            flash_attn_varlen_func(q0, k0, v0, bad_order, bad_order, 25, 25)
+        with pytest.raises(ValueError, match="max_seqlen_qo"):
+            flash_attn_varlen_func(q0, k0, v0, cu_q, cu_k, 8, 14)
+
+
+@pytest.mark.cuda
+@skip_no_cuda_attn
+def test_flash_mla_kvcache_workspace_mtp_sentinel_and_guards():
+    """Cover reusable o_part/ml_part, CfgV512_MTP, -1 sentinel pages, and s_q>1 guard."""
+    torch.manual_seed(603)
+
+    # 1. Reusable split workspace + -1 sentinel padding pages + zero-length seq.
+    batch, s_q, heads, qk_dim, v_dim, page_size = 4, 1, 16, 576, 512, 16
+    max_pages = 8
+    num_pages = 20
+    q = (
+        torch.randn(batch, s_q, heads, qk_dim, device="cuda", dtype=torch.bfloat16)
+        * 0.5
+    )
+    cache = (
+        torch.randn(
+            num_pages, page_size, 1, qk_dim, device="cuda", dtype=torch.bfloat16
+        )
+        * 0.5
+    )
+    block_table = torch.full((batch, max_pages), -1, device="cuda", dtype=torch.int32)
+    lens = torch.tensor([0, 35, 64, 17], device="cuda", dtype=torch.int32)
+    next_page = 0
+    for b_idx, seq_len in enumerate(lens.tolist()):
+        need = (seq_len + page_size - 1) // page_size
+        for p_idx in range(need):
+            block_table[b_idx, p_idx] = next_page
+            next_page += 1
+
+    o_part = torch.empty(
+        batch * s_q * heads * 64 * v_dim, device="cuda", dtype=torch.float32
+    )
+    ml_part = torch.empty(
+        batch * s_q * heads * 64 * 2, device="cuda", dtype=torch.float32
+    )
+    out_ws, lse_ws = flash_mla_with_kvcache(
+        q, cache, block_table, lens, v_dim, o_part=o_part, ml_part=ml_part
+    )
+    out_fresh, lse_fresh = flash_mla_with_kvcache(q, cache, block_table, lens, v_dim)
+    with op_backend(mla="torch"):
+        out_ref, lse_ref = flash_mla_with_kvcache(q, cache, block_table, lens, v_dim)
+
+    torch.testing.assert_close(out_ws, out_fresh, rtol=0, atol=0)
+    torch.testing.assert_close(lse_ws, lse_fresh, rtol=0, atol=0)
+    assert (out_ws[0] == 0).all() and torch.isneginf(lse_ws[0]).all()
+    torch.testing.assert_close(
+        out_ws[1:].float(), out_ref[1:].float(), rtol=2.5e-2, atol=2.5e-2
+    )
+    torch.testing.assert_close(lse_ws[1:], lse_ref[1:], rtol=2e-3, atol=5e-3)
+
+    # 2. CfgV512_MTP path: total_q_rows = s_q * heads = 4 * 64 = 256 > 128, causal=True.
+    q_mtp = torch.randn(4, 4, 64, 576, device="cuda", dtype=torch.bfloat16) * 0.4
+    bt_mtp = torch.arange(16, device="cuda", dtype=torch.int32).view(4, 4)
+    cache_mtp = torch.randn(16, 64, 1, 576, device="cuda", dtype=torch.bfloat16) * 0.4
+    lens_mtp = torch.tensor([128, 96, 200, 64], device="cuda", dtype=torch.int32)
+    out_mtp, lse_mtp = flash_mla_with_kvcache(
+        q_mtp, cache_mtp, bt_mtp, lens_mtp, 512, causal=True
+    )
+    with op_backend(mla="torch"):
+        out_mtp_ref, lse_mtp_ref = flash_mla_with_kvcache(
+            q_mtp, cache_mtp, bt_mtp, lens_mtp, 512, causal=True
+        )
+    torch.testing.assert_close(
+        out_mtp.float(), out_mtp_ref.float(), rtol=2.5e-2, atol=2.5e-2
+    )
+    torch.testing.assert_close(lse_mtp, lse_mtp_ref, rtol=2e-3, atol=5e-3)
+
+    # 3. new_latent requires s_q == 1.
+    new_lat = torch.randn(4, 576, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="s_q == 1"):
+        flash_mla_with_kvcache(
+            q_mtp, cache_mtp, bt_mtp, lens_mtp, 512, new_latent=new_lat
+        )
+
+
+@pytest.mark.cuda
+@skip_no_cuda_attn
+def test_mla_decode_masked_qknorm_fp32_and_mixed_dtype():
+    """Cover masked decode fallback, use_qk_norm decode, FP32 fallback, and mixed dtype absorb."""
+    torch.manual_seed(604)
+    batch, seq_len = 2, 6
+    dim, heads, lora, nope, rope, v_dim = 128, 8, 64, 32, 32, 32
+    page_size = 4
+    pages_per_seq = 2
+    rotary = RotaryEmbedding(rope, 32).to("cuda")
+    positions = torch.arange(seq_len, device="cuda")[None].expand(batch, -1)
+
+    for use_qk_norm, dtype, with_mask in (
+        (False, torch.bfloat16, True),
+        (True, torch.bfloat16, False),
+        (False, torch.float32, False),
+    ):
+        layer = (
+            MLA(
+                dim=dim,
+                n_heads=heads,
+                kv_lora_rank=lora,
+                qk_nope_head_dim=nope,
+                qk_rope_head_dim=rope,
+                v_head_dim=v_dim,
+                use_qk_norm=use_qk_norm,
+            )
+            .to(device="cuda", dtype=dtype)
+            .eval()
+        )
+        x = torch.randn(batch, seq_len, dim, device="cuda", dtype=dtype) * 0.5
+        storage = LatentStorage(
+            size=batch * pages_per_seq * page_size,
+            spec=LatentSpec(n_layers=1, kv_lora_rank=lora, qk_rope_head_dim=rope),
+            page_size=page_size,
+            device=torch.device("cuda"),
+            dtype=dtype,
+        )
+        page_table = torch.arange(
+            batch * pages_per_seq, device="cuda", dtype=torch.int32
+        ).view(batch, pages_per_seq)
+        mask_full = None
+        mask_step = None
+        if with_mask:
+            mask_full = torch.ones(batch, seq_len, dtype=torch.bool, device="cuda")
+            mask_full[:, 0] = False
+            mask_step = mask_full[:, :seq_len]
+
+        with torch.no_grad():
+            dense = layer(x, rotary(x, positions), attn_mask=mask_full, is_causal=True)
+            prefill_cache = PrefillKVCache(
+                k_buffer=None,
+                v_buffer=None,
+                page_table=page_table,
+                cache_seqlens=torch.zeros(batch, device="cuda", dtype=torch.int32),
+                cu_seqlens_q=None,
+                latent=storage,
+            )
+            layer(
+                x[:, :-1],
+                rotary(x[:, :-1], positions[:, :-1]),
+                attn_mask=None if mask_full is None else mask_full[:, :-1],
+                kv_cache=prefill_cache,
+                is_causal=True,
+            )
+            dec_cache = DecodeKVCache(
+                k_buffer=None,
+                v_buffer=None,
+                page_table=page_table,
+                cache_seqlens=torch.full(
+                    (batch,), seq_len - 1, device="cuda", dtype=torch.int32
+                ),
+                o_part=None,
+                ml_part=None,
+                output=None,
+                latent=storage,
+            )
+            step_out = layer(
+                x[:, -1:],
+                rotary(x[:, -1:], positions[:, -1:]),
+                attn_mask=mask_step,
+                kv_cache=dec_cache,
+            )
+        tol = 2.5e-2 if dtype == torch.bfloat16 else 1e-4
+        torch.testing.assert_close(step_out, dense[:, -1:], rtol=tol, atol=tol)
+
+    # Mixed-dtype _absorb_step / _project_absorbed_values (BF16 activations, FP32 weights).
+    layer_mix = (
+        MLA(
+            dim=dim,
+            n_heads=heads,
+            kv_lora_rank=lora,
+            qk_nope_head_dim=nope,
+            qk_rope_head_dim=rope,
+            v_head_dim=v_dim,
+        )
+        .to(device="cuda", dtype=torch.float32)
+        .eval()
+    )
+    w_uk, w_uv = layer_mix._split_kv_b_views()
+    q_nope = torch.randn(batch, heads, nope, device="cuda", dtype=torch.bfloat16)
+    q_rope = torch.randn(batch, heads, rope, device="cuda", dtype=torch.bfloat16)
+    k_rope = torch.randn(batch, rope, device="cuda", dtype=torch.bfloat16)
+    c_kv = torch.randn(batch, lora, device="cuda", dtype=torch.bfloat16)
+    cos_sin = rotary(q_nope[:, :1], positions[:, :1])[:, 0]
+    q_abs, lat = layer_mix._absorb_step(q_nope, w_uk, q_rope, k_rope, c_kv, cos_sin)
+    assert q_abs.dtype == torch.bfloat16 and lat.dtype == torch.bfloat16
+    val_in = torch.randn(batch, 1, heads, lora, device="cuda", dtype=torch.bfloat16)
+    val_out = layer_mix._project_absorbed_values(val_in, w_uv)
+    assert val_out.dtype == torch.bfloat16 and val_out.shape == (batch, 1, heads, v_dim)
+
+
+@pytest.mark.cuda
+@skip_no_cuda_attn
+def test_packed_skewed_varlen_backward_workspace_bounded():
+    """Skewed packed varlen backward must size scratch by total_qo, not batch * max_seqlen."""
+    torch.manual_seed(605)
+    seqlens = [512] + [16] * 31
+    total = sum(seqlens)
+    cu = torch.tensor(
+        [0, *torch.tensor(seqlens).cumsum(0).tolist()],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    heads, d_qk, d_vo = 16, 192, 128
+    q = (
+        torch.randn(total, heads, d_qk, device="cuda", dtype=torch.bfloat16) * 0.4
+    ).requires_grad_(True)
+    k = (
+        torch.randn(total, heads, d_qk, device="cuda", dtype=torch.bfloat16) * 0.4
+    ).requires_grad_(True)
+    v = (
+        torch.randn(total, heads, d_vo, device="cuda", dtype=torch.bfloat16) * 0.4
+    ).requires_grad_(True)
+    out, _ = flash_attn_varlen_func(q, k, v, cu, cu, 512, 512, causal=True)
+    do = torch.randn_like(out)
+
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base_mem = torch.cuda.memory_allocated()
+    out.backward(do)
+    torch.cuda.synchronize()
+    extra_peak = torch.cuda.max_memory_allocated() - base_mem
+
+    # Old batch * max_seqlen workspace alone would be 32 * 512 * 16 * 192 * 4 = 201 MB.
+    # Compact total_qo workspace + grads is ~20 MB; allow generous margin well below 100 MB.
+    assert extra_peak < 100 * 1024 * 1024, (
+        f"skewed backward allocated {extra_peak} bytes"
+    )
+    assert (
+        torch.isfinite(q.grad).all()
+        and torch.isfinite(k.grad).all()
+        and torch.isfinite(v.grad).all()
+    )

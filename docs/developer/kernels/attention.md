@@ -86,11 +86,11 @@ prefill while all model calls use the same public attention entry.
 | Tool | Responsibility | Ownership |
 |---|---|---|
 | `MmaOp` / `Mma16x8Layout` | Warp instruction, fragment sizes and lane mapping | No tensor or cache state |
-| `KernelTraits` | Compile-time tile recipe and typed query/score/output fragments | No execution state |
-| `SharedTileLayout` / `KVTileLoader` | Shared-memory placement and asynchronous tile copies | Borrows storage and an address policy |
-| `AttentionMma` | Load query fragments, compute QK, accumulate PV | Borrows typed fragments |
-| `AttentionMask` | Prepare row bounds and mask addresses once per query tile | Immutable visibility policy |
-| `WarpSoftmax` | Online row maxima/sums and output rescaling | Owns two row states |
+| `KernelTraits` | Compile-time tile recipe (`HEAD_DIM`, optional asymmetric `HEAD_DIM_V`) and typed query/score/output fragments | No execution state |
+| `SharedTileLayout` / `KVTileLoader` | Shared-memory placement (`common.cuh`) and asynchronous tile copies | Borrows storage and an address policy |
+| `AttentionMma` | Load query fragments, compute QK, accumulate PV (symmetric or asymmetric V) | Borrows typed fragments |
+| `AttentionMask` / `VisibleKeys` | Prepare row bounds (`common.cuh`) and mask addresses once per query tile | Immutable visibility policy |
+| `WarpSoftmax` / `AttentionAccumulator` / `warp_split_weights` | Online row maxima/sums, output rescaling, and warp split-KV weight reduction (`arith/softmax.cuh`) | Owns per-warp row states |
 | `PrefillMainloop` / `DecodeMainloop` | Schedule loads, apply masks, compute QK/softmax/PV | Borrow shared memory and fill a result tile |
 | `OutputEpilogue` / `SplitEpilogue` | Normalize and store final output or FP32 split partials | Borrow the completed tile |
 | `AttentionStorage` / `AttentionTile` | Shared K/V buffers and register results | Owned by the kernel invocation |
@@ -105,11 +105,15 @@ not include or call epilogues. Decode partials are merged by `split_kv_combine`.
 This follows FA3's compile-time composition while retaining AstrAI's warp MMA,
 copy pipeline, tile schedules and numerical recurrence.
 
-`kernel/attention/mainloop.cuh` contains both prefill and decode mainloops;
-`epilogue.cuh` contains output handling and split combination.
-`kernel.cuh` defines their shared storage/result contract, the attention entry
-and the paged KV append kernel. Prefill retains a separate append launch on the
-same stream before attention, so all query blocks observe the new K/V.
+`kernel/attention/common.cuh` holds pure-CUDA primitives shared by GQA and MLA
+(`SharedTileLayout`, `VisibleKeys`, alignment checks, power-of-two page-size
+shift, cached dynamic SMEM opt-in, swizzled `cp.async` tile loads, and MLA
+sequence-bound resolution). `kernel/attention/mainloop.cuh` contains both
+prefill and decode mainloops; `epilogue.cuh` contains output handling and split
+combination; `kernel.cuh` defines their shared storage/result contract, the
+attention entry and the paged KV append kernel. Prefill retains a separate
+append launch on the same stream before attention, so all query blocks observe
+the new K/V.
 
 For power-of-two page sizes, the KV address context computes the shift once
 per request/head and reuses it in the tile loop. Other page sizes retain
@@ -130,7 +134,10 @@ its launcher with `bf16` first and `fp16` otherwise. Attention does not use type
 tags, recursive visitors or error-formatting callbacks.
 
 Dense and varlen use `launch_attention_split_q` with different addressing.
-Ordinary paged attention assigns a Q tile, a contiguous KV interval and a
+For non-SplitKV causal prefill (`q_blocks <= 65535`), the launcher flips the
+grid to `(grid_batch * kv_head, q_blocks, 1)` so longest query tiles across all
+batches and KV heads launch together in early waves, minimizing tail-wave
+imbalance. Ordinary paged attention assigns a Q tile, a contiguous KV interval and a
 (request, head) pair to each CTA. For a single decode token, grouped Q heads
 share KV loads and the kernel appends K/V in place. The decode mainloop processes
 16 KV tokens per tile, independently of the cache page size. Regular multi-token queries
@@ -148,9 +155,13 @@ tokens for head dimensions up to 64, up to 128 or above 128, respectively.
 The native MMA kernel traverses smaller tiles within each interval.
 
 Split partials are FP32 and indexed by (request, query position, Q head, split).
-The standard decode workspace reserves 128 slots per head. The native entry
-can allocate temporary partials for callers using a smaller decode workspace.
-Rollout retains its configured fixed KV intervals and its reduction order.
+`csrc/attention/entry.h` owns the shared `SplitWorkspace`, `validate_split_buffers`,
+and `alloc_split_workspace` helpers reused by both `cache.cpp` and `mla.cpp`.
+The standard decode workspace (`InferenceWorkspace`) sizes `o_part` by
+`split_head_dim` (supporting both GQA `head_dim` and MLA `kv_lora_rank`) and
+reserves 128 slots per head; native entries fall back to temporary partials for
+callers without a preallocated workspace. Rollout retains its configured fixed
+KV intervals and its reduction order.
 
 Paged decode selects aligned or unaligned new-token loads from host pointer
 and stride metadata. The aligned kernel copies new K/V fragments in 16-byte
@@ -161,10 +172,10 @@ first GQA pass writes the cache; every pass reads new K/V directly, so no
 cross-block write/read dependency is introduced.
 
 A single partial normalizes directly, and two partials use the online recurrence. Larger
-merges compute the common maximum, denominator and split weights independently
-in each warp. Output dimensions read the weights through warp shuffles for FP32
-accumulation, avoiding shared memory and block synchronization. Empty splits
-contribute zero, including fully masked rows.
+merges compute the common maximum, denominator and split weights via the shared
+`warp_split_weights` helper in `arith/softmax.cuh`. Output dimensions read the
+weights through warp shuffles for FP32 accumulation, avoiding shared memory and
+block synchronization. Empty splits contribute zero, including fully masked rows.
 
 ### Paged decode performance
 
@@ -412,42 +423,74 @@ interfaces backed by native CUDA kernels and PyTorch reference fallbacks:
 
 ### Native contracts and launchers
 
-MLA keeps GQA's `AttentionParams` untouched (zero layout drift on GQA SASS) and
-defines two dedicated pure-C++ PODs in `csrc/include/api/native/attention.h`
-alongside symmetrical `_inst` launchers in `attention_launch.h`:
+MLA keeps GQA's `AttentionParams` untouched (zero layout drift on GQA SASS),
+shares Layer 1 primitives (`common.cuh`, `arith/softmax.cuh`, `mma.cuh`, and
+`csrc/attention/entry.h`) with GQA, and defines two dedicated pure-C++ PODs in
+`csrc/include/api/native/attention.h` alongside symmetrical `_inst` launchers in
+`attention_launch.h`:
 
 - **`MlaVarlenParams`** → `launch_mla_varlen_fwd_inst<HeadDimQK, HeadDimVO, Dtype>`
   and `launch_mla_varlen_bwd_inst<HeadDimQK, HeadDimVO, Dtype>` instantiated for
   `(64, 64)`, `(96, 64)`, `(128, 64)`, `(128, 128)`, and `(192, 128)` in BF16
   and FP16 (`csrc/attention/instantiations/mla_{prefill,bwd}_{bf16,fp16}.cu`):
-  - **Forward (`mla_prefill.cuh`)**: Split-Q Tensor Core `mma.sync.m16n8k16`
-    (`BM=64, BN=32`, 4 warps, double-buffered `cp.async`, block-local XOR
-    swizzle without padding), bottom-right causal alignment, arbitrary outer
-    strides (zero-copy `qkvpacked`/`kvpacked`), and natural-log `lse` in
+  - **Forward (`mla_prefill.cuh`)**: Composes `KernelTraits<HeadDimQK, 32, 4, 2, T, HeadDimVO>`,
+    `AttentionMma<Traits>`, `AttentionAccumulator<Traits>::update_softmax<SumReduction::Deferred>`,
+    `VisibleKeys<IsCausal>`, and `load_swizzled_tile`. Uses PackGQA (packing up to
+    `G = q_head / kv_head` query heads per KV head tile) and wave-balanced causal
+    scheduling (`grid(batch * kv_head, q_blocks, 1)`), supporting arbitrary outer
+    strides (zero-copy `qkvpacked`/`kvpacked`) and natural-log `lse` in
     `[q_head, total_qo]` layout (`stride(0) == 1`).
   - **Backward (`mla_bwd.cuh`)**: Three-stage FlashAttention-2 Tensor Core
-    backward (preprocess $D_i = \sum_d O_{i,d} dO_{i,d}$, 8-warp 4×2 mainloop
-    splitting column halves across warps for zero register spills and zero
-    atomics on `dK`/`dV` across GQA groups, and FP32 `dQ_acc` conversion carved
-    directly from the caller's `workspace_buffer`).
-  - **Torch fallback**: `_torch_varlen_func` delegates directly to
-    `torch.nn.attention.varlen.varlen_attn(..., return_aux=AuxRequest(lse=True))`
+    backward: vectorized `preprocess` ($D_i = \sum_d O_{i,d} dO_{i,d}$), 8-warp
+    4×2 mainloop (`kBM=64, kBN=64`) with zero-padding swizzled `sP`/`sdS`
+    (96.5 KB opt-in SMEM), `cp.async` overlap during `dQ`, staggered `kv_rot`
+    query-block traversal to avoid L2 atomic contention, branchless full-tile fast
+    path, L2-safe GQA `wave_y` (`qdo_bytes <= 48 MB`), SM90+ 64-bit vectorized
+    `red.relaxed.gpu.global.add.v2.f32` (`atomic_add_f32x2`), and vectorized
+    `convert_dq` with folded `p.scale`. Scratch buffers (`dq_acc` and `delta`) are
+    sized by actual packed `total_qo` rather than `batch * max_seqlen`.
+  - **Torch fallback**: `_torch_varlen_func` validates `cu_seqlens` and delegates
+    to `torch.nn.attention.varlen.varlen_attn(..., return_aux=AuxRequest(lse=True))`
     (padding `V` to `head_dim_qk` when `head_dim_vo < head_dim_qk`), with a
-    minimal generic fallback for CPU, FP32, or `q_len > kv_len` causal edge
-    cases.
+    minimal generic fallback for CPU, FP32, zero-length segments, or `q_len > kv_len`
+    causal rows (keeping gradients finite and zero on fully masked rows).
 - **`MlaDecodeParams`** → `launch_mla_kvcache_inst<Dtype>` (`mla_decode.cuh`,
-  reusing `SplitAllocHook`):
+  reusing `SplitAllocHook` and `SplitWorkspace`):
   - Accepts 4D `q` (`[batch, s_q, q_head, head_dim_k]`), supporting single-token
     decode and multi-token causal decode, `enable_batch_invariant`
-    (`num_splits = 1`), and optional zero-sync in-place `new_latent` append on
-    the same stream (100% CUDA Graph compatible).
-  - Packs up to 16 Q heads into the `M` axis of `mma.sync.m16n8k16`, streams
-    each 16-token paged latent tile once via 128-bit `uint4` loads for both
-    `QK^T` and `PV`, and merges Split-KV partials with `mla_split_combine_kernel`.
+    (`num_splits = 1`), reusable `o_part`/`ml_part` split buffers, and optional
+    zero-sync in-place `new_latent` append (`s_q == 1`, 100% CUDA Graph compatible).
+  - Organizes tile schedules as named `MlaDecodeCfg` presets (`CfgV64_*`,
+    `CfgV128_*`, `CfgV256_*`, `CfgV512_H16`, `CfgV512_H32`, `CfgV512_H32S`,
+    `CfgV512_MTP`) dispatched through a flat `launch_decode<T, Cfg>`.
+  - Uses Split-K `QK^T` + Split-V `PV` across warps with `Q` held in registers
+    (zero `sQ`/`sP` SMEM), lane-ordered `float4` `sS` reduction, deferred online
+    softmax via `AttentionAccumulator<SumReduction::Deferred>`, wave-efficient
+    `choose_num_splits`, and a 1-warp vectorized `mla_split_combine_kernel`
+    reusing `warp_split_weights` (`STACK: 0, LOCAL: 0` across all presets).
   - Model decode (`MLA._forward_decode_cache`) computes absorbed queries via
-    zero-copy BF16/FP16 `torch.bmm` + `apply_rotary_emb`, attends directly over
-    paged `LatentStorage` via `flash_mla_with_kvcache`, and projects outputs via
-    BF16/FP16 `torch.bmm`.
+    zero-copy strided views (`_split_kv_b_views()` — avoiding per-step weight
+    copies) and BF16/FP16 `torch.bmm` + `apply_rotary_emb`, attends directly over
+    paged `LatentStorage` via `flash_mla_with_kvcache` (reusing `kv_cache.o_part`
+    / `ml_part`), falls back cleanly when an explicit `attn_mask` or `use_qk_norm`
+    is active, and projects outputs via BF16/FP16 `torch.bmm`.
+
+### RTX 5090 performance highlights (BF16, CUDA 13.0, `sm_120`)
+
+Measured against PR #186 baseline `a94eb8b` on RTX 5090 (practical BF16 GEMM peak
+217.5 TFLOP/s, DRAM copy bandwidth 1,461.8 GB/s):
+
+| Workload | Shape | Baseline (`a94eb8b`) | Optimized | Speedup |
+|---|---|---:|---:|---:|
+| MLA Paged Decode (L2-flushed) | `B=1, H=16, S=65536, D=576/512` | 334.8 us (225.6 GB/s) | 110.6 us (683.0 GB/s) | 3.03× |
+| MLA Paged Decode (L2-flushed) | `B=16, H=128, S=4096, D=576/512` | 403.5 us (198.2 GB/s) | 165.9 us (482.1 GB/s) | 2.43× |
+| MLA MTP Causal Decode | `B=4, s_q=4, H=128, S=8192, D=576/512` | 730.1 us | 284.6 us | 2.57× |
+| MLA Varlen Training (F+B, causal) | `B=1, S=4096, H=32/32, D=192/128` | 4.704 ms | 3.689 ms (199.7 / 159.3 TF) | 1.28× (1.30× vs Torch) |
+| MLA Varlen Training (F+B, causal) | `B=1, S=8192, H=32/32, D=192/128` | 17.006 ms | 13.856 ms (208.5 / 173.0 TF) | 1.23× (1.22× vs Torch) |
+| MLA Skewed Packed Bwd Peak VRAM | 32 docs (`1×4096 + 31×132`), `H=32` | 3,425.8 MB | 514.7 MB | 6.66× lower |
+| E2E `MLA` Layer Decode (CUDA Graph) | `B=8, H=128, S=4096` (DeepSeek-V3) | 528.4 us | 393.2 us | 1.34× |
+| GQA Dense Causal Prefill (`cuda`) | `B=2, S=2048, H=32/8, D=128` | 0.397 ms (173.0 TF) | 0.325 ms (211.6 TF) | 1.22× (1.44× vs Torch) |
+| GQA Dense Causal Prefill (`cuda`) | `B=1, S=4096, H=32/8, D=128` | 0.734 ms (187.3 TF) | 0.632 ms (217.3 TF) | 1.16× (1.34× vs Torch) |
 
 ## FP8 (E4M3) Paged KV Cache
 

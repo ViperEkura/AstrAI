@@ -284,7 +284,8 @@ class MmapStore(Store):
         all_raw: Dict[str, List[Tensor]] = {}
         all_offsets: List[Dict[str, List[int]]] = []
         meta_paths = [
-            Path(p) for p in glob.glob(str(root / "**" / "meta.json"), recursive=True)
+            Path(p)
+            for p in sorted(glob.glob(str(root / "**" / "meta.json"), recursive=True))
         ]
         for meta_path in meta_paths:
             raw = load_bin(str(meta_path.parent))

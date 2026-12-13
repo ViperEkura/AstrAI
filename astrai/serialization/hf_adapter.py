@@ -238,7 +238,9 @@ def convert_hf_weights(
     permute_rope = attn_type != "mla"
     head_dim = None
     if permute_rope:
-        head_dim = config.hidden_size // config.num_attention_heads
+        head_dim = getattr(config, "head_dim", None) or (
+            config.hidden_size // config.num_attention_heads
+        )
         if head_dim % 2 != 0:
             raise ValueError(
                 f"head_dim={head_dim} is odd; rotary permutation requires even"

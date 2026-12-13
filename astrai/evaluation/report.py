@@ -196,7 +196,7 @@ def summarize_code(
         {
             "zero_pass": Metric(
                 sum(
-                    v.get("pass@1", 0) == 0 and v.get("pass@10", 0) == 0
+                    (v.get("pass@1") or 0) == 0 and (v.get("pass@10") or 0) == 0
                     for v in problems
                 ),
                 "count",

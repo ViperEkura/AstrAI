@@ -65,29 +65,43 @@ def save_torch(obj: Any, path: Union[str, Path]):
     torch.save(obj, str(path))
 
 
+def _broadcast_device() -> torch.device:
+    """Device required by ``dist.broadcast`` for the active distributed backend."""
+    if dist.is_initialized() and dist.get_backend() == "nccl":
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
 def load_torch(path: Union[str, Path], broadcast: bool = False) -> Any:
     if not broadcast or not dist.is_initialized():
         return torch.load(str(path), map_location="cpu", weights_only=False)
 
     path = Path(path)
     rank = get_rank()
+    device = _broadcast_device()
 
     if rank == 0:
         with open(path, "rb") as f:
             raw = f.read()
-        data_tensor = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
-        num_bytes = torch.tensor([len(raw)], dtype=torch.long)
+        data_tensor = (
+            torch.frombuffer(bytearray(raw), dtype=torch.uint8).to(device)
+            if raw
+            else torch.empty(0, dtype=torch.uint8, device=device)
+        )
+        num_bytes = torch.tensor([len(raw)], dtype=torch.long, device=device)
     else:
-        num_bytes = torch.tensor([0], dtype=torch.long)
+        num_bytes = torch.tensor([0], dtype=torch.long, device=device)
 
     dist.broadcast(num_bytes, src=0)
 
+    n = int(num_bytes.item())
     if rank != 0:
-        data_tensor = torch.empty(num_bytes.item(), dtype=torch.uint8)
+        data_tensor = torch.empty(n, dtype=torch.uint8, device=device)
 
-    dist.broadcast(data_tensor, src=0)
+    if n > 0:
+        dist.broadcast(data_tensor, src=0)
 
-    buf = io.BytesIO(data_tensor.numpy().tobytes())
+    buf = io.BytesIO(data_tensor.cpu().numpy().tobytes())
     return torch.load(buf, map_location="cpu", weights_only=False)
 
 
@@ -218,6 +232,31 @@ def load_model_weights(
 ) -> Dict:
     """Read model.safetensors or its indexed shards without modifying a model."""
     save_path = Path(save_directory)
+    if broadcast and dist.is_initialized():
+        rank = get_rank()
+        if rank == 0:
+            weights_file = save_path / _WEIGHTS_FILE
+            index_path = save_path / "model.safetensors.index.json"
+            if weights_file.exists():
+                layout = ("single", [_WEIGHTS_FILE])
+            elif index_path.exists():
+                index = json.loads(index_path.read_text())
+                weight_map = index.get("weight_map", {})
+                layout = ("sharded", sorted(set(weight_map.values())))
+            else:
+                layout = ("missing", [])
+        else:
+            layout = ("missing", [])
+        box = [layout]
+        dist.broadcast_object_list(box, src=0)
+        kind, files = box[0]
+        if kind == "missing":
+            raise FileNotFoundError(f"No model weights found in {save_directory}")
+        state_dict = {}
+        for name in files:
+            state_dict.update(_load_weight_file(save_path / name, broadcast=True))
+        return state_dict
+
     weights_file = save_path / _WEIGHTS_FILE
     if weights_file.exists():
         return _load_weight_file(weights_file, broadcast=broadcast)
@@ -240,6 +279,7 @@ def _load_weight_file(path: Union[str, Path], broadcast: bool = False) -> Dict:
         return load_safetensors(path)
 
     rank = get_rank()
+    device = _broadcast_device()
     if rank == 0:
         state_dict = load_safetensors(path)
         specs = [
@@ -257,12 +297,12 @@ def _load_weight_file(path: Union[str, Path], broadcast: bool = False) -> Dict:
     for key, shape, dtype_name in specs:
         dtype = getattr(torch, dtype_name)
         if rank != 0:
-            tensor = torch.empty(shape, dtype=dtype, device="cpu")
+            tensor = torch.empty(shape, dtype=dtype, device=device)
         else:
-            tensor = state_dict[key].contiguous().cpu()
+            tensor = state_dict[key].contiguous().to(device)
         dist.broadcast(tensor, src=0)
         if rank != 0:
-            state_dict[key] = tensor
+            state_dict[key] = tensor.cpu()
     return state_dict
 
 
@@ -370,7 +410,16 @@ class Checkpoint:
         """Load selected extras; None loads all and an empty list loads none."""
         save_path = Path(save_dir)
 
-        if (save_path / _MANIFEST_FILE).exists():
+        if broadcast and dist.is_initialized():
+            has_manifest_box = [
+                (save_path / _MANIFEST_FILE).exists() if get_rank() == 0 else False
+            ]
+            dist.broadcast_object_list(has_manifest_box, src=0)
+            has_manifest = has_manifest_box[0]
+        else:
+            has_manifest = (save_path / _MANIFEST_FILE).exists()
+
+        if has_manifest:
             _validate_manifest(
                 save_path,
                 verify_checksums=verify_checksums,
@@ -384,9 +433,27 @@ class Checkpoint:
         )
 
         extra = {}
-        for f in sorted(save_path.iterdir()):
-            if f.suffix == ".pt" and (extra_keys is None or f.stem in extra_keys):
-                extra[f.stem] = load_torch(f, broadcast=broadcast)
+        if broadcast and dist.is_initialized():
+            extra_names_box = [
+                [
+                    f.name
+                    for f in sorted(save_path.iterdir())
+                    if f.suffix == ".pt"
+                    and (extra_keys is None or f.stem in extra_keys)
+                ]
+                if get_rank() == 0
+                else []
+            ]
+            dist.broadcast_object_list(extra_names_box, src=0)
+            extra_files = [save_path / name for name in extra_names_box[0]]
+        else:
+            extra_files = [
+                f
+                for f in sorted(save_path.iterdir())
+                if f.suffix == ".pt" and (extra_keys is None or f.stem in extra_keys)
+            ]
+        for f in extra_files:
+            extra[f.stem] = load_torch(f, broadcast=broadcast)
 
         return cls(
             state_dict=state_dict,

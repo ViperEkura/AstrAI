@@ -274,3 +274,66 @@ def test_republish_keeps_files_the_save_does_not_produce(tmp_path):
 
     assert json.loads((target / "tokenizer.json").read_text()) == {"version": 1}
     assert (target / "notes.json").read_text().strip() == '{"loss": 1.0}'
+
+
+def _broadcast_load_worker(ckpt_dir: str):
+    rank = get_rank()
+    # Non-rank-0 passes a nonexistent path so any local disk access would fail.
+    load_path = ckpt_dir if rank == 0 else os.path.join(ckpt_dir, "missing_on_rank1")
+    loaded = Checkpoint.load(load_path, broadcast=True)
+    assert loaded.epoch == 2
+    assert loaded.consumed_samples == 32
+    assert torch.equal(loaded.state_dict["w"], torch.tensor([1.0, 2.0, 3.0]))
+    assert loaded.extra["optimizer"] == {"step": 7}
+
+
+@pytest.mark.distributed
+def test_checkpoint_load_broadcast_rank0_only_disk_gloo(tmp_path):
+    ckpt_dir = tmp_path / "ckpt"
+    Checkpoint(
+        state_dict={"w": torch.tensor([1.0, 2.0, 3.0])},
+        epoch=2,
+        consumed_samples=32,
+        extra={"optimizer": {"step": 7}},
+        config={"hidden_size": 3},
+    ).save(str(ckpt_dir))
+    spawn_parallel_fn(
+        _broadcast_load_worker,
+        world_size=2,
+        backend="gloo",
+        ckpt_dir=str(ckpt_dir),
+    )
+
+
+def test_broadcast_device_selects_cuda_under_nccl(monkeypatch):
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_backend", lambda: "nccl")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    assert checkpoint_module._broadcast_device() == torch.device("cuda", 3)
+
+
+def test_mmap_store_discovers_shards_in_sorted_order(tmp_path, monkeypatch):
+    import glob as glob_mod
+
+    from astrai.data.dataset.storage import MmapStore
+    from astrai.data.io import save_bin
+
+    save_bin(
+        str(tmp_path / "shard_0"),
+        {"sequence": [torch.tensor([1, 2], dtype=torch.int32)]},
+    )
+    save_bin(
+        str(tmp_path / "shard_1"),
+        {"sequence": [torch.tensor([3, 4], dtype=torch.int32)]},
+    )
+
+    orig_glob = glob_mod.glob
+    monkeypatch.setattr(
+        "astrai.data.dataset.storage.glob.glob",
+        lambda pattern, recursive=False: list(
+            reversed(sorted(orig_glob(pattern, recursive=recursive)))
+        ),
+    )
+    store = MmapStore()
+    store.load(str(tmp_path))
+    assert store.fetch(0, 4, "sequence").tolist() == [1, 2, 3, 4]

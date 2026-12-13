@@ -296,3 +296,16 @@ def test_mbpp_task_id_import_preservation_and_unbiased_denominator():
     assert task_id == 11
     assert len(codes) == 3
     assert "raise ValueError" in codes[0][0]
+
+
+def test_summarize_code_counts_zero_pass_when_n_lt_10():
+    from astrai.evaluation.report import summarize_code
+
+    scored = score_results(
+        [("p0", 4, 0), ("p1", 4, 2), ("p2", 4, 0)],
+        k_values=(1, 10),
+    )
+    assert scored["p0"]["pass@10"] is None
+    result = summarize_code("mbpp", scored, {})
+    assert result.metrics["zero_pass"].value == 2
+    assert result.metrics["strong_pass"].value == 1

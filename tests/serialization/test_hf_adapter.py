@@ -1198,3 +1198,41 @@ def test_composable_model_config_roundtrips_nested_and_legacy_flat():
     loaded_legacy = ModelConfig.from_dict(legacy)
     assert loaded_legacy.hidden_size == 32
     assert loaded_legacy.tie_word_embeddings is False
+
+
+def test_convert_hf_weights_respects_explicit_head_dim():
+    # hidden_size // num_attention_heads == 3 (odd), but explicit head_dim == 4 (even).
+    cfg = ModelConfig(
+        vocab_size=32,
+        hidden_size=6,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=4,
+        intermediate_size=12,
+        max_position_embeddings=32,
+    )
+    hf_sd = {
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(8, 6),
+        "model.layers.0.self_attn.k_proj.weight": torch.randn(8, 6),
+    }
+    converted = convert_hf_weights(hf_sd, cfg, strict=True)
+    assert converted["model.layers.0.attention.q_proj.weight"].shape == (8, 6)
+    assert converted["model.layers.0.attention.k_proj.weight"].shape == (8, 6)
+
+
+def test_inference_config_is_dataclass_and_clamps_max_tokens():
+    from astrai.config.inference_config import (
+        InferenceConfig,
+        resolve_generation_parameters,
+    )
+
+    cfg = InferenceConfig(max_splits=64, max_num_batched_tokens=256)
+    assert cfg.max_splits == 64
+    assert cfg.max_num_batched_tokens == 256
+    assert cfg.to_dict()["max_splits"] == 64
+
+    params = resolve_generation_parameters(
+        {}, {"max_new_tokens": 32}, prompt_length=20, max_seq_len=16
+    )
+    assert params["max_tokens"] == 0

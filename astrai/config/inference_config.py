@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from typing import Dict, Union
 
+from pydantic.dataclasses import dataclass
+
 from astrai.config.base import BaseConfig
 
 
@@ -86,7 +88,7 @@ def resolve_generation_parameters(
     if type(budget) is not int or budget < 0:
         raise ValueError("max_new_tokens must be a non-negative integer")
     return {
-        "max_tokens": min(budget, max_seq_len - prompt_length),
+        "max_tokens": max(0, min(budget, max_seq_len - prompt_length)),
         "temperature": float(temperature) if do_sample else 0.0,
         "top_p": float(top_p),
         "top_k": top_k,
@@ -94,6 +96,7 @@ def resolve_generation_parameters(
     }
 
 
+@dataclass
 class InferenceConfig(BaseConfig):
     """Configuration for inference workspace and execution parameters.
 

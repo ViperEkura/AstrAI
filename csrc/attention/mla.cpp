@@ -94,7 +94,9 @@ void pack_varlen_common(const torch::Tensor& q,
     check_lse_layout(lse, q, total_qo, q_head);
     TORCH_CHECK(mask_mode_code == 0 || mask_mode_code == 1,
                 "mask_mode_code must be 0 (non-causal) or 1 (causal)");
-    TORCH_CHECK(std::isfinite(softmax_scale) && softmax_scale > 0.0,
+    TORCH_CHECK(std::isfinite(softmax_scale) && softmax_scale > 0.0 &&
+                    std::isfinite(static_cast<float>(softmax_scale)) &&
+                    static_cast<float>(softmax_scale) > 0.0f,
                 "softmax_scale must be finite and positive");
 
     int64_t eff_max_qo = max_seqlen_qo;
@@ -168,7 +170,7 @@ void mla_varlen_fwd(torch::Tensor /*workspace_buffer*/,
     if (p.batch == 0 || p.total_qo == 0) {
         return;
     }
-    if (p.total_kv == 0 || p.max_seqlen_kv == 0) {
+    if (p.total_kv == 0 || p.max_seqlen_qo == 0 || p.max_seqlen_kv == 0) {
         out.zero_();
         lse.fill_(-std::numeric_limits<float>::infinity());
         return;
@@ -261,18 +263,18 @@ void mla_varlen_bwd(torch::Tensor workspace_buffer,
     });
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor>
 mla_with_kvcache(torch::Tensor q,
                  torch::Tensor k_cache,
                  torch::Tensor block_table,
                  torch::Tensor cache_seqlens,
                  int64_t head_dim_v,
-                 c10::optional<torch::Tensor> tile_scheduler_metadata,
-                 c10::optional<torch::Tensor> num_splits,
                  double softmax_scale,
                  bool causal,
                  bool enable_batch_invariant,
-                 c10::optional<torch::Tensor> new_latent) {
+                 c10::optional<torch::Tensor> new_latent,
+                 c10::optional<torch::Tensor> o_part,
+                 c10::optional<torch::Tensor> ml_part) {
     TensorCheck(q, "q").cuda().dtypes({at::kBFloat16, at::kHalf}).dim(4).inner_contiguous();
     const DType dtype = to_native_dtype(q.scalar_type(), "mla_with_kvcache");
     TensorCheck(k_cache, "k_cache").same_device(q).same_dtype(q).dim(4).contiguous();
@@ -303,7 +305,9 @@ mla_with_kvcache(torch::Tensor q,
                     head_dim_v <= kIntMax && num_pages <= kIntMax && page_size <= kIntMax &&
                     max_pages <= kIntMax,
                 "MLA kvcache dimensions exceed int32 bounds");
-    TORCH_CHECK(std::isfinite(softmax_scale) && softmax_scale > 0.0,
+    TORCH_CHECK(std::isfinite(softmax_scale) && softmax_scale > 0.0 &&
+                    std::isfinite(static_cast<float>(softmax_scale)) &&
+                    static_cast<float>(softmax_scale) > 0.0f,
                 "softmax_scale must be finite and positive");
 
     MlaDecodeParams p{};
@@ -343,28 +347,25 @@ mla_with_kvcache(torch::Tensor q,
     p.o_ptr = out.data_ptr();
     p.lse_ptr = lse.data_ptr<float>();
 
-    auto int_opts = q.options().dtype(at::kInt);
-    torch::Tensor sched_meta_t =
-        (tile_scheduler_metadata.has_value() && tile_scheduler_metadata->defined())
-            ? *tile_scheduler_metadata
-            : torch::zeros({1, 8}, int_opts);
-    torch::Tensor num_splits_t = (num_splits.has_value() && num_splits->defined())
-                                     ? *num_splits
-                                     : torch::zeros({batch + 1}, int_opts);
-
     if (batch == 0) {
-        return {out, lse, sched_meta_t, num_splits_t};
+        return {out, lse};
     }
 
-    torch::Tensor partial_out;
-    torch::Tensor partial_ml;
+    const bool has_o = validate_split_buffers(o_part, ml_part, q);
+
+    SplitWorkspace workspace;
     auto allocate = [&](bool direct) {
         if (!direct) {
-            auto f32_opts = q.options().dtype(at::kFloat);
-            partial_out = torch::empty({batch, s_q, q_head, p.num_splits, head_dim_v}, f32_opts);
-            partial_ml = torch::empty({batch, s_q, q_head, p.num_splits, 2}, f32_opts);
-            p.o_part = partial_out.data_ptr<float>();
-            p.ml_part = partial_ml.data_ptr<float>();
+            const int64_t rows = batch * s_q * q_head;
+            const int64_t o_needed = rows * p.num_splits * head_dim_v;
+            const int64_t ml_needed = rows * p.num_splits * 2;
+            if (has_o && o_part->numel() >= o_needed && ml_part->numel() >= ml_needed) {
+                p.o_part = o_part->data_ptr<float>();
+                p.ml_part = ml_part->data_ptr<float>();
+            } else {
+                alloc_split_workspace(workspace, rows, p.num_splits, head_dim_v, q, p.o_part,
+                                      p.ml_part);
+            }
         }
     };
     auto hook = make_split_alloc_hook(allocate);
@@ -373,7 +374,7 @@ mla_with_kvcache(torch::Tensor q,
     visit_half_dtype(dtype, [&](auto dt_tag) {
         launch_mla_kvcache_inst<decltype(dt_tag)::value>(p, stream, hook);
     });
-    return {out, lse, sched_meta_t, num_splits_t};
+    return {out, lse};
 }
 
 } // namespace astrai::attention

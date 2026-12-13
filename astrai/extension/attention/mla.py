@@ -34,6 +34,15 @@ _mla_with_kvcache_op = require_op("attention", "mla_with_kvcache")
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 _INT32_MAX = 2**31 - 1
 SUPPORTED_DIM_PAIRS = frozenset(((64, 64), (96, 64), (128, 64), (128, 128), (192, 128)))
+_EMPTY_WORKSPACES: dict[torch.device, Tensor] = {}
+
+
+def _empty_workspace(device: torch.device) -> Tensor:
+    buf = _EMPTY_WORKSPACES.get(device)
+    if buf is None:
+        buf = torch.empty(0, dtype=torch.uint8, device=device)
+        _EMPTY_WORKSPACES[device] = buf
+    return buf
 
 
 # ---------------------------------------------------------------------------
@@ -72,9 +81,8 @@ def _flash_attn_varlen_forward(
             num_qo_heads, qo_total_len, device=q.device, dtype=torch.float32
         ).T
 
-    workspace_buffer = torch.empty(0, dtype=torch.uint8, device=q.device)
     _mla_varlen_fwd_op(
-        workspace_buffer,
+        _empty_workspace(q.device),
         q,
         k,
         v,
@@ -130,15 +138,15 @@ def _flash_attn_varlen_backward(
             kv_total_len, num_kv_heads, head_dim_vo, device=q.device, dtype=q.dtype
         )
 
-    bs = cu_seqlens_qo.shape[0] - 1
-    if bs > 0:
-        seqlen_qo_for_workspace = max_seqlen_qo if is_varlen else qo_total_len // bs
-        max_seqlen_qo_aligned = (seqlen_qo_for_workspace + 7) // 8 * 8
-        workspace_bytes = 4 * bs * max_seqlen_qo_aligned * num_qo_heads * head_dim_qk
-        workspace_bytes += 4 * max_seqlen_qo_aligned * bs * num_qo_heads * 2
-    else:
-        workspace_bytes = 0
-    workspace_buffer = torch.empty(workspace_bytes, dtype=torch.uint8, device=q.device)
+    # Size workspace from actual packed token total (matches csrc/attention/mla.cpp).
+    dq_acc_elems = ((qo_total_len * num_qo_heads * head_dim_qk) + 3) & ~3
+    delta_elems = num_qo_heads * qo_total_len
+    workspace_bytes = 4 * (dq_acc_elems + delta_elems)
+    workspace_buffer = (
+        torch.empty(workspace_bytes, dtype=torch.uint8, device=q.device)
+        if workspace_bytes > 0
+        else _empty_workspace(q.device)
+    )
     _mla_varlen_bwd_op(
         workspace_buffer,
         do,
@@ -188,6 +196,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             softmax_scale=softmax_scale,
             is_varlen=is_varlen,
         )
+        ctx.mark_non_differentiable(lse)
         ctx.save_for_backward(q, k, v, out, lse, cu_seqlens_qo, cu_seqlens_kv)
         ctx.max_seqlen_qo = max_seqlen_qo
         ctx.max_seqlen_kv = max_seqlen_kv
@@ -200,7 +209,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
     def backward(
         ctx,
         do: Tensor,
-        dlse: Tensor,
+        dlse: Optional[Tensor],
     ) -> Tuple[Optional[Tensor], ...]:
         del dlse
         q, k, v, out, lse, cu_seqlens_qo, cu_seqlens_kv = ctx.saved_tensors
@@ -224,6 +233,13 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         return dq, dk, dv, None, None, None, None, None, None, None
 
 
+def _validate_cu_seqlens(bounds: Sequence[int], total: int, name: str) -> None:
+    if len(bounds) < 1 or bounds[0] != 0 or bounds[-1] != total:
+        raise ValueError(f"{name} must start at 0 and end at {total}")
+    if any(a > b for a, b in zip(bounds, bounds[1:])):
+        raise ValueError(f"{name} must be non-decreasing")
+
+
 def _torch_varlen_func(
     q: Tensor,
     k: Tensor,
@@ -242,6 +258,8 @@ def _torch_varlen_func(
     head_dim_vo = v.shape[2]
     scale = head_dim_qk ** (-0.5) if softmax_scale is None else float(softmax_scale)
     batch = int(cu_seqlens_qo.numel()) - 1
+    if batch < 0 or cu_seqlens_kv.numel() != cu_seqlens_qo.numel():
+        raise ValueError("cu_seqlens_qo and cu_seqlens_kv must share length >= 1")
 
     if total_qo == 0 or batch == 0:
         return (
@@ -252,13 +270,27 @@ def _torch_varlen_func(
     if is_varlen:
         qo_bounds = cu_seqlens_qo.tolist()
         kv_bounds = cu_seqlens_kv.tolist()
+        _validate_cu_seqlens(qo_bounds, total_qo, "cu_seqlens_qo")
+        _validate_cu_seqlens(kv_bounds, k.shape[0], "cu_seqlens_kv")
     else:
+        if total_qo % batch != 0 or k.shape[0] % batch != 0:
+            raise ValueError(
+                "fixed-length mode (is_varlen=False) requires token counts divisible by batch"
+            )
         q_step = total_qo // batch
         k_step = k.shape[0] // batch
         qo_bounds = [i * q_step for i in range(batch + 1)]
         kv_bounds = [i * k_step for i in range(batch + 1)]
     q_lens = [b - a for a, b in zip(qo_bounds, qo_bounds[1:])]
     k_lens = [b - a for a, b in zip(kv_bounds, kv_bounds[1:])]
+    if is_varlen and max(q_lens, default=0) > max_seqlen_qo:
+        raise ValueError(
+            f"max_seqlen_qo ({max_seqlen_qo}) is smaller than max segment ({max(q_lens)})"
+        )
+    if is_varlen and max(k_lens, default=0) > max_seqlen_kv:
+        raise ValueError(
+            f"max_seqlen_kv ({max_seqlen_kv}) is smaller than max segment ({max(k_lens)})"
+        )
 
     # Prefer PyTorch's native varlen_attn (with padded V when head_dim_vo < head_dim_qk).
     if (
@@ -317,8 +349,14 @@ def _torch_varlen_func(
         if causal:
             scores = scores.masked_fill(~_causal_mask(ql, kl, q.device), float("-inf"))
         lse_b = torch.logsumexp(scores, dim=-1)
-        probs = torch.softmax(scores, dim=-1)
-        probs = torch.where(torch.isfinite(lse_b).unsqueeze(-1), probs, 0.0)
+        valid_row = torch.isfinite(lse_b)
+        safe_lse = torch.where(valid_row, lse_b, 0.0)
+        # Avoid softmax(-inf) -> NaN which leaks NaN gradients through torch.where.
+        probs = torch.where(
+            valid_row.unsqueeze(-1),
+            torch.exp(scores - safe_lse.unsqueeze(-1)),
+            0.0,
+        )
         out_pieces.append(torch.matmul(probs, vb).transpose(0, 1).to(q.dtype))
         lse_pieces.append(lse_b)
     return torch.cat(out_pieces, dim=0), torch.cat(lse_pieces, dim=1).contiguous().T
@@ -364,7 +402,7 @@ def _varlen_cuda_capable(
     causal: bool = False,
     is_varlen: bool = True,
 ) -> bool:
-    del causal, max_seqlen_qo, max_seqlen_kv
+    del causal
     if (
         q.ndim != 3
         or k.ndim != 3
@@ -391,6 +429,8 @@ def _varlen_cuda_capable(
         and cu_seqlens_kv.is_contiguous()
         and cu_seqlens_qo.numel() == cu_seqlens_kv.numel()
         and batch >= 0
+        and 0 <= max_seqlen_qo <= _INT32_MAX
+        and 0 <= max_seqlen_kv <= _INT32_MAX
         and q.stride(-1) == 1
         and k.stride(-1) == 1
         and v.stride(-1) == 1
@@ -603,6 +643,8 @@ def _cuda_mla(
     v_dim = v.shape[3]
     if batch == 0 or q_len == 0:
         return q.new_empty(batch, q_len, q_heads, v_dim)
+    if kv_len == 0:
+        return q.new_zeros(batch, q_len, q_heads, v_dim)
 
     if cu_seqlens is not None:
         offsets = [int(o) for o in cu_seqlens]
@@ -662,8 +704,8 @@ def mla_attention(
         )
     if k.size(2) != v.size(2) or k.size(1) != v.size(1):
         raise ValueError("MLA key and value must share heads and sequence length")
-    if q.size(2) % k.size(2):
-        raise ValueError("MLA query heads must be a multiple of KV heads")
+    if q.size(2) <= 0 or k.size(2) <= 0 or q.size(2) % k.size(2):
+        raise ValueError("MLA query heads must be a positive multiple of KV heads")
     if cu_seqlens is not None:
         if mask is not None:
             raise ValueError("ragged MLA attention does not accept an explicit mask")
@@ -713,14 +755,51 @@ def get_mla_metadata(*args, **kwargs) -> Tuple[FlashMLASchedMeta, None]:
     return FlashMLASchedMeta(), None
 
 
-def _required_smem_bytes(qk_dim: int, v_dim: int) -> int:
-    v_tile = (
-        64 if v_dim <= 64 else (128 if v_dim <= 128 else (256 if v_dim <= 256 else 512))
-    )
-    v_tiles = (v_dim + v_tile - 1) // v_tile
+def _required_smem_bytes(
+    qk_dim: int, v_dim: int, total_q_rows: int = 16, batch: int = 1
+) -> int:
+    # Must stay in sync with csrc/include/kernel/attention/mla_decode.cuh::dispatch_kvcache.
     qk_k16 = (qk_dim + 15) & ~15
-    ld = max(qk_k16, v_tiles * v_tile) + 8
-    return ((16 + 16) * ld + 16 * 24) * 2 + 4 * 16 * 16 * 4
+
+    def _smem(q_warps: int, v_warps: int, bn: int, stages: int, ld: int) -> int:
+        kv_bytes = stages * bn * ld * 2
+        ss_bytes = (q_warps * v_warps * (bn // 8) * 32 * 16) if v_warps > 1 else 0
+        return kv_bytes + ss_bytes
+
+    if v_dim <= 64:
+        ld = max(qk_k16, 64) + 8
+        if _smem(1, 1, 32, 2, ld) > 48 * 1024:
+            return _smem(1, 1, 16, 2, ld)
+        return _smem(
+            1 if total_q_rows <= 16 else (2 if total_q_rows <= 32 else 4), 1, 32, 2, ld
+        )
+    if v_dim <= 128:
+        ld = max(qk_k16, 128) + 8
+        if _smem(1, 1, 32, 2, ld) > 48 * 1024:
+            return _smem(1, 1, 16, 2, ld)
+        return _smem(
+            1 if total_q_rows <= 16 else (2 if total_q_rows <= 32 else 4), 1, 32, 2, ld
+        )
+    if v_dim <= 256:
+        ld = max(qk_k16, 256) + 8
+        return _smem(
+            1 if total_q_rows <= 16 else (2 if total_q_rows <= 32 else 4), 2, 16, 2, ld
+        )
+
+    v_tiles = (v_dim + 511) // 512
+    ld = max(qk_k16, v_tiles * 512) + 8
+    if total_q_rows <= 16:
+        return _smem(1, 4, 16, 2, ld)
+    if (
+        (qk_dim & 7) == 0
+        and qk_dim <= 576
+        and (total_q_rows > 128 or (total_q_rows >= 64 and batch >= 12))
+        and _smem(4, 4, 16, 3, ld) <= 96 * 1024
+    ):
+        return _smem(4, 4, 16, 3, ld)
+    if _smem(2, 4, 32, 2, ld) <= 96 * 1024:
+        return _smem(2, 4, 32, 2, ld)
+    return _smem(2, 4, 16, 2, ld)
 
 
 def _torch_kvcache(
@@ -734,9 +813,11 @@ def _torch_kvcache(
     softmax_scale: float,
     causal: bool,
     enable_batch_invariant: bool,
-    new_latent: Optional[Tensor],
+    new_latent: Optional[Tensor] = None,
+    o_part: Optional[Tensor] = None,
+    ml_part: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor]:
-    del sched_meta, enable_batch_invariant
+    del sched_meta, enable_batch_invariant, o_part, ml_part
     batch, s_q, h_q, head_dim_k = q.shape
     if batch == 0 or s_q == 0:
         return (
@@ -745,6 +826,7 @@ def _torch_kvcache(
         )
 
     ps = k_cache.size(1)
+    num_pages = k_cache.size(0)
     pos_l = cache_seqlens.long()
     b_idx = torch.arange(batch, device=q.device)
     if new_latent is not None:
@@ -768,9 +850,9 @@ def _torch_kvcache(
     t = torch.arange(max_len, device=q.device)
     last_valid = torch.clamp(seq_lens - 1, min=0)
     t_clamped = torch.minimum(t.unsqueeze(0), last_valid.unsqueeze(1))
-    slots = block_table[b_idx.unsqueeze(1), t_clamped // ps].long() * ps + (
-        t_clamped % ps
-    )
+    page_ids = block_table[b_idx.unsqueeze(1), t_clamped // ps].long()
+    page_ids = page_ids.clamp(0, max(num_pages - 1, 0))
+    slots = page_ids * ps + (t_clamped % ps)
     kv_hist = k_cache.reshape(-1, head_dim_k)[slots].float()
     kv_exp = kv_hist.unsqueeze(1).expand(batch, s_q, max_len, head_dim_k)
     scores = torch.matmul(q.float(), kv_exp.transpose(-1, -2)) * softmax_scale
@@ -782,8 +864,13 @@ def _torch_kvcache(
         valid = t.view(1, 1, max_len) < seq_lens.view(batch, 1, 1)
     scores = scores.masked_fill(~valid.unsqueeze(2), float("-inf"))
     lse = torch.logsumexp(scores, dim=-1)
-    probs = torch.softmax(scores, dim=-1)
-    probs = torch.where(torch.isfinite(lse).unsqueeze(-1), probs, 0.0)
+    valid_row = torch.isfinite(lse)
+    safe_lse = torch.where(valid_row, lse, 0.0)
+    probs = torch.where(
+        valid_row.unsqueeze(-1),
+        torch.exp(scores - safe_lse.unsqueeze(-1)),
+        0.0,
+    )
     out = torch.matmul(probs, kv_exp[..., :head_dim_v]).to(q.dtype)
     return out, lse.transpose(1, 2).contiguous()
 
@@ -799,24 +886,24 @@ def _cuda_kvcache(
     softmax_scale: float,
     causal: bool,
     enable_batch_invariant: bool,
-    new_latent: Optional[Tensor],
+    new_latent: Optional[Tensor] = None,
+    o_part: Optional[Tensor] = None,
+    ml_part: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor]:
-    out, lse, new_meta, new_splits = _mla_with_kvcache_op(
+    del sched_meta
+    return _mla_with_kvcache_op(
         q,
         k_cache,
         block_table,
         cache_seqlens,
         int(head_dim_v),
-        sched_meta.tile_scheduler_metadata,
-        sched_meta.num_splits,
         float(softmax_scale),
         bool(causal),
         bool(enable_batch_invariant),
         new_latent,
+        o_part,
+        ml_part,
     )
-    sched_meta.tile_scheduler_metadata = new_meta
-    sched_meta.num_splits = new_splits
-    return out, lse
 
 
 def _kvcache_cuda_capable(
@@ -830,7 +917,9 @@ def _kvcache_cuda_capable(
     softmax_scale: float,
     causal: bool,
     enable_batch_invariant: bool,
-    new_latent: Optional[Tensor],
+    new_latent: Optional[Tensor] = None,
+    o_part: Optional[Tensor] = None,
+    ml_part: Optional[Tensor] = None,
 ) -> bool:
     del sched_meta, causal, enable_batch_invariant
     if q.ndim != 4 or not q.is_cuda or q.dtype not in _SUPPORTED_DTYPES:
@@ -864,6 +953,19 @@ def _kvcache_cuda_capable(
         or not cache_seqlens.is_contiguous()
     ):
         return False
+    if (o_part is None) != (ml_part is None):
+        return False
+    if o_part is not None:
+        assert ml_part is not None
+        if (
+            o_part.device != q.device
+            or ml_part.device != q.device
+            or o_part.dtype != torch.float32
+            or ml_part.dtype != torch.float32
+            or not o_part.is_contiguous()
+            or not ml_part.is_contiguous()
+        ):
+            return False
     tensors = [q, k_cache, block_table, cache_seqlens]
     if new_latent is not None:
         if (
@@ -894,7 +996,7 @@ def _kvcache_cuda_capable(
     max_smem = getattr(
         props, "shared_memory_per_block_optin", props.shared_memory_per_block
     )
-    return _required_smem_bytes(qk_dim, head_dim_v) <= max_smem
+    return _required_smem_bytes(qk_dim, head_dim_v, s_q * h_q, batch) <= max_smem
 
 
 mla_kvcache_dispatcher = Dispatcher(
@@ -920,12 +1022,22 @@ def flash_mla_with_kvcache(
     enable_batch_invariant: bool = False,
     *,
     new_latent: Optional[Tensor] = None,
+    o_part: Optional[Tensor] = None,
+    ml_part: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor]:
     """Run dense paged MLA decode attention (FlashMLA interface).
 
     Returns ``(out [B, s_q, h_q, head_dim_v], softmax_lse [B, h_q, s_q] fp32)``.
     """
     assert num_splits is None, "num_splits must be None"
+    if new_latent is not None:
+        if q.shape[1] != 1:
+            raise ValueError("new_latent in-place append requires s_q == 1")
+        if new_latent.shape != (q.shape[0], q.shape[3]):
+            raise ValueError(
+                f"new_latent must have shape {(q.shape[0], q.shape[3])}, "
+                f"got {tuple(new_latent.shape)}"
+            )
     sched_meta = (
         FlashMLASchedMeta()
         if tile_scheduler_metadata is None
@@ -973,6 +1085,8 @@ def flash_mla_with_kvcache(
         "causal": causal,
         "enable_batch_invariant": enable_batch_invariant,
         "new_latent": new_latent,
+        "o_part": o_part,
+        "ml_part": ml_part,
     }
     selected = mla_kvcache_dispatcher.select(
         q, k_cache, block_table, cache_seqlens, head_dim_v, sched_meta, **options

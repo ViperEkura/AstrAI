@@ -132,6 +132,42 @@ template <typename Fn> inline void visit_half_dtype(DType dtype, Fn&& fn) {
     }
 }
 
+struct SplitWorkspace {
+    torch::Tensor o_part;
+    torch::Tensor ml_part;
+};
+
+inline bool validate_split_buffers(const c10::optional<torch::Tensor>& o_part_buf,
+                                   const c10::optional<torch::Tensor>& ml_part_buf,
+                                   const torch::Tensor& q) {
+    const bool has_o = o_part_buf.has_value() && o_part_buf->defined();
+    const bool has_ml = ml_part_buf.has_value() && ml_part_buf->defined();
+    TORCH_CHECK(has_o == has_ml, "split buffers must be provided together");
+    if (has_o) {
+        for (const auto* buffer_ptr : {&*o_part_buf, &*ml_part_buf}) {
+            const auto& buffer = *buffer_ptr;
+            TORCH_CHECK(buffer.device() == q.device(), "split buffers must be on Q's device");
+            TORCH_CHECK(buffer.scalar_type() == torch::kFloat32 && buffer.is_contiguous(),
+                        "split buffers must be contiguous f32 tensors");
+        }
+    }
+    return has_o;
+}
+
+inline void alloc_split_workspace(SplitWorkspace& ws,
+                                  int64_t rows,
+                                  int64_t num_splits,
+                                  int64_t head_dim_v,
+                                  const torch::Tensor& q,
+                                  float*& o_part_ptr,
+                                  float*& ml_part_ptr) {
+    const auto options = q.options().dtype(torch::kFloat32);
+    ws.o_part = torch::empty({rows, num_splits, head_dim_v}, options);
+    ws.ml_part = torch::empty({rows, num_splits, 2}, options);
+    o_part_ptr = ws.o_part.data_ptr<float>();
+    ml_part_ptr = ws.ml_part.data_ptr<float>();
+}
+
 template <typename Fn> inline SplitAllocHook make_split_alloc_hook(Fn& allocate) {
     return SplitAllocHook{
         [](void* ctx, bool direct_output) { (*static_cast<Fn*>(ctx))(direct_output); },

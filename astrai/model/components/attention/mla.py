@@ -178,6 +178,17 @@ class MLA(nn.Module):
             self._gated(out.reshape(*x.shape[:-1], self.n_heads * self.v_head_dim), x)
         )
 
+    def _split_kv_b_views(self) -> Tuple[Tensor, Tensor]:
+        """Return zero-copy strided views ``(w_uk [H, nope, lora], w_uv [H, v, lora])``."""
+        per_head = self.qk_nope_head_dim + self.v_head_dim
+        grouped = self.kv_b_proj.weight.detach().reshape(
+            self.n_heads, per_head, self.kv_lora_rank
+        )
+        return (
+            grouped[:, : self.qk_nope_head_dim],
+            grouped[:, self.qk_nope_head_dim :],
+        )
+
     def _absorb_step(
         self,
         q_nope: Tensor,
@@ -187,7 +198,10 @@ class MLA(nn.Module):
         c_kv: Tensor,
         cos_sin: Tensor,
     ) -> Tuple[Tensor, Tensor]:
-        if q_nope.dtype in (torch.bfloat16, torch.float16):
+        if (
+            q_nope.dtype in (torch.bfloat16, torch.float16)
+            and w_uk.dtype == q_nope.dtype
+        ):
             absorbed = torch.bmm(q_nope.transpose(0, 1), w_uk).transpose(0, 1)
         else:
             absorbed = torch.einsum("bhd,hdk->bhk", q_nope.float(), w_uk.float()).to(
@@ -203,7 +217,7 @@ class MLA(nn.Module):
         return q_absorbed, latent
 
     def _project_absorbed_values(self, out: Tensor, w_uv: Tensor) -> Tensor:
-        if out.dtype in (torch.bfloat16, torch.float16):
+        if out.dtype in (torch.bfloat16, torch.float16) and w_uv.dtype == out.dtype:
             bs = out.shape[0] * out.shape[1]
             out_h = out.reshape(bs, self.n_heads, self.kv_lora_rank).transpose(0, 1)
             values = torch.bmm(out_h, w_uv.transpose(1, 2)).transpose(0, 1)
@@ -389,12 +403,7 @@ class MLA(nn.Module):
         c_kv, k_rope = self._compress(x3)
 
         if not self.use_qk_norm:
-            w_uk, w_uv = split_kv_b_projection(
-                self.kv_b_proj.weight.detach(),
-                self.n_heads,
-                self.qk_nope_head_dim,
-                self.v_head_dim,
-            )
+            w_uk, w_uv = self._split_kv_b_views()
             q_absorbed, latent = self._absorb_step(
                 q_nope[:, 0],
                 w_uk,
@@ -411,7 +420,10 @@ class MLA(nn.Module):
                     kv_cache.cache_seqlens,
                     head_dim_v=self.kv_lora_rank,
                     softmax_scale=self.head_dim**-0.5,
+                    causal=True,
                     new_latent=latent[:, 0, 0],
+                    o_part=kv_cache.o_part,
+                    ml_part=kv_cache.ml_part,
                 )
                 values = self._project_absorbed_values(attn_out, w_uv)
                 out = self._project_output(values, x3)
@@ -504,12 +516,7 @@ class MLA(nn.Module):
             raise NotImplementedError(
                 "MLA absorbed decode_step does not support use_qk_norm"
             )
-        w_uk, w_uv = split_kv_b_projection(
-            self.kv_b_proj.weight.detach(),
-            self.n_heads,
-            self.qk_nope_head_dim,
-            self.v_head_dim,
-        )
+        w_uk, w_uv = self._split_kv_b_views()
         q_nope, q_rope = torch.split(
             self._query(x), (self.qk_nope_head_dim, self.qk_rope_head_dim), dim=-1
         )

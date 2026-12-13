@@ -140,27 +140,9 @@ __global__ void split_kv_combine(const AttentionParams p) {
     // Each warp reduces the split weights locally, avoiding shared memory and a block barrier.
     const int lane = threadIdx.x % 32;
     constexpr int groups = MAX_SPLITS / 32;
-    float maxima[groups], sums[groups], weights[groups];
-    float max_m = -FLT_MAX;
-#pragma unroll
-    for (int i = 0; i < groups; ++i) {
-        const int split = 32 * i + lane;
-        maxima[i] = split < active_splits ? mlp[2 * split] : -FLT_MAX;
-        sums[i] = split < active_splits ? mlp[2 * split + 1] : 0.0f;
-        max_m = fmaxf(max_m, maxima[i]);
-    }
-#pragma unroll
-    for (int offset = 16; offset; offset /= 2)
-        max_m = fmaxf(max_m, __shfl_xor_sync(0xffffffff, max_m, offset));
-    float sum_l = 0.0f;
-#pragma unroll
-    for (int i = 0; i < groups; ++i) {
-        weights[i] = sums[i] > 0 ? exp2f((maxima[i] - max_m) * scale_log2) : 0.0f;
-        sum_l += sums[i] * weights[i];
-    }
-#pragma unroll
-    for (int offset = 16; offset; offset /= 2)
-        sum_l += __shfl_xor_sync(0xffffffff, sum_l, offset);
+    float weights[groups];
+    float max_m, sum_l;
+    warp_split_weights<groups>(mlp, active_splits, scale_log2, lane, weights, max_m, sum_l);
     const float inv_sum = sum_l > 1e-20f ? p.v_scale / sum_l : 0.0f;
     float acc = 0.0f;
 #pragma unroll

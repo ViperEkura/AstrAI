@@ -65,20 +65,35 @@ struct PrefillMainloop {
         const int group = p.q_head / p.kv_head;
         const int G = SplitKV ? 1 : group;
         const bool flat_z = int64_t(p.batch) * p.q_head <= 65535;
-        const int head =
-            SplitKV ? (flat_z ? blockIdx.z % p.q_head : blockIdx.x % p.q_head) : blockIdx.y;
-        const int kv_head = SplitKV ? head / group : head;
         // Fold scale * log2(e) into the softmax exponent.
         const float scale_log2 = p.scale * LOG2E;
 
-        const int q_block = QSchedule::template order_work<IsCausal>(p, blockIdx.x, gridDim.x);
-        int batch, packed0;
+        int head, kv_head, batch, packed0;
         if constexpr (SplitKV) {
+            head = flat_z ? blockIdx.z % p.q_head : blockIdx.x % p.q_head;
+            kv_head = head / group;
             batch = flat_z ? blockIdx.z / p.q_head : blockIdx.z;
             const int q_tile = flat_z ? blockIdx.x : blockIdx.x / p.q_head;
-            packed0 = q_tile * BLOCK_M;
+            const int q_block = QSchedule::template order_work<IsCausal>(
+                p, q_tile, flat_z ? gridDim.x : gridDim.x / p.q_head);
+            packed0 = q_block * BLOCK_M;
         } else {
-            QSchedule::map_packed_block(p, BLOCK_M, q_block, batch, packed0);
+            const int q_blocks = QSchedule::packed_grid_x(p, BLOCK_M, BLOCK_M);
+            const bool wave_y = IsCausal && q_blocks <= 65535;
+            int grid_batch;
+            int q_block;
+            if (wave_y) {
+                const int bk = static_cast<int>(blockIdx.x);
+                grid_batch = bk / p.kv_head;
+                head = bk - grid_batch * p.kv_head;
+                q_block = QSchedule::template order_work<IsCausal>(p, blockIdx.y, gridDim.y);
+            } else {
+                grid_batch = static_cast<int>(blockIdx.z);
+                head = static_cast<int>(blockIdx.y);
+                q_block = QSchedule::template order_work<IsCausal>(p, blockIdx.x, gridDim.x);
+            }
+            kv_head = head;
+            QSchedule::map_packed_block(p, BLOCK_M, q_block, grid_batch, batch, packed0);
         }
 
         // The storage and query policies supply request-local lengths.

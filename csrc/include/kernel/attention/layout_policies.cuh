@@ -92,7 +92,8 @@ struct DenseQSchedule {
      * shift the head phase when block_m % G != 0). Dense tensors tile the
      * packed space G*q_len directly.
      */
-    static HOST_FORCEINLINE int packed_grid_x(const AttentionParams& p, int, int block_m) {
+    static HOST_DEVICE_FORCEINLINE int
+    packed_grid_x(const AttentionParams& p, int, int block_m) {
         const int G = p.q_head / p.kv_head;
         return (p.q_len * G + block_m - 1) / block_m;
     }
@@ -103,9 +104,10 @@ struct DenseQSchedule {
         return IsCausal ? count - 1 - physical : physical;
     }
 
-    static DEVICE_FORCEINLINE void
-    map_packed_block(const AttentionParams&, int block_m, int q_block, int& batch, int& packed0) {
-        batch = blockIdx.z;
+    static DEVICE_FORCEINLINE void map_packed_block(
+        const AttentionParams&, int block_m, int q_block, int grid_batch, int& batch,
+        int& packed0) {
+        batch = grid_batch;
         packed0 = q_block * block_m;
     }
 
@@ -161,11 +163,12 @@ struct VarlenQSchedule {
         return p.cu_seqlens_q[batch] * p.q_l_stride + q_head * p.q_h_stride;
     }
 
-    static HOST_FORCEINLINE int packed_grid_x(const AttentionParams& p, int, int rows) {
+    static HOST_DEVICE_FORCEINLINE int
+    packed_grid_x(const AttentionParams& p, int, int rows) {
         return int((int64_t)p.q_len * (p.q_head / p.kv_head) / rows) + p.batch;
     }
-    static DEVICE_FORCEINLINE void
-    map_packed_block(const AttentionParams& p, int rows, int tile, int& batch, int& packed0) {
+    static DEVICE_FORCEINLINE void map_packed_block(
+        const AttentionParams& p, int rows, int tile, int, int& batch, int& packed0) {
         const int group = p.q_head / p.kv_head;
         batch = segment_for_tile(p.cu_seqlens_q, p.batch, group, rows, tile);
         const int first = int((int64_t)p.cu_seqlens_q[batch] * group / rows) + batch;

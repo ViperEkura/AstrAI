@@ -72,17 +72,17 @@ void mla_varlen_bwd(torch::Tensor workspace_buffer,
                     int64_t max_seqlen_kv,
                     bool is_varlen);
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor>
 mla_with_kvcache(torch::Tensor q,
                  torch::Tensor k_cache,
                  torch::Tensor block_table,
                  torch::Tensor cache_seqlens,
                  int64_t head_dim_v,
-                 c10::optional<torch::Tensor> tile_scheduler_metadata,
-                 c10::optional<torch::Tensor> num_splits,
                  double softmax_scale,
                  bool causal,
                  bool enable_batch_invariant,
-                 c10::optional<torch::Tensor> new_latent);
+                 c10::optional<torch::Tensor> new_latent = c10::nullopt,
+                 c10::optional<torch::Tensor> o_part = c10::nullopt,
+                 c10::optional<torch::Tensor> ml_part = c10::nullopt);
 
 } // namespace astrai::attention

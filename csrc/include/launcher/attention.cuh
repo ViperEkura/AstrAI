@@ -68,8 +68,14 @@ inline void launch_attention_split_q_dim(AttentionParams& p, cudaStream_t stream
                           PrefillMainloop<Traits, QSchedule, KV, Causal, false, FixedSplits>,
                           Output>;
             constexpr int rows = Traits::BR * 4;
-            const dim3 grid(QSchedule::packed_grid_x(p, rows, rows), p.kv_head,
-                            QSchedule::host_grid_batch(p));
+            const int q_blocks = QSchedule::packed_grid_x(p, rows, rows);
+            const int grid_batch = QSchedule::host_grid_batch(p);
+            const dim3 grid =
+                (Causal && q_blocks <= 65535)
+                    ? dim3(static_cast<unsigned>(int64_t(grid_batch) * p.kv_head),
+                           static_cast<unsigned>(q_blocks), 1u)
+                    : dim3(static_cast<unsigned>(q_blocks), static_cast<unsigned>(p.kv_head),
+                           static_cast<unsigned>(grid_batch));
             kernel<<<grid, Traits::NUM_THREADS, 0, stream>>>(p);
             ASTRAI_LAUNCH_CHECK();
         });

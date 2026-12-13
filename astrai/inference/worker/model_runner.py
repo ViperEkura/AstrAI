@@ -140,6 +140,11 @@ class GPUModelRunner:
             head_dim=head_dim,
             device=self.device,
             dtype=self.dtype,
+            split_head_dim=(
+                layout.latent_spec.kv_lora_rank
+                if layout.latent_spec is not None
+                else None
+            ),
         )
 
         self._graph_ctx = CUDAGraphRunner()

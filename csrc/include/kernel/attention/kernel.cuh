@@ -6,6 +6,7 @@
 
 #include <api/native/attention.h>
 #include <arith/softmax.cuh>
+#include <kernel/attention/common.cuh>
 
 namespace astrai::attention {
 
@@ -98,18 +99,6 @@ struct QueryRows {
             q.row[r] = {head, 0, valid ? Addressing::q_base(p, batch, head) : 0, valid};
         }
         return q;
-    }
-};
-
-// Bottom-right causality aligns the last query with the last key.
-template <bool Causal> struct VisibleKeys {
-    int kv_len, q_len;
-    DEVICE_FORCEINLINE int count(int token) const {
-        if constexpr (Causal) {
-            const int later_queries = max(0, q_len - 1 - token);
-            return max(0, kv_len - later_queries);
-        }
-        return kv_len;
     }
 };
 

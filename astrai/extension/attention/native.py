@@ -109,8 +109,19 @@ def forward(
 
 
 def forward_varlen(q, k, v, qs, ks, is_causal, scale):
-    if q.ndim != 3 or k.ndim != 3 or k.shape != v.shape:
+    if (
+        q.ndim != 3
+        or k.ndim != 3
+        or v.ndim != 3
+        or k.shape[:-1] != v.shape[:-1]
+        or q.size(-1) != k.size(-1)
+        or k.size(1) == 0
+        or q.size(1) == 0
+        or q.size(1) % k.size(1)
+    ):
         raise ValueError("expected matching THD Q/K/V layouts")
+    if scale is not None and not math.isfinite(scale):
+        raise ValueError("attention scale must be finite")
     if ks is None and q.size(0) != k.size(0):
         raise ValueError("shared offsets require equal Q and KV token counts")
     ks = qs if ks is None else ks
@@ -139,6 +150,7 @@ def forward_varlen(q, k, v, qs, ks, is_causal, scale):
     if (
         q.is_cuda
         and q.dtype in (torch.float16, torch.bfloat16)
+        and v.size(-1) == q.size(-1)
         and 0 < q.size(-1) <= 256
         and q.size(-1) % 8 == 0
         and all(n > 0 for n in q_lens)
@@ -163,7 +175,7 @@ def forward_varlen(q, k, v, qs, ks, is_causal, scale):
         kr = k[koffs[i] : koffs[i + 1]]
         vr = v[koffs[i] : koffs[i + 1]]
         if not qr.size(0) or not kr.size(0):
-            result.append(torch.zeros_like(qr))
+            result.append(q.new_zeros((qr.size(0), qr.size(1), v.size(-1))))
         else:
             result.append(
                 forward(

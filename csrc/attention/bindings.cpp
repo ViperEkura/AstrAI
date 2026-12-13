@@ -21,9 +21,9 @@ TORCH_LIBRARY_FRAGMENT(astrai, m) {
           "int mask_mode_code, float softmax_scale, int max_seqlen_qo, int max_seqlen_kv, "
           "bool is_varlen) -> ()");
     m.def("mla_with_kvcache(Tensor q, Tensor(a!) k_cache, Tensor block_table, "
-          "Tensor cache_seqlens, int head_dim_v, Tensor? tile_scheduler_metadata, "
-          "Tensor? num_splits, float softmax_scale, bool causal, bool enable_batch_invariant, "
-          "Tensor? new_latent=None) -> (Tensor, Tensor, Tensor, Tensor)");
+          "Tensor cache_seqlens, int head_dim_v, float softmax_scale, bool causal, "
+          "bool enable_batch_invariant, Tensor? new_latent=None, "
+          "Tensor(b!)? o_part=None, Tensor(c!)? ml_part=None) -> (Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(astrai, CUDA, m) {

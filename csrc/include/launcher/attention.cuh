@@ -42,21 +42,10 @@ inline void configure_kv_splits(AttentionParams& p, int work_per_request) {
                        : std::min(MAX_SPLITS, 1 + (p.kv_len - 1) / block_n);
 }
 
-#define ASTRAI_ATTN_BOOL_SWITCH(condition, name, ...)                                              \
-    do {                                                                                           \
-        if (condition) {                                                                           \
-            constexpr bool name = true;                                                            \
-            __VA_ARGS__;                                                                           \
-        } else {                                                                                   \
-            constexpr bool name = false;                                                           \
-            __VA_ARGS__;                                                                           \
-        }                                                                                          \
-    } while (false)
-
 template <typename QSchedule, typename KV, int D>
 inline void launch_attention_split_q_dim(AttentionParams& p, cudaStream_t stream) {
-    ASTRAI_ATTN_BOOL_SWITCH(p.is_causal, Causal, {
-        ASTRAI_ATTN_BOOL_SWITCH(p.kv_split_size != 0, FixedSplits, {
+    ASTRAI_BOOL_SWITCH(p.is_causal, Causal, {
+        ASTRAI_BOOL_SWITCH(p.kv_split_size != 0, FixedSplits, {
             constexpr int BC = FixedSplits ? 16 : (D == 256 ? 16 : (Causal && D <= 64 ? 64 : 32));
             using Traits = KernelTraits<D, BC, 4, 2, typename KV::Elem>;
             using Output = OutputEpilogue<Traits, true>;
@@ -87,8 +76,8 @@ inline void
 launch_attention_split_kv_dim(AttentionParams& p, cudaStream_t stream, Allocate& allocate) {
     using Traits = KernelTraits<D, 16, 1, 2, typename KV::Elem>;
     using Epilogue = SplitOrDirectEpilogue<Traits, false, false>;
-    ASTRAI_ATTN_BOOL_SWITCH(p.mask != nullptr, Mask, {
-        ASTRAI_ATTN_BOOL_SWITCH(p.kv_split_size != 0, FixedSplits, {
+    ASTRAI_BOOL_SWITCH(p.mask != nullptr, Mask, {
+        ASTRAI_BOOL_SWITCH(p.kv_split_size != 0, FixedSplits, {
             const int passes = (p.q_head / p.kv_head + Traits::BR - 1) / Traits::BR;
             const int blocks = p.kv_head * passes;
             const int length = KV::host_kv_len(p);
@@ -133,8 +122,8 @@ inline void launch_multiquery_kv_dim(AttentionParams& p, cudaStream_t stream, Al
     using Traits = KernelTraits<D, D == 256 ? 16 : 32, 4, 2, T>;
     using Epilogue = SplitOrDirectEpilogue<Traits, true, true>;
     static_assert(Traits::BR * Traits::WARPS == rows);
-    ASTRAI_ATTN_BOOL_SWITCH(p.is_causal, Causal, {
-        ASTRAI_ATTN_BOOL_SWITCH(p.mask != nullptr, Mask, {
+    ASTRAI_BOOL_SWITCH(p.is_causal, Causal, {
+        ASTRAI_BOOL_SWITCH(p.mask != nullptr, Mask, {
             using Loop = PrefillMainloop<Traits, DenseQSchedule, KV, Causal, Mask, false, true>;
             attention_kernel<Loop, Epilogue><<<grid, Traits::NUM_THREADS, 0, stream>>>(p);
         });
@@ -145,8 +134,6 @@ inline void launch_multiquery_kv_dim(AttentionParams& p, cudaStream_t stream, Al
         ASTRAI_LAUNCH_CHECK();
     }
 }
-
-#undef ASTRAI_ATTN_BOOL_SWITCH
 
 template <typename QSchedule, typename KV>
 inline void launch_attention_split_q(AttentionParams& p, cudaStream_t stream) {

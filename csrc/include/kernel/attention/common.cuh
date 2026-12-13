@@ -13,8 +13,21 @@
 #include <api/native/attention.h>
 #include <datatype/element.cuh>
 #include <memory/pipeline.cuh>
+#include <mma/ldmatrix.cuh>
+#include <mma/mma.cuh>
 #include <utils/define.cuh>
 #include <utils/launch.cuh>
+
+#define ASTRAI_BOOL_SWITCH(condition, name, ...)                                                   \
+    do {                                                                                           \
+        if (condition) {                                                                           \
+            constexpr bool name = true;                                                            \
+            __VA_ARGS__;                                                                           \
+        } else {                                                                                   \
+            constexpr bool name = false;                                                           \
+            __VA_ARGS__;                                                                           \
+        }                                                                                          \
+    } while (false)
 
 namespace astrai::attention {
 
@@ -124,6 +137,74 @@ load_swizzled_tile(T* dst, const T* base_ptr, int64_t tok_stride, int row0, int 
             for (int j = 0; j < kVec; ++j) {
                 dst[off + j] = valid ? src[j] : zero_t;
             }
+        }
+    }
+}
+
+template <typename T, bool Aligned16>
+DEVICE_FORCEINLINE void store_pair(T* dst, float x, float y) {
+    if constexpr (Aligned16) {
+        astrai::store2<T>(dst, x, y);
+    } else {
+        dst[0] = ElemTrait<T>::from_float(x);
+        dst[1] = ElemTrait<T>::from_float(y);
+    }
+}
+
+/* C[16, SubN8*8] += sA[a_row_base:16, K] @ sB[b_row_base:SubN8*8, K]^T (swizzled SMEM). */
+template <typename T, int LD, int K16, int SubN8>
+DEVICE_FORCEINLINE void smem_mma_nt(
+    float (&acc)[SubN8][4], const T* sA, int a_row_base, const T* sB, int b_row_base, int lane) {
+    using Atom = MmaOp<T, T, typename MmaShapeFor<T>::type>;
+    const int a_row = a_row_base + (lane & 15);
+    const int b_lane_row = b_row_base + (lane & 7) + ((lane >> 4) << 3);
+#pragma unroll
+    for (int k = 0; k < K16; ++k) {
+        unsigned a[4];
+        const int a_col = k * 16 + ((lane >> 4) << 3);
+        astrai::ldmatrix_x4_lane<false>(
+            a, smem_u32(sA + a_row * LD + SharedTileLayout<LD>::column(a_col, a_row)));
+        const int b_col = k * 16 + (lane & 8);
+#pragma unroll
+        for (int sub = 0; sub < SubN8; sub += 2) {
+            unsigned b[4];
+            const int b_row = b_lane_row + sub * 8;
+            astrai::ldmatrix_x4_lane<false>(
+                b, smem_u32(sB + b_row * LD + SharedTileLayout<LD>::column(b_col, b_row)));
+            Atom::fma(acc[sub], a, b, acc[sub]);
+            Atom::fma(acc[sub + 1], a, b + 2, acc[sub + 1]);
+        }
+    }
+}
+
+/* C[16, HalfN8*8] += op(sA)[a_row_base:16, K] @ sB[K, b_col_n0:HalfN8*8] (swizzled SMEM). */
+template <typename T, int LDA, int LDB, int K16, int HalfN8, bool TransA>
+DEVICE_FORCEINLINE void smem_mma_nn(
+    float (&acc)[HalfN8][4], const T* sA, int a_row_base, const T* sB, int b_col_n0, int lane) {
+    using Atom = MmaOp<T, T, typename MmaShapeFor<T>::type>;
+#pragma unroll
+    for (int kt = 0; kt < K16; ++kt) {
+        unsigned a[4];
+        if constexpr (!TransA) {
+            const int a_row = a_row_base + (lane & 15);
+            const int a_col = kt * 16 + ((lane >> 4) << 3);
+            astrai::ldmatrix_x4_lane<false>(
+                a, smem_u32(sA + a_row * LDA + SharedTileLayout<LDA>::column(a_col, a_row)));
+        } else {
+            const int a_row = kt * 16 + ((lane >> 4) << 3) + (lane & 7);
+            const int a_col = a_row_base + ((lane & 8) ? 8 : 0);
+            astrai::ldmatrix_x4_lane<true>(
+                a, smem_u32(sA + a_row * LDA + SharedTileLayout<LDA>::column(a_col, a_row)));
+        }
+        const int b_row = kt * 16 + (lane & 15);
+#pragma unroll
+        for (int j = 0; j < HalfN8; j += 2) {
+            unsigned b[4];
+            const int b_col = (b_col_n0 + j + (lane >> 4)) * 8;
+            astrai::ldmatrix_x4_lane<true>(
+                b, smem_u32(sB + b_row * LDB + SharedTileLayout<LDB>::column(b_col, b_row)));
+            Atom::fma(acc[j], a, b, acc[j]);
+            Atom::fma(acc[j + 1], a, b + 2, acc[j + 1]);
         }
     }
 }

@@ -23,6 +23,8 @@ def split_kv_b_projection(
     n_heads: int,
     qk_nope_head_dim: int,
     v_head_dim: int,
+    *,
+    contiguous: bool = True,
 ) -> Tuple[Tensor, Tensor]:
     """Split ``kv_b_proj.weight`` into ``(w_uk [H, nope, lora], w_uv [H, v, lora])``."""
     per_head = qk_nope_head_dim + v_head_dim
@@ -32,10 +34,8 @@ def split_kv_b_projection(
             f"got {tuple(weight.shape)}"
         )
     grouped = weight.reshape(n_heads, per_head, weight.size(1))
-    return (
-        grouped[:, :qk_nope_head_dim].contiguous(),
-        grouped[:, qk_nope_head_dim:].contiguous(),
-    )
+    w_uk, w_uv = grouped[:, :qk_nope_head_dim], grouped[:, qk_nope_head_dim:]
+    return (w_uk.contiguous(), w_uv.contiguous()) if contiguous else (w_uk, w_uv)
 
 
 def _slice_prefill_mask(
@@ -180,13 +180,12 @@ class MLA(nn.Module):
 
     def _split_kv_b_views(self) -> Tuple[Tensor, Tensor]:
         """Return zero-copy strided views ``(w_uk [H, nope, lora], w_uv [H, v, lora])``."""
-        per_head = self.qk_nope_head_dim + self.v_head_dim
-        grouped = self.kv_b_proj.weight.detach().reshape(
-            self.n_heads, per_head, self.kv_lora_rank
-        )
-        return (
-            grouped[:, : self.qk_nope_head_dim],
-            grouped[:, self.qk_nope_head_dim :],
+        return split_kv_b_projection(
+            self.kv_b_proj.weight.detach(),
+            self.n_heads,
+            self.qk_nope_head_dim,
+            self.v_head_dim,
+            contiguous=False,
         )
 
     def _absorb_step(
@@ -324,26 +323,20 @@ class MLA(nn.Module):
             k, v = self._expand_kv(c_kv, k_rope_rot)
             if self.use_qk_norm:
                 q, k = self.q_norm(q), self.k_norm(k)
-            if offsets_q is not None and q.ndim == 3:
-                out = mla_attention(
-                    q.unsqueeze(0),
-                    k.unsqueeze(0),
-                    v.unsqueeze(0),
-                    is_causal=is_causal,
-                    scale=self.head_dim**-0.5,
-                    mask=attn_mask,
-                    cu_seqlens=offsets_q.tolist(),
-                ).squeeze(0)
-            else:
-                out = mla_attention(
-                    q,
-                    k,
-                    v,
-                    is_causal=is_causal,
-                    scale=self.head_dim**-0.5,
-                    mask=attn_mask,
-                    cu_seqlens=None if offsets_q is None else offsets_q.tolist(),
-                )
+            unbatched = offsets_q is not None and q.ndim == 3
+            if unbatched:
+                q, k, v = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
+            out = mla_attention(
+                q,
+                k,
+                v,
+                is_causal=is_causal,
+                scale=self.head_dim**-0.5,
+                mask=attn_mask,
+                cu_seqlens=None if offsets_q is None else offsets_q.tolist(),
+            )
+            if unbatched:
+                out = out.squeeze(0)
         else:
             pieces = []
             bounds = None if offsets_q is None else offsets_q.tolist()

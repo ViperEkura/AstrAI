@@ -55,12 +55,17 @@ inline void match_kv_layout(torch::Tensor& k, torch::Tensor& v) {
     }
 }
 
+inline float check_positive_scale(double value, const char* name) {
+    TORCH_CHECK(std::isfinite(value) && value > 0.0 && std::isfinite(static_cast<float>(value)) &&
+                    static_cast<float>(value) > 0.0f,
+                name, " scale must be finite and positive");
+    return static_cast<float>(value);
+}
+
 /* Resolve the default scale; the entry fills output pointers after packing. */
 inline void finish_pack(c10::optional<double> scale, AttentionParams& p) {
-    const double value = scale.value_or(1.0 / std::sqrt((double)p.head_dim));
-    TORCH_CHECK(std::isfinite(value) && value > 0.0 && std::isfinite((float)value) &&
-                    (float)value > 0.0f,
-                "native attention scale must be finite and positive");
+    const float value = check_positive_scale(
+        scale.value_or(1.0 / std::sqrt(static_cast<double>(p.head_dim))), "native attention");
     TORCH_CHECK(p.batch > 0 && p.q_head > 0 && p.kv_head > 0 && p.q_len > 0,
                 "attention batch, heads, and query length must be positive");
     TORCH_CHECK(static_cast<int64_t>(p.batch) * p.q_head <= std::numeric_limits<int>::max(),
@@ -68,7 +73,7 @@ inline void finish_pack(c10::optional<double> scale, AttentionParams& p) {
     TORCH_CHECK(p.head_dim == 32 || p.head_dim == 64 || p.head_dim == 128 || p.head_dim == 256,
                 "attention head_dim ", p.head_dim,
                 " has no kernel instantiation (instantiated: 32 64 128 256)");
-    p.scale = (float)value;
+    p.scale = value;
     p.o_ptr = nullptr;
     p.o_part = nullptr;
     p.ml_part = nullptr;

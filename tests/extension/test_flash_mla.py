@@ -566,12 +566,8 @@ def test_varlen_zero_segments_max_seqlen_zero_and_validation():
     torch.testing.assert_close(k_c.grad.float(), k_r.grad.float(), rtol=4e-2, atol=4e-2)
     torch.testing.assert_close(v_c.grad.float(), v_r.grad.float(), rtol=4e-2, atol=4e-2)
 
-    # max_seqlen_qo == 0 must zero preallocated output and set -inf lse.
-    out_z = torch.ones(25, 4, 128, device="cuda", dtype=torch.bfloat16)
-    lse_z = torch.ones(4, 25, device="cuda", dtype=torch.float32).T
-    mla_backend._flash_attn_varlen_forward(
-        q0, k0, v0, cu_q, cu_k, 0, 14, out=out_z, lse=lse_z, causal=True
-    )
+    # max_seqlen_qo == 0 must return zero output and -inf lse.
+    out_z, lse_z = flash_attn_varlen_func(q0, k0, v0, cu_q, cu_k, 0, 14, causal=True)
     assert (out_z == 0).all()
     assert torch.isneginf(lse_z).all()
 
@@ -816,3 +812,104 @@ def test_packed_skewed_varlen_backward_workspace_bounded():
         and torch.isfinite(k.grad).all()
         and torch.isfinite(v.grad).all()
     )
+
+
+@pytest.mark.cuda
+@skip_no_cuda_attn
+def test_mla_decode_wide_splits_and_workspace_cap():
+    """Verify >128-split cooperative 4-warp combine and caller workspace split clamping."""
+    torch.manual_seed(607)
+    batch, s_q, heads, qk_dim, v_dim, page_size, seq_len = 1, 1, 16, 576, 512, 64, 16384
+    num_pages = seq_len // page_size
+    q = (
+        torch.randn(batch, s_q, heads, qk_dim, device="cuda", dtype=torch.bfloat16)
+        * 0.4
+    )
+    cache = (
+        torch.randn(
+            num_pages, page_size, 1, qk_dim, device="cuda", dtype=torch.bfloat16
+        )
+        * 0.4
+    )
+    bt = torch.arange(num_pages, device="cuda", dtype=torch.int32).view(
+        batch, num_pages
+    )
+    lens = torch.tensor([seq_len], device="cuda", dtype=torch.int32)
+
+    out_wide, lse_wide = flash_mla_with_kvcache(q, cache, bt, lens, v_dim)
+    # Preallocated 64-split workspace must clamp num_splits <= 64 and match reference.
+    o_part = torch.empty(heads * 64 * v_dim, device="cuda", dtype=torch.float32)
+    ml_part = torch.empty(heads * 64 * 2, device="cuda", dtype=torch.float32)
+    out_cap, lse_cap = flash_mla_with_kvcache(
+        q, cache, bt, lens, v_dim, o_part=o_part, ml_part=ml_part
+    )
+    with op_backend(mla="torch"):
+        out_ref, lse_ref = flash_mla_with_kvcache(q, cache, bt, lens, v_dim)
+
+    torch.testing.assert_close(
+        out_wide.float(), out_ref.float(), rtol=2.5e-2, atol=2.5e-2
+    )
+    torch.testing.assert_close(lse_wide, lse_ref, rtol=2e-3, atol=5e-3)
+    torch.testing.assert_close(
+        out_cap.float(), out_ref.float(), rtol=2.5e-2, atol=2.5e-2
+    )
+    torch.testing.assert_close(lse_cap, lse_ref, rtol=2e-3, atol=5e-3)
+
+
+@pytest.mark.cuda
+@skip_no_cuda_attn
+def test_mla_cpp_validation_rejects_malformed_cuda_inputs():
+    """C++ entries directly reject malformed CUDA tensor shapes and metadata."""
+    cu = torch.tensor([0, 8], device="cuda", dtype=torch.int32)
+    q = torch.randn(8, 4, 192, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(8, 4, 192, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(8, 4, 128, device="cuda", dtype=torch.bfloat16)
+
+    # K/V head count mismatch must raise ValueError from C++ TORCH_CHECK_VALUE.
+    with pytest.raises(ValueError, match="shape mismatch"):
+        flash_attn_varlen_func(q, k, v[:, :2], cu, cu, 8, 8)
+    # Non-divisible query/KV heads must raise ValueError.
+    with pytest.raises(ValueError, match="positive multiple"):
+        flash_attn_varlen_func(q[:, :3], k[:, :2], v[:, :2], cu, cu, 8, 8)
+    # Non-contiguous cu_seqlens must raise RuntimeError from TensorCheck.
+    non_contig_cu = torch.tensor([0, 99, 8, 99], device="cuda", dtype=torch.int32)[::2]
+    with pytest.raises(RuntimeError, match="contiguous"):
+        flash_attn_varlen_func(q, k, v, non_contig_cu, cu, 8, 8)
+
+
+@pytest.mark.cuda
+@skip_no_cuda_attn
+def test_mla_bwd_fused_dq_acc_zeroing_on_dirty_allocator():
+    """Fused dq_acc zeroing in preprocess must overwrite NaN-filled cached scratch."""
+    torch.manual_seed(608)
+    total, heads, d_qk, d_vo = 128, 8, 192, 128
+    cu = torch.tensor([0, 48, 128], device="cuda", dtype=torch.int32)
+    q = (
+        torch.randn(total, heads, d_qk, device="cuda", dtype=torch.bfloat16) * 0.4
+    ).requires_grad_(True)
+    k = (
+        torch.randn(total, heads, d_qk, device="cuda", dtype=torch.bfloat16) * 0.4
+    ).requires_grad_(True)
+    v = (
+        torch.randn(total, heads, d_vo, device="cuda", dtype=torch.bfloat16) * 0.4
+    ).requires_grad_(True)
+    out, _ = flash_attn_varlen_func(q, k, v, cu, cu, 80, 80, causal=True)
+    do = torch.randn_like(out)
+
+    # Poison exact scratch size (dq_acc + delta) in PyTorch's CUDA caching allocator.
+    poison = torch.full(
+        (total * heads * d_qk + total * heads,),
+        float("nan"),
+        device="cuda",
+        dtype=torch.float32,
+    )
+    del poison
+
+    out.backward(do)
+    q_r, k_r, v_r = [t.detach().clone().requires_grad_(True) for t in (q, k, v)]
+    with op_backend(mla="torch"):
+        out_r, _ = flash_attn_varlen_func(q_r, k_r, v_r, cu, cu, 80, 80, causal=True)
+        out_r.backward(do)
+    torch.testing.assert_close(q.grad.float(), q_r.grad.float(), rtol=4e-2, atol=4e-2)
+    torch.testing.assert_close(k.grad.float(), k_r.grad.float(), rtol=4e-2, atol=4e-2)
+    torch.testing.assert_close(v.grad.float(), v_r.grad.float(), rtol=4e-2, atol=4e-2)

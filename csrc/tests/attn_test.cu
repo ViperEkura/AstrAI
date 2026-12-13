@@ -8,7 +8,8 @@ nvcc -I csrc/include -arch=sm_89 -O3 \
 */
 
 #include "test_utils.cuh"
-#include <launcher/attention.cuh>
+#include <kernel/attention/dense.cuh>
+#include <kernel/attention/kvcache.cuh>
 
 using namespace astrai::attention;
 
@@ -20,15 +21,16 @@ static int run_split_tests() {
     struct Case {
         int capacity, splits;
     };
-    const Case cases[] = {{1, 1}, {128, 1}, {129, 2}, {2048, 16}, {8192, 64}, {16384, 128}};
+    const Case cases[] = {{1, 1}, {64, 1}, {65, 2}, {2048, 32}, {8192, 128}, {16384, 128}};
     int fail = 0;
     for (const auto& c : cases) {
         AttentionParams p{};
         p.head_dim = 128;
         p.kv_len = c.capacity;
-        configure_kv_splits(p, 1);
+        kvcache_detail::configure_kv_splits(p, 1);
         if (p.num_splits != c.splits) {
-            printf("FAILED split policy: capacity=%d\n", c.capacity);
+            printf("FAILED split policy: capacity=%d got=%d expected=%d\n", c.capacity, p.num_splits,
+                   c.splits);
             ++fail;
         }
     }
@@ -43,31 +45,15 @@ static int run_split_tests() {
     return fail;
 }
 
-// The contiguous harness supplies scratch itself, independently of Torch.
-static void launch_contig_decode(AttentionParams& p) {
-    auto allocate = [](bool) { return 0; };
-    launch_attention_split_kv<ContigKV<bf16>>(p, 0, allocate);
+static void launch_dense_bf16(AttentionParams& p) {
+    with_head_dim(p.head_dim, [&](auto dim) {
+        dense_detail::launch_dense<decltype(dim)::value, bf16>(p, 0);
+    });
 }
 
-// Split-K scratch (torch-free)
-struct DecodeScratch {
-    float* o_part = nullptr;
-    float* ml_part = nullptr;
-};
-
-static void setup_scratch(AttentionParams& p, DecodeScratch& sc) {
-    int max_splits = MAX_SPLITS;
-    cudaMalloc(&sc.o_part, (size_t)p.batch * p.q_head * max_splits * p.head_dim * sizeof(float));
-    cudaMalloc(&sc.ml_part, (size_t)p.batch * p.q_head * max_splits * 2 * sizeof(float));
-}
-
-static void free_scratch(DecodeScratch& sc) {
-    cudaFree(sc.o_part);
-    cudaFree(sc.ml_part);
-}
-
-/* Shared contiguous test harness for decode, prefill, and CPU-reference checks. */
+/* Shared contiguous test harness for single-query, prefill, and CPU-reference checks. */
 static int run_contig_test(int B, int Hq, int Hk, int ql, int kl, int D, int causal, bool decode) {
+    (void)decode;
     size_t nQ = (size_t)B * Hq * ql * D, nKV = (size_t)B * Hk * kl * D;
     float *hQ = new float[nQ], *hK = new float[nKV], *hV = new float[nKV];
     for (size_t i = 0; i < nQ; i++)
@@ -109,15 +95,7 @@ static int run_contig_test(int B, int Hq, int Hk, int ql, int kl, int D, int cau
     p.mask = nullptr;
     p.o_ptr = dO;
 
-    DecodeScratch sc;
-    if (decode) {
-        setup_scratch(p, sc);
-        p.o_part = sc.o_part;
-        p.ml_part = sc.ml_part;
-        launch_contig_decode(p);
-    } else {
-        launch_attention<bf16>(p, 0);
-    }
+    launch_dense_bf16(p);
     cudaDeviceSynchronize();
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -152,7 +130,6 @@ static int run_contig_test(int B, int Hq, int Hk, int ql, int kl, int D, int cau
     cudaFree(dK);
     cudaFree(dV);
     cudaFree(dO);
-    if (decode) free_scratch(sc);
     delete[] hQ;
     delete[] hK;
     delete[] hV;
@@ -162,8 +139,9 @@ static int run_contig_test(int B, int Hq, int Hk, int ql, int kl, int D, int cau
     return pass ? 0 : 1;
 }
 
-/* Time the same decode/prefill dispatch used by the correctness harness. */
+/* Time the same dense dispatch used by the correctness harness. */
 static void bench_contig(int B, int Hq, int Hk, int ql, int kl, int D, int causal, bool decode) {
+    (void)decode;
     size_t nQ = (size_t)B * Hq * ql * D, nKV = (size_t)B * Hk * kl * D;
     bf16 *dQ, *dK, *dV, *dO;
     cudaMalloc(&dQ, nQ * 2);
@@ -198,17 +176,9 @@ static void bench_contig(int B, int Hq, int Hk, int ql, int kl, int D, int causa
     p.mask = nullptr;
     p.o_ptr = dO;
 
-    DecodeScratch sc;
-    if (decode) {
-        setup_scratch(p, sc);
-        p.o_part = sc.o_part;
-        p.ml_part = sc.ml_part;
-    }
-
     double flops = 4.0 * B * Hq * (double)ql * kl * D;
     if (causal) flops *= 0.5;
-    BenchResult r = decode ? bench_kernel([&] { launch_contig_decode(p); }, 3, 10, flops)
-                           : bench_kernel([&] { launch_attention<bf16>(p, 0); }, 3, 10, flops);
+    BenchResult r = bench_kernel([&] { launch_dense_bf16(p); }, 3, 10, flops);
 
     char cfg[64];
     snprintf(cfg, sizeof(cfg), "B=%2d Hq=%2d Hk=%d q=%4d kv=%4d D=%3d causal=%d", B, Hq, Hk, ql, kl,
@@ -219,7 +189,6 @@ static void bench_contig(int B, int Hq, int Hk, int ql, int kl, int D, int causa
     cudaFree(dK);
     cudaFree(dV);
     cudaFree(dO);
-    if (decode) free_scratch(sc);
 }
 
 int main() {

@@ -1,8 +1,7 @@
 #include "entry.h"
 #include <api/torch/attention.h>
 
-namespace astrai {
-namespace attention {
+namespace astrai::attention {
 
 // Contiguous-KV parameter packing
 static void pack_dense(torch::Tensor q,
@@ -85,5 +84,4 @@ torch::Tensor attention(torch::Tensor q,
     return O;
 }
 
-} // namespace attention
-} // namespace astrai
+} // namespace astrai::attention

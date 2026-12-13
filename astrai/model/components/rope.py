@@ -285,6 +285,17 @@ class RotaryEmbedding(nn.Module):
             table = table * self._attention_scaling
         self.register_buffer("freqs_cis", table, persistent=False)
 
+    def _apply(self, fn, recurse: bool = True):
+        buf = self.freqs_cis
+        probe = fn(torch.empty(0, device=buf.device, dtype=buf.dtype))
+        if buf.is_meta and probe.device.type != "meta":
+            self._set_rotary_buffer(buf.shape[0], device=probe.device)
+            return self
+        if probe.dtype != torch.float32:
+            self.freqs_cis = buf.to(device=probe.device)
+            return self
+        return super()._apply(fn, recurse=recurse)
+
     def _ensure(self, needed: int) -> None:
         """Grow (or, for ``dynamic``, rebuild) the table to cover ``needed``."""
         current = self.freqs_cis.shape[0]
@@ -345,7 +356,7 @@ class RotaryEmbedding(nn.Module):
         axes = positions.to(self.freqs_cis.device)
         self._grow_if_needed(axes)
         # [3, B, S] -> [3, B, S, dim/2, 2]
-        tables = self.freqs_cis[axes]
+        tables = self.freqs_cis[axes].float()
         half = self.dim // 2
         if self.mrope_interleaved:
             merged = tables[0].clone()

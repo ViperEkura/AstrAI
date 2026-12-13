@@ -538,3 +538,61 @@ def test_multimodal_forward_reaches_the_decoder_through_the_placeholders():
     # cannot reach it; the placeholder positions must move with them.
     assert torch.equal(first[0, 0], second[0, 0])
     assert not torch.allclose(first[0, 1:5], second[0, 1:5])
+
+
+def test_mrope_and_vision_rotary_survive_bfloat16():
+    from astrai.model.autoregressive_lm import AutoRegressiveLM
+
+    torch.manual_seed(103)
+    model = AutoRegressiveLM(_tiny_multimodal_config()).eval()
+    expected_inv_freq = model.vision_tower.rotary.inv_freq.clone()
+    expected_freqs = {
+        name: emb.freqs_cis.clone()
+        for name, emb in model.model.rotary_embeddings.items()
+    }
+    assert expected_inv_freq.dtype == torch.float64
+    for table in expected_freqs.values():
+        assert table.dtype == torch.float32
+
+    model.bfloat16()
+    assert model.vision_tower.rotary.inv_freq.dtype == torch.float64
+    assert torch.equal(model.vision_tower.rotary.inv_freq, expected_inv_freq)
+    for name, emb in model.model.rotary_embeddings.items():
+        assert emb.freqs_cis.dtype == torch.float32
+        assert torch.equal(emb.freqs_cis, expected_freqs[name])
+
+    # model.to(dtype=...) must also keep rotary buffers at full precision.
+    model.to(dtype=torch.float16)
+    assert model.vision_tower.rotary.inv_freq.dtype == torch.float64
+    assert torch.equal(model.vision_tower.rotary.inv_freq, expected_inv_freq)
+    for name, emb in model.model.rotary_embeddings.items():
+        assert emb.freqs_cis.dtype == torch.float32
+        assert torch.equal(emb.freqs_cis, expected_freqs[name])
+
+    model.to(dtype=torch.bfloat16)
+    grid = torch.tensor([[1, 4, 4]])
+    input_ids = torch.tensor([[5, 63, 63, 63, 63, 7, 8]])
+    pixels = torch.randn(16, 3, 1, 2, 2, dtype=torch.bfloat16)
+    with torch.no_grad():
+        out = model(input_ids=input_ids, pixel_values=pixels, grid_thw=grid)
+    assert out["logits"].shape == (1, 7, 64)
+    assert out["logits"].dtype == torch.bfloat16
+
+    if torch.cuda.is_available():
+        model.to(device="cuda", dtype=torch.bfloat16)
+        assert model.vision_tower.rotary.inv_freq.device.type == "cuda"
+        assert model.vision_tower.rotary.inv_freq.dtype == torch.float64
+        assert torch.equal(model.vision_tower.rotary.inv_freq.cpu(), expected_inv_freq)
+        for name, emb in model.model.rotary_embeddings.items():
+            assert emb.freqs_cis.device.type == "cuda"
+            assert emb.freqs_cis.dtype == torch.float32
+            assert torch.equal(emb.freqs_cis.cpu(), expected_freqs[name])
+
+    # Materializing off meta via to_empty must rebuild exact rotary tables.
+    meta_model = AutoRegressiveLM(_tiny_multimodal_config()).to("meta")
+    meta_model.to_empty(device="cpu")
+    assert meta_model.vision_tower.rotary.inv_freq.dtype == torch.float64
+    assert torch.equal(meta_model.vision_tower.rotary.inv_freq, expected_inv_freq)
+    for name, emb in meta_model.model.rotary_embeddings.items():
+        assert emb.freqs_cis.dtype == torch.float32
+        assert torch.equal(emb.freqs_cis, expected_freqs[name])

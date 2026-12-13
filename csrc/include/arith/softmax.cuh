@@ -62,6 +62,11 @@ DEVICE_FORCEINLINE float quad_sum(float x) {
     return x + __shfl_xor_sync(0xffffffff, x, 2);
 }
 
+DEVICE_FORCEINLINE float quad_max(float x) {
+    x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, 1));
+    return fmaxf(x, __shfl_xor_sync(0xffffffff, x, 2));
+}
+
 enum class SumReduction { PerTile, Deferred };
 
 template <typename Traits> struct AttentionAccumulator {
@@ -84,8 +89,7 @@ template <typename Traits> struct AttentionAccumulator {
 #pragma unroll
             for (int n = 0; n < Traits::NC8; ++n)
                 m = fmaxf(m, fmaxf(scores[n][2 * r], scores[n][2 * r + 1]));
-            m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 1));
-            m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 2));
+            m = quad_max(m);
             const float corr = exp2f((state.m - m) * scale_log2);
             state.m = m;
             const float scaled_max = softmax_scaled_max(m, scale_log2);

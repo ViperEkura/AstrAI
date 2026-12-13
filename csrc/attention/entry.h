@@ -124,8 +124,23 @@ inline void pack_mask(const c10::optional<torch::Tensor>& mask,
     }
 }
 
+template <typename Fn> inline void visit_half_dtype(DType dtype, Fn&& fn) {
+    if (dtype == DType::kBFloat16) {
+        fn(std::integral_constant<DType, DType::kBFloat16>{});
+    } else {
+        fn(std::integral_constant<DType, DType::kFloat16>{});
+    }
+}
+
+template <typename Fn> inline SplitAllocHook make_split_alloc_hook(Fn& allocate) {
+    return SplitAllocHook{
+        [](void* ctx, bool direct_output) { (*static_cast<Fn*>(ctx))(direct_output); },
+        &allocate,
+    };
+}
+
 template <typename Fn> inline void visit_attention_inst(int head_dim, DType dtype, Fn&& fn) {
-    auto dispatch_dim = [&](auto dtype_tag) {
+    visit_half_dtype(dtype, [&](auto dtype_tag) {
         constexpr DType kDType = decltype(dtype_tag)::value;
         switch (head_dim) {
         case 32:
@@ -140,12 +155,7 @@ template <typename Fn> inline void visit_attention_inst(int head_dim, DType dtyp
             TORCH_CHECK(false, "attention head_dim ", head_dim,
                         " has no kernel instantiation (instantiated: 32 64 128 256)");
         }
-    };
-    if (dtype == DType::kBFloat16) {
-        dispatch_dim(std::integral_constant<DType, DType::kBFloat16>{});
-    } else {
-        dispatch_dim(std::integral_constant<DType, DType::kFloat16>{});
-    }
+    });
 }
 
 inline void dispatch_attention_dense(AttentionParams& p, DType dtype, cudaStream_t stream) {

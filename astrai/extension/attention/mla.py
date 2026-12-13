@@ -15,8 +15,9 @@ from torch.nn.attention.varlen import varlen_attn as _torch_varlen_attn
 from astrai.extension.attention.common import repeat_kv
 from astrai.extension.attention.native import (
     _causal_mask,
-    _combine_mask,
-    _mask_view,
+)
+from astrai.extension.attention.native import (
+    forward as _torch_dense_attention,
 )
 from astrai.extension.runtime import (
     Backend,
@@ -517,36 +518,6 @@ def flash_attn_varlen_kvpacked_func(
 # ---------------------------------------------------------------------------
 
 
-def _torch_dense(
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    *,
-    is_causal: bool,
-    scale: Optional[float],
-    mask: Optional[Tensor],
-) -> Tensor:
-    n_rep = q.size(2) // k.size(2)
-    if n_rep != 1:
-        k, v = repeat_kv(k, n_rep), repeat_kv(v, n_rep)
-    causal_flag = is_causal
-    attn_mask = _mask_view(mask)
-    if is_causal and (attn_mask is not None or q.size(1) != k.size(1)):
-        attn_mask = _combine_mask(
-            _causal_mask(q.size(1), k.size(1), q.device), attn_mask
-        )
-        causal_flag = False
-    out = F.scaled_dot_product_attention(
-        q.transpose(1, 2),
-        k.transpose(1, 2),
-        v.transpose(1, 2),
-        attn_mask=attn_mask,
-        is_causal=causal_flag and attn_mask is None,
-        scale=scale,
-    )
-    return out.transpose(1, 2).contiguous()
-
-
 def _torch_segments(
     q: Tensor,
     k: Tensor,
@@ -557,13 +528,12 @@ def _torch_segments(
     scale: Optional[float],
 ) -> Tensor:
     pieces = [
-        _torch_dense(
+        _torch_dense_attention(
             q[:, start:end],
             k[:, start:end],
             v[:, start:end],
             is_causal=is_causal,
             scale=scale,
-            mask=None,
         )
         for start, end in zip(offsets, offsets[1:])
         if end > start
@@ -584,7 +554,9 @@ def _torch_mla(
     cu_seqlens: Optional[Sequence[int]] = None,
 ) -> Tensor:
     if cu_seqlens is None:
-        return _torch_dense(q, k, v, is_causal=is_causal, scale=scale, mask=mask)
+        return _torch_dense_attention(
+            q, k, v, attn_mask=mask, is_causal=is_causal, scale=scale
+        )
     return _torch_segments(
         q, k, v, [int(o) for o in cu_seqlens], is_causal=is_causal, scale=scale
     )

@@ -20,7 +20,7 @@
 #include <api/native/attention.h>
 #include <api/native/dtype.h>
 #include <datatype/element.cuh>
-#include <kernel/attention/mla_prefill.cuh>
+#include <kernel/attention/common.cuh>
 #include <memory/pipeline.cuh>
 #include <mma/ldmatrix.cuh>
 #include <mma/mma.cuh>
@@ -30,10 +30,6 @@
 namespace astrai::attention {
 namespace mla_bwd_detail {
 
-using mla_prefill_detail::aligned16;
-using mla_prefill_detail::MlaSwizzle;
-using mla_prefill_detail::resolve_seq_bounds;
-
 constexpr int kPreWarps = 4;
 constexpr int kPreThreads = kPreWarps * 32;
 constexpr int kWarps = 8; // 4 M-warps (16 KV rows each) x 2 N-warps (D/2 cols each)
@@ -42,10 +38,6 @@ constexpr int kBN = 64;
 constexpr int kBM = 32;
 constexpr int kPStride = kBM + 8; // 40 elems (80B, 16B-aligned)
 constexpr int kDStride = kBN + 8; // 72 elems (144B, 16B-aligned)
-
-DEVICE_FORCEINLINE unsigned smem_u32(const void* ptr) {
-    return static_cast<unsigned>(__cvta_generic_to_shared(ptr));
-}
 
 template <typename T, int HeadDimVO> __global__ void mla_bwd_preprocess_kernel(MlaVarlenParams p) {
     const int warp = threadIdx.x >> 5;
@@ -75,30 +67,6 @@ template <typename T, int HeadDimVO> __global__ void mla_bwd_preprocess_kernel(M
     }
 }
 
-template <typename T, int Rows, int D, bool Aligned16>
-DEVICE_FORCEINLINE void
-load_tile_swizzled(T* dst, const T* base_ptr, int64_t tok_stride, int row0, int max_rows) {
-    constexpr int kVec = 8;
-    constexpr int kTotal = Rows * D;
-    const T zero_t = ElemTrait<T>::from_float(0.0f);
-    for (int i = threadIdx.x * kVec; i < kTotal; i += kThreads * kVec) {
-        const int r = i / D;
-        const int d = i - r * D;
-        const int tok = row0 + r;
-        const bool valid = tok < max_rows;
-        const int off = r * D + MlaSwizzle<D>::col(d, r);
-        const T* src = base_ptr + static_cast<int64_t>(valid ? tok : 0) * tok_stride + d;
-        if constexpr (Aligned16) {
-            astrai::cp_async<16>(&dst[off], src, valid);
-        } else {
-#pragma unroll
-            for (int j = 0; j < kVec; ++j) {
-                dst[off + j] = valid ? src[j] : zero_t;
-            }
-        }
-    }
-}
-
 template <typename T, int HeadDimQK, int HeadDimVO, bool IsCausal, bool Aligned16>
 __global__ void mla_bwd_dkdv_dq_kernel(const MlaVarlenParams p) {
     using Atom = MmaOp<T, T, typename MmaShapeFor<T>::type>;
@@ -113,7 +81,7 @@ __global__ void mla_bwd_dkdv_dq_kernel(const MlaVarlenParams p) {
 
     const int batch = blockIdx.z;
     int q_start = 0, q_len = 0, k_start = 0, kv_len = 0;
-    resolve_seq_bounds(p, batch, q_start, q_len, k_start, kv_len);
+    resolve_mla_seq_bounds(p, batch, q_start, q_len, k_start, kv_len);
 
     const int kv_block0 = static_cast<int>(blockIdx.x) * kBN;
     if (kv_block0 >= kv_len) {
@@ -151,8 +119,10 @@ __global__ void mla_bwd_dkdv_dq_kernel(const MlaVarlenParams p) {
                       static_cast<int64_t>(k_start) * p.v_t_stride +
                       static_cast<int64_t>(kv_head) * p.v_h_stride;
 
-    load_tile_swizzled<T, kBN, HeadDimQK, Aligned16>(sK, k_base, p.k_t_stride, kv_block0, kv_len);
-    load_tile_swizzled<T, kBN, HeadDimVO, Aligned16>(sV, v_base, p.v_t_stride, kv_block0, kv_len);
+    load_swizzled_tile<T, kBN, HeadDimQK, kThreads, Aligned16>(sK, k_base, p.k_t_stride, kv_block0,
+                                                               kv_len);
+    load_swizzled_tile<T, kBN, HeadDimVO, kThreads, Aligned16>(sV, v_base, p.v_t_stride, kv_block0,
+                                                               kv_len);
     if constexpr (Aligned16) {
         astrai::cp_async_commit_group();
         astrai::cp_async_wait_group<0>();
@@ -200,10 +170,10 @@ __global__ void mla_bwd_dkdv_dq_kernel(const MlaVarlenParams p) {
         const float* delta_base = p.delta_ptr + static_cast<int64_t>(q_head) * p.total_qo + q_start;
 
         for (int q_block0 = q_iter_start; q_block0 < q_len; q_block0 += kBM) {
-            load_tile_swizzled<T, kBM, HeadDimQK, Aligned16>(sQ, q_base, p.q_t_stride, q_block0,
-                                                             q_len);
-            load_tile_swizzled<T, kBM, HeadDimVO, Aligned16>(sdO, do_base, p.do_t_stride, q_block0,
-                                                             q_len);
+            load_swizzled_tile<T, kBM, HeadDimQK, kThreads, Aligned16>(sQ, q_base, p.q_t_stride,
+                                                                       q_block0, q_len);
+            load_swizzled_tile<T, kBM, HeadDimVO, kThreads, Aligned16>(sdO, do_base, p.do_t_stride,
+                                                                       q_block0, q_len);
             if constexpr (Aligned16) {
                 astrai::cp_async_commit_group();
                 astrai::cp_async_wait_group<0>();
@@ -225,11 +195,13 @@ __global__ void mla_bwd_dkdv_dq_kernel(const MlaVarlenParams p) {
                 const int a_row = k_row_base + (lane & 15);
                 const int a_col = k * 16 + ((lane >> 4) << 3);
                 astrai::ldmatrix_x4_lane<false>(
-                    a, smem_u32(sK + a_row * HeadDimQK + MlaSwizzle<HeadDimQK>::col(a_col, a_row)));
+                    a, smem_u32(sK + a_row * HeadDimQK +
+                                SharedTileLayout<HeadDimQK>::column(a_col, a_row)));
                 const int b_row = q_half_base + (lane & 7) + ((lane >> 4) << 3);
                 const int b_col = k * 16 + (lane & 8);
                 astrai::ldmatrix_x4_lane<false>(
-                    b, smem_u32(sQ + b_row * HeadDimQK + MlaSwizzle<HeadDimQK>::col(b_col, b_row)));
+                    b, smem_u32(sQ + b_row * HeadDimQK +
+                                SharedTileLayout<HeadDimQK>::column(b_col, b_row)));
                 Atom::fma(s_t[0], a, b, s_t[0]);
                 Atom::fma(s_t[1], a, b + 2, s_t[1]);
             }
@@ -243,12 +215,13 @@ __global__ void mla_bwd_dkdv_dq_kernel(const MlaVarlenParams p) {
                 const int a_row = k_row_base + (lane & 15);
                 const int a_col = k * 16 + ((lane >> 4) << 3);
                 astrai::ldmatrix_x4_lane<false>(
-                    a, smem_u32(sV + a_row * HeadDimVO + MlaSwizzle<HeadDimVO>::col(a_col, a_row)));
+                    a, smem_u32(sV + a_row * HeadDimVO +
+                                SharedTileLayout<HeadDimVO>::column(a_col, a_row)));
                 const int b_row = q_half_base + (lane & 7) + ((lane >> 4) << 3);
                 const int b_col = k * 16 + (lane & 8);
                 astrai::ldmatrix_x4_lane<false>(
-                    b,
-                    smem_u32(sdO + b_row * HeadDimVO + MlaSwizzle<HeadDimVO>::col(b_col, b_row)));
+                    b, smem_u32(sdO + b_row * HeadDimVO +
+                                SharedTileLayout<HeadDimVO>::column(b_col, b_row)));
                 Atom::fma(dp_t[0], a, b, dp_t[0]);
                 Atom::fma(dp_t[1], a, b + 2, dp_t[1]);
             }
@@ -312,7 +285,8 @@ __global__ void mla_bwd_dkdv_dq_kernel(const MlaVarlenParams p) {
                     const int col = (dv_col_n0 + j + (lane >> 4)) * 8;
                     unsigned b[4];
                     astrai::ldmatrix_x4_lane<true>(
-                        b, smem_u32(sdO + row * HeadDimVO + MlaSwizzle<HeadDimVO>::col(col, row)));
+                        b, smem_u32(sdO + row * HeadDimVO +
+                                    SharedTileLayout<HeadDimVO>::column(col, row)));
                     Atom::fma(dv_acc[j], p_a, b, dv_acc[j]);
                     Atom::fma(dv_acc[j + 1], p_a, b + 2, dv_acc[j + 1]);
                 }
@@ -335,7 +309,8 @@ __global__ void mla_bwd_dkdv_dq_kernel(const MlaVarlenParams p) {
                     const int col = (dk_col_n0 + j + (lane >> 4)) * 8;
                     unsigned b[4];
                     astrai::ldmatrix_x4_lane<true>(
-                        b, smem_u32(sQ + row * HeadDimQK + MlaSwizzle<HeadDimQK>::col(col, row)));
+                        b, smem_u32(sQ + row * HeadDimQK +
+                                    SharedTileLayout<HeadDimQK>::column(col, row)));
                     Atom::fma(dk_acc[j], ds_a, b, dk_acc[j]);
                     Atom::fma(dk_acc[j + 1], ds_a, b + 2, dk_acc[j + 1]);
                 }
@@ -370,7 +345,7 @@ __global__ void mla_bwd_dkdv_dq_kernel(const MlaVarlenParams p) {
                     const int k_col = (n + (lane >> 4)) * 8;
                     astrai::ldmatrix_x4_lane<true>(
                         b, smem_u32(sK + k_row * HeadDimQK +
-                                    MlaSwizzle<HeadDimQK>::col(k_col, k_row)));
+                                    SharedTileLayout<HeadDimQK>::column(k_col, k_row)));
                     Atom::fma(dq_frag[0], a, b, dq_frag[0]);
                     Atom::fma(dq_frag[1], a, b + 2, dq_frag[1]);
                 }
@@ -454,10 +429,10 @@ inline void launch_bwd(const MlaVarlenParams& p, cudaStream_t stream) {
                                                       kBN * kPStride + kBM * kDStride) *
                                       sizeof(T) +
                                   static_cast<size_t>(2 * kBM) * sizeof(float);
-        const bool vec16 = aligned16(p.q_ptr, p.q_t_stride, p.q_h_stride) &&
-                           aligned16(p.k_ptr, p.k_t_stride, p.k_h_stride) &&
-                           aligned16(p.v_ptr, p.v_t_stride, p.v_h_stride) &&
-                           aligned16(p.do_ptr, p.do_t_stride, p.do_h_stride);
+        const bool vec16 = strided_aligned_16(p.q_ptr, p.q_t_stride, p.q_h_stride) &&
+                           strided_aligned_16(p.k_ptr, p.k_t_stride, p.k_h_stride) &&
+                           strided_aligned_16(p.v_ptr, p.v_t_stride, p.v_h_stride) &&
+                           strided_aligned_16(p.do_ptr, p.do_t_stride, p.do_h_stride);
         const dim3 bwd_grid(static_cast<unsigned>(kv_blocks), static_cast<unsigned>(p.kv_head),
                             static_cast<unsigned>(p.batch));
         auto launch_k = [&](auto kernel) {

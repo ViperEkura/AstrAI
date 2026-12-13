@@ -68,7 +68,7 @@ def forward(
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise ValueError("dense attention requires 4D Q/K/V")
     if (
-        k.shape != v.shape
+        k.shape[:-1] != v.shape[:-1]
         or q.size(0) != k.size(0)
         or q.size(-1) != k.size(-1)
         or k.size(2) == 0
@@ -87,7 +87,7 @@ def forward(
         out = F.scaled_dot_product_attention(
             grouped_q, k.transpose(1, 2), v.transpose(1, 2), scale=scale
         )
-        return out.reshape_as(q).contiguous()
+        return out.reshape(*q.shape[:-1], v.size(-1)).contiguous()
     k, v = repeat_kv(k, n_rep), repeat_kv(v, n_rep)
     mask = _mask_view(attn_mask)
     sdpa_causal = is_causal
@@ -342,7 +342,7 @@ def _try_batched_paged_decode(
         out = F.scaled_dot_product_attention(
             grouped_q, k[:, None].transpose(1, 2), v[:, None].transpose(1, 2)
         )
-        return out.reshape_as(q).contiguous()
+        return out.reshape(*q.shape[:-1], v.size(-1)).contiguous()
 
     if max_blocks == 1:
         first_pages = pages[:, 0].long()

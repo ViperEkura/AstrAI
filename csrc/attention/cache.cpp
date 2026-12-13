@@ -175,12 +175,7 @@ torch::Tensor attention_with_kvcache(torch::Tensor q,
     auto allocate = [&](bool direct_output) {
         workspace = resolve_split_buffers(op, ml, p, direct_output, q);
     };
-    SplitAllocHook hook{
-        [](void* ctx, bool direct_output) {
-            (*static_cast<decltype(&allocate)>(ctx))(direct_output);
-        },
-        &allocate,
-    };
+    auto hook = make_split_alloc_hook(allocate);
     if (fp8_cache) {
         p.k_scale = static_cast<float>(k_scale);
         p.v_scale = static_cast<float>(v_scale);

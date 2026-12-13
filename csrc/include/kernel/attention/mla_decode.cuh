@@ -20,6 +20,7 @@
 #include <api/native/dtype.h>
 #include <arith/softmax.cuh>
 #include <datatype/element.cuh>
+#include <kernel/attention/common.cuh>
 #include <mma/ldmatrix.cuh>
 #include <mma/sm80.cuh>
 #include <utils/define.cuh>
@@ -35,14 +36,6 @@ constexpr int kWarps = 4;
 constexpr int kThreads = kWarps * 32;
 constexpr int kPStride = 24; // 16 + 8 elems (16B-aligned, bank-conflict-free)
 constexpr int kMaxSplitsCap = 32;
-
-DEVICE_FORCEINLINE unsigned smem_u32(const void* ptr) {
-    return static_cast<unsigned>(__cvta_generic_to_shared(ptr));
-}
-
-inline bool ptr_aligned_16(const void* ptr) {
-    return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
-}
 
 template <typename T> __global__ void mla_append_latent_kernel(const MlaDecodeParams p) {
     const int b = blockIdx.x;
@@ -279,9 +272,7 @@ mla_with_kvcache_kernel(const MlaDecodeParams p, int v_tiles, int ld, bool q_vec
             const float v2 = load_score(c2);
             const float v3 = load_score(c3);
 
-            float m_tile = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
-            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 1));
-            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 2));
+            const float m_tile = quad_max(fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)));
 
             const float m_old = state[r_idx].m;
             const float m_new = fmaxf(m_old, m_tile);

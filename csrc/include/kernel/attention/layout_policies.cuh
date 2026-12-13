@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <datatype/element.cuh>
+#include <kernel/attention/common.cuh>
 #include <memory/pipeline.cuh>
 #include <utils/define.cuh>
 
@@ -16,16 +17,6 @@
 
 namespace astrai {
 namespace attention {
-
-/* One shared-memory layout is used by both the tile producer and MMA consumer. */
-template <int LeadingDim> struct SharedTileLayout {
-    static_assert(LeadingDim >= 16 && (LeadingDim & (LeadingDim - 1)) == 0,
-                  "shared attention tiles require a power-of-two leading dimension");
-    static constexpr int kMask = LeadingDim >= 64 ? 7 : LeadingDim / 8 - 1;
-    static DEVICE_FORCEINLINE int column(int d, int row) {
-        return (((d >> 3) ^ (row & kMask)) << 3) | (d & 7);
-    }
-};
 
 template <typename Traits, bool kFp8Cache = false> struct KVTileLoader {
     static DEVICE_FORCEINLINE typename Traits::Elem fp8_to_elem(uint8_t b, float scale) {

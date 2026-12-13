@@ -3,26 +3,18 @@
  * Pure host C++ compiled alongside attention.cpp / varlen.cpp / cache.cpp inside _C_attention.
  */
 
-#include <ATen/ATen.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-
-#include <cmath>
 #include <cstdint>
-#include <limits>
 #include <tuple>
 
-#include <api/native/attention.h>
-#include <api/native/attention_launch.h>
+#include "entry.h"
 #include <api/torch/attention.h>
-#include <api/torch/check.h>
 
 namespace astrai::attention {
 namespace {
 
 template <typename Fn>
 inline void visit_mla_varlen_inst(int head_dim_qk, int head_dim_vo, DType dtype, Fn&& fn) {
-    auto dispatch_pair = [&](auto dt_tag) {
+    visit_half_dtype(dtype, [&](auto dt_tag) {
         constexpr DType kDType = decltype(dt_tag)::value;
         const int key = (head_dim_qk << 12) | head_dim_vo;
         switch (key) {
@@ -46,12 +38,7 @@ inline void visit_mla_varlen_inst(int head_dim_qk, int head_dim_vo, DType dtype,
                         ", head_dim_vo=", head_dim_vo,
                         "); instantiated: (64,64), (96,64), (128,64), (128,128), (192,128)");
         }
-    };
-    if (dtype == DType::kBFloat16) {
-        dispatch_pair(std::integral_constant<DType, DType::kBFloat16>{});
-    } else {
-        dispatch_pair(std::integral_constant<DType, DType::kFloat16>{});
-    }
+    });
 }
 
 void check_lse_layout(const torch::Tensor& lse,
@@ -380,17 +367,12 @@ mla_with_kvcache(torch::Tensor q,
             p.ml_part = partial_ml.data_ptr<float>();
         }
     };
-    SplitAllocHook hook{
-        [](void* ctx, bool direct) { (*static_cast<decltype(&allocate)>(ctx))(direct); },
-        &allocate,
-    };
+    auto hook = make_split_alloc_hook(allocate);
 
     auto stream = at::cuda::getCurrentCUDAStream().stream();
-    if (dtype == DType::kBFloat16) {
-        launch_mla_kvcache_inst<DType::kBFloat16>(p, stream, hook);
-    } else {
-        launch_mla_kvcache_inst<DType::kFloat16>(p, stream, hook);
-    }
+    visit_half_dtype(dtype, [&](auto dt_tag) {
+        launch_mla_kvcache_inst<decltype(dt_tag)::value>(p, stream, hook);
+    });
     return {out, lse, sched_meta_t, num_splits_t};
 }
 

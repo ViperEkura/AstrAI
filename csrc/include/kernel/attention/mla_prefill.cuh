@@ -16,6 +16,7 @@
 #include <api/native/dtype.h>
 #include <arith/softmax.cuh>
 #include <datatype/element.cuh>
+#include <kernel/attention/common.cuh>
 #include <memory/pipeline.cuh>
 #include <mma/ldmatrix.cuh>
 #include <mma/mma.cuh>
@@ -31,59 +32,6 @@ constexpr int kBM = 64; // 4 warps * 16 Q rows
 constexpr int kBN = 32; // 32 KV tokens per tile
 constexpr int kStages = 2;
 
-/* Block-local XOR swizzle: bijective inside each 64-elem (or 32-elem) chunk, no padding needed. */
-template <int D> struct MlaSwizzle {
-    static_assert(D >= 32 && D % 32 == 0, "MlaSwizzle requires D to be a multiple of 32");
-    static constexpr int kMask = (D % 64 == 0) ? 7 : 3;
-    static DEVICE_FORCEINLINE int col(int d, int row) {
-        return (((d >> 3) ^ (row & kMask)) << 3) | (d & 7);
-    }
-};
-
-inline bool aligned16(const void* ptr, int64_t s0, int64_t s1) {
-    return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u && ((s0 & 7) == 0) && ((s1 & 7) == 0);
-}
-
-DEVICE_FORCEINLINE void resolve_seq_bounds(
-    const MlaVarlenParams& p, int batch, int& q_start, int& q_len, int& k_start, int& kv_len) {
-    if (p.is_varlen) {
-        q_start = p.cu_seqlens_qo[batch];
-        q_len = p.cu_seqlens_qo[batch + 1] - q_start;
-        k_start = p.cu_seqlens_kv[batch];
-        kv_len = p.cu_seqlens_kv[batch + 1] - k_start;
-    } else {
-        q_len = p.total_qo / p.batch;
-        q_start = batch * q_len;
-        kv_len = p.total_kv / p.batch;
-        k_start = batch * kv_len;
-    }
-}
-
-template <typename T, int D, bool Aligned16>
-DEVICE_FORCEINLINE void
-load_kv_tile(T* dst_buf, const T* base_ptr, int64_t tok_stride, int kv0, int kv_len) {
-    constexpr int kVec = 8; // 16 bytes
-    constexpr int kTotal = kBN * D;
-    const T zero_t = ElemTrait<T>::from_float(0.0f);
-#pragma unroll
-    for (int i = threadIdx.x * kVec; i < kTotal; i += kThreads * kVec) {
-        const int r = i / D;
-        const int d = i - r * D;
-        const int tok = kv0 + r;
-        const bool valid = tok < kv_len;
-        const int off = r * D + MlaSwizzle<D>::col(d, r);
-        const T* src = base_ptr + static_cast<int64_t>(valid ? tok : 0) * tok_stride + d;
-        if constexpr (Aligned16) {
-            astrai::cp_async<16>(&dst_buf[off], src, valid);
-        } else {
-#pragma unroll
-            for (int j = 0; j < kVec; ++j) {
-                dst_buf[off + j] = valid ? src[j] : zero_t;
-            }
-        }
-    }
-}
-
 template <typename T, int HeadDimQK, int HeadDimVO, bool IsCausal, bool Aligned16>
 __global__ void mla_varlen_fwd_kernel(const MlaVarlenParams p) {
     using Atom = MmaOp<T, T, typename MmaShapeFor<T>::type>;
@@ -94,7 +42,7 @@ __global__ void mla_varlen_fwd_kernel(const MlaVarlenParams p) {
 
     const int batch = blockIdx.z;
     int q_start = 0, q_len = 0, k_start = 0, kv_len = 0;
-    resolve_seq_bounds(p, batch, q_start, q_len, k_start, kv_len);
+    resolve_mla_seq_bounds(p, batch, q_start, q_len, k_start, kv_len);
 
     const int q_tile = IsCausal ? (gridDim.x - 1 - blockIdx.x) : blockIdx.x;
     const int q_block0 = q_tile * kBM;
@@ -197,10 +145,10 @@ __global__ void mla_varlen_fwd_kernel(const MlaVarlenParams p) {
     }
 
     auto issue_load = [&](int ti, int buf) {
-        load_kv_tile<T, HeadDimQK, Aligned16>(sK + buf * kBN * HeadDimQK, k_base, p.k_t_stride,
-                                              ti * kBN, kv_len);
-        load_kv_tile<T, HeadDimVO, Aligned16>(sV + buf * kBN * HeadDimVO, v_base, p.v_t_stride,
-                                              ti * kBN, kv_len);
+        load_swizzled_tile<T, kBN, HeadDimQK, kThreads, Aligned16>(
+            sK + buf * kBN * HeadDimQK, k_base, p.k_t_stride, ti * kBN, kv_len);
+        load_swizzled_tile<T, kBN, HeadDimVO, kThreads, Aligned16>(
+            sV + buf * kBN * HeadDimVO, v_base, p.v_t_stride, ti * kBN, kv_len);
         if constexpr (Aligned16) {
             astrai::cp_async_commit_group();
         }
@@ -235,8 +183,9 @@ __global__ void mla_varlen_fwd_kernel(const MlaVarlenParams p) {
                 for (int k = 0; k < kQK16; ++k) {
                     const int d_col = k * 16 + (lane & 8);
                     unsigned b[4];
-                    const int off = k_row * HeadDimQK + MlaSwizzle<HeadDimQK>::col(d_col, k_row);
-                    astrai::ldmatrix_x4_lane<false>(b, __cvta_generic_to_shared(bK + off));
+                    const int off =
+                        k_row * HeadDimQK + SharedTileLayout<HeadDimQK>::column(d_col, k_row);
+                    astrai::ldmatrix_x4_lane<false>(b, smem_u32(bK + off));
                     Atom::fma(scores[n], q_frag[k], b, scores[n]);
                     Atom::fma(scores[n + 1], q_frag[k], b + 2, scores[n + 1]);
                 }
@@ -261,8 +210,7 @@ __global__ void mla_varlen_fwd_kernel(const MlaVarlenParams p) {
                 for (int n = 0; n < kBN8; ++n) {
                     m_tile = fmaxf(m_tile, fmaxf(scores[n][2 * r], scores[n][2 * r + 1]));
                 }
-                m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 1));
-                m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 2));
+                m_tile = quad_max(m_tile);
 
                 const float m_old = state[r].m;
                 const float m_new = fmaxf(m_old, m_tile);
@@ -310,8 +258,9 @@ __global__ void mla_varlen_fwd_kernel(const MlaVarlenParams p) {
                 for (int n = 0; n < kVN8; n += 2) {
                     const int v_col = (n + (lane >> 4)) * 8;
                     unsigned b[4];
-                    const int off = v_row * HeadDimVO + MlaSwizzle<HeadDimVO>::col(v_col, v_row);
-                    astrai::ldmatrix_x4_lane<true>(b, __cvta_generic_to_shared(bV + off));
+                    const int off =
+                        v_row * HeadDimVO + SharedTileLayout<HeadDimVO>::column(v_col, v_row);
+                    astrai::ldmatrix_x4_lane<true>(b, smem_u32(bV + off));
                     Atom::fma(o_acc[n], pa, b, o_acc[n]);
                     Atom::fma(o_acc[n + 1], pa, b + 2, o_acc[n + 1]);
                 }
@@ -348,8 +297,8 @@ inline void launch_fwd(const MlaVarlenParams& p, cudaStream_t stream) {
     if (q_blocks <= 0 || p.q_head <= 0 || p.batch <= 0) {
         return;
     }
-    const bool vec16 = aligned16(p.k_ptr, p.k_t_stride, p.k_h_stride) &&
-                       aligned16(p.v_ptr, p.v_t_stride, p.v_h_stride);
+    const bool vec16 = strided_aligned_16(p.k_ptr, p.k_t_stride, p.k_h_stride) &&
+                       strided_aligned_16(p.v_ptr, p.v_t_stride, p.v_h_stride);
     const dim3 grid(static_cast<unsigned>(q_blocks), static_cast<unsigned>(p.q_head),
                     static_cast<unsigned>(p.batch));
     if (p.is_causal) {

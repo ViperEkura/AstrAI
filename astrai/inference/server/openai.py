@@ -48,7 +48,7 @@ class ChatCompletionRequest(BaseModel):
         Dict[Literal["enable_thinking"], Optional[StrictBool]]
     ] = None
     temperature: Optional[float] = Field(default=1.0, ge=0.0, le=2.0)
-    top_p: Optional[float] = Field(default=1.0, ge=0.0, le=1.0)
+    top_p: Optional[float] = Field(default=1.0, gt=0.0, le=1.0)
     top_k: Optional[int] = Field(default=50, ge=1)
     stream: Optional[bool] = False
     stop: Optional[Union[str, List[str]]] = None
@@ -110,6 +110,7 @@ class OpenAIResponseBuilder(ResponseBuilder):
 
         self._resp_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         self._model = request.model
+        self._created = int(time.time())
 
         for param in _UNSUPPORTED_PARAMS:
             value = getattr(request, param, None)
@@ -132,7 +133,7 @@ class OpenAIResponseBuilder(ResponseBuilder):
 
         ctx = GenContext(
             resp_id=self._resp_id,
-            created=int(time.time()),
+            created=self._created,
             model=self._model,
         )
         stop = request.stop
@@ -145,14 +146,14 @@ class OpenAIResponseBuilder(ResponseBuilder):
         self,
         delta: Dict[str, Any],
         *,
-        created: int = 0,
+        created: Optional[int] = None,
         finish_reason: Optional[str] = None,
     ) -> str:
         return sse_event(
             {
                 "id": self._resp_id,
                 "object": "chat.completion.chunk",
-                "created": created,
+                "created": self._created if created is None else created,
                 "model": self._model,
                 "choices": [
                     {"index": 0, "delta": delta, "finish_reason": finish_reason}
@@ -169,6 +170,7 @@ class OpenAIResponseBuilder(ResponseBuilder):
         }
 
     def format_stream_start(self, ctx: GenContext) -> List[str]:
+        self._content_started = True
         return [self._chunk({"role": "assistant"}, created=ctx.created)]
 
     def format_chunk(self, token: str, **kwargs) -> List[str]:
@@ -192,6 +194,15 @@ class OpenAIResponseBuilder(ResponseBuilder):
                     events.append(self._chunk({key: d[key]}))
                     break
         return events
+
+    def format_stream_error(self, ctx: GenContext, stop: StopInfo) -> List[str]:
+        message = stop.error_message or f"Generation {stop.finish_reason or 'failed'}"
+        code = stop.error_code or stop.finish_reason or "server_error"
+        return [
+            sse_event(
+                {"error": {"message": message, "type": "server_error", "code": code}}
+            )
+        ]
 
     def format_stream_end(self, ctx: GenContext, stop: StopInfo) -> List[str]:
         events: List[str] = []

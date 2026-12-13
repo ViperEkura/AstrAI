@@ -162,12 +162,58 @@ def _parse_tool_call_json(json_str: str, complete: bool):
     if not args_match:
         return name, "", True
 
-    raw = args_match.group(1).rstrip()
+    raw = args_match.group(1)
+    if raw.startswith('"'):
+        return name, _extract_partial_json_string(raw), True
+    raw = raw.rstrip()
     if raw.startswith(("{", "[")):
         # A complete value may arrive before the enclosing call closes.
         # Never stream the enclosing object's delimiter as part of arguments.
         raw = _raw_arguments_span(json_str) or raw
     return name, raw, True
+
+
+_JSON_SIMPLE_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+def _extract_partial_json_string(raw: str) -> str:
+    """Decode the prefix of a JSON string literal starting at ``raw[0] == '"'``."""
+    out: List[str] = []
+    i = 1
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == '"':
+            break
+        if ch == "\\":
+            if i + 1 >= n:
+                break
+            nxt = raw[i + 1]
+            if nxt in _JSON_SIMPLE_ESCAPES:
+                out.append(_JSON_SIMPLE_ESCAPES[nxt])
+                i += 2
+                continue
+            if nxt == "u":
+                if i + 6 > n:
+                    break
+                try:
+                    out.append(json.loads(f'"{raw[i : i + 6]}"'))
+                except json.JSONDecodeError:
+                    break
+                i += 6
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _find_tool_calls(text: str, start_pos: int = 0):

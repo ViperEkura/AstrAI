@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
 
+from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -43,6 +44,16 @@ class StopInfo:
 
     matched: Optional[str] = None
     finish_reason: Optional[str] = None
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+
+    @property
+    def is_error(self) -> bool:
+        return (
+            self.error_code is not None
+            or self.error_message is not None
+            or self.finish_reason in ("aborted", "rejected")
+        )
 
 
 class ResponseBuilder(ABC):
@@ -74,6 +85,17 @@ class ResponseBuilder(ABC):
     def format_stream_end(self, ctx: GenContext, stop: StopInfo) -> List[str]:
         """SSE events that close the stream."""
 
+    def format_stream_error(self, ctx: GenContext, stop: StopInfo) -> List[str]:
+        """SSE error event(s) emitted when generation aborts or fails."""
+        message = stop.error_message or f"Generation {stop.finish_reason or 'failed'}"
+        code = stop.error_code or stop.finish_reason or "server_error"
+        return [
+            sse_event(
+                {"error": {"message": message, "type": "server_error", "code": code}},
+                event="error",
+            )
+        ]
+
     @abstractmethod
     def format_response(
         self, ctx: GenContext, content: str, stop: StopInfo
@@ -101,35 +123,56 @@ class ProtocolHandler:
         prompt, ctx, stop_sequences = self.builder.prepare(self.request, self.engine)
         ctx.prompt_tokens = len(self.engine.tokenizer.encode(prompt))
 
-        agen = self.engine.generate_events(
-            prompt,
-            max_tokens=self.request.max_tokens,
-            temperature=self.request.temperature,
-            do_sample=self.request.temperature is None or self.request.temperature > 0,
-            top_p=self.request.top_p,
-            top_k=self.request.top_k,
-            frequency_penalty=getattr(self.request, "frequency_penalty", 0.0),
-            stop_sequences=stop_sequences,
-            ensure_token_closure=True,
-        )
+        try:
+            agen = self.engine.generate_events(
+                prompt,
+                max_tokens=self.request.max_tokens,
+                temperature=self.request.temperature,
+                do_sample=self.request.temperature is None
+                or self.request.temperature > 0,
+                top_p=self.request.top_p,
+                top_k=self.request.top_k,
+                frequency_penalty=getattr(self.request, "frequency_penalty", 0.0),
+                stop_sequences=stop_sequences,
+                ensure_token_closure=True,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
 
         if self.request.stream:
             return self._handle_stream(agen, ctx)
         else:
             return await self._handle_non_stream(agen, ctx)
 
+    @staticmethod
+    def _stop_from_chunk(chunk) -> StopInfo:
+        if chunk is None:
+            return StopInfo()
+        return StopInfo(
+            matched=chunk.stop_sequence,
+            finish_reason=chunk.finish_reason,
+            error_code=getattr(chunk, "error_code", None),
+            error_message=getattr(chunk, "error_message", None),
+        )
+
     def _handle_stream(
         self, agen: AsyncGenerator, ctx: GenContext
     ) -> StreamingResponse:
         async def event_stream():
-            for event in self.builder.format_stream_start(ctx):
-                yield event
-
+            started = False
             final = None
+            stream_error: Optional[StopInfo] = None
             try:
                 async for chunk in agen:
+                    is_terminal_error = (
+                        chunk.is_final and self._stop_from_chunk(chunk).is_error
+                    )
                     ctx.completion_tokens += len(chunk.delta_token_ids)
-                    if chunk.text or chunk.delta_token_ids:
+                    if not is_terminal_error and (chunk.text or chunk.delta_token_ids):
+                        if not started:
+                            for event in self.builder.format_stream_start(ctx):
+                                yield event
+                            started = True
                         for event in self.builder.format_chunk(
                             chunk.text,
                             delta_token_ids=chunk.delta_token_ids,
@@ -138,20 +181,33 @@ class ProtocolHandler:
                     if chunk.stopped or chunk.is_final:
                         final = chunk
                         break
+            except Exception as exc:
+                stream_error = StopInfo(
+                    finish_reason="aborted",
+                    error_code=type(exc).__name__,
+                    error_message=str(exc),
+                )
             finally:
                 await agen.aclose()
 
+            if stream_error is not None:
+                for event in self.builder.format_stream_error(ctx, stream_error):
+                    yield event
+                return
+
             # Terminal facts come from the chunk's folded state (usage was
             # counted from token ids, stop was matched incrementally).
+            stop = self._stop_from_chunk(final)
             if final is not None:
-                stop = StopInfo(
-                    matched=final.stop_sequence,
-                    finish_reason=final.finish_reason,
-                )
                 ctx.prompt_tokens = final.prompt_tokens
                 ctx.completion_tokens = final.completion_tokens
-            else:
-                stop = StopInfo()
+            if stop.is_error:
+                for event in self.builder.format_stream_error(ctx, stop):
+                    yield event
+                return
+            if not started:
+                for event in self.builder.format_stream_start(ctx):
+                    yield event
             for event in self.builder.format_stream_end(ctx, stop):
                 yield event
             yield "data: [DONE]\n\n"
@@ -178,15 +234,14 @@ class ProtocolHandler:
         finally:
             await agen.aclose()
 
-        stop = (
-            StopInfo(
-                matched=final.stop_sequence,
-                finish_reason=final.finish_reason,
-            )
-            if final is not None
-            else StopInfo()
-        )
+        stop = self._stop_from_chunk(final)
         if final is not None:
             ctx.prompt_tokens = final.prompt_tokens
             ctx.completion_tokens = final.completion_tokens
+        if stop.is_error:
+            status_code = 503 if stop.finish_reason == "rejected" else 500
+            detail = (
+                stop.error_message or f"Generation {stop.finish_reason or 'failed'}"
+            )
+            raise HTTPException(status_code=status_code, detail=detail)
         return self.builder.format_response(ctx, "".join(parts), stop)

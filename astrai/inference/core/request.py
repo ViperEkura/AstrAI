@@ -35,15 +35,18 @@ def validate_prompt_ids(
     """Validate prompt length and effective generation budget.
 
     Returns ``(ids, limit, error)``.  When ``truncate=True``, prompts longer
-    than ``max_seq_len`` are left-truncated to the tail window; otherwise
-    over-length prompts are rejected with ``error="prompt_too_long"``.
+    than ``max_seq_len - 1`` (or ``max_seq_len`` when ``max_seq_len <= 1``) are
+    left-truncated to the tail window so generation retains at least one token
+    of headroom; otherwise over-length prompts are rejected with
+    ``error="prompt_too_long"``.
     """
     ids = list(prompt_ids)
     if not ids:
         return None, None, "prompt_empty"
     if truncate:
-        if len(ids) > max_seq_len:
-            ids = ids[-max_seq_len:]
+        max_prompt_len = max_seq_len - 1 if max_seq_len > 1 else max_seq_len
+        if len(ids) > max_prompt_len:
+            ids = ids[-max_prompt_len:]
         return ids, max_tokens, None
     if len(ids) >= max_seq_len:
         return None, None, "prompt_too_long"

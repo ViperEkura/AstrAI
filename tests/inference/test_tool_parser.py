@@ -321,3 +321,38 @@ def test_literal_or_invalid_tool_tags_remain_content(body):
     assert "".join(d.get("content", "") for d in deltas) == body
     assert parser.parse_complete(body) is None
     assert not parser.has_tool_calls
+
+
+@pytest.mark.parametrize(
+    "chunks,expected",
+    [
+        (['{"name": "f", "arguments": "abc', 'def"}'], "abcdef"),
+        (
+            ['{"name": "f", "arguments": "line1\\', 'n\\"quoted\\"\\u004', '1!"}'],
+            'line1\n"quoted"A!',
+        ),
+        (
+            [ch for ch in '{"name": "f", "arguments": "a b\\t\\"c\\"\\\\d"}'],
+            'a b\t"c"\\d',
+        ),
+    ],
+)
+def test_streaming_string_arguments_across_chunk_boundaries(chunks, expected):
+    parser = SimpleJsonToolParser()
+    body = ""
+    emitted_name = []
+    emitted_args = []
+    for part in chunks:
+        body += part
+        for delta in parser.feed(body):
+            for call in delta.get("tool_calls", []):
+                fn = call.get("function", {})
+                if "name" in fn:
+                    emitted_name.append(fn["name"])
+                if "arguments" in fn:
+                    emitted_args.append(fn["arguments"])
+    assert "".join(emitted_name) == "f"
+    assert "".join(emitted_args) == expected
+    complete = parser.parse_complete(body)
+    assert complete is not None
+    assert complete["tool_calls"][0]["function"]["arguments"] == expected

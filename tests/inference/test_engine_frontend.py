@@ -104,7 +104,7 @@ def test_generate_events_text_stop_aborts_before_yielding_final(
     assert final.is_final and final.stopped
     assert final.stop_sequence == stop
     assert final.finish_reason == "stop"
-    assert final.prompt_tokens == 32
+    assert final.prompt_tokens == 31
     assert final.completion_tokens == len("ab" + stop)
     assert [token for chunk in chunks for token in chunk.delta_token_ids] == list(
         ("ab" + stop).encode()
@@ -300,7 +300,9 @@ def test_zero_token_terminal_does_not_wait_for_token_delta(
             assert len(chunks) == 1
             assert chunks[0].text == ""
             assert chunks[0].finish_reason == "length"
-            assert chunks[0].prompt_tokens == len(prompt)
+            assert chunks[0].prompt_tokens == (
+                31 if max_tokens is None else len(prompt)
+            )
             assert chunks[0].completion_tokens == 0
         else:
             assert chunks == []
@@ -450,22 +452,27 @@ def test_real_cpu_engine_zero_output_boundaries(monkeypatch, method, full_prompt
 
         monkeypatch.setattr(engine._tracker, "wait", bounded_wait)
         engine._core.cancel_request = MagicMock(wraps=engine._core.cancel_request)
-        prompt, max_tokens = ("p" * 32, None) if full_prompt else ("hi", 0)
+        prompt, max_tokens, extra = (
+            ("hi", None, {"max_length": 2}) if full_prompt else ("hi", 0, {})
+        )
         if method == "generate":
-            assert engine.generate(prompt, max_tokens=max_tokens) == ""
+            assert engine.generate(prompt, max_tokens=max_tokens, **extra) == ""
         elif method == "stream":
             assert (
-                list(engine.generate(prompt, stream=True, max_tokens=max_tokens)) == []
+                list(
+                    engine.generate(prompt, stream=True, max_tokens=max_tokens, **extra)
+                )
+                == []
             )
         else:
             chunks = _collect_async(
-                getattr(engine, method)(prompt, max_tokens=max_tokens)
+                getattr(engine, method)(prompt, max_tokens=max_tokens, **extra)
             )
             if method == "generate_events":
                 assert len(chunks) == 1
                 assert chunks[0].text == ""
                 assert chunks[0].finish_reason == "length"
-                assert chunks[0].prompt_tokens == (16 if full_prompt else 2)
+                assert chunks[0].prompt_tokens == 2
                 assert chunks[0].completion_tokens == 0
             else:
                 assert chunks == []
@@ -518,8 +525,8 @@ def test_injected_core_controls_prompt_truncation_and_usage(frontend_limit):
         model, tokenizer, max_seq_len=frontend_limit, core=core
     ) as engine:
         chunks = _collect_async(engine.generate_events("abcdefgh", max_tokens=1))
-    assert chunks[-1].prompt_tokens == 4
-    assert chunks[-1].completion_tokens == 0
+    assert chunks[-1].prompt_tokens == 3
+    assert chunks[-1].completion_tokens == 1
 
 
 class _CharacterDecoder:
@@ -551,3 +558,44 @@ def test_async_cancel_before_admission_discards_the_unregistered_request(event_e
     assert admission.cancelled()
     assert not event_engine._tracker._requests
     event_engine._core.cancel_request.assert_not_called()
+
+
+def test_truncated_prompt_retains_generation_headroom():
+    model, _ = make_model("cpu", max_position_embeddings=16)
+    with build_engine(
+        model=model,
+        tokenizer=FakeTokenizer(),
+        device=None,
+        dtype=None,
+        max_seq_len=16,
+        max_batch_size=1,
+        enable_cuda_graph=False,
+    ) as engine:
+        chunks = _collect_async(engine.generate_events("p" * 32))
+    assert chunks[-1].prompt_tokens == 15
+    assert chunks[-1].completion_tokens == 1
+    assert "".join(c.text for c in chunks) != ""
+
+
+def test_generate_events_validates_eagerly_before_iteration():
+    model, _ = make_model("cpu", max_position_embeddings=16)
+    with build_engine(
+        model=model,
+        tokenizer=FakeTokenizer(),
+        device=None,
+        dtype=None,
+        max_seq_len=16,
+        max_batch_size=1,
+        enable_cuda_graph=False,
+    ) as engine:
+        with pytest.raises(ValueError, match="top_p"):
+            engine.generate_events("hi", top_p=0.0)
+
+
+def test_generate_events_propagates_request_error_metadata(event_engine):
+    _emit_on_submission(event_engine, "a", error=True)
+    chunks = _collect_async(event_engine.generate_events("hi"))
+    final = chunks[-1]
+    assert final.finish_reason == "aborted"
+    assert final.error_code == "test"
+    assert final.error_message == "failed"

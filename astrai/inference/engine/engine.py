@@ -260,9 +260,21 @@ class InferenceEngine:
         **generation_kwargs,
     ) -> AsyncGenerator["StreamChunk", None]:
         """Async generation yielding structured chunks (vLLM OutputProcessor)."""
+        processed = self._input_processor.process(prompt)
+        cap_keys = ("caps", "ensure_token_closure", "cap_budgets", "thinking_budget")
+        cap_kwargs = {
+            k: generation_kwargs[k] for k in cap_keys if k in generation_kwargs
+        }
+        core_kwargs = {k: v for k, v in generation_kwargs.items() if k not in cap_keys}
+        self._resolve_caps([processed], sampling=sampling, **cap_kwargs)
+        self._core.validate_request(
+            len(processed.prompt_ids),
+            max_tokens=max_tokens,
+            sampling=sampling,
+            **core_kwargs,
+        )
 
         async def _agen():
-            processed = self._input_processor.process(prompt)
             admission = self._submit_processed(
                 [processed],
                 self._core.enqueue_requests,
@@ -305,6 +317,8 @@ class InferenceEngine:
                                 chunk.prompt_tokens = processor.state.prompt_tokens
                                 chunk.completion_tokens = len(processor.state.token_ids)
                                 chunk.stop_sequence = processor.state.stop_sequence
+                                chunk.error_code = processor.state.error_code
+                                chunk.error_message = processor.state.error_message
                                 terminal_chunk = chunk
                                 break
                             yield chunk
@@ -328,16 +342,29 @@ class InferenceEngine:
     ) -> Union[float, None, List[Any]]:
         """Teacher-forced log-probability of ``continuation`` given ``prompt``."""
 
-        def _is_batch(side) -> bool:
-            return isinstance(side, list) and (
-                not side or isinstance(side[0], (str, list))
-            )
+        def _classify(side) -> str:
+            if isinstance(side, str):
+                return "single"
+            if isinstance(side, list):
+                if not side:
+                    return "empty"
+                if isinstance(side[0], (str, list)):
+                    return "batch"
+            return "single"
 
-        is_batch = _is_batch(prompt)
-        if is_batch != _is_batch(continuation):
+        prompt_kind, cont_kind = _classify(prompt), _classify(continuation)
+        if prompt_kind == "empty" and cont_kind == "empty":
+            is_batch = True
+        elif prompt_kind == "empty":
+            is_batch = cont_kind == "batch"
+        elif cont_kind == "empty":
+            is_batch = prompt_kind == "batch"
+        elif prompt_kind != cont_kind:
             raise ValueError(
                 "prompt and continuation must both be single or both batches"
             )
+        else:
+            is_batch = prompt_kind == "batch"
         if is_batch and len(prompt) != len(continuation):
             raise ValueError("prompt and continuation batches must have equal length")
         if not is_batch:

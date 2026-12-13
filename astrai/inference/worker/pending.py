@@ -99,25 +99,25 @@ class ResultRing:
     """
 
     def __init__(self, max_batch_size: int, device):
-        self._enabled = (
-            torch.cuda.is_available() and torch.device(device).type == "cuda"
-        )
+        self._device = torch.device(device)
+        self._enabled = torch.cuda.is_available() and self._device.type == "cuda"
         self._slots = []
         if self._enabled:
-            self._copy_stream = torch.cuda.Stream()
-            for _ in range(2):
-                self._slots.append(
-                    {
-                        "tokens": torch.empty(
-                            max_batch_size, dtype=torch.long, pin_memory=True
-                        ),
-                        "logprobs": torch.empty(
-                            max_batch_size, dtype=torch.float32, pin_memory=True
-                        ),
-                        "event": torch.cuda.Event(),
-                        "in_use": False,
-                    }
-                )
+            self._copy_stream = torch.cuda.Stream(device=self._device)
+            with torch.cuda.device(self._device):
+                for _ in range(2):
+                    self._slots.append(
+                        {
+                            "tokens": torch.empty(
+                                max_batch_size, dtype=torch.long, pin_memory=True
+                            ),
+                            "logprobs": torch.empty(
+                                max_batch_size, dtype=torch.float32, pin_memory=True
+                            ),
+                            "event": torch.cuda.Event(),
+                            "in_use": False,
+                        }
+                    )
         else:
             self._copy_stream = None
 
@@ -151,14 +151,15 @@ class ResultRing:
         # sampled on the compute stream (possibly still in flight). Record
         # the current stream position and make the copy stream wait on it
         # before the D2H, so the pinned slot never lands a stale read.
-        produced = torch.cuda.Event()
-        produced.record()
-        with torch.cuda.stream(self._copy_stream):
-            self._copy_stream.wait_event(produced)
-            tokens_pin.copy_(pending.tokens, non_blocking=True)
-            if logprobs_pin is not None:
-                logprobs_pin.copy_(pending.logprobs, non_blocking=True)
-            slot["event"].record()
+        with torch.cuda.device(self._device):
+            produced = torch.cuda.Event()
+            produced.record(torch.cuda.current_stream(self._device))
+            with torch.cuda.stream(self._copy_stream):
+                self._copy_stream.wait_event(produced)
+                tokens_pin.copy_(pending.tokens, non_blocking=True)
+                if logprobs_pin is not None:
+                    logprobs_pin.copy_(pending.logprobs, non_blocking=True)
+                slot["event"].record(self._copy_stream)
         slot["in_use"] = True
         pending.copy_event = slot["event"]
         pending.host_tokens = tokens_pin

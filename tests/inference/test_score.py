@@ -102,15 +102,20 @@ def test_ids_and_strings_agree(engine):
 
 def test_rejects_bad_arguments(engine):
     with pytest.raises(ValueError):
-        engine.score([], [1])
+        engine.score("ab", ["c"])  # single vs batch mismatch
     with pytest.raises(ValueError):
-        engine.score([1, 2], [])
+        engine.score([1, 2], [[3]])  # single vs batch mismatch
+    with pytest.raises(ValueError):
+        engine.score([], [[1]])  # empty batch vs non-empty batch
     with pytest.raises(ValueError):
         engine.score([[1, 2], [3, 4]], [[5]])  # batch length mismatch
 
 
 def test_unscorable_pair_returns_none(engine):
     assert engine.score(list(range(3, 70)), [2]) is None
+    assert engine.score([1, 2, 3], []) is None
+    assert engine.score([], [1]) is None
+    assert engine.score([], []) == []
 
 
 def test_loglikelihood_batched_engine_matches_raw_model(engine):

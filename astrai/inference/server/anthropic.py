@@ -28,7 +28,7 @@ class MessagesRequest(BaseModel):
     messages: List[AnthropicMessage]
     system: Optional[str] = None
     temperature: Optional[float] = Field(default=1.0, ge=0.0, le=2.0)
-    top_p: Optional[float] = Field(default=1.0, ge=0.0, le=1.0)
+    top_p: Optional[float] = Field(default=1.0, gt=0.0, le=1.0)
     top_k: Optional[int] = Field(default=50, ge=1)
     stream: Optional[bool] = False
     stop_sequences: Optional[List[str]] = None
@@ -38,9 +38,11 @@ def _extract_text(content: Union[str, List[Dict[str, Any]]]) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                return block.get("text", "")
+        return "".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
     return ""
 
 
@@ -106,6 +108,21 @@ class AnthropicResponseBuilder(ResponseBuilder):
                     "delta": {"type": "text_delta", "text": token},
                 },
                 event="content_block_delta",
+            )
+        ]
+
+    def format_stream_error(self, ctx: GenContext, stop: StopInfo) -> List[str]:
+        message = stop.error_message or f"Generation {stop.finish_reason or 'failed'}"
+        error_type = (
+            "overloaded_error" if stop.finish_reason == "rejected" else "api_error"
+        )
+        return [
+            sse_event(
+                {
+                    "type": "error",
+                    "error": {"type": error_type, "message": message},
+                },
+                event="error",
             )
         ]
 

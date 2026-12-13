@@ -177,32 +177,8 @@ class Scheduler:
             **kwargs,
         )[0]
 
-    def add_requests(
-        self,
-        prompts: Optional[List[str]] = None,
-        max_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
-        top_p: Optional[float] = None,
-        top_k: Optional[int] = None,
-        frequency_penalty: float = 0.0,
-        rep_window: int = 64,
-        request_ids: Optional[List[str]] = None,
-        prompts_ids: Optional[List[List[int]]] = None,
-        *,
-        sampling: Optional[SamplingParams] = None,
-        caps: Optional[Sequence[LogitCap]] = None,
-        generation_config: Optional[Dict] = None,
-        max_new_tokens: Optional[int] = None,
-        max_length: Optional[int] = None,
-        do_sample: Optional[bool] = None,
-        **generation_kwargs,
-    ) -> List[str]:
-        """Encode and validate a batch before registering any request.
-
-        Explicit keyword arguments override generation_config, which overrides
-        model defaults. eos_token_id=None or [] disables EOS stopping.
-        """
-        unknown = generation_kwargs.keys() - {
+    _ALLOWED_GENERATION_KWARGS = frozenset(
+        {
             "eos_token_id",
             "num_beams",
             "num_return_sequences",
@@ -211,25 +187,30 @@ class Scheduler:
             "min_new_tokens",
             "stop_strings",
         }
+    )
+
+    @classmethod
+    def _resolve_overrides(
+        cls,
+        *,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        top_k: Optional[int] = None,
+        frequency_penalty: float = 0.0,
+        rep_window: int = 64,
+        sampling: Optional[SamplingParams] = None,
+        caps: Optional[Sequence[LogitCap]] = None,
+        generation_config: Optional[Dict] = None,
+        max_new_tokens: Optional[int] = None,
+        max_length: Optional[int] = None,
+        do_sample: Optional[bool] = None,
+        generation_kwargs: Optional[Dict] = None,
+    ):
+        extra = generation_kwargs or {}
+        unknown = extra.keys() - cls._ALLOWED_GENERATION_KWARGS
         if unknown:
             raise TypeError(f"Unexpected generation parameters: {sorted(unknown)}")
-        if prompts is not None and not prompts:
-            return []
-        if prompts_ids is None:
-            if prompts is None:
-                raise TypeError("prompts or prompts_ids is required")
-            encoded = self.tokenizer.encode(list(prompts))
-            if not isinstance(encoded, list) or len(encoded) != len(prompts):
-                raise ValueError("batch tokenizer returned unexpected shape")
-        else:
-            if prompts is not None and len(prompts_ids) != len(prompts):
-                raise ValueError("prompts_ids must match prompts in length")
-            encoded = prompts_ids
-        if request_ids is not None and len(request_ids) != len(encoded):
-            raise ValueError("request_ids must match prompts in length")
-        if not encoded:
-            return []
-
         overrides = (
             generation_config.to_dict()
             if hasattr(generation_config, "to_dict")
@@ -261,7 +242,109 @@ class Scheduler:
             if max_new_tokens is not None:
                 raise ValueError("pass max_new_tokens or max_tokens, not both")
             overrides["max_new_tokens"] = max(0, max_tokens)
-        overrides.update(generation_kwargs)
+        overrides.update(extra)
+        return overrides, frequency_penalty, rep_window, seed, resolved_caps
+
+    def validate_request(
+        self,
+        prompt_length: int,
+        *,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        top_k: Optional[int] = None,
+        frequency_penalty: float = 0.0,
+        rep_window: int = 64,
+        sampling: Optional[SamplingParams] = None,
+        caps: Optional[Sequence[LogitCap]] = None,
+        generation_config: Optional[Dict] = None,
+        max_new_tokens: Optional[int] = None,
+        max_length: Optional[int] = None,
+        do_sample: Optional[bool] = None,
+        **generation_kwargs,
+    ) -> Dict:
+        """Validate generation parameters eagerly before queuing or streaming."""
+        overrides, *_ = self._resolve_overrides(
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            frequency_penalty=frequency_penalty,
+            rep_window=rep_window,
+            sampling=sampling,
+            caps=caps,
+            generation_config=generation_config,
+            max_new_tokens=max_new_tokens,
+            max_length=max_length,
+            do_sample=do_sample,
+            generation_kwargs=generation_kwargs,
+        )
+        return resolve_generation_parameters(
+            self.generation_config, overrides, prompt_length, self.max_seq_len
+        )
+
+    def add_requests(
+        self,
+        prompts: Optional[List[str]] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        top_k: Optional[int] = None,
+        frequency_penalty: float = 0.0,
+        rep_window: int = 64,
+        request_ids: Optional[List[str]] = None,
+        prompts_ids: Optional[List[List[int]]] = None,
+        *,
+        sampling: Optional[SamplingParams] = None,
+        caps: Optional[Sequence[LogitCap]] = None,
+        generation_config: Optional[Dict] = None,
+        max_new_tokens: Optional[int] = None,
+        max_length: Optional[int] = None,
+        do_sample: Optional[bool] = None,
+        **generation_kwargs,
+    ) -> List[str]:
+        """Encode and validate a batch before registering any request.
+
+        Explicit keyword arguments override generation_config, which overrides
+        model defaults. eos_token_id=None or [] disables EOS stopping.
+        """
+        unknown = generation_kwargs.keys() - self._ALLOWED_GENERATION_KWARGS
+        if unknown:
+            raise TypeError(f"Unexpected generation parameters: {sorted(unknown)}")
+        if prompts is not None and not prompts:
+            return []
+        if prompts_ids is None:
+            if prompts is None:
+                raise TypeError("prompts or prompts_ids is required")
+            encoded = self.tokenizer.encode(list(prompts))
+            if not isinstance(encoded, list) or len(encoded) != len(prompts):
+                raise ValueError("batch tokenizer returned unexpected shape")
+        else:
+            if prompts is not None and len(prompts_ids) != len(prompts):
+                raise ValueError("prompts_ids must match prompts in length")
+            encoded = prompts_ids
+        if request_ids is not None and len(request_ids) != len(encoded):
+            raise ValueError("request_ids must match prompts in length")
+        if not encoded:
+            return []
+
+        overrides, frequency_penalty, rep_window, seed, resolved_caps = (
+            self._resolve_overrides(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                frequency_penalty=frequency_penalty,
+                rep_window=rep_window,
+                sampling=sampling,
+                caps=caps,
+                generation_config=generation_config,
+                max_new_tokens=max_new_tokens,
+                max_length=max_length,
+                do_sample=do_sample,
+                generation_kwargs=generation_kwargs,
+            )
+        )
         defaults = self.generation_config
         request_ids_out: List[str] = []
         requests: List[Request] = []

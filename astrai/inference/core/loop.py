@@ -450,6 +450,9 @@ class EngineLoop:
     def _run_busy_loop(self):
         error = None
         try:
+            dev = torch.device(self.device)
+            if dev.type == "cuda" and torch.cuda.is_available():
+                torch.cuda.set_device(dev)
             with use_op_selection(self.op_selection):
                 while not self.stop_event.is_set():
                     with self.lock:
@@ -500,6 +503,9 @@ class EngineLoop:
                     self._shutdown(error)
                 except BaseException:
                     logger.exception("EngineLoop could not safely drain; retaining KV")
+
+    def validate_request(self, prompt_length: int, **kwargs):
+        return self.scheduler.validate_request(prompt_length, **kwargs)
 
     def start(self):
         with self.lock, self._lifecycle_lock:
@@ -562,13 +568,15 @@ class EngineLoop:
                         )
                     self._release_finished()
         finally:
-            self.drain()
+            if not self._shutdown_failed:
+                self.drain()
             for request in requests:
                 if not request.terminal_emitted:
                     self.scheduler.finish(
                         request, FINISH_ABORTED, error_reason="execution_failed"
                     )
-            self._release_finished()
+            if not self._shutdown_failed:
+                self._release_finished()
 
     def run_batch(
         self,

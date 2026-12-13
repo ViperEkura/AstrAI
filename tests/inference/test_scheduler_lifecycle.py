@@ -559,3 +559,164 @@ def test_cancel_request_drains_on_next_tick_without_lock_starvation():
     finally:
         resume.set()
         core.stop()
+
+
+def test_rep_window_zero_does_not_penalize_prompt_tokens():
+    """rep_window=0 must not slice prompt_ids[-0:] (the entire prompt)."""
+    from astrai.inference.core.request import Request
+    from astrai.inference.interface import SchedulerOutput
+    from astrai.inference.types import SamplingParams
+
+    core, _, _ = make_real_scheduler("cpu")
+    runner = core.model_runner
+    vocab = runner.model.config.vocab_size
+    logits = torch.zeros(1, vocab)
+    logits[0, 5] = 4.0
+    logits[0, 6] = 3.0
+
+    # Prompt contains token 5 many times; with rep_window=0 it must not be penalized.
+    req = Request(
+        "r0",
+        prompt_ids=[5, 5, 5, 5, 5],
+        max_tokens=1,
+        sampling=SamplingParams(temperature=0.0, frequency_penalty=2.0, rep_window=0),
+    )
+    exec_req = req.execution("prefill", 0, 5)
+    plan = SchedulerOutput(step_id=1, policy_version=0, requests=(exec_req,))
+    pending = runner._submit_sample(
+        logits.clone(), [exec_req], return_logprobs=False, plan=plan
+    )
+    assert pending.tokens[0].item() == 5
+
+    # With rep_window=5, prompt occurrences ARE penalized and argmax flips to 6.
+    req_window = Request(
+        "r1",
+        prompt_ids=[5, 5, 5, 5, 5],
+        max_tokens=1,
+        sampling=SamplingParams(temperature=0.0, frequency_penalty=2.0, rep_window=5),
+    )
+    exec_window = req_window.execution("prefill", 0, 5)
+    plan_window = SchedulerOutput(step_id=2, policy_version=0, requests=(exec_window,))
+    pending_penalized = runner._submit_sample(
+        logits.clone(), [exec_window], return_logprobs=False, plan=plan_window
+    )
+    assert pending_penalized.tokens[0].item() == 6
+
+
+def test_execute_requests_skips_drain_after_fence_failure():
+    from unittest.mock import MagicMock
+
+    from astrai.inference.core.request import Request
+
+    core, _, _ = make_real_scheduler("cpu")
+    orig_drain = core.drain
+
+    def guarded_drain(count=None):
+        assert not core._shutdown_failed, "drain called after failed fence"
+        return orig_drain(count)
+
+    core.drain = MagicMock(side_effect=guarded_drain)
+    core.model_runner.execute_model = MagicMock(side_effect=RuntimeError("submit boom"))
+    core.model_runner.synchronize = MagicMock(
+        side_effect=RuntimeError("cuda illegal memory access")
+    )
+
+    req = Request("fail-fence", prompt_ids=[1, 2], max_tokens=1)
+    with pytest.raises(RuntimeError, match="cuda illegal memory access"):
+        core.execute_requests([req])
+    assert core._shutdown_failed is True
+
+
+def test_non_zero_cuda_device_binding_in_result_ring_and_busy_loop(monkeypatch):
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+
+    from astrai.inference.worker.pending import PendingExecution, ResultRing
+
+    device_stack = []
+    stream_devices = []
+    event_records = []
+    set_devices = []
+
+    class FakeStream:
+        def __init__(self, device=None):
+            self.device = device
+            stream_devices.append(device)
+
+        def wait_event(self, event):
+            pass
+
+    class FakeEvent:
+        def __init__(self):
+            self.created_on = device_stack[-1] if device_stack else None
+
+        def record(self, stream=None):
+            event_records.append(
+                (self.created_on, device_stack[-1] if device_stack else None, stream)
+            )
+
+        def synchronize(self):
+            pass
+
+    @contextmanager
+    def fake_device_ctx(dev):
+        device_stack.append(torch.device(dev))
+        try:
+            yield
+        finally:
+            device_stack.pop()
+
+    @contextmanager
+    def fake_stream_ctx(stream):
+        yield
+
+    compute_stream = FakeStream(device=torch.device("cuda:1"))
+    stream_devices.clear()
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "Stream", FakeStream)
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
+    monkeypatch.setattr(torch.cuda, "device", fake_device_ctx)
+    monkeypatch.setattr(torch.cuda, "stream", fake_stream_ctx)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda dev=None: (
+            compute_stream
+            if torch.device(dev) == torch.device("cuda:1")
+            else (_ for _ in ()).throw(AssertionError(f"wrong device {dev}"))
+        ),
+    )
+    monkeypatch.setattr(
+        torch.cuda, "set_device", lambda dev: set_devices.append(torch.device(dev))
+    )
+    orig_empty = torch.empty
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda *args, pin_memory=False, **kwargs: orig_empty(*args, **kwargs),
+    )
+
+    ring = ResultRing(max_batch_size=2, device="cuda:1")
+    assert stream_devices == [torch.device("cuda:1")]
+    assert all(
+        slot["event"].created_on == torch.device("cuda:1") for slot in ring._slots
+    )
+
+    pending = PendingExecution(snapshot=MagicMock(), tokens=torch.tensor([3, 4]))
+    ring.post(pending)
+    assert len(event_records) == 2
+    assert event_records[0] == (
+        torch.device("cuda:1"),
+        torch.device("cuda:1"),
+        compute_stream,
+    )
+    assert event_records[1][1] == torch.device("cuda:1")
+    assert event_records[1][2] is ring._copy_stream
+
+    # Verify EngineLoop._run_busy_loop calls torch.cuda.set_device for cuda:1.
+    core, _, _ = make_real_scheduler("cpu")
+    core.device = "cuda:1"
+    core.stop_event.set()
+    core._run_busy_loop()
+    assert set_devices == [torch.device("cuda:1")]

@@ -21,7 +21,7 @@ from astrai.model import AutoRegressiveLM
 from astrai.parallel.pipeline import DecoderStage, PipelineExecutor
 from astrai.parallel.setup import find_free_port
 from astrai.serialization import save_bin
-from astrai.trainer.strategy import SEQStrategy, make_doc_boundary_mask
+from astrai.trainer.strategy import SEQStrategy, make_cu_seqlens, make_doc_boundary_mask
 from tests.support.models import make_tiny_config
 
 
@@ -78,13 +78,15 @@ def test_seq_record_padding_labels_and_boundary_mask(tmp_path):
     assert len(dataset) == 2
     assert dataset.token_count == 7
     batch = seq_collate_fn([dataset[0], dataset[1]])
-    assert batch["position_ids"].tolist() == [[0, 1, 2, 0, 1], [0, 1, 0, 0, 0]]
+    assert batch["position_ids"].tolist() == [[0, 1, 2, 0, 1], [0, 1, 0, 1, 2]]
     assert batch["target_ids"].tolist() == [
         [2, 3, -100, 12, -100],
         [22, -100, -100, -100, -100],
     ]
+    assert make_cu_seqlens(batch["position_ids"]).tolist() == [0, 3, 5, 7, 10]
     attention = make_doc_boundary_mask(batch["position_ids"])
     assert not attention[0, 0, 3:, :3].any()
+    assert not attention[1, 0, 2:, :2].any()
     assert not attention[0, 0].triu(1).any()
     assert attention[0, 0, 4, 3]
     assert attention.diagonal(dim1=-2, dim2=-1).all()
@@ -315,3 +317,41 @@ def test_prepare_sequences_warns_on_stream_doc_reset_pretrain(caplog):
     with caplog.at_level(logging.WARNING, logger="astrai.data.preprocess.core"):
         prepare_sequences({"sequence": [[1, 2, 3], [4, 5]]}, record_cfg)
     assert not caplog.records
+
+
+def test_pipeline_prepare_window_pads_position_ids_as_single_segment():
+    """Padding short packs or dummy PP rows must not shatter into length-1 segments."""
+    cfg = SimpleNamespace(
+        batch_per_device=1,
+        grad_accum_steps=3,
+        data=SimpleNamespace(window_size=64),
+    )
+    executor = object.__new__(PipelineExecutor)
+    executor.cfg = cfg
+    executor.pipeline = None
+
+    short_chunk = {
+        "input_ids": torch.tensor([[1, 2, 3, 4, 5, 6, 7]]),
+        "target_ids": torch.tensor([[2, 3, -100, 5, 6, 7, -100]]),
+        "position_ids": torch.tensor([[0, 1, 2, 0, 1, 2, 3]]),
+    }
+    full_chunk = {
+        "input_ids": torch.arange(1, 65).unsqueeze(0),
+        "target_ids": torch.arange(2, 66).unsqueeze(0),
+        "position_ids": torch.arange(64).unsqueeze(0),
+    }
+    model = torch.nn.Linear(2, 2)
+    inputs, targets, position_ids = executor._prepare_window(
+        model, [(short_chunk, 1), (full_chunk, 1)]
+    )
+    assert inputs.shape == (3, 64)
+    assert targets.shape == (3, 64)
+    assert position_ids.shape == (3, 64)
+
+    # Row 0: 2 real docs (3 + 4) + 1 padding tail segment (57) -> 3 segments total
+    assert make_cu_seqlens(position_ids[0:1]).tolist() == [0, 3, 7, 64]
+    # Row 1: 1 full doc -> 1 segment
+    assert make_cu_seqlens(position_ids[1:2]).tolist() == [0, 64]
+    # Row 2: 1 dummy row for missing microbatch -> 1 segment (not 64)
+    assert make_cu_seqlens(position_ids[2:3]).tolist() == [0, 64]
+    assert (targets[2] == -100).all()

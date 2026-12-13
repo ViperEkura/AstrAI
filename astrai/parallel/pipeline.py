@@ -331,7 +331,12 @@ class PipelineExecutor(BaseExecutor):
                         .expand(count, -1)
                     )
                 if pad_len:
-                    pos = F.pad(pos, (0, pad_len))
+                    pad_pos = (
+                        torch.arange(pad_len, dtype=pos.dtype, device=pos.device)
+                        .unsqueeze(0)
+                        .expand(pos.shape[0], -1)
+                    )
+                    pos = torch.cat([pos, pad_pos], dim=1)
                 pos_parts.append(pos)
 
         inputs = torch.cat(input_parts)
@@ -344,7 +349,16 @@ class PipelineExecutor(BaseExecutor):
             inputs = F.pad(inputs, (0, 0, 0, missing))
             targets = F.pad(targets, (0, 0, 0, missing), value=-100)
             if position_ids is not None:
-                position_ids = F.pad(position_ids, (0, 0, 0, missing))
+                dummy_pos = (
+                    torch.arange(
+                        position_ids.shape[1],
+                        dtype=position_ids.dtype,
+                        device=position_ids.device,
+                    )
+                    .unsqueeze(0)
+                    .expand(missing, -1)
+                )
+                position_ids = torch.cat([position_ids, dummy_pos], dim=0)
         return (
             inputs.to(device),
             targets.to(device),

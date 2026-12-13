@@ -14,7 +14,7 @@ from astrai.data.preprocess.packing import pack_sequences, plan_bfd
 from astrai.data.preprocess.pipeline import Pipeline
 from astrai.model import AutoRegressiveLM
 from astrai.serialization import save_bin
-from astrai.trainer.strategy import SFTStrategy, make_doc_boundary_mask
+from astrai.trainer.strategy import SFTStrategy, make_cu_seqlens, make_doc_boundary_mask
 from tests.support.models import make_tiny_config
 
 
@@ -116,13 +116,15 @@ def test_record_padding_labels_and_boundary_mask(tmp_path):
     assert len(dataset) == 2
     assert dataset.token_count == 7
     batch = sft_collate_fn([dataset[0], dataset[1]])
-    assert batch["position_ids"].tolist() == [[0, 1, 2, 0, 1], [0, 1, 0, 0, 0]]
+    assert batch["position_ids"].tolist() == [[0, 1, 2, 0, 1], [0, 1, 0, 1, 2]]
     assert batch["target_ids"].tolist() == [
         [2, 3, -100, 12, -100],
         [22, -100, -100, -100, -100],
     ]
+    assert make_cu_seqlens(batch["position_ids"]).tolist() == [0, 3, 5, 7, 10]
     assert batch["loss_mask"].sum().item() == 4
     attention = make_doc_boundary_mask(batch["position_ids"])
+    assert not attention[1, 0, 2:, :2].any()
     assert not attention[0, 0, 3:, :3].any()
     assert not attention[0, 0].triu(1).any()
     assert attention[0, 0, 4, 3]

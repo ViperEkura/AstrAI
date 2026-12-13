@@ -229,7 +229,6 @@ class _CMakeBuildExt(_build_ext):
                 "swiglu",
                 "cross_entropy",
                 "gated_deltanet",
-                "mla",
             )
             if arch
             else ()

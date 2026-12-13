@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from astrai.extension.mla import mla_absorb_step, mla_attention
+from astrai.extension.attention import flash_mla_with_kvcache, mla_attention
 from astrai.extension.rotary import apply_rotary_emb
 from astrai.model.components.attention.common import (
     AttnFactory,
@@ -178,6 +178,40 @@ class MLA(nn.Module):
             self._gated(out.reshape(*x.shape[:-1], self.n_heads * self.v_head_dim), x)
         )
 
+    def _absorb_step(
+        self,
+        q_nope: Tensor,
+        w_uk: Tensor,
+        q_rope: Tensor,
+        k_rope: Tensor,
+        c_kv: Tensor,
+        cos_sin: Tensor,
+    ) -> Tuple[Tensor, Tensor]:
+        if q_nope.dtype in (torch.bfloat16, torch.float16):
+            absorbed = torch.bmm(q_nope.transpose(0, 1), w_uk).transpose(0, 1)
+        else:
+            absorbed = torch.einsum("bhd,hdk->bhk", q_nope.float(), w_uk.float()).to(
+                q_nope.dtype
+            )
+        table = cos_sin.unsqueeze(1)
+        rotated_q = apply_rotary_emb(q_rope.unsqueeze(1), table).squeeze(1)
+        rotated_k = (
+            apply_rotary_emb(k_rope[:, None, None, :], table).squeeze(1).squeeze(-2)
+        )
+        q_absorbed = torch.cat((absorbed, rotated_q), dim=-1)
+        latent = torch.cat((c_kv, rotated_k), dim=-1).view(c_kv.size(0), 1, 1, -1)
+        return q_absorbed, latent
+
+    def _project_absorbed_values(self, out: Tensor, w_uv: Tensor) -> Tensor:
+        if out.dtype in (torch.bfloat16, torch.float16):
+            bs = out.shape[0] * out.shape[1]
+            out_h = out.reshape(bs, self.n_heads, self.kv_lora_rank).transpose(0, 1)
+            values = torch.bmm(out_h, w_uv.transpose(1, 2)).transpose(0, 1)
+            return values.reshape(
+                out.shape[0], out.shape[1], self.n_heads, self.v_head_dim
+            )
+        return torch.einsum("bshk,hvk->bshv", out.float(), w_uv.float()).to(out.dtype)
+
     def _attend_absorbed(
         self,
         x3: Tensor,
@@ -193,7 +227,7 @@ class MLA(nn.Module):
             scale=self.head_dim**-0.5,
             mask=mask,
         )
-        values = torch.einsum("bshk,hvk->bshv", out.float(), w_uv.float()).to(out.dtype)
+        values = self._project_absorbed_values(out, w_uv)
         return self._project_output(values, x3)
 
     def _materialize(
@@ -361,7 +395,7 @@ class MLA(nn.Module):
                 self.qk_nope_head_dim,
                 self.v_head_dim,
             )
-            q_absorbed, latent = mla_absorb_step(
+            q_absorbed, latent = self._absorb_step(
                 q_nope[:, 0],
                 w_uk,
                 q_rope[:, 0],
@@ -369,15 +403,28 @@ class MLA(nn.Module):
                 c_kv[:, 0],
                 rot3[:, 0],
             )
-            lat_hist, mask = kv_cache.latent.write_decode_and_gather(
-                self.layer_id,
-                kv_cache.page_table,
-                kv_cache.cache_seqlens,
-                latent[:, 0],
-                capturing=capturing,
-                attn_mask=attn_mask,
-            )
-            out = self._attend_absorbed(x3, q_absorbed, lat_hist, w_uv, mask)
+            if attn_mask is None:
+                attn_out, _ = flash_mla_with_kvcache(
+                    q_absorbed.unsqueeze(1),
+                    kv_cache.latent.layer(self.layer_id),
+                    kv_cache.page_table,
+                    kv_cache.cache_seqlens,
+                    head_dim_v=self.kv_lora_rank,
+                    softmax_scale=self.head_dim**-0.5,
+                    new_latent=latent[:, 0, 0],
+                )
+                values = self._project_absorbed_values(attn_out, w_uv)
+                out = self._project_output(values, x3)
+            else:
+                lat_hist, mask = kv_cache.latent.write_decode_and_gather(
+                    self.layer_id,
+                    kv_cache.page_table,
+                    kv_cache.cache_seqlens,
+                    latent[:, 0],
+                    capturing=capturing,
+                    attn_mask=attn_mask,
+                )
+                out = self._attend_absorbed(x3, q_absorbed, lat_hist, w_uv, mask)
         else:
             q_rope = apply_rotary_emb(q_rope, rot3)
             k_rope_rot = self._rotate_shared_key(k_rope, rot3)
@@ -467,7 +514,7 @@ class MLA(nn.Module):
             self._query(x), (self.qk_nope_head_dim, self.qk_rope_head_dim), dim=-1
         )
         c_kv, k_rope = self._compress(x)
-        q_absorbed, latent = mla_absorb_step(
+        q_absorbed, latent = self._absorb_step(
             q_nope[:, 0],
             w_uk,
             q_rope[:, 0],

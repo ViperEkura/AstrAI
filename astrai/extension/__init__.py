@@ -1,7 +1,18 @@
 """Public extension operators, kernels, and runtime selection."""
 
 from astrai.extension import cross_entropy
-from astrai.extension.attention import attention
+from astrai.extension.attention import (
+    FlashAttnVarlenFunc,
+    FlashMLASchedMeta,
+    attention,
+    flash_attn_varlen_func,
+    flash_attn_varlen_kvpacked_func,
+    flash_attn_varlen_qkvpacked_func,
+    flash_mla_with_kvcache,
+    get_mla_metadata,
+    mla_attention,
+    mla_with_kvcache,
+)
 from astrai.extension.cross_entropy import linear_cross_entropy, linear_logprobs
 from astrai.extension.float8 import (
     FP8Recipe,
@@ -32,7 +43,6 @@ from astrai.extension.gemm import (
     state,
     tile_vocabulary,
 )
-from astrai.extension.mla import mla_absorb_step, mla_attention
 from astrai.extension.newton_schulz import newton_schulz, symm_out, syrk_out
 from astrai.extension.rotary import apply_rotary_emb
 from astrai.extension.runtime import (
@@ -55,6 +65,8 @@ __all__ = [
     "Dispatcher",
     "ExplicitSelectionError",
     "FP8Recipe",
+    "FlashAttnVarlenFunc",
+    "FlashMLASchedMeta",
     "KERNEL_NAMES",
     "OpSelection",
     "PLANNER_MODES",
@@ -64,6 +76,10 @@ __all__ = [
     "autotune",
     "cross_entropy",
     "facts",
+    "flash_attn_varlen_func",
+    "flash_attn_varlen_kvpacked_func",
+    "flash_attn_varlen_qkvpacked_func",
+    "flash_mla_with_kvcache",
     "fp8_autocast",
     "fp8_format_pair",
     "fp8_linear_enable",
@@ -75,11 +91,12 @@ __all__ = [
     "gdn_chunk_varlen",
     "gdn_step",
     "gemm",
+    "get_mla_metadata",
     "is_available",
     "linear_cross_entropy",
     "linear_logprobs",
-    "mla_absorb_step",
     "mla_attention",
+    "mla_with_kvcache",
     "newton_schulz",
     "op_backend",
     "op_context",

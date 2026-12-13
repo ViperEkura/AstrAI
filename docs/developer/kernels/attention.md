@@ -399,61 +399,55 @@ backward kernel; a separate backward wrapper is unnecessary.
 
 ## Multi-head Latent Attention (MLA)
 
-`astrai/extension/mla/attention.py` and `astrai/extension/mla/absorb.py` own the family. The attention call itself is
-torch's scaled dot product attention and nothing else: a fused absorbed-decode
-kernel was written and measured at 0.4x-1.2x of SDPA, so it was dropped rather
-than kept behind a flag. What *is* native is the preparation an absorbed decode
-step needs before it can attend.
+MLA training and inference operators live alongside GQA inside the unified
+`attention` package and compiled module (`astrai/extension/attention/mla.py`,
+`csrc/attention/mla.cpp`, `_C_attention`), exposing FlashMLA-aligned Python
+interfaces backed by native CUDA kernels and PyTorch reference fallbacks:
 
-### `mla_absorb_step`: the decode preparation
+| Python API | Native `torch.ops.astrai` | Role |
+|---|---|---|
+| `flash_attn_varlen_func` / `_qkvpacked_` / `_kvpacked_` (`FlashAttnVarlenFunc`) | `mla_varlen_fwd` / `mla_varlen_bwd` | Asymmetric-head-dim (`head_dim_qk != head_dim_vo`) varlen/fixed-len training forward & backward (MHA + GQA) |
+| `mla_attention` | routes to `FlashAttnVarlenFunc` on CUDA BF16/FP16 (`mask=None`) | BSHD and ragged MLA attention with Torch SDPA fallback |
+| `flash_mla_with_kvcache` (`mla_with_kvcache`) + `FlashMLASchedMeta` / `get_mla_metadata` | `mla_with_kvcache` | Multi-batch dense paged decode over shared single-head latent cache (`[num_pages, page_size, 1, head_dim_k]`), returning `(out, softmax_lse)` |
 
-Three pieces, each its own launch on a tensor far too small to pay for one:
+### Native contracts and launchers
 
-| piece | what torch does |
-| --- | --- |
-| `q_nope @ W_UK` per head | an `einsum` that makes an fp32 copy of the weight first |
-| `rope(q_rope)`, `rope(k_rope)` | two rotations of a single token |
-| `[c_kv \| rope(k_rope)]` | two cats and an unsqueeze |
+MLA keeps GQA's `AttentionParams` untouched (zero layout drift on GQA SASS) and
+defines two dedicated pure-C++ PODs in `csrc/include/api/native/attention.h`
+alongside symmetrical `_inst` launchers in `attention_launch.h`:
 
-Measured at DeepSeek-ish widths (`nope=128`, `lora=512`, `rope=64`, 16 heads,
-bf16) they cost **103-123 us** per decode token against a ~5 us bandwidth floor
-for the weight read alone. One launch replaces all of it.
-
-The layout does the work: a block owns (batch, head, 32 latent columns) and a
-lane owns one column, so the weight row for 32 neighbouring columns is one
-coalesced transaction per key row. The rotary slices and the latent row have no
-latent column axis, so the first tile of each head writes them instead of
-spinning up extra launches. Pairs are interleaved, matching what
-`apply_rotary_emb` consumes and what the checkpoint conversion rewrites the
-weights into.
-
-**Strides are part of the contract.** These tensors are slices of wider blocks —
-`q_rope` is the tail of the same `[nope | rope]` query, `c_kv` the head of
-`[c_kv | k_rope]` — so their outer strides are not the widths. Only the
-innermost axis has to be dense. A capability check that demanded contiguity
-rejected every tensor a decode step actually produces, which left the kernel
-unreachable while isolated tests passed; `test_sliced_projections_still_select_the_kernel`
-is the guard.
-
-Measured on an RTX 5060 Ti against the same three pieces in torch:
-
-| scope | torch | kernel | ratio |
-| --- | --- | --- | --- |
-| the absorb operator alone | 143.7 us | 13.8 us | **10.4x** |
-| whole `decode_step`, past 64 | 399.5 us | 233.2 us | 41.6% saved |
-| whole `decode_step`, past 512 | 443.5 us | 230.8 us | 48.0% saved |
-| whole `decode_step`, past 2048 | 514.4 us | 461.5 us | 10.3% saved |
-
-The share falls with context length because SDPA grows with the cache while the
-preparation does not — at 2048 tokens the attention call is 58% of the step.
-
-Numerics: the absorption accumulates in fp32 with the same width the reference
-uses, so bf16 stays within one output ULP (and is bit-exact on most elements);
-fp32 differs only by summation order, ~1e-5 absolute over a 128-term dot
-product.
-
-It is forward-only and returns new tensors, so the dispatcher keeps the torch
-reference for anything that needs a gradient.
+- **`MlaVarlenParams`** → `launch_mla_varlen_fwd_inst<HeadDimQK, HeadDimVO, Dtype>`
+  and `launch_mla_varlen_bwd_inst<HeadDimQK, HeadDimVO, Dtype>` instantiated for
+  `(64, 64)`, `(96, 64)`, `(128, 64)`, `(128, 128)`, and `(192, 128)` in BF16
+  and FP16 (`csrc/attention/instantiations/mla_{prefill,bwd}_{bf16,fp16}.cu`):
+  - **Forward (`mla_prefill.cuh`)**: Split-Q Tensor Core `mma.sync.m16n8k16`
+    (`BM=64, BN=32`, 4 warps, double-buffered `cp.async`, block-local XOR
+    swizzle without padding), bottom-right causal alignment, arbitrary outer
+    strides (zero-copy `qkvpacked`/`kvpacked`), and natural-log `lse` in
+    `[q_head, total_qo]` layout (`stride(0) == 1`).
+  - **Backward (`mla_bwd.cuh`)**: Three-stage FlashAttention-2 Tensor Core
+    backward (preprocess $D_i = \sum_d O_{i,d} dO_{i,d}$, 8-warp 4×2 mainloop
+    splitting column halves across warps for zero register spills and zero
+    atomics on `dK`/`dV` across GQA groups, and FP32 `dQ_acc` conversion carved
+    directly from the caller's `workspace_buffer`).
+  - **Torch fallback**: `_torch_varlen_func` delegates directly to
+    `torch.nn.attention.varlen.varlen_attn(..., return_aux=AuxRequest(lse=True))`
+    (padding `V` to `head_dim_qk` when `head_dim_vo < head_dim_qk`), with a
+    minimal generic fallback for CPU, FP32, or `q_len > kv_len` causal edge
+    cases.
+- **`MlaDecodeParams`** → `launch_mla_kvcache_inst<Dtype>` (`mla_decode.cuh`,
+  reusing `SplitAllocHook`):
+  - Accepts 4D `q` (`[batch, s_q, q_head, head_dim_k]`), supporting single-token
+    decode and multi-token causal decode, `enable_batch_invariant`
+    (`num_splits = 1`), and optional zero-sync in-place `new_latent` append on
+    the same stream (100% CUDA Graph compatible).
+  - Packs up to 16 Q heads into the `M` axis of `mma.sync.m16n8k16`, streams
+    each 16-token paged latent tile once via 128-bit `uint4` loads for both
+    `QK^T` and `PV`, and merges Split-KV partials with `mla_split_combine_kernel`.
+  - Model decode (`MLA._forward_decode_cache`) computes absorbed queries via
+    zero-copy BF16/FP16 `torch.bmm` + `apply_rotary_emb`, attends directly over
+    paged `LatentStorage` via `flash_mla_with_kvcache`, and projects outputs via
+    BF16/FP16 `torch.bmm`.
 
 ## FP8 (E4M3) Paged KV Cache
 

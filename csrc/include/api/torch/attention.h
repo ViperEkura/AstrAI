@@ -3,6 +3,8 @@
 #include <c10/util/Optional.h>
 #include <torch/types.h>
 
+#include <tuple>
+
 namespace astrai::attention {
 
 torch::Tensor attention(torch::Tensor q,
@@ -37,5 +39,50 @@ torch::Tensor attention_with_kvcache(torch::Tensor q,
                                      c10::optional<torch::Tensor> output,
                                      double k_scale = 1.0,
                                      double v_scale = 1.0);
+
+void mla_varlen_fwd(torch::Tensor workspace_buffer,
+                    torch::Tensor q,
+                    torch::Tensor k,
+                    torch::Tensor v,
+                    torch::Tensor cu_seqlens_qo,
+                    torch::Tensor cu_seqlens_kv,
+                    torch::Tensor out,
+                    torch::Tensor lse,
+                    int64_t mask_mode_code,
+                    double softmax_scale,
+                    int64_t max_seqlen_qo,
+                    int64_t max_seqlen_kv,
+                    bool is_varlen);
+
+void mla_varlen_bwd(torch::Tensor workspace_buffer,
+                    torch::Tensor do_tensor,
+                    torch::Tensor q,
+                    torch::Tensor k,
+                    torch::Tensor v,
+                    torch::Tensor out,
+                    torch::Tensor lse,
+                    torch::Tensor cu_seqlens_qo,
+                    torch::Tensor cu_seqlens_kv,
+                    torch::Tensor dq,
+                    torch::Tensor dk,
+                    torch::Tensor dv,
+                    int64_t mask_mode_code,
+                    double softmax_scale,
+                    int64_t max_seqlen_qo,
+                    int64_t max_seqlen_kv,
+                    bool is_varlen);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+mla_with_kvcache(torch::Tensor q,
+                 torch::Tensor k_cache,
+                 torch::Tensor block_table,
+                 torch::Tensor cache_seqlens,
+                 int64_t head_dim_v,
+                 c10::optional<torch::Tensor> tile_scheduler_metadata,
+                 c10::optional<torch::Tensor> num_splits,
+                 double softmax_scale,
+                 bool causal,
+                 bool enable_batch_invariant,
+                 c10::optional<torch::Tensor> new_latent);
 
 } // namespace astrai::attention

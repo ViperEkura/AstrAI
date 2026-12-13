@@ -8,6 +8,20 @@ import torch
 from torch import Tensor
 
 from astrai.extension.attention import cuda, flash, native
+from astrai.extension.attention.mla import (
+    FlashAttnVarlenFunc,
+    FlashMLASchedMeta,
+    flash_attn_varlen_func,
+    flash_attn_varlen_kvpacked_func,
+    flash_attn_varlen_qkvpacked_func,
+    flash_mla_with_kvcache,
+    get_mla_metadata,
+    mla_attention,
+    mla_dispatcher,
+    mla_kvcache_dispatcher,
+    mla_varlen_dispatcher,
+    mla_with_kvcache,
+)
 from astrai.extension.runtime import (
     Backend,
     Dispatcher,
@@ -149,4 +163,19 @@ def attention(
     return selected(q, k, v, mask, is_causal, scale=scale)
 
 
-__all__ = ["attention", "attention_dispatcher"]
+__all__ = [
+    "FlashAttnVarlenFunc",
+    "FlashMLASchedMeta",
+    "attention",
+    "attention_dispatcher",
+    "flash_attn_varlen_func",
+    "flash_attn_varlen_kvpacked_func",
+    "flash_attn_varlen_qkvpacked_func",
+    "flash_mla_with_kvcache",
+    "get_mla_metadata",
+    "mla_attention",
+    "mla_dispatcher",
+    "mla_kvcache_dispatcher",
+    "mla_varlen_dispatcher",
+    "mla_with_kvcache",
+]

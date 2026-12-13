@@ -114,17 +114,30 @@ class VisionRotaryEmbedding(nn.Module):
             raise ValueError("vision head_dim must be a multiple of four")
         self.head_dim = head_dim
         self.theta = theta
-        axis_dim = head_dim // 2
-        inv_freq = 1.0 / (
-            theta
-            ** (torch.arange(0, axis_dim, 2, dtype=torch.float64) / max(axis_dim, 2))
+        self.register_buffer("inv_freq", self._compute_inv_freq(), persistent=False)
+
+    def _compute_inv_freq(self, device: Optional[torch.device] = None) -> Tensor:
+        axis_dim = self.head_dim // 2
+        return 1.0 / (
+            self.theta
+            ** (
+                torch.arange(0, axis_dim, 2, dtype=torch.float64, device=device)
+                / max(axis_dim, 2)
+            )
         )
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def _apply(self, fn, recurse: bool = True):
+        super()._apply(fn, recurse=recurse)
+        if self.inv_freq.dtype != torch.float64:
+            self.inv_freq = self._compute_inv_freq(device=self.inv_freq.device)
+        return self
 
     def _axis_table(self, device: torch.device) -> Tensor:
         limit = 4096
         positions = torch.arange(limit, dtype=torch.float64, device=device)
-        return torch.outer(positions, self.inv_freq.to(device)).float()
+        return torch.outer(
+            positions, self.inv_freq.to(device=device, dtype=torch.float64)
+        ).float()
 
     def forward(
         self, grid_thw: Tensor, device: Optional[torch.device] = None

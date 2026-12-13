@@ -38,6 +38,29 @@ def split_kv_b_projection(
     )
 
 
+def _slice_prefill_mask(
+    attn_mask: Tensor, batch_idx: int, q_len: int, kv_len: int
+) -> Tensor:
+    """Slice and normalize a 2D/3D/4D attention mask for one cached-prefill sequence."""
+    if attn_mask.ndim == 2:
+        mask = attn_mask[:, None, None, :]
+    elif attn_mask.ndim == 3:
+        mask = attn_mask[:, None, :, :]
+    elif attn_mask.ndim == 4:
+        mask = attn_mask
+    else:
+        raise ValueError("attention mask must be 2D, 3D or 4D")
+    item = mask[:1] if mask.size(0) == 1 else mask[batch_idx : batch_idx + 1]
+    missing = False if item.dtype == torch.bool else float("-inf")
+    rows = item.size(-2)
+    item = item[..., :q_len, :kv_len]
+    if rows != 1 and item.size(-2) < q_len:
+        item = F.pad(item, (0, 0, 0, q_len - item.size(-2)), value=missing)
+    if item.size(-1) < kv_len:
+        item = F.pad(item, (0, kv_len - item.size(-1)), value=missing)
+    return item
+
+
 @AttnFactory.register("mla")
 class MLA(nn.Module):
     """Multi-head Latent Attention with optional low-rank query compression.
@@ -295,12 +318,18 @@ class MLA(nn.Module):
                 )
                 if self.use_qk_norm:
                     q_b, k_b = self.q_norm(q_b), self.k_norm(k_b)
+                mask_b = (
+                    _slice_prefill_mask(attn_mask, b, seq_len_b, total_len)
+                    if attn_mask is not None
+                    else None
+                )
                 out_b = mla_attention(
                     q_b,
                     k_b,
                     v_b,
                     is_causal=is_causal,
                     scale=self.head_dim**-0.5,
+                    mask=mask_b,
                 )
                 pieces.append(out_b if bounds is None else out_b.squeeze(0))
             out = torch.cat(pieces, dim=0)

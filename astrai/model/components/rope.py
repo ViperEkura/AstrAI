@@ -300,11 +300,11 @@ class RotaryEmbedding(nn.Module):
         """Grow (or, for ``dynamic``, rebuild) the table to cover ``needed``."""
         current = self.freqs_cis.shape[0]
         if self._scaling_type == "dynamic":
-            # Every growth changes every entry, so the whole table is rebuilt.
-            if needed > current:
-                self._set_rotary_buffer(
-                    max(needed, self.max_len), self.freqs_cis.device
-                )
+            # Dynamic NTK scales with active length, so rebuild whenever the
+            # effective table length grows past max_len or reverts back down.
+            target = max(needed, self.max_len)
+            if target != current:
+                self._set_rotary_buffer(target, self.freqs_cis.device)
             return
         if needed > current:
             grown = max(needed, 2 * current, self.max_len)

@@ -596,3 +596,117 @@ def test_mrope_and_vision_rotary_survive_bfloat16():
     for name, emb in meta_model.model.rotary_embeddings.items():
         assert emb.freqs_cis.dtype == torch.float32
         assert torch.equal(emb.freqs_cis, expected_freqs[name])
+
+
+def test_dynamic_ntk_rope_reverts_after_long_sequence():
+    rope = RotaryEmbedding(
+        dim=8,
+        max_len=16,
+        base=10000.0,
+        rope_scaling={"type": "dynamic", "factor": 2.0},
+    )
+    short = torch.empty(1, 8, 8)
+    long = torch.empty(1, 32, 8)
+
+    baseline = rope(short).clone()
+    scaled = rope(long)
+    assert not torch.allclose(scaled[:, :8], baseline)
+
+    reverted = rope(short)
+    assert rope.freqs_cis.shape[0] == 16
+    torch.testing.assert_close(reverted, baseline)
+
+
+def test_mla_cached_prefill_honors_attn_mask_with_past_tokens():
+    from astrai.model.kv_cache import LatentSpec, LatentStorage, PrefillKVCache
+
+    torch.manual_seed(107)
+    attn = _tiny_mla().eval()
+    rope = RotaryEmbedding(dim=attn.qk_rope_head_dim, max_len=32)
+
+    prefix = torch.randn(1, 4, attn.dim)
+    suffix = torch.randn(1, 3, attn.dim)
+    full = torch.cat([prefix, suffix], dim=1)
+    rot_prefix = rope(prefix, torch.arange(4))
+    rot_suffix = rope(suffix, torch.arange(4, 7))
+    rot_full = rope(full, torch.arange(7))
+
+    spec = LatentSpec(
+        n_layers=1,
+        kv_lora_rank=attn.kv_lora_rank,
+        qk_rope_head_dim=attn.qk_rope_head_dim,
+    )
+    storage = LatentStorage(
+        size=16,
+        spec=spec,
+        page_size=4,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    page_table = torch.tensor([[0, 1]], dtype=torch.int32)
+    cache_prefix = PrefillKVCache(
+        k_buffer=None,
+        v_buffer=None,
+        page_table=page_table,
+        cache_seqlens=torch.tensor([0], dtype=torch.int32),
+        cu_seqlens_q=None,
+        latent=storage,
+    )
+    with torch.no_grad():
+        attn(prefix, rot_prefix, kv_cache=cache_prefix, is_causal=True)
+
+        # Mask out past key positions 0 and 1 during continuation prefill.
+        key_mask = torch.tensor([[False, False, True, True, True, True, True]])
+        cache_suffix = PrefillKVCache(
+            k_buffer=None,
+            v_buffer=None,
+            page_table=page_table,
+            cache_seqlens=torch.tensor([4], dtype=torch.int32),
+            cu_seqlens_q=None,
+            latent=storage,
+        )
+        masked_cached = attn(
+            suffix,
+            rot_suffix,
+            kv_cache=cache_suffix,
+            attn_mask=key_mask,
+            is_causal=True,
+        )
+        # Re-run on fresh cache without mask to verify the mask actually took effect.
+        storage_unmasked = LatentStorage(
+            size=16,
+            spec=spec,
+            page_size=4,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+        attn(
+            prefix,
+            rot_prefix,
+            kv_cache=PrefillKVCache(
+                k_buffer=None,
+                v_buffer=None,
+                page_table=page_table,
+                cache_seqlens=torch.tensor([0], dtype=torch.int32),
+                cu_seqlens_q=None,
+                latent=storage_unmasked,
+            ),
+            is_causal=True,
+        )
+        unmasked_cached = attn(
+            suffix,
+            rot_suffix,
+            kv_cache=PrefillKVCache(
+                k_buffer=None,
+                v_buffer=None,
+                page_table=page_table,
+                cache_seqlens=torch.tensor([4], dtype=torch.int32),
+                cu_seqlens_q=None,
+                latent=storage_unmasked,
+            ),
+            is_causal=True,
+        )
+        ref_full = attn(full, rot_full, attn_mask=key_mask, is_causal=True)
+
+    torch.testing.assert_close(masked_cached, ref_full[:, 4:], rtol=1e-5, atol=1e-5)
+    assert not torch.allclose(masked_cached, unmasked_cached)

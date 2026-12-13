@@ -38,7 +38,7 @@ class SchedulerFactory(BaseFactory[BaseScheduler]):
 
 @SchedulerFactory.register("cosine")
 class CosineScheduler(BaseScheduler):
-    """Cosine decay scheduler with linear warmup."""
+    """Cosine decay scheduler with linear warmup and smooth decay to min_rate."""
 
     _required_state_keys = ("warmup_steps", "lr_decay_steps", "min_rate", "total_steps")
 
@@ -66,7 +66,7 @@ class CosineScheduler(BaseScheduler):
             1.0,
         )
         cosine_decay = 0.5 * (1.0 + math.cos(math.pi * decay_progress))
-        decay_factor = max(self.min_rate, cosine_decay)
+        decay_factor = self.min_rate + (1.0 - self.min_rate) * cosine_decay
         return [base_lr * decay_factor for base_lr in self.base_lrs]
 
 

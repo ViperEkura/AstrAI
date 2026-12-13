@@ -178,6 +178,7 @@ def test_seq_cli_defers_dataset_construction(
     assert captured[0].dataset.params["path"] == str(data_dir)
     assert isinstance(captured[0].dataset, ComponentSpec)
     assert captured[0].scheduler.type == "cosine"
+    assert captured[0].scheduler.params["min_rate"] == pytest.approx(0.01)
     config = captured[0]
     assert config.optimizer.type == optimizer
     assert config.optimizer.params["lr"] == 0.003

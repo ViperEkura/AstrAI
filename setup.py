@@ -15,9 +15,6 @@ from setuptools.dist import Distribution as _Distribution
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-#: Spellings accepted for the on/off environment switches (BUILD_FULL_SPEED).
-_TRUE_WORDS = frozenset({"1", "on", "true", "yes"})
-
 
 def _should_build():
     force = os.environ.get("CSRC_KERNELS", "").strip().lower()
@@ -68,9 +65,9 @@ def _build_parallel() -> str:
                 f"Ignoring {name}={raw!r}: expected a positive integer",
                 stacklevel=3,
             )
-    if os.environ.get("BUILD_FULL_SPEED", "").strip().lower() in _TRUE_WORDS:
-        return str(os.cpu_count() or 4)
-    return str(max(1, min(((os.cpu_count() or 4) - 2) // 2, 8)))
+    cpus = os.cpu_count() or 4
+    reserve = max(2, cpus // 8)
+    return str(max(1, min((cpus - reserve) // 2, 32)))
 
 
 def _torch_prefix():

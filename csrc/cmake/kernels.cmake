@@ -14,10 +14,8 @@
 # the thermals stay sane. A release build compiles the same sources once per
 # architecture, which is where an unpooled `-j 32` turns into swapping.
 #
-# ASTRAI_FULL_SPEED deliberately drops the pool: the caller has said the machine
-# is theirs to saturate.
 set(ASTRAI_COMPILE_POOL "")
-if(NOT ASTRAI_FULL_SPEED AND CMAKE_GENERATOR MATCHES "Ninja")
+if(CMAKE_GENERATOR MATCHES "Ninja")
     set_property(GLOBAL PROPERTY JOB_POOLS astrai_cuda=${ASTRAI_JOBS})
     set(ASTRAI_COMPILE_POOL astrai_cuda)
 endif()

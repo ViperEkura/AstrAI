@@ -18,86 +18,77 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Parallelism.
 #
 # A CUDA translation unit is a heavy process: nvcc plus its own ptxas workers,
-# peaking around 1.5 GB of RAM each. Filling every core with them costs little
-# wall clock and makes the machine unusable while it runs (a desktop at 90 C, a
-# box that starts swapping). So the default leaves room:
+# peaking around 2 GB of RAM each on modern architectures. The default scales
+# smoothly from 32 GB desktops to 512 GB build servers by bounding both CPU
+# headroom and physical memory:
 #
-#   jobs    = min((cores - 2) / ptxas threads, memory / per-unit, MAX_JOBS)
-#   threads = ASTRAI_PTXAS_THREADS
+#   reserve_cores = max(2, cores / 8)
+#   thread_budget = max(1, cores - reserve_cores)
+#   usable_mem_mb = max(total_mem_mb - 8192, total_mem_mb / 2)
+#   jobs          = min(thread_budget / base_threads, usable_mem_mb / 2048, MAX_JOBS)
+#   threads       = clamp(thread_budget / jobs, 2, 4)
 #
-# On a 24-core / 32 GB box that is 8 processes x 2 ptxas threads = 16 of 24
-# threads, with two cores always free.
+# On a 24-core / 32 GB desktop that yields 10 processes x 2 threads = 20 of 24
+# (leaving ~12 GB RAM and 4 threads for desktop responsiveness). On a 128-core /
+# 512 GB server it yields 32 processes x 3 threads = 96 of 128 so all CUDA
+# translation units start immediately without queueing.
 #
-# ASTRAI_FULL_SPEED=ON (or BUILD_FULL_SPEED=1) turns that around: one process per
-# core, one ptxas thread each, no job pool and no reservation. Use it on a build
-# server or when nobody needs the desktop, not on a laptop someone is typing on.
+# Set BUILD_PARALLEL (or CMAKE_BUILD_PARALLEL_LEVEL) to override the job count.
 include(ProcessorCount)
 ProcessorCount(_astrai_cpus)
+if(NOT _astrai_cpus OR _astrai_cpus LESS 1)
+    set(_astrai_cpus 4)
+endif()
 
 cmake_host_system_information(RESULT _astrai_mem_mb QUERY TOTAL_PHYSICAL_MEMORY)
 
-if(DEFINED ENV{BUILD_FULL_SPEED} AND NOT "$ENV{BUILD_FULL_SPEED}" STREQUAL "")
-    if("$ENV{BUILD_FULL_SPEED}" MATCHES "^(1|[Oo][Nn]|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss])$")
-        set(_astrai_full_speed_default ON)
-    else()
-        set(_astrai_full_speed_default OFF)
-    endif()
-else()
-    set(_astrai_full_speed_default OFF)
-endif()
-
-option(ASTRAI_FULL_SPEED
-    "Use every core and reserve nothing for the desktop" ${_astrai_full_speed_default})
-set(ASTRAI_MAX_JOBS 8 CACHE STRING
+set(ASTRAI_MAX_JOBS 32 CACHE STRING
     "Upper bound on concurrent compile processes (0 = no bound)")
-set(ASTRAI_CUDA_UNIT_MEMORY_MB 1536 CACHE STRING
+set(ASTRAI_CUDA_UNIT_MEMORY_MB 2048 CACHE STRING
     "Memory a CUDA translation unit is assumed to need, in MB")
 
-# One process per core saturates the machine on its own, so the thread count per
-# process drops to one unless the caller asks otherwise. The conservative mode
-# keeps two threads per process, which is what fits the cores it does not use.
-if(ASTRAI_FULL_SPEED)
-    set(_astrai_threads_default 1)
-else()
-    set(_astrai_threads_default 2)
+math(EXPR _astrai_reserve_cores "${_astrai_cpus} / 8")
+if(_astrai_reserve_cores LESS 2)
+    set(_astrai_reserve_cores 2)
 endif()
-set(ASTRAI_PTXAS_THREADS ${_astrai_threads_default} CACHE STRING
-    "ptxas worker threads per compile (0 = let nvcc decide)")
-
-if(ASTRAI_FULL_SPEED)
-    set(_astrai_default "${_astrai_cpus}")
-    set(_astrai_cpu_bound "${_astrai_cpus}")
-    set(_astrai_mem_bound "${_astrai_cpus}")
-    set(_astrai_mode "full speed")
+set(_astrai_mode "reserving ${_astrai_reserve_cores} cores")
+math(EXPR _astrai_thread_budget "${_astrai_cpus} - ${_astrai_reserve_cores}")
+if(_astrai_thread_budget LESS 1)
+    set(_astrai_thread_budget 1)
+endif()
+# Reserve up to 8 GB (at most half of RAM) so desktops stay responsive.
+math(EXPR _astrai_mem_minus_reserve "${_astrai_mem_mb} - 8192")
+math(EXPR _astrai_mem_half "${_astrai_mem_mb} / 2")
+if(_astrai_mem_minus_reserve GREATER _astrai_mem_half)
+    set(_astrai_usable_mem_mb "${_astrai_mem_minus_reserve}")
 else()
-    set(_astrai_mode "reserving 2 cores")
-    math(EXPR _astrai_cpu_threads "${_astrai_cpus} - 2")
-    if(_astrai_cpu_threads LESS 1)
-        set(_astrai_cpu_threads 1)
-    endif()
-    # Two cores stay free for the desktop, and each process's ptxas threads come
-    # out of that budget, so the process count follows from the thread budget
-    # rather than the other way round.
-    if(ASTRAI_PTXAS_THREADS GREATER 0)
-        math(EXPR _astrai_cpu_bound "${_astrai_cpu_threads} / ${ASTRAI_PTXAS_THREADS}")
-    else()
-        set(_astrai_cpu_bound "${_astrai_cpu_threads}")
-    endif()
-    if(_astrai_cpu_bound LESS 1)
-        set(_astrai_cpu_bound 1)
-    endif()
-    math(EXPR _astrai_mem_bound "${_astrai_mem_mb} / ${ASTRAI_CUDA_UNIT_MEMORY_MB}")
+    set(_astrai_usable_mem_mb "${_astrai_mem_half}")
+endif()
+set(_astrai_base_threads 2)
+
+if(DEFINED ASTRAI_PTXAS_THREADS AND ASTRAI_PTXAS_THREADS GREATER 0)
+    set(_astrai_div_threads "${ASTRAI_PTXAS_THREADS}")
+else()
+    set(_astrai_div_threads "${_astrai_base_threads}")
+endif()
+
+math(EXPR _astrai_cpu_bound "${_astrai_thread_budget} / ${_astrai_div_threads}")
+if(_astrai_cpu_bound LESS 1)
+    set(_astrai_cpu_bound 1)
+endif()
+
+set(_astrai_default "${_astrai_cpu_bound}")
+if(_astrai_mem_mb GREATER 0 AND ASTRAI_CUDA_UNIT_MEMORY_MB GREATER 0)
+    math(EXPR _astrai_mem_bound "${_astrai_usable_mem_mb} / ${ASTRAI_CUDA_UNIT_MEMORY_MB}")
     if(_astrai_mem_bound LESS 1)
         set(_astrai_mem_bound 1)
     endif()
-
-    set(_astrai_default "${_astrai_cpu_bound}")
     if(_astrai_mem_bound LESS _astrai_default)
         set(_astrai_default "${_astrai_mem_bound}")
     endif()
-    if(ASTRAI_MAX_JOBS GREATER 0 AND _astrai_default GREATER ASTRAI_MAX_JOBS)
-        set(_astrai_default "${ASTRAI_MAX_JOBS}")
-    endif()
+endif()
+if(ASTRAI_MAX_JOBS GREATER 0 AND _astrai_default GREATER ASTRAI_MAX_JOBS)
+    set(_astrai_default "${ASTRAI_MAX_JOBS}")
 endif()
 
 # An explicit job count still wins: the CI sets BUILD_PARALLEL because a
@@ -119,6 +110,18 @@ if(_astrai_parallel STREQUAL "")
 endif()
 
 set(ASTRAI_JOBS "${_astrai_parallel}" CACHE STRING "Concurrent compile processes")
+
+# Give spare cores within the thread budget to nvcc --threads (capped at 4),
+# while keeping a floor of 2 (or 1 when an explicit BUILD_PARALLEL exceeds budget/2).
+math(EXPR _astrai_threads_default "${_astrai_thread_budget} / ${ASTRAI_JOBS}")
+if(_astrai_threads_default LESS _astrai_base_threads)
+    set(_astrai_threads_default "${_astrai_base_threads}")
+endif()
+if(_astrai_threads_default GREATER 4)
+    set(_astrai_threads_default 4)
+endif()
+set(ASTRAI_PTXAS_THREADS ${_astrai_threads_default} CACHE STRING
+    "ptxas worker threads per compile (0 = let nvcc decide)")
 
 math(EXPR _astrai_thread_demand "${ASTRAI_JOBS} * ${ASTRAI_PTXAS_THREADS}")
 message(STATUS

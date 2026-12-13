@@ -168,14 +168,19 @@ unusable while it builds (a desktop pinned at 90 C, a machine that starts
 swapping).
 
 ```
-jobs = min((cores - 2) / ASTRAI_PTXAS_THREADS, memory / 1.5 GB, ASTRAI_MAX_JOBS)
+reserve_cores = max(2, cores // 8)
+thread_budget = max(1, cores - reserve_cores)
+usable_mem    = max(memory - 8 GB, memory // 2)
+jobs          = min(thread_budget // 2, usable_mem // 2 GB, ASTRAI_MAX_JOBS)
+ptxas_threads = clamp(thread_budget // jobs, 2, 4)
 ```
 
-Two cores stay free, the process count follows from the per-process thread count,
-and memory caps both. Overrides, in priority order:
+CPU headroom and physical memory cap concurrency together (`ASTRAI_MAX_JOBS`
+defaults to `32`, `ASTRAI_CUDA_UNIT_MEMORY_MB` defaults to `2048`). Overrides,
+in priority order:
 
 ```
-BUILD_PARALLEL / CMAKE_BUILD_PARALLEL_LEVEL (env)  ->  BUILD_FULL_SPEED  ->  formula
+BUILD_PARALLEL / CMAKE_BUILD_PARALLEL_LEVEL (env)  ->  formula
 ```
 
 `setup.py` resolves that once, exports it, and lets `cmake --build` use it, so the
@@ -183,33 +188,14 @@ configure step and the build step cannot disagree.
 
 | Machine | jobs | ptxas threads | thread demand |
 | --- | --- | --- | --- |
-| 24 cores / 32 GB, default | 8 | 2 | 16 of 24 |
 | 8 cores / 16 GB, default | 3 | 2 | 6 of 8 |
-| 24 cores, `BUILD_FULL_SPEED=1` | 24 | 1 | 24 of 24 |
+| 16 cores / 32 GB, default | 7 | 2 | 14 of 16 |
+| 24 cores / 32 GB, default | 10 | 2 | 20 of 24 |
+| 128 cores / 512 GB, default | 32 | 3 | 96 of 128 |
 | CI runner, `BUILD_PARALLEL=2` | 2 | 2 | 4 |
 
-CUDA compiles are additionally gated by a job pool of the same size, which is
-what keeps the limit even when the job count comes from outside: `cmake --build -j
-32` on a desktop still compiles at most `ASTRAI_JOBS` units at a time. A release
-build compiles the same sources once per architecture, and that is where an
-unpooled `-j 32` turns into swapping.
-
-### Full speed
-
-```bash
-BUILD_FULL_SPEED=1 python setup.py build_ext --inplace   # or -DASTRAI_FULL_SPEED=ON
-```
-
-The opt-in for a build server, or for a desktop nobody is typing on. It drops
-every reservation at once: one compile process per core, one ptxas thread each,
-no `ASTRAI_MAX_JOBS` cap and **no job pool** — so an explicit `-j` on top of it is
-honoured rather than clamped. The thread demand equals the core count, which is
-what "full speed" should mean: every core busy, nothing oversubscribed.
-
-That is the difference between the two modes in one line. The default is sized
-so the machine stays usable (24 cores → 16 threads); full speed is sized so the
-build finishes soonest (24 cores → 24 threads). On a laptop that means louder
-fans and a hot chassis; on a server it means nothing at all.
+CUDA compiles are additionally gated by a Ninja job pool of size `ASTRAI_JOBS`
+(`BUILD_PARALLEL` raises both the build parallelism and the pool together).
 
 Compiled `_C_*` libraries live directly in `astrai/extension/` (`.so` on Linux,
 `.pyd` on Windows). Each library registers its operators directly into

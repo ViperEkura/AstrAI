@@ -292,6 +292,29 @@ def _choice(operation: str, selected) -> Optional[Tuple[bool, str, int]]:
     return None
 
 
+def _normalize_input(matrix: Tensor, eps: float, backend: str) -> Tuple[Tensor, bool]:
+    use_cuda = (
+        backend == "auto"
+        and matrix.is_cuda
+        and not matrix.requires_grad
+        and not torch.are_deterministic_algorithms_enabled()
+        and plan.cuda_enabled()
+        and cuda.is_available()
+    )
+    if use_cuda:
+        x = cuda.normalize(matrix, eps)
+        tall = x.size(-2) > x.size(-1)
+        return (x.transpose(-2, -1) if tall else x), tall
+    x = matrix.bfloat16()
+    tall = x.size(-2) > x.size(-1)
+    if tall:
+        x = x.transpose(-2, -1)
+    x.div_(
+        (x.norm() if x.ndim == 2 else x.norm(dim=(-2, -1), keepdim=True)).clamp(min=eps)
+    )
+    return x, tall
+
+
 def newton_schulz(
     matrix: Tensor,
     coefficients: Tuple[float, float, float],
@@ -306,33 +329,49 @@ def newton_schulz(
     if backend not in ("torch", "auto"):
         raise ValueError("backend must be torch or auto")
     a, b, c = coefficients
-    use_cuda_norm = (
-        backend == "auto"
-        and matrix.is_cuda
-        and matrix.dtype in (torch.bfloat16, torch.float32)
-        and matrix.is_contiguous()
-        and matrix.data_ptr() % 16 == 0
-        and (matrix.size(-2) * matrix.size(-1)) % 8 == 0
-        and not matrix.requires_grad
-        and not torch.are_deterministic_algorithms_enabled()
-        and plan.cuda_enabled()
-        and cuda.is_available()
-    )
-    if use_cuda_norm:
-        x = cuda.normalize(matrix, eps)
-        tall = x.size(-2) > x.size(-1)
-        if tall:
-            x = x.transpose(-2, -1)
-    else:
-        x = matrix.bfloat16()
-        tall = x.size(-2) > x.size(-1)
-        if tall:
-            x = x.transpose(-2, -1)
-        x.div_(
-            (x.norm() if x.ndim == 2 else x.norm(dim=(-2, -1), keepdim=True)).clamp(
-                min=eps
-            )
+
+    # Single-launch fused small-M path (Pass 0 normalize + all steps, zero cuBLAS).
+    if backend == "auto" and plan.uses_fused_small_m(matrix, steps):
+        m = matrix.size(-2)
+        gram = torch.empty(
+            (*matrix.shape[:-2], m, m), dtype=torch.bfloat16, device=matrix.device
         )
+        polynomial = torch.empty_like(gram)
+        work = torch.empty(matrix.shape, dtype=torch.bfloat16, device=matrix.device)
+        spare = (
+            torch.empty_like(work)
+            if (steps > 1 or matrix.dtype != torch.bfloat16)
+            else work
+        )
+        first_gram = select("syrk", work, gram)
+        polynomial_op = select("syrk", gram, polynomial, addend=gram, alpha=c, beta=b)
+        update_op = select("symm", polynomial, work, spare, addend=work, beta=a)
+        choices = (
+            _choice("syrk", first_gram),
+            _choice("syrk", first_gram),
+            _choice("syrk", polynomial_op),
+            _choice("symm", update_op),
+            _choice("symm", update_op),
+            _choice("symm", update_op),
+        )
+        if all(choice is not None for choice in choices) and choices[0][0]:
+            return cuda.iterate(
+                matrix,
+                gram,
+                polynomial,
+                work,
+                spare,
+                None,
+                steps,
+                a,
+                b,
+                c,
+                choices,
+                fused=True,
+                norm_eps=eps,
+            )
+
+    x, tall = _normalize_input(matrix, eps, backend)
     if steps == 0:
         return x.transpose(-2, -1) if tall else x
     gram = torch.empty(

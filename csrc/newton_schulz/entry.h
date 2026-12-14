@@ -24,7 +24,9 @@ torch::Tensor iterate(torch::Tensor x,
                       float a,
                       float b,
                       float c,
-                      std::vector<Choice> choices);
+                      std::vector<Choice> choices,
+                      bool fused = false,
+                      float norm_eps = -1.0f);
 
 torch::Tensor normalize(torch::Tensor x, float eps);
 
@@ -89,27 +91,28 @@ void launch_ns_normalize(const void* src,
                          bool src_is_fp32,
                          cudaStream_t stream);
 
-void launch_ns_fused_small_m(const void* x_in,
+void launch_ns_fused_small_m(const void* src,
+                             void* x_bf16,
                              void* work,
                              void* spare,
                              void* gram,
                              void* poly,
                              float* tri_part,
-                             int* tile_cnt,
-                             int* bar_cnt,
-                             int* bar_gen,
+                             int* sync,
                              int batch,
                              int m,
                              int n,
                              int steps,
                              int sk1,
+                             float norm_eps,
                              float a,
                              float b,
                              float c,
                              int ctas_per_batch,
+                             bool src_is_fp32,
                              cudaStream_t stream);
 
 int ns_device_sms();
-int ns_fused_small_m_max_concurrent_ctas();
+int ns_fused_small_m_max_concurrent_ctas(bool src_is_fp32);
 
 } // namespace astrai::newton_schulz::symmetric

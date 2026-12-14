@@ -131,6 +131,30 @@ def cuda_enabled() -> bool:
     return _store.heuristic or bool(_store.plans)
 
 
+def uses_fused_small_m(matrix: Tensor, steps: int) -> bool:
+    """Return whether default automatic planning selects the single-launch small-M kernel."""
+    return (
+        _store.heuristic
+        and not _store.plans
+        and steps > 0
+        and matrix.ndim in (2, 3)
+        and matrix.is_cuda
+        and matrix.dtype in (torch.bfloat16, torch.float32)
+        and matrix.is_contiguous()
+        and matrix.data_ptr() % 16 == 0
+        and matrix.size(-2) <= matrix.size(-1)
+        and 64 <= matrix.size(-2) <= 512
+        and matrix.size(-2) % 64 == 0
+        and matrix.size(-1) % 64 == 0
+        and (matrix.ndim == 2 or 1 <= matrix.size(0) <= 65535)
+        and _capability(matrix.device)[0] >= 8
+        and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+        and not torch.are_deterministic_algorithms_enabled()
+        and not matrix.requires_grad
+        and is_available()
+    )
+
+
 def layout(x: Tensor) -> Optional[str]:
     """Recognize dense BLAS layouts without materializing a transpose."""
     if x.ndim not in (2, 3):
@@ -183,6 +207,10 @@ def _heuristic_decision(
     addend: bool,
     device: int,
 ) -> Plan:
+    # Stage 3 (SYMM) is an asymmetric output GEMM where cuBLAS saturates Tensor Cores;
+    # keep default heuristic on torch unless an explicit override/backend selects CUDA.
+    if operation == "symm":
+        return Plan()
     metadata = heuristic_plan(
         operation, rows, cols, batch_size, input_layout, output_layout, addend, device
     )

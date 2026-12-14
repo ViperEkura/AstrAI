@@ -94,12 +94,40 @@ __global__ void __launch_bounds__(Policy<Tile, RankK, ColumnInput, ColumnOutput>
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int row0 = (warp / Traits::kWarpsN) * Traits::kWarpM + lane / 4;
     const int col0 = (warp % Traits::kWarpsN) * Traits::kWarpN + (lane % 4) * 2;
+    const bool add_row_vec = RankK && addend && (stride1 == 1) && ((stride0 & 1) == 0) &&
+                             ((reinterpret_cast<uintptr_t>(addend) & 3) == 0);
 #pragma unroll
     for (int mt = 0; mt < Traits::kMt; ++mt) {
 #pragma unroll
         for (int nt = 0; nt < Traits::kNt; ++nt) {
             const int r0 = row0 + mt * 16, c0 = col0 + nt * 8;
             auto& cell = *acc(mt, nt);
+            if constexpr (RankK) {
+                if (add_row_vec) {
+                    const int64_t gr0 = block.x * Traits::kBlockM + r0;
+                    const int64_t gc0 = block.y * Traits::kBlockN + c0;
+                    if (gr0 < p.m && gc0 + 1 < p.n) {
+                        const float2 a0 = __bfloat1622float2(
+                            *reinterpret_cast<const __nv_bfloat162*>(addend + gr0 * stride0 + gc0));
+                        cell[0] = fmaf(beta, a0.x, alpha * cell[0]);
+                        cell[1] = fmaf(beta, a0.y, alpha * cell[1]);
+                    } else {
+                        cell[0] *= alpha;
+                        cell[1] *= alpha;
+                    }
+                    if (gr0 + 8 < p.m && gc0 + 1 < p.n) {
+                        const float2 a1 = __bfloat1622float2(
+                            *reinterpret_cast<const __nv_bfloat162*>(
+                                addend + (gr0 + 8) * stride0 + gc0));
+                        cell[2] = fmaf(beta, a1.x, alpha * cell[2]);
+                        cell[3] = fmaf(beta, a1.y, alpha * cell[3]);
+                    } else {
+                        cell[2] *= alpha;
+                        cell[3] *= alpha;
+                    }
+                    continue;
+                }
+            }
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int r = r0 + (e / 2) * 8, c = c0 + e % 2;
@@ -496,36 +524,46 @@ void launch_ns_normalize(const void* src,
     }
 }
 
-void launch_ns_fused_small_m(const void* x_in,
+void launch_ns_fused_small_m(const void* src,
+                             void* x_bf16,
                              void* work,
                              void* spare,
                              void* gram,
                              void* poly,
                              float* tri_part,
-                             int* tile_cnt,
-                             int* bar_cnt,
-                             int* bar_gen,
+                             int* sync,
                              int batch,
                              int m,
                              int n,
                              int steps,
                              int sk1,
+                             float norm_eps,
                              float a,
                              float b,
                              float c,
                              int ctas_per_batch,
+                             bool src_is_fp32,
                              cudaStream_t stream) {
     const dim3 grid(ctas_per_batch, batch);
-    detail::ns_fused_small_m_kernel<64, 32><<<grid, 128, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x_in), static_cast<__nv_bfloat16*>(work),
-        static_cast<__nv_bfloat16*>(spare), static_cast<__nv_bfloat16*>(gram),
-        static_cast<__nv_bfloat16*>(poly), tri_part, tile_cnt, bar_cnt, bar_gen, m, n, steps, sk1,
-        a, b, c);
+    auto* xb = static_cast<__nv_bfloat16*>(x_bf16);
+    auto* wb = static_cast<__nv_bfloat16*>(work);
+    auto* sb = static_cast<__nv_bfloat16*>(spare);
+    auto* gb = static_cast<__nv_bfloat16*>(gram);
+    auto* pb = static_cast<__nv_bfloat16*>(poly);
+    if (src_is_fp32) {
+        detail::ns_fused_small_m_kernel<64, 64, float><<<grid, 128, 0, stream>>>(
+            static_cast<const float*>(src), xb, wb, sb, gb, pb, tri_part, sync, m, n, steps, sk1,
+            norm_eps, a, b, c);
+    } else {
+        detail::ns_fused_small_m_kernel<64, 64, __nv_bfloat16><<<grid, 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(src), xb, wb, sb, gb, pb, tri_part, sync, m, n, steps,
+            sk1, norm_eps, a, b, c);
+    }
 }
 
 int ns_device_sms() { return at::cuda::getCurrentDeviceProperties()->multiProcessorCount; }
 
-int ns_fused_small_m_max_concurrent_ctas() {
+template <typename SrcT> int query_fused_small_m_max_ctas() {
     int dev = 0;
     C10_CUDA_CHECK(cudaGetDevice(&dev));
     if (dev >= 0 && dev < 64) {
@@ -534,15 +572,20 @@ int ns_fused_small_m_max_concurrent_ctas() {
         if (prev > 0) return prev;
         int per_sm = 0;
         C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &per_sm, detail::ns_fused_small_m_kernel<64, 32>, 128, 0));
+            &per_sm, detail::ns_fused_small_m_kernel<64, 64, SrcT>, 128, 0));
         const int total = per_sm * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
         cached[dev].store(total, std::memory_order_relaxed);
         return total;
     }
     int per_sm = 0;
     C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &per_sm, detail::ns_fused_small_m_kernel<64, 32>, 128, 0));
+        &per_sm, detail::ns_fused_small_m_kernel<64, 64, SrcT>, 128, 0));
     return per_sm * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+}
+
+int ns_fused_small_m_max_concurrent_ctas(bool src_is_fp32) {
+    return src_is_fp32 ? query_fused_small_m_max_ctas<float>()
+                       : query_fused_small_m_max_ctas<__nv_bfloat16>();
 }
 
 } // namespace astrai::newton_schulz::symmetric

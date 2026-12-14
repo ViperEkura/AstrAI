@@ -170,9 +170,9 @@ def test_native_iteration_matches_python_dispatch(monkeypatch, batch_size):
     called = []
     native_iterate = module.cuda.iterate
 
-    def traced(*args):
+    def traced(*args, **kwargs):
         called.append(True)
-        return native_iterate(*args)
+        return native_iterate(*args, **kwargs)
 
     monkeypatch.setattr(module.cuda, "iterate", traced)
     fused_input = source.clone()
@@ -188,6 +188,28 @@ def test_native_iteration_matches_python_dispatch(monkeypatch, batch_size):
     difference = (fused.float() - reference.float()).abs()
     assert difference.max().item() <= 0.005
     assert (difference.norm() / reference.float().norm()).item() <= 0.01
+
+
+@pytest.mark.cuda
+def test_default_symm_plan_is_torch_and_override_is_respected():
+    x = torch.randn((1536, 1536), device="cuda", dtype=torch.bfloat16)
+    assert plan.probe("syrk", x).backend == "cuda"
+    assert plan.probe("symm", x).backend == "torch"
+    cc = sum(a * b for a, b in zip(torch.cuda.get_device_capability(), (10, 1)))
+    row = dict(
+        operation="symm",
+        cc=cc,
+        rows=1536,
+        cols=1536,
+        addend=True,
+        backend="cuda",
+        tile="128x128x32_W32x32_S2",
+    )
+    with plan.override([row], heuristic=True):
+        assert plan.probe("symm", x, addend=True).backend == "cuda"
+        assert not plan.uses_fused_small_m(
+            torch.randn((256, 1536), device="cuda", dtype=torch.bfloat16), 5
+        )
 
 
 @pytest.mark.cuda

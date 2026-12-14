@@ -15,7 +15,9 @@ torch::Tensor ns_iterate_op(torch::Tensor x,
                             double c,
                             std::vector<int64_t> choice_trans,
                             std::vector<std::string> choice_tiles,
-                            std::vector<int64_t> choice_rasters) {
+                            std::vector<int64_t> choice_rasters,
+                            bool fused,
+                            double norm_eps) {
     TORCH_CHECK(choice_trans.size() == choice_tiles.size() &&
                     choice_trans.size() == choice_rasters.size(),
                 "Newton-Schulz choice arrays must have matching lengths");
@@ -27,7 +29,8 @@ torch::Tensor ns_iterate_op(torch::Tensor x,
     }
     return astrai::newton_schulz::iterate(
         x, gram, polynomial, work, spare, final_buf, static_cast<int>(steps), static_cast<float>(a),
-        static_cast<float>(b), static_cast<float>(c), std::move(choices));
+        static_cast<float>(b), static_cast<float>(c), std::move(choices), fused,
+        static_cast<float>(norm_eps));
 }
 
 void ns_syrk_out_op(torch::Tensor x,
@@ -79,9 +82,10 @@ torch::Tensor ns_normalize_op(torch::Tensor x, double eps) {
 
 TORCH_LIBRARY_FRAGMENT(astrai, m) {
     m.def("ns_normalize(Tensor(a!) x, float eps=1e-7) -> Tensor");
-    m.def("ns_iterate(Tensor x, Tensor(a!) gram, Tensor(b!) polynomial, Tensor(c!) work, "
+    m.def("ns_iterate(Tensor(f!) x, Tensor(a!) gram, Tensor(b!) polynomial, Tensor(c!) work, "
           "Tensor(d!) spare, Tensor(e!)? final_buf, int steps, float a, float b, float c, "
-          "int[] choice_trans, str[] choice_tiles, int[] choice_rasters) -> Tensor");
+          "int[] choice_trans, str[] choice_tiles, int[] choice_rasters, "
+          "bool fused=False, float norm_eps=-1.0) -> Tensor");
     m.def("ns_syrk_out(Tensor x, Tensor(a!) output, Tensor? addend=None, float alpha=1.0, "
           "float beta=0.0, str tile=\"64x64x32_W16x32_S2\") -> ()");
     m.def("ns_symm_out(Tensor symmetric, Tensor x, Tensor(a!) output, Tensor? addend=None, "

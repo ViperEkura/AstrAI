@@ -22,15 +22,18 @@ call:
 - **Normalization (`ns_normalize`)**: deterministic two-pass `uint4`/`float4`
   Frobenius norm + scale (BF16 in-place or FP32→BF16, zero `atomicAdd`, zero
   memset needed for CUDA Graph replay).
-- **Small matrices (`M <= 512`, row-major)**: single-launch persistent kernel
-  running all iterations with lock-free per-batch barriers, tile-atomic Split-K
-  on Stage 1, and direct coalesced Stage 2/3 to eliminate launch overhead.
-- **Medium/large matrices (`M >= 1024`)**: vectorized `uint4` symmetric-mirror
-  triangular SYRK kernels for Stage 1 (`X @ X.T`) and Stage 2 (`b * A + c * A^2`),
-  paired with cuBLAS (`at::addmm_out` / `at::baddbmm_out`) for Stage 3
-  (`a * X + B @ X`) where dense GEMM achieves peak throughput. Column-major
-  views from tall inputs are kept column-major whenever column-major SYRK is
-  CUDA-capable to avoid extra layout-transition copies.
+- **Small matrices (`M <= 512`, row-major, default automatic plan)**:
+  single-launch persistent `BK=64` kernel fusing Pass 0 normalization and all
+  iterations with lock-free per-batch barriers, aliased 32 KB shared memory,
+  tile-atomic Split-K on Stage 1, and direct coalesced Stage 2/3 (zero cuBLAS).
+- **Medium/large matrices**: `plan` is the single dispatch source of truth —
+  default automatic planning selects vectorized `uint4` symmetric-mirror
+  triangular SYRK kernels for Stage 1 (`X @ X.T`) and Stage 2
+  (`b * A + c * A^2`), and `torch` (cuBLAS `addmm`/`baddbmm`) for Stage 3
+  (`a * X + B @ X`). `ns_iterate` strictly obeys the planned choices (including
+  any explicit `plan.override` for SYMM). Column-major views from tall inputs
+  stay column-major whenever column-major SYRK is CUDA-capable to avoid extra
+  layout-transition copies.
 External operator overrides retain the Python iteration fallback.
 
 The NS backend resolves the three [symmetric operations](symmetric.md) once

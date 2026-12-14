@@ -169,8 +169,11 @@ def iterate(
     b: float,
     c: float,
     choices: Tuple[Tuple[bool, str, int], ...],
+    *,
+    fused: bool = False,
+    norm_eps: float = -1.0,
 ) -> Tensor:
-    """Launch the selected SYRK and SYMM stages of an NS recurrence."""
+    """Launch the selected SYRK and SYMM stages (or fused small-M path) of an NS recurrence."""
     trans = [1 if item[0] else 0 for item in choices]
     tile_names = [item[1] for item in choices]
     rasters = [int(item[2]) for item in choices]
@@ -188,4 +191,6 @@ def iterate(
         trans,
         tile_names,
         rasters,
+        fused,
+        float(norm_eps),
     )

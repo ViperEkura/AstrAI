@@ -4,15 +4,17 @@
  *   1. ns_sumsq_kernel + ns_scale_kernel: deterministic vectorized uint4/float4
  *      Frobenius normalization (BF16 in-place & FP32 -> BF16, zero atomicAdd,
  *      zero memset required for CUDA Graph replay).
- *   2. ns_fused_small_m_kernel: single-launch persistent multi-iteration NS
- *      for M <= 512 using lock-free per-batch barriers + tile-atomic Split-K
- *      on Stage 1 + zero-overhead direct Stage 2 & Stage 3.
+ *   2. ns_fused_small_m_kernel<64, 64, SrcT>: single-launch persistent
+ *      multi-iteration NS for M <= 512 with optional fused Pass 0 normalization,
+ *      aliased 32 KB SMEM (3 CTAs/SM), lock-free per-batch barriers, tile-atomic
+ *      Split-K on Stage 1, and direct coalesced Stage 2/3.
  */
 
 #include <cmath>
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <type_traits>
 
 #include <datatype/element.cuh>
 #include <memory/pipeline.cuh>
@@ -191,9 +193,9 @@ __global__ void ns_scale_kernel(const SrcT* __restrict__ src,
 }
 
 /* ============================================================================
- * 2. Single-Launch Fused Persistent Small-M Newton-Schulz (M <= 512, all steps)
- *    Lock-free per-batch barrier + tile-atomic Split-K on S1 (sk1) +
- *    zero-Split-K direct S2 (sk2=1) + coalesced uint4 S3.
+ * 2. Single-Launch Fused Persistent Small-M Newton-Schulz (M <= 512, BK = 64)
+ *    Optional Pass 0 fused normalize + lock-free per-batch barriers + aliased
+ *    32 KB SMEM + tile-atomic Split-K on S1 + direct S2/S3.
  * ============================================================================ */
 DEVICE_FORCEINLINE void batch_barrier(int* bar_cnt, int* bar_gen, int ctas, int& gen) {
     __syncthreads();
@@ -221,60 +223,157 @@ DEVICE_FORCEINLINE void batch_barrier(int* bar_cnt, int* bar_gen, int ctas, int&
     __syncthreads();
 }
 
-template <int BM, int BK>
-__global__ void ns_fused_small_m_kernel(const __nv_bfloat16* __restrict__ X_in,
+template <int BM, int BK, typename SrcT>
+__global__ void ns_fused_small_m_kernel(const SrcT* __restrict__ Src,
+                                        __nv_bfloat16* __restrict__ X_bf16,
                                         __nv_bfloat16* __restrict__ Work,
                                         __nv_bfloat16* __restrict__ Spare,
                                         __nv_bfloat16* __restrict__ G,
                                         __nv_bfloat16* __restrict__ P,
                                         float* __restrict__ TriPart,
-                                        int* __restrict__ TileCnt,
-                                        int* __restrict__ BarCnt,
-                                        int* __restrict__ BarGen,
+                                        int* __restrict__ Sync,
                                         int M,
                                         int N,
                                         int steps,
                                         int sk1,
+                                        float norm_eps,
                                         float a,
                                         float b,
                                         float c) {
+    static_assert(BM == 64 && BK == 64);
     constexpr int kWarpsM = 2, kWarpsN = 2, kThreads = 128;
     constexpr int kWM = BM / kWarpsM; // 32
     constexpr int kWN = BM / kWarpsN; // 32
     constexpr int kMt = kWM / 16;     // 2
     constexpr int kNt = kWN / 8;      // 4
-    constexpr int kKSegs = BK / 16;   // 2 (BK=32)
+    constexpr int kKSegs = BK / 16;   // 4 (BK=64)
 
     const int cta = static_cast<int>(blockIdx.x);
     const int n_ctas = static_cast<int>(gridDim.x);
     const int batch = static_cast<int>(blockIdx.y);
+    const int n_batches = static_cast<int>(gridDim.y);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31;
     const int wm = warp / kWarpsN, wn = warp % kWarpsN;
 
     const int tiles_m = M / BM, tiles_n = N / BM;
     const int tri_tiles = tiles_m * (tiles_m + 1) / 2;
+    const int64_t mn = static_cast<int64_t>(M) * N;
 
-    const __nv_bfloat16* x_cur = X_in + static_cast<int64_t>(batch) * M * N;
-    __nv_bfloat16* w_buf = Work + static_cast<int64_t>(batch) * M * N;
-    __nv_bfloat16* s_buf = Spare + static_cast<int64_t>(batch) * M * N;
+    __nv_bfloat16* xb = X_bf16 + static_cast<int64_t>(batch) * mn;
+    __nv_bfloat16* w_buf = Work + static_cast<int64_t>(batch) * mn;
+    __nv_bfloat16* s_buf = Spare + static_cast<int64_t>(batch) * mn;
     __nv_bfloat16* Gb = G + static_cast<int64_t>(batch) * M * M;
     __nv_bfloat16* Pb = P + static_cast<int64_t>(batch) * M * M;
 
     float* part_b = TriPart + static_cast<int64_t>(batch) * sk1 * tri_tiles * BM * BM;
-    int* tcnt_b = TileCnt + static_cast<int64_t>(batch) * tri_tiles;
-    int* bcnt = BarCnt + batch;
-    int* bgen = BarGen + batch;
+    int* tcnt_b = Sync + static_cast<int64_t>(batch) * tri_tiles;
+    int* bcnt = Sync + static_cast<int64_t>(n_batches) * tri_tiles + batch;
+    int* bgen = bcnt + n_batches;
     int gen = 0;
     if (tid == 0) {
         asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(gen) : "l"(bgen) : "memory");
     }
 
-    __shared__ alignas(16) __nv_bfloat16 sA[2 * BM * BK];
-    __shared__ alignas(16) __nv_bfloat16 sB[2 * BM * BK];
-    __shared__ alignas(16) float sF[BM * BM];
+    // Aliased 32 KB SMEM (3 CTAs/SM): sF aliases sA [0..16KB), sO aliases sB [16..24KB).
+    __shared__ union {
+        struct {
+            alignas(16) __nv_bfloat16 sA[2 * BM * BK];
+            alignas(16) __nv_bfloat16 sB[2 * BM * BK];
+        } ab;
+        struct {
+            alignas(16) float sF[BM * BM];
+            alignas(16) __nv_bfloat16 sO[BM * BM];
+        } ep;
+    } smem;
     __shared__ int sIsLast;
+    __shared__ float sWarpNorm[4];
 
+    // Optional fused Pass 0: deterministic vectorized Frobenius normalize (L2-hot handoff!)
+    if (norm_eps >= 0.0f) {
+        const SrcT* sb = Src + static_cast<int64_t>(batch) * mn;
+        float s = 0.0f;
+        if constexpr (std::is_same_v<SrcT, __nv_bfloat16>) {
+            const uint4* s8 = reinterpret_cast<const uint4*>(sb);
+            const int64_t n8 = mn >> 3;
+            for (int64_t i = static_cast<int64_t>(cta) * kThreads + tid; i < n8;
+                 i += static_cast<int64_t>(n_ctas) * kThreads) {
+                const uint4 v = s8[i];
+                const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f = __bfloat1622float2(p2[j]);
+                    s = fmaf(f.x, f.x, fmaf(f.y, f.y, s));
+                }
+            }
+        } else {
+            const float4* s4 = reinterpret_cast<const float4*>(sb);
+            const int64_t n4 = mn >> 2;
+            for (int64_t i = static_cast<int64_t>(cta) * kThreads + tid; i < n4;
+                 i += static_cast<int64_t>(n_ctas) * kThreads) {
+                const float4 v = s4[i];
+                const float x0 = __bfloat162float(__float2bfloat16_rn(v.x));
+                const float x1 = __bfloat162float(__float2bfloat16_rn(v.y));
+                const float x2 = __bfloat162float(__float2bfloat16_rn(v.z));
+                const float x3 = __bfloat162float(__float2bfloat16_rn(v.w));
+                s = fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, fmaf(x3, x3, s))));
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+        if (lane == 0) sWarpNorm[warp] = s;
+        __syncthreads();
+        if (tid == 0) {
+            part_b[cta] = sWarpNorm[0] + sWarpNorm[1] + sWarpNorm[2] + sWarpNorm[3];
+        }
+        batch_barrier(bcnt, bgen, n_ctas, gen);
+        if (tid < 32) {
+            float acc = 0.0f;
+            for (int i = tid; i < n_ctas; i += 32) acc += part_b[i];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+            if (tid == 0) {
+                sWarpNorm[0] = __bfloat162float(__float2bfloat16_rn(fmaxf(sqrtf(acc), norm_eps)));
+            }
+        }
+        __syncthreads();
+        const float denom = sWarpNorm[0];
+        uint4* d8 = reinterpret_cast<uint4*>(xb);
+        const int64_t n8 = mn >> 3;
+        for (int64_t i = static_cast<int64_t>(cta) * kThreads + tid; i < n8;
+             i += static_cast<int64_t>(n_ctas) * kThreads) {
+            uint4 out_v;
+            __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_v);
+            if constexpr (std::is_same_v<SrcT, __nv_bfloat16>) {
+                const uint4 in_v = reinterpret_cast<const uint4*>(sb)[i];
+                const __nv_bfloat162* ip = reinterpret_cast<const __nv_bfloat162*>(&in_v);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f = __bfloat1622float2(ip[j]);
+                    op[j] = __float22bfloat162_rn(make_float2(f.x / denom, f.y / denom));
+                }
+            } else {
+                const float4* s4 = reinterpret_cast<const float4*>(sb) + (i << 1);
+                const float4 v0 = s4[0], v1 = s4[1];
+                const float f0 = __bfloat162float(__float2bfloat16_rn(v0.x)) / denom;
+                const float f1 = __bfloat162float(__float2bfloat16_rn(v0.y)) / denom;
+                const float f2 = __bfloat162float(__float2bfloat16_rn(v0.z)) / denom;
+                const float f3 = __bfloat162float(__float2bfloat16_rn(v0.w)) / denom;
+                const float f4 = __bfloat162float(__float2bfloat16_rn(v1.x)) / denom;
+                const float f5 = __bfloat162float(__float2bfloat16_rn(v1.y)) / denom;
+                const float f6 = __bfloat162float(__float2bfloat16_rn(v1.z)) / denom;
+                const float f7 = __bfloat162float(__float2bfloat16_rn(v1.w)) / denom;
+                op[0] = __float22bfloat162_rn(make_float2(f0, f1));
+                op[1] = __float22bfloat162_rn(make_float2(f2, f3));
+                op[2] = __float22bfloat162_rn(make_float2(f4, f5));
+                op[3] = __float22bfloat162_rn(make_float2(f6, f7));
+            }
+            d8[i] = out_v;
+        }
+        batch_barrier(bcnt, bgen, n_ctas, gen);
+    }
+
+    const __nv_bfloat16* x_cur = xb;
     const int a_row_lane = wm * kWM + (lane & 15);
     const int b_row_lane = wn * kWN + (lane & 7) + ((lane >> 4) << 3);
     const int r_base = wm * kWM + (lane >> 2);
@@ -306,7 +405,7 @@ __global__ void ns_fused_small_m_kernel(const __nv_bfloat16* __restrict__ X_in,
 
             auto load_k = [&](int kt, int stg) {
                 const int k0 = kt * BK;
-                __nv_bfloat16* dA = sA + stg * BM * BK;
+                __nv_bfloat16* dA = smem.ab.sA + stg * BM * BK;
                 const __nv_bfloat16* gA = src + static_cast<int64_t>(bx * BM) * Kdim + k0;
 #pragma unroll
                 for (int i = tid * 8; i < BM * BK; i += kThreads * 8) {
@@ -315,7 +414,7 @@ __global__ void ns_fused_small_m_kernel(const __nv_bfloat16* __restrict__ X_in,
                                          gA + static_cast<int64_t>(r) * Kdim + col);
                 }
                 if (!is_diag) {
-                    __nv_bfloat16* dB = sB + stg * BM * BK;
+                    __nv_bfloat16* dB = smem.ab.sB + stg * BM * BK;
                     const __nv_bfloat16* gB = src + static_cast<int64_t>(by * BM) * Kdim + k0;
 #pragma unroll
                     for (int i = tid * 8; i < BM * BK; i += kThreads * 8) {
@@ -338,8 +437,8 @@ __global__ void ns_fused_small_m_kernel(const __nv_bfloat16* __restrict__ X_in,
                         astrai::cp_async_wait_group<0>();
                     }
                     __syncthreads();
-                    const __nv_bfloat16* cA = sA + (st & 1) * BM * BK;
-                    const __nv_bfloat16* cB = is_diag ? cA : (sB + (st & 1) * BM * BK);
+                    const __nv_bfloat16* cA = smem.ab.sA + (st & 1) * BM * BK;
+                    const __nv_bfloat16* cB = is_diag ? cA : (smem.ab.sB + (st & 1) * BM * BK);
 #pragma unroll
                     for (int ks = 0; ks < kKSegs; ++ks) {
                         unsigned fa[kMt][4];
@@ -373,16 +472,15 @@ __global__ void ns_fused_small_m_kernel(const __nv_bfloat16* __restrict__ X_in,
 #pragma unroll
                 for (int n = 0; n < kNt; ++n) {
                     const int c0 = c_base + n * 8;
-                    sF[r0 * BM + c0] = acc[m][n][0];
-                    sF[r0 * BM + c0 + 1] = acc[m][n][1];
-                    sF[(r0 + 8) * BM + c0] = acc[m][n][2];
-                    sF[(r0 + 8) * BM + c0 + 1] = acc[m][n][3];
+                    smem.ep.sF[r0 * BM + c0] = acc[m][n][0];
+                    smem.ep.sF[r0 * BM + c0 + 1] = acc[m][n][1];
+                    smem.ep.sF[(r0 + 8) * BM + c0] = acc[m][n][2];
+                    smem.ep.sF[(r0 + 8) * BM + c0 + 1] = acc[m][n][3];
                 }
             }
             __syncthreads();
 
             if (sk == 1) {
-                __nv_bfloat16* sO = reinterpret_cast<__nv_bfloat16*>(sA);
 #pragma unroll
                 for (int i = tid * 8; i < BM * BM; i += kThreads * 8) {
                     const int r = i / BM, col = i - r * BM;
@@ -394,21 +492,22 @@ __global__ void ns_fused_small_m_kernel(const __nv_bfloat16* __restrict__ X_in,
 #pragma unroll
                         for (int j = 0; j < 8; ++j)
                             res[j] = __float2bfloat16_rn(
-                                fmaf(beta_s, __bfloat162float(ae[j]), alpha_s * sF[i + j]));
+                                fmaf(beta_s, __bfloat162float(ae[j]), alpha_s * smem.ep.sF[i + j]));
                     } else {
 #pragma unroll
-                        for (int j = 0; j < 8; ++j) res[j] = __float2bfloat16_rn(alpha_s * sF[i + j]);
+                        for (int j = 0; j < 8; ++j)
+                            res[j] = __float2bfloat16_rn(alpha_s * smem.ep.sF[i + j]);
                     }
-                    *reinterpret_cast<uint4*>(sO + r * BM + Swz<BM>::col(col, r)) =
+                    *reinterpret_cast<uint4*>(smem.ep.sO + r * BM + Swz<BM>::col(col, r)) =
                         *reinterpret_cast<const uint4*>(res);
                 }
                 __syncthreads();
-                store_symmetric_tile_u4<BM, kThreads>(dst, sO, M, bx, by, is_diag, tid);
+                store_symmetric_tile_u4<BM, kThreads>(dst, smem.ep.sO, M, bx, by, is_diag, tid);
                 __syncthreads();
             } else {
                 float* pbase = part_b + static_cast<int64_t>(t_id) * BM * BM;
                 float4* dp = reinterpret_cast<float4*>(pbase + s_id * sstride);
-                const float4* sp = reinterpret_cast<const float4*>(sF);
+                const float4* sp = reinterpret_cast<const float4*>(smem.ep.sF);
 #pragma unroll
                 for (int i = tid; i < (BM * BM) / 4; i += kThreads) dp[i] = sp[i];
                 __syncthreads();
@@ -424,7 +523,6 @@ __global__ void ns_fused_small_m_kernel(const __nv_bfloat16* __restrict__ X_in,
                 }
                 __syncthreads();
                 if (sIsLast) {
-                    __nv_bfloat16* sO = reinterpret_cast<__nv_bfloat16*>(sA);
 #pragma unroll
                     for (int i = tid * 8; i < BM * BM; i += kThreads * 8) {
                         const int r = i / BM, col = i - r * BM;
@@ -452,11 +550,11 @@ __global__ void ns_fused_small_m_kernel(const __nv_bfloat16* __restrict__ X_in,
                             for (int j = 0; j < 8; ++j)
                                 res[j] = __float2bfloat16_rn(alpha_s * vals[j]);
                         }
-                        *reinterpret_cast<uint4*>(sO + r * BM + Swz<BM>::col(col, r)) =
+                        *reinterpret_cast<uint4*>(smem.ep.sO + r * BM + Swz<BM>::col(col, r)) =
                             *reinterpret_cast<const uint4*>(res);
                     }
                     __syncthreads();
-                    store_symmetric_tile_u4<BM, kThreads>(dst, sO, M, bx, by, is_diag, tid);
+                    store_symmetric_tile_u4<BM, kThreads>(dst, smem.ep.sO, M, bx, by, is_diag, tid);
                     __syncthreads();
                 }
             }
@@ -467,7 +565,7 @@ __global__ void ns_fused_small_m_kernel(const __nv_bfloat16* __restrict__ X_in,
     for (int iter = 0; iter < steps; ++iter) {
         // Stage 1: G = X @ X^T (Split-K = sk1)
         run_syrk_stage(x_cur, nullptr, Gb, N, sk1, 1.0f, 0.0f);
-        // Stage 2: P = c * G @ G + b * G (direct sk=1: M <= 512 has <= 16 K-steps)
+        // Stage 2: P = c * G @ G + b * G (direct sk=1: M <= 512 has <= 8 K-steps)
         run_syrk_stage(Gb, Gb, Pb, M, 1, c, b);
         // Stage 3: X_next = P @ X + a * X
         __nv_bfloat16* x_nxt = (iter & 1) == 0 ? w_buf : s_buf;
@@ -486,8 +584,8 @@ __global__ void ns_fused_small_m_kernel(const __nv_bfloat16* __restrict__ X_in,
 
             auto load_px = [&](int kt, int stg) {
                 const int k0 = kt * BK;
-                __nv_bfloat16* dA = sA + stg * BM * BK;
-                __nv_bfloat16* dB = sB + stg * BK * BM;
+                __nv_bfloat16* dA = smem.ab.sA + stg * BM * BK;
+                __nv_bfloat16* dB = smem.ab.sB + stg * BK * BM;
                 const __nv_bfloat16* gA = Pb + static_cast<int64_t>(bx * BM) * M + k0;
                 const __nv_bfloat16* gB = x_cur + static_cast<int64_t>(k0) * N + by * BM;
 #pragma unroll
@@ -514,8 +612,8 @@ __global__ void ns_fused_small_m_kernel(const __nv_bfloat16* __restrict__ X_in,
                     astrai::cp_async_wait_group<0>();
                 }
                 __syncthreads();
-                const __nv_bfloat16* cA = sA + (st & 1) * BM * BK;
-                const __nv_bfloat16* cB = sB + (st & 1) * BK * BM;
+                const __nv_bfloat16* cA = smem.ab.sA + (st & 1) * BM * BK;
+                const __nv_bfloat16* cB = smem.ab.sB + (st & 1) * BK * BM;
 #pragma unroll
                 for (int ks = 0; ks < kKSegs; ++ks) {
                     unsigned fa[kMt][4];
@@ -548,10 +646,10 @@ __global__ void ns_fused_small_m_kernel(const __nv_bfloat16* __restrict__ X_in,
 #pragma unroll
                 for (int n = 0; n < kNt; ++n) {
                     const int c0 = c_base + n * 8;
-                    sF[r0 * BM + c0] = acc[m][n][0];
-                    sF[r0 * BM + c0 + 1] = acc[m][n][1];
-                    sF[(r0 + 8) * BM + c0] = acc[m][n][2];
-                    sF[(r0 + 8) * BM + c0 + 1] = acc[m][n][3];
+                    smem.ep.sF[r0 * BM + c0] = acc[m][n][0];
+                    smem.ep.sF[r0 * BM + c0 + 1] = acc[m][n][1];
+                    smem.ep.sF[(r0 + 8) * BM + c0] = acc[m][n][2];
+                    smem.ep.sF[(r0 + 8) * BM + c0 + 1] = acc[m][n][3];
                 }
             }
             __syncthreads();
@@ -565,7 +663,7 @@ __global__ void ns_fused_small_m_kernel(const __nv_bfloat16* __restrict__ X_in,
                 __nv_bfloat16 res[8];
 #pragma unroll
                 for (int j = 0; j < 8; ++j)
-                    res[j] = __float2bfloat16_rn(fmaf(a, __bfloat162float(xe[j]), sF[i + j]));
+                    res[j] = __float2bfloat16_rn(fmaf(a, __bfloat162float(xe[j]), smem.ep.sF[i + j]));
                 *reinterpret_cast<uint4*>(x_nxt + static_cast<int64_t>(gr) * N + gc) =
                     *reinterpret_cast<const uint4*>(res);
             }

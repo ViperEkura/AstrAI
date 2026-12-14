@@ -113,12 +113,11 @@ per row on the row's lane leader and broadcast via `__shfl_sync`.
 ## Native launch dispatch
 
 Pure-CUDA instantiation translation units under `csrc/attention/instantiations/`
-are split by mode just like MLA: `attn_dense_{bf16,fp16}.cu`,
-`attn_varlen_{bf16,fp16}.cu`, `attn_kvcache_hdim{32,64,128,256}_{bf16,fp16}.cu`,
-and `kv_append.cu`. Host `.cpp` entries (`attention.cpp`, `varlen.cpp`, `cache.cpp`)
-validate tensors, pack `AttentionParams`, and dispatch through `entry.h` directly
-into the mode-specific `*_inst` entry points declared in
-`api/native/attention_launch.h`.
+are split by `(head_dim, dtype)` (`attn_hdim{32,64,128,256}_{bf16,fp16}.cu`,
+each instantiating dense, varlen, and kvcache together) plus `kv_append.cu`.
+Host `.cpp` entries (`attention.cpp`, `varlen.cpp`, `cache.cpp`) validate
+tensors, pack `AttentionParams`, and dispatch through `entry.h` directly into
+the mode-specific `*_inst` entry points declared in `api/native/attention_launch.h`.
 
 For non-SplitKV causal dense/varlen prefill (`q_blocks <= 65535`), the launcher
 flips the grid to `(grid_batch * kv_head, q_blocks, 1)` so longest query tiles

@@ -54,18 +54,14 @@ if(_build_attention)
         attention/instantiations/mla_prefill_fp16.cu
         attention/instantiations/mla_bwd_bf16.cu
         attention/instantiations/mla_bwd_fp16.cu
-        attention/instantiations/attn_dense_bf16.cu
-        attention/instantiations/attn_dense_fp16.cu
-        attention/instantiations/attn_varlen_bf16.cu
-        attention/instantiations/attn_varlen_fp16.cu
-        attention/instantiations/attn_kvcache_hdim32_bf16.cu
-        attention/instantiations/attn_kvcache_hdim32_fp16.cu
-        attention/instantiations/attn_kvcache_hdim64_bf16.cu
-        attention/instantiations/attn_kvcache_hdim64_fp16.cu
-        attention/instantiations/attn_kvcache_hdim128_bf16.cu
-        attention/instantiations/attn_kvcache_hdim128_fp16.cu
-        attention/instantiations/attn_kvcache_hdim256_bf16.cu
-        attention/instantiations/attn_kvcache_hdim256_fp16.cu)
+        attention/instantiations/attn_hdim32_bf16.cu
+        attention/instantiations/attn_hdim32_fp16.cu
+        attention/instantiations/attn_hdim64_bf16.cu
+        attention/instantiations/attn_hdim64_fp16.cu
+        attention/instantiations/attn_hdim128_bf16.cu
+        attention/instantiations/attn_hdim128_fp16.cu
+        attention/instantiations/attn_hdim256_bf16.cu
+        attention/instantiations/attn_hdim256_fp16.cu)
 endif()
 
 astrai_kernel_enabled(rotary_emb _build_rotary_emb)

@@ -90,7 +90,6 @@ astrai_kernel_enabled(gated_deltanet _build_gated_deltanet)
 if(_build_gated_deltanet)
     astrai_kernel_module(gated_deltanet
         gated_deltanet/gated_deltanet_fwd.cu
-        gated_deltanet/gated_deltanet_step.cu
         gated_deltanet/gated_deltanet_bwd.cu
         gated_deltanet/bindings.cpp)
 endif()

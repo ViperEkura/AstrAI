@@ -302,7 +302,7 @@ context is strict when unsupported. `ASTR_OPS` and `set_op(...)` are soft
 process defaults.
 
 The families are named `attention`, `gdn`, `mla`, `rotary`, `swiglu`, `syrk` and
-`symm` (with sub-ops such as `gdn_chunk`/`gdn_step` and `mla_attention`/`mla_varlen`/`mla_kvcache`).
+`symm` (with sub-ops such as `gdn_chunk` and `mla_attention`/`mla_varlen`/`mla_kvcache`).
 Each `OpDispatcher` subclass auto-registers its `operation` and optional `family`
 name in `runtime/context.py` via `__init_subclass__`.
 `tests/extension/test_families.py` pins that.

@@ -9,7 +9,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from astrai.extension.gated_deltanet.chunk import _to_heads_fp32, gdn_fwd, l2norm
+from astrai.extension.gated_deltanet.chunk import (
+    _to_heads_fp32,
+    gdn_fwd,
+    l2norm,
+)
 from astrai.extension.runtime import is_available
 from astrai.model.components.attention import GDN
 
@@ -73,8 +77,6 @@ def test_prep_kernel_matches_the_torch_preparation(cuda_device):
     assert v_hat.shape == v_ref.shape and torch.equal(v_hat, v_ref)
     assert torch.equal(beta_hat, beta_ref)
     torch.testing.assert_close(g_hat, g_ref, atol=1e-5, rtol=1e-4)
-    # bf16 output, so the tolerance is one output ULP: the norm's summation order
-    # differs between the reduction tree and torch's, which flips the last bit.
     torch.testing.assert_close(q_hat, q_ref, atol=4e-3, rtol=4e-2)
     torch.testing.assert_close(k_hat, k_ref, atol=4e-3, rtol=4e-2)
 

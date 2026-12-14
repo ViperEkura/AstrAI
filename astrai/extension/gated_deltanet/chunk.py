@@ -46,7 +46,7 @@ def gdn_fwd(
     eps: float = 1e-6,
     chunk: int = 64,
 ):
-    """Normalize, transpose and gate-scan in one pass."""
+    """Normalize, transpose and gate-scan in one pass (the forward's preparation)."""
     for name, tensor in (("q", q), ("k", k), ("v", v)):
         if tensor.stride(1) != 1:
             raise ValueError(
@@ -63,6 +63,11 @@ _cuda_prepare = gdn_fwd
 
 #: Tokens per chunk for the training/prefill operator; the kernels use 64.
 DEFAULT_CHUNK_SIZE = 64
+
+#: Window the preparation kernel scans the gate in.
+_PREP_CHUNK = 64
+#: Wider window the prepared tensors are refolded into before the body runs.
+_BODY_CHUNK = 128
 
 
 def l2norm(x: Tensor, dim: int = -1, eps: float = 1e-6) -> Tensor:
@@ -87,42 +92,22 @@ def _normalize_and_scale(query: Tensor, key: Tensor) -> Tuple[Tensor, Tensor]:
     return query * (key.shape[-1] ** -0.5), key
 
 
-def chunk_from_prepared(
+def _body_operands(
     query: Tensor,
     key: Tensor,
     value: Tensor,
     g: Tensor,
     beta: Tensor,
-    *,
-    chunk_size: int = DEFAULT_CHUNK_SIZE,
-    initial_state: Optional[Tensor] = None,
-    output_final_state: bool = False,
-    out_dtype: torch.dtype = torch.float32,
-    g_scanned: bool = False,
-) -> Tuple[Tensor, Optional[Tensor]]:
-    """Run the chunked delta rule over head-major float32 inputs.
+    chunk_size: int,
+    g_scanned: bool,
+):
+    """WY/UT transform and the chunk-invariant operands the body consumes.
 
-    ``query``/``key`` must already be L2-normalized and *unscaled*: the
-    ``1/sqrt(K)`` scale is applied here, once, so a kernel that normalizes but
-    does not scale cannot disagree with the reference.
-
-    Args:
-        query/key/value: ``[B, H, T, D]`` float32.
-        g: ``[B, H, T]`` float32 log decay. When ``g_scanned`` it is taken as the
-            chunk-local cumsum already, which is what the preparation kernel
-            returns; it must carry the real token length, the body pads it back.
-        beta: ``[B, H, T]`` float32 write gate.
-        chunk_size: tokens per chunk; any positive divisor gives the same result.
-        initial_state: ``[B, H, K, V]`` float32 state to continue from.
-        output_final_state: also return the state after the last token.
-        out_dtype: dtype of the returned output.
-
-    Returns:
-        ``(output [B, T, H, V] in ``out_dtype``, final_state or None)``.
+    Returns ``(q_gate, attn, k_gate, value, k_cumdecay, g, total)``. Everything is
+    head-major float32 and shaped ``[B, H, C, chunk, *]`` except the gate, which is
+    ``[B, H, C, chunk]``. ``value``/``k_cumdecay`` are the two right-hand sides of
+    the triangular solve, i.e. the chunk's write and its cumulative decay.
     """
-    if chunk_size < 1:
-        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
-
     batch, heads, seq_len, key_dim = key.shape
     value_dim = value.shape[-1]
     query = query * (key_dim**-0.5)
@@ -177,6 +162,58 @@ def chunk_from_prepared(
     )
     value, k_cumdecay = solved.split((value_dim, key_dim), dim=-1)
 
+    # Chunk-invariant operands: the intra-chunk scores and the gate-scaled K/V
+    # terms do not depend on the running state.
+    attn = (query @ key.transpose(-1, -2)) * decay_mask
+    q_gate = query * g.exp().unsqueeze(-1)
+    k_gate = (key * (g[..., -1:] - g).exp().unsqueeze(-1)).transpose(-1, -2)
+    return q_gate, attn, k_gate, value, k_cumdecay, g, total
+
+
+def chunk_from_prepared(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    *,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    initial_state: Optional[Tensor] = None,
+    output_final_state: bool = False,
+    out_dtype: torch.dtype = torch.float32,
+    g_scanned: bool = False,
+) -> Tuple[Tensor, Optional[Tensor]]:
+    """Run the chunked delta rule over head-major float32 inputs.
+
+    ``query``/``key`` must already be L2-normalized and *unscaled*: the
+    ``1/sqrt(K)`` scale is applied here, once, so a kernel that normalizes but
+    does not scale cannot disagree with the reference.
+
+    Args:
+        query/key/value: ``[B, H, T, D]`` float32.
+        g: ``[B, H, T]`` float32 log decay. When ``g_scanned`` it is taken as the
+            chunk-local cumsum already, which is what the preparation kernel
+            returns; it must carry the real token length, the body pads it back.
+        beta: ``[B, H, T]`` float32 write gate.
+        chunk_size: tokens per chunk; any positive divisor gives the same result.
+        initial_state: ``[B, H, K, V]`` float32 state to continue from.
+        output_final_state: also return the state after the last token.
+        out_dtype: dtype of the returned output.
+
+    Returns:
+        ``(output [B, T, H, V] in ``out_dtype``, final_state or None)``.
+    """
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+
+    seq_len = key.shape[2]
+    q_gate, attn, k_gate, value, k_cumdecay, g, total = _body_operands(
+        query, key, value, g, beta, chunk_size, g_scanned
+    )
+    batch, heads, value_dim = value.shape[0], value.shape[1], value.shape[-1]
+    key_dim = k_cumdecay.shape[-1]
+    num_chunks = total // chunk_size
+
     state = (
         torch.zeros(
             batch,
@@ -189,20 +226,11 @@ def chunk_from_prepared(
         if initial_state is None
         else initial_state.to(value)
     )
-    output = torch.zeros_like(value)
+    output = torch.empty_like(value)
     for i in range(num_chunks):
-        q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
-        attn_i = q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]
-        v_new = v_i - k_cumdecay[:, :, i] @ state
-        attn_inter = (q_i * g[:, :, i, :, None].exp()) @ state
-        output[:, :, i] = attn_inter + attn_i @ v_new
-        state = (
-            state * g[:, :, i, -1, None, None].exp()
-            + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(
-                -1, -2
-            )
-            @ v_new
-        )
+        v_new = value[:, :, i] - k_cumdecay[:, :, i] @ state
+        output[:, :, i] = q_gate[:, :, i] @ state + attn[:, :, i] @ v_new
+        state = state * g[:, :, i, -1, None, None].exp() + k_gate[:, :, i] @ v_new
 
     output = output.reshape(batch, heads, total, value_dim)[:, :, :seq_len]
     return _from_heads(output, out_dtype), (state if output_final_state else None)
@@ -248,14 +276,19 @@ def _cuda_chunked(
 ) -> Tuple[Tensor, Optional[Tensor]]:
     """Kernel path: take the kernel's prepared tensors into the same body.
 
-    The kernel returns bf16 for q/k/v and pads the token axis to a multiple of
-    ``chunk``. Both are normalized here: widen to the body's float32 contract and
-    drop the padding, which the body adds back with inert rows. The gate is
-    already the chunk-local cumsum, so it must not be scanned twice.
+    The kernel returns bf16 for q/k/v and the gate scan at the requested width.
+    The body is ~1.5x faster at 128 tokens per chunk (half the serial chunk
+    updates, larger matmuls), so the wide window is requested whenever the
+    sequence allows it.
     """
     seq_len = query.shape[1]
+    width = (
+        _BODY_CHUNK
+        if chunk_size == _PREP_CHUNK and seq_len % _BODY_CHUNK == 0
+        else chunk_size
+    )
     q_hat, k_hat, v_hat, g_hat, beta_hat = _cuda_prepare(
-        query, key, value, g, beta, 1e-6, chunk_size
+        query, key, value, g, beta, 1e-6, width
     )
     trimmed = (
         t.float()[:, :, :seq_len] for t in (q_hat, k_hat, v_hat, g_hat, beta_hat)
@@ -267,7 +300,7 @@ def _cuda_chunked(
         v_hat,
         g_hat,
         beta_hat,
-        chunk_size=chunk_size,
+        chunk_size=width,
         initial_state=initial_state,
         output_final_state=output_final_state,
         out_dtype=query.dtype,
@@ -296,7 +329,10 @@ def _cuda_capable(
         and g.dtype == torch.float32
         and beta.dtype == torch.float32
         and not needs_backward(query, key, value, g, beta, initial_state)
-        and chunk_size == 64
+        and (
+            chunk_size == _PREP_CHUNK
+            or (chunk_size == _BODY_CHUNK and seq % _BODY_CHUNK == 0)
+        )
         and key.shape[-1] == 128
         and query.dim() == 4
         and query.shape == key.shape == value.shape

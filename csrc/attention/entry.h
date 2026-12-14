@@ -13,8 +13,7 @@
 #include <api/native/attention_launch.h>
 #include <api/torch/check.h>
 
-namespace astrai {
-namespace attention {
+namespace astrai::attention {
 
 // Q, mask, and contiguous KV bases use int offsets inside the kernels.
 inline void check_int32_offset(const torch::Tensor& tensor, const char* name, int dimensions) {
@@ -213,7 +212,7 @@ inline void dispatch_attention_varlen(AttentionParams& p, DType dtype, cudaStrea
 
 inline void dispatch_attention_kvcache(
     AttentionParams& p, DType dtype, bool fp8_cache, cudaStream_t stream, SplitAllocHook alloc) {
-    if (fp8_cache || p.cu_seqlens_q || p.q_len != 1) {
+    if (p.cu_seqlens_q || p.q_len != 1) {
         launch_append_kv_op(p, dtype, fp8_cache, stream);
     }
     visit_attention_inst(p.head_dim, dtype, [&](auto hdim, auto dt) {
@@ -222,5 +221,4 @@ inline void dispatch_attention_kvcache(
     });
 }
 
-} // namespace attention
-} // namespace astrai
+} // namespace astrai::attention

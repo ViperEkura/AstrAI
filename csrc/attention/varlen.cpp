@@ -44,8 +44,7 @@ static AttentionParams pack_varlen(const torch::Tensor& q,
     p.cu_seqlens_q = qs.data_ptr<int>();
     p.cu_seqlens_k = ks.data_ptr<int>();
     p.is_causal = causal;
-    p.scale = scale;
-    TORCH_CHECK(std::isfinite(p.scale) && p.scale > 0, "native scale must be positive and finite");
+    p.scale = check_positive_scale(scale, "attention_varlen");
     TORCH_CHECK(p.head_dim == 32 || p.head_dim == 64 || p.head_dim == 128 || p.head_dim == 256,
                 "attention head_dim ", p.head_dim,
                 " has no kernel instantiation (instantiated: 32 64 128 256)");

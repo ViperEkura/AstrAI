@@ -12,8 +12,7 @@
 #include <cuda_runtime.h>
 #include <utils/define.cuh>
 
-namespace astrai {
-namespace attention {
+namespace astrai::attention {
 
 // Flash-attention style running state: rescale-on-max (m, l) pair.
 struct SoftmaxState {
@@ -173,5 +172,4 @@ template <typename Traits> struct AttentionAccumulator {
     }
 };
 
-} // namespace attention
-} // namespace astrai
+} // namespace astrai::attention

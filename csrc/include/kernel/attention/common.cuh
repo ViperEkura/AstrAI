@@ -8,7 +8,11 @@
  */
 
 #include <atomic>
+#include <cfloat>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
 
 #include <api/native/attention.h>
 #include <datatype/element.cuh>
@@ -40,6 +44,28 @@ template <int LeadingDim> struct SharedTileLayout {
         return (((d >> 3) ^ (row & kMask)) << 3) | (d & 7);
     }
 };
+
+/* 16-byte XOR swizzle for 1-byte FP8 shared tiles (conflict-free cp.async<16>, LDS, ldmatrix). */
+template <int LeadingDim> struct SharedFp8Layout {
+    static_assert(LeadingDim >= 32 && (LeadingDim % 16 == 0),
+                  "shared FP8 attention tiles require a multiple-of-16 leading dimension >= 32");
+    static constexpr int kMask = (LeadingDim >= 128) ? 7 : ((LeadingDim >= 64) ? 3 : 1);
+    static DEVICE_FORCEINLINE int offset(int row, int col) {
+        return row * LeadingDim + ((((col >> 4) ^ (row & kMask)) << 4) | (col & 15));
+    }
+};
+
+/* Logical KV partition block width shared by host split sizing and device KVPartition.
+ * Depends solely on (head_dim, length) — never on batch or graph capacity — so CUDA graphs
+ * retain bitwise-identical split boundaries while avoiding o_part bloat at long contexts.
+ */
+HOST_DEVICE_FORCEINLINE int decode_min_block_n(int head_dim) { return head_dim <= 128 ? 64 : 32; }
+
+HOST_DEVICE_FORCEINLINE int decode_block_n(int head_dim, int length) {
+    if (head_dim <= 64) return 64;
+    if (head_dim <= 128) return length < 2048 ? 64 : 128;
+    return 32;
+}
 
 /* Bottom-right causality aligns the last query with the last key. */
 template <bool Causal> struct VisibleKeys {
@@ -223,5 +249,78 @@ DEVICE_FORCEINLINE void resolve_mla_seq_bounds(
         k_start = batch * kv_len;
     }
 }
+
+/* Dispatch runtime GQA head_dim to its compiled template instantiation. */
+template <typename Fn> inline auto with_head_dim(int head_dim, Fn&& fn) {
+    switch (head_dim) {
+    case 32:
+        return fn(std::integral_constant<int, 32>{});
+    case 64:
+        return fn(std::integral_constant<int, 64>{});
+    case 128:
+        return fn(std::integral_constant<int, 128>{});
+    case 256:
+        return fn(std::integral_constant<int, 256>{});
+    }
+    throw std::runtime_error("ASTRAI: attention: head_dim " + std::to_string(head_dim) +
+                             " has no kernel instantiation (instantiated: 32 64 128 256)");
+}
+
+/* Map a packed varlen Q tile index to its owning request via binary search. */
+DEVICE_FORCEINLINE int
+segment_for_tile(const int* offsets, int batch, int group, int tile_size, int tile) {
+    int lo = 0, hi = batch;
+    while (lo + 1 < hi) {
+        const int mid = lo + ((hi - lo) >> 1);
+        if (static_cast<int64_t>(offsets[mid]) * group / tile_size + mid <= tile)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+/* Per-lane row visibility and optional boolean mask predicate for m16n8 score fragments. */
+template <class Layout, bool HasMask> struct RowMask {
+    const bool* mask;
+    int base[2], end[2], cols[2];
+
+    template <bool Causal>
+    DEVICE_FORCEINLINE RowMask(const AttentionParams& p,
+                               int batch,
+                               const int (&heads)[2],
+                               const int (&tokens)[2],
+                               const bool (&valid)[2],
+                               VisibleKeys<Causal> keys,
+                               int lane)
+        : mask(p.mask), cols{Layout::column(lane), Layout::column(lane, 1)} {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            end[r] = valid[r] ? keys.count(tokens[r]) : 0;
+            if constexpr (HasMask) {
+                end[r] = (p.mask_q_size == 1 || tokens[r] < p.mask_q_size)
+                             ? min(end[r], p.mask_k_size)
+                             : 0;
+                base[r] = end[r] ? (batch * p.mask_b_stride + heads[r] * p.mask_h_stride +
+                                    tokens[r] * p.mask_q_stride)
+                                 : 0;
+            } else {
+                base[r] = 0;
+            }
+        }
+    }
+
+    template <int N> DEVICE_FORCEINLINE void apply(float (&scores)[N][4], int kv0) const {
+#pragma unroll
+        for (int n = 0; n < N; ++n) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int key = kv0 + Layout::kN * n + cols[i & 1];
+                const int r = i >> 1;
+                if (key >= end[r] || (HasMask && !mask[base[r] + key])) scores[n][i] = -FLT_MAX;
+            }
+        }
+    }
+};
 
 } // namespace astrai::attention

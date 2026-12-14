@@ -26,8 +26,9 @@ Additionally, optimized `.cuh` variants with tensor-core MMA (Matrix Multiply-Ac
 
 | Variant | File | Optimization |
 |---------|------|--------------|
-| Split-KV MMA decode | `csrc/include/kernel/attention/mainloop.cuh` | Split KV across warps + MMA (sm_80+) |
-| Split-Q MMA prefill | `csrc/include/kernel/attention/mainloop.cuh` | Split Q across warps + MMA (sm_80+) |
+| Split-Q dense MMA forward | `csrc/include/kernel/attention/dense.cuh` | PackGQA + wave-balanced causal grid + swizzled MMA (`sm_80+`) |
+| Split-Q varlen MMA forward | `csrc/include/kernel/attention/varlen.cuh` | Packed THD PackGQA + swizzled MMA (`sm_80+`) |
+| Paged KV-cache decode / multi-query / prefill | `csrc/include/kernel/attention/kvcache.cuh` | Adaptive Split-KV, 1-warp/4-warp PackGQA, swizzled FP8 E4M3 (`sm_80+`) |
 
 ## Kernel index
 

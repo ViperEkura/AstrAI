@@ -8,7 +8,7 @@
 
 #include "test_utils.cuh"
 #include <cstring>
-#include <launcher/attention.cuh>
+#include <kernel/attention/kvcache.cuh>
 #include <vector>
 
 using namespace astrai::attention;
@@ -17,8 +17,16 @@ using namespace astrai::attention;
 using bf16 = astrai::bf16;
 
 static void launch_paged_decode(AttentionParams& p) {
-    auto allocate = [](bool) { return 0; };
-    launch_attention_split_kv<PagedKV<bf16>>(p, 0, allocate);
+    auto allocate = [](bool) {};
+    with_head_dim(p.head_dim, [&](auto dim) {
+        kvcache_detail::launch_paged_decode<decltype(dim)::value, bf16, false>(p, 0, allocate);
+    });
+}
+
+static void launch_paged_varlen(AttentionParams& p) {
+    with_head_dim(p.head_dim, [&](auto dim) {
+        kvcache_detail::launch_paged_prefill<decltype(dim)::value, bf16, true, false>(p, 0);
+    });
 }
 
 /*
@@ -475,7 +483,7 @@ static int run_prefill_test(int B,
 
     AttentionParams p = rig.base_params();
     p.is_causal = causal;
-    launch_attention_split_q<VarlenQSchedule, PagedKV<bf16>>(p, 0);
+    launch_paged_varlen(p);
     cudaDeviceSynchronize();
 
     int fail = rig.check(cfg, ref);
@@ -525,7 +533,7 @@ template <int HEAD_DIM> static int run_prefill_mask_test(int Hq, int Hkv, int q_
     p.mask_b_stride = 0;
     p.mask_h_stride = 0;
     p.mask_q_stride = q_len;
-    launch_attention_split_q<VarlenQSchedule, PagedKV<bf16>>(p, 0);
+    launch_paged_varlen(p);
     cudaDeviceSynchronize();
 
     int fail = rig.check(cfg, ref);
@@ -581,7 +589,7 @@ static void bench_prefill(int B, int Hq, int Hkv, int q_len, int kv_len, int cau
     AttentionParams p = rig.base_params();
     p.is_causal = causal;
 
-    auto launch = [&]() { launch_attention_split_q<VarlenQSchedule, PagedKV<bf16>>(p, 0); };
+    auto launch = [&]() { launch_paged_varlen(p); };
     /*
      * FLOPs = 2 * (QK^T + PV) = 4 * effective_qk_pairs * Hq * D.
      * Non-causal: effective = q_len * kv_len.

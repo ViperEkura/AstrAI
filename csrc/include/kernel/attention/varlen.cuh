@@ -64,7 +64,6 @@ __global__ void varlen_fwd_kernel(const AttentionParams p) {
 
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int col_pair = Layout::column(lane);
     const int warp_begin = packed0 + warp * Traits::BR;
 
     const VisibleKeys<IsCausal> keys{kv_len, q_len};
@@ -121,6 +120,7 @@ __global__ void varlen_fwd_kernel(const AttentionParams p) {
                 typename Traits::ScoreFragment scores;
                 Mma::scores(query, sK + buf * BC * HeadDim, lane, scores);
                 if (ti >= full_tiles) {
+                    const int col_pair = Layout::column(lane);
 #pragma unroll
                     for (int n = 0; n < Traits::NC8; ++n) {
                         const int k0 = kv0 + n * Layout::kN + col_pair;
@@ -138,7 +138,22 @@ __global__ void varlen_fwd_kernel(const AttentionParams p) {
         accum.finish_sum();
     }
 
-    store_output_rows<Traits, true>(p.o_ptr, q_off, q_valid, accum, 1.0f, lane);
+    // Recompute output coordinates after the main loop so q_off/q_valid aren't live across K/V
+    // tiles, keeping D=128 within 168 regs (3 CTAs/SM) with zero register spills.
+    int out_off[2];
+    bool out_valid[2];
+    const int wb = packed0 + (static_cast<int>(threadIdx.x) >> 5) * Traits::BR;
+    const int qs = p.cu_seqlens_q[batch];
+    const int ql = p.cu_seqlens_q[batch + 1] - qs;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int packed = wb + Layout::row(lane, r);
+        const int token = packed / group;
+        const int head = kv_head * group + (packed - token * group);
+        out_valid[r] = token < ql;
+        out_off[r] = out_valid[r] ? ((qs + token) * p.q_l_stride + head * p.q_h_stride) : 0;
+    }
+    store_output_rows<Traits, true>(p.o_ptr, out_off, out_valid, accum, 1.0f, lane);
 }
 
 template <int HeadDim, typename T>

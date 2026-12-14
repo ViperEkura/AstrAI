@@ -524,7 +524,7 @@ __global__ void split_kv_combine_kernel(const AttentionParams p) {
 
 template <typename T, int HeadDim, bool Fp8, bool HasMask, bool FixedSplits>
 __global__ void paged_decode_kernel(const AttentionParams p) {
-    constexpr int kBC = 16;
+    constexpr int kBC = (HeadDim == 32 && !FixedSplits) ? 32 : 16;
     constexpr int kStages = 2;
     using Traits = KernelTraits<HeadDim, kBC, 1, kStages, T>;
     using Mma = AttentionMma<Traits>;
@@ -615,6 +615,353 @@ __global__ void paged_decode_kernel(const AttentionParams p) {
             Mma::values_fp8(scores, bV, lane, accum.output);
         else
             Mma::values(scores, bV, lane, accum.output);
+    };
+
+    if (ntiles >= kStages) {
+#pragma unroll
+        for (int i = 0; i < kStages; ++i)
+            load_tile(first + i, i, prefetch_tokens(first + i));
+
+        for (int it = 0; it < ntiles; ++it) {
+            const int next = it + kStages;
+            const int tokens = next < ntiles ? prefetch_tokens(first + next) : -1;
+            if (it + 1 == ntiles)
+                astrai::cp_async_wait_group<0>();
+            else
+                astrai::cp_async_wait_group<kStages - 1>();
+            __syncwarp();
+            process_tile(it, it & (kStages - 1));
+            __syncwarp();
+            if (next < ntiles) load_tile(first + next, next & (kStages - 1), tokens);
+        }
+    } else {
+        for (int i = 0; i < ntiles; ++i)
+            load_tile(first + i, i, prefetch_tokens(first + i));
+        astrai::cp_async_wait_all();
+        __syncwarp();
+        for (int it = 0; it < ntiles; ++it)
+            process_tile(it, it);
+    }
+
+    if constexpr (!FixedSplits) accum.finish_sum();
+    store_decode_or_split<Traits, false, false>(p, batch, q_head, q_tok, q_off, q_valid, accum,
+                                                lane);
+}
+
+/* 2-warp Split-D paged decode for D=256 BF16/FP16 (zero spills, 34 KB SMEM, bitwise invariant). */
+template <typename T, bool HasMask, bool FixedSplits>
+__global__ void paged_decode_d256_splitd_kernel(const AttentionParams p) {
+    constexpr int kHeadDim = 256;
+    constexpr int kHalfD = 128;
+    constexpr int kBC = 16;
+    constexpr int kStages = 2;
+    using FullTraits = KernelTraits<kHeadDim, kBC, 2, kStages, T>;
+    using HalfTraits = KernelTraits<kHalfD, kBC, 1, kStages, T>;
+    using HalfMma = AttentionMma<HalfTraits>;
+    using Atom = typename HalfTraits::Atom;
+    using Layout = typename HalfTraits::FragmentLayout;
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int d_off = warp * kHalfD;
+
+    const bool flat_z = static_cast<int64_t>(p.batch) * p.kv_head <= 65535;
+    const int pass = flat_z ? static_cast<int>(blockIdx.x) : (static_cast<int>(blockIdx.x) / p.kv_head);
+    const int kv_head = flat_z ? (static_cast<int>(blockIdx.z) % p.kv_head)
+                               : (static_cast<int>(blockIdx.x) % p.kv_head);
+    const int batch = flat_z ? (static_cast<int>(blockIdx.z) / p.kv_head)
+                             : static_cast<int>(blockIdx.z);
+    const int split = static_cast<int>(blockIdx.y);
+
+    constexpr int kMaxG = HalfTraits::BR;
+    const int g_total = p.q_head / p.kv_head;
+    const int g_begin = pass * kMaxG;
+    const int g_count = min(kMaxG, g_total - g_begin);
+    const int q_head0 = kv_head * g_total + g_begin;
+
+    const int seq_len = paged_kv_len(p, batch);
+    const int tiles_total = (seq_len + kBC - 1) / kBC;
+    int chunk;
+    if constexpr (FixedSplits) {
+        chunk = p.kv_split_size / kBC;
+    } else {
+        const auto part = compute_split_plan(p, seq_len);
+        if (split >= part.count) return;
+        chunk = part.template tile_width<kBC>();
+    }
+    const int first = split * chunk;
+    if (first >= tiles_total) return;
+    const int ntiles = min(chunk, tiles_total - first);
+
+    const PageCtx ctx = make_page_ctx<kHeadDim>(p, batch, kv_head);
+    const float scale_log2 = p.scale * LOG2E;
+    const int row_count = g_count <= Layout::kRowGroup ? 1 : 2;
+
+    int q_head[2], q_tok[2], q_off[2];
+    bool q_valid[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int local_head = Layout::row(lane, r);
+        q_head[r] = q_head0 + local_head;
+        q_tok[r] = 0;
+        q_valid[r] = local_head < g_count;
+        q_off[r] = q_valid[r] ? (batch * p.q_l_stride + q_head[r] * p.q_h_stride + d_off) : 0;
+    }
+
+    typename HalfTraits::QueryFragment query;
+    HalfMma::load_query(p.q_ptr, q_off, q_valid, lane, query);
+    const RowMask<Layout, HasMask> mask{p, batch, q_head, q_tok, q_valid,
+                                        VisibleKeys<false>{seq_len, 1}, lane};
+
+    __shared__ alignas(16) T sK[kStages * kBC * kHeadDim];
+    __shared__ alignas(16) T sV[kStages * kBC * kHeadDim];
+    __shared__ alignas(16) float sS[2][HalfTraits::NC8][32][4];
+
+    auto prefetch_tokens = [&](int ti) {
+        const int kc = ti * kBC + lane;
+        return resolve_page_slot(p, ctx, kc, lane < kBC && kc < seq_len);
+    };
+
+    auto load_tile = [&](int ti, int buf, int tokens) {
+        if (ti + 1 < tiles_total) {
+            load_paged_kv_cached<FullTraits, false>(sK, sV, p, ctx, buf, tokens);
+        } else {
+            load_paged_kv_decode_tail<FullTraits, false>(sK, sV, p, ctx, batch, kv_head, ti, buf,
+                                                         seq_len, tokens, pass == 0);
+        }
+    };
+
+    constexpr auto kReduction = FixedSplits ? SumReduction::PerTile : SumReduction::Deferred;
+    AttentionAccumulator<HalfTraits> accum;
+
+    auto process_tile = [&](int it, int buf) {
+        const T* bK = sK + buf * kBC * kHeadDim + d_off;
+        const T* bV = sV + buf * kBC * kHeadDim + d_off;
+        const int kv0 = (first + it) * kBC;
+
+        typename HalfTraits::ScoreFragment partial;
+#pragma unroll
+        for (int n = 0; n < HalfTraits::NC8; n += 2) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                partial[n][i] = partial[n + 1][i] = 0.0f;
+            const int row = n * Atom::Shape::kN + (lane & 7) + (lane >> 4) * Atom::Shape::kN;
+#pragma unroll
+            for (int k = 0; k < HalfTraits::KD; ++k) {
+                unsigned b[4];
+                HalfMma::template load_b_pair<false, kHeadDim, SharedTileLayout<kHeadDim>>(
+                    b, bK, row, k * Atom::Shape::kK + (lane & 8));
+                Atom::fma(partial[n], query[k], b, partial[n]);
+                Atom::fma(partial[n + 1], query[k], b + 2, partial[n + 1]);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sS[warp][n][lane][i] = partial[n][i];
+                sS[warp][n + 1][lane][i] = partial[n + 1][i];
+            }
+        }
+        __syncthreads();
+
+        // Float32 addition is strictly commutative, so both warps obtain bitwise-identical scores.
+        typename HalfTraits::ScoreFragment scores;
+#pragma unroll
+        for (int n = 0; n < HalfTraits::NC8; ++n) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                scores[n][i] = sS[0][n][lane][i] + sS[1][n][lane][i];
+        }
+        if (HasMask || seq_len - kv0 < kBC) mask.apply(scores, kv0);
+        accum.template update_softmax<kReduction>(scores, scale_log2, row_count);
+
+#pragma unroll
+        for (int kt2 = 0; kt2 < HalfTraits::KT2; ++kt2) {
+            unsigned Pa[Atom::kARegs];
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const auto& w = scores[2 * kt2 + n];
+                Pa[2 * n] = ElemTrait<T>::pack2(w[0], w[1]);
+                Pa[2 * n + 1] = ElemTrait<T>::pack2(w[2], w[3]);
+            }
+            const int row = kt2 * Atom::Shape::kK + (lane & 15);
+#pragma unroll
+            for (int n = 0; n < HalfTraits::DN8; n += 2) {
+                unsigned b[4];
+                const int col = (n + (lane >> 4)) * Atom::Shape::kN;
+                HalfMma::template load_b_pair<true, kHeadDim, SharedTileLayout<kHeadDim>>(
+                    b, bV, row, col);
+                Atom::fma(accum.output[n], Pa, b, accum.output[n]);
+                Atom::fma(accum.output[n + 1], Pa, b + 2, accum.output[n + 1]);
+            }
+        }
+    };
+
+    if (ntiles >= kStages) {
+#pragma unroll
+        for (int i = 0; i < kStages; ++i)
+            load_tile(first + i, i, prefetch_tokens(first + i));
+
+        for (int it = 0; it < ntiles; ++it) {
+            const int next = it + kStages;
+            const int tokens = next < ntiles ? prefetch_tokens(first + next) : -1;
+            if (it + 1 == ntiles)
+                astrai::cp_async_wait_group<0>();
+            else
+                astrai::cp_async_wait_group<kStages - 1>();
+            __syncthreads();
+            process_tile(it, it & (kStages - 1));
+            __syncthreads();
+            if (next < ntiles) load_tile(first + next, next & (kStages - 1), tokens);
+        }
+    } else {
+        for (int i = 0; i < ntiles; ++i)
+            load_tile(first + i, i, prefetch_tokens(first + i));
+        astrai::cp_async_wait_all();
+        __syncthreads();
+        for (int it = 0; it < ntiles; ++it) {
+            process_tile(it, it);
+            if (it + 1 < ntiles) __syncthreads();
+        }
+    }
+
+    if constexpr (!FixedSplits) accum.finish_sum();
+    if (!p.o_part) {
+        store_output_rows<HalfTraits, false>(p.o_ptr, q_off, q_valid, accum, p.v_scale, lane);
+    } else {
+        const int column = Layout::column(lane);
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            if (!q_valid[r]) continue;
+            const size_t slot =
+                (static_cast<size_t>(batch) * p.q_head + q_head[r]) * p.split_stride + blockIdx.y;
+            float* output = p.o_part + slot * kHeadDim + d_off;
+#pragma unroll
+            for (int i = 0; i < HalfTraits::DN8; ++i) {
+                *reinterpret_cast<float2*>(output + i * 8 + column) =
+                    make_float2(accum.output[i][2 * r], accum.output[i][2 * r + 1]);
+            }
+            if (warp == 0 && column == 0) {
+                p.ml_part[slot * 2] = accum.rows[r].m;
+                p.ml_part[slot * 2 + 1] = accum.rows[r].l;
+            }
+        }
+    }
+}
+
+/* 1-warp sQ paged decode for D=256 FP8 (zero spills, 24 KB SMEM -> 4 CTAs/SM). */
+template <typename T, bool HasMask, bool FixedSplits>
+__global__ void paged_decode_d256_fp8_sq_kernel(const AttentionParams p) {
+    constexpr int kHeadDim = 256;
+    constexpr int kBC = 16;
+    constexpr int kStages = 2;
+    using Traits = KernelTraits<kHeadDim, kBC, 1, kStages, T>;
+    using Mma = AttentionMma<Traits>;
+    using Layout = typename Traits::FragmentLayout;
+
+    const int lane = static_cast<int>(threadIdx.x);
+    const bool flat_z = static_cast<int64_t>(p.batch) * p.kv_head <= 65535;
+    const int pass = flat_z ? static_cast<int>(blockIdx.x) : (static_cast<int>(blockIdx.x) / p.kv_head);
+    const int kv_head = flat_z ? (static_cast<int>(blockIdx.z) % p.kv_head)
+                               : (static_cast<int>(blockIdx.x) % p.kv_head);
+    const int batch = flat_z ? (static_cast<int>(blockIdx.z) / p.kv_head)
+                             : static_cast<int>(blockIdx.z);
+    const int split = static_cast<int>(blockIdx.y);
+
+    constexpr int kMaxG = Traits::BR;
+    const int g_total = p.q_head / p.kv_head;
+    const int g_begin = pass * kMaxG;
+    const int g_count = min(kMaxG, g_total - g_begin);
+    const int q_head0 = kv_head * g_total + g_begin;
+
+    const int seq_len = paged_kv_len(p, batch);
+    const int tiles_total = (seq_len + kBC - 1) / kBC;
+    int chunk;
+    if constexpr (FixedSplits) {
+        chunk = p.kv_split_size / kBC;
+    } else {
+        const auto part = compute_split_plan(p, seq_len);
+        if (split >= part.count) return;
+        chunk = part.template tile_width<kBC>();
+    }
+    const int first = split * chunk;
+    if (first >= tiles_total) return;
+    const int ntiles = min(chunk, tiles_total - first);
+
+    const PageCtx ctx = make_page_ctx<kHeadDim>(p, batch, kv_head);
+    const float scale_log2 = p.scale * LOG2E;
+    const int row_count = g_count <= Layout::kRowGroup ? 1 : 2;
+
+    int q_head[2], q_tok[2], q_off[2];
+    bool q_valid[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int local_head = Layout::row(lane, r);
+        q_head[r] = q_head0 + local_head;
+        q_tok[r] = 0;
+        q_valid[r] = local_head < g_count;
+        q_off[r] = q_valid[r] ? (batch * p.q_l_stride + q_head[r] * p.q_h_stride) : 0;
+    }
+
+    __shared__ alignas(16) T sQ[kMaxG * kHeadDim];
+    __shared__ alignas(16) uint8_t sK[kStages * kBC * kHeadDim];
+    __shared__ alignas(16) uint8_t sV[kStages * kBC * kHeadDim];
+
+    const T* q_base = static_cast<const T*>(p.q_ptr) + static_cast<int64_t>(batch) * p.q_l_stride;
+    const bool q_aligned = ptr_aligned_16(q_base) && ((p.q_h_stride & 7) == 0);
+    if (q_aligned) {
+#pragma unroll
+        for (int i = lane * Traits::VEC; i < kMaxG * kHeadDim; i += 32 * Traits::VEC) {
+            const int r = i / kHeadDim;
+            const int d = i - r * kHeadDim;
+            const bool valid = r < g_count;
+            const T* src =
+                q_base + (valid ? static_cast<int64_t>(q_head0 + r) * p.q_h_stride : 0) + d;
+            const int off = r * kHeadDim + SharedTileLayout<kHeadDim>::column(d, r);
+            astrai::cp_async<16>(sQ + off, src, valid);
+        }
+        astrai::cp_async_commit_group();
+    } else {
+        const T zero_t = ElemTrait<T>::from_float(0.0f);
+        for (int i = lane * Traits::VEC; i < kMaxG * kHeadDim; i += 32 * Traits::VEC) {
+            const int r = i / kHeadDim;
+            const int d = i - r * kHeadDim;
+            const bool valid = r < g_count;
+            const T* src =
+                q_base + (valid ? static_cast<int64_t>(q_head0 + r) * p.q_h_stride : 0) + d;
+            const int off = r * kHeadDim + SharedTileLayout<kHeadDim>::column(d, r);
+#pragma unroll
+            for (int j = 0; j < Traits::VEC; ++j) sQ[off + j] = valid ? src[j] : zero_t;
+        }
+    }
+
+    const RowMask<Layout, HasMask> mask{p, batch, q_head, q_tok, q_valid,
+                                        VisibleKeys<false>{seq_len, 1}, lane};
+
+    auto prefetch_tokens = [&](int ti) {
+        const int kc = ti * kBC + lane;
+        return resolve_page_slot(p, ctx, kc, lane < kBC && kc < seq_len);
+    };
+
+    auto load_tile = [&](int ti, int buf, int tokens) {
+        if (ti + 1 < tiles_total) {
+            load_paged_kv_cached<Traits, true>(sK, sV, p, ctx, buf, tokens);
+        } else {
+            load_paged_kv_decode_tail<Traits, true>(sK, sV, p, ctx, batch, kv_head, ti, buf,
+                                                    seq_len, tokens, pass == 0);
+        }
+    };
+
+    constexpr auto kReduction = FixedSplits ? SumReduction::PerTile : SumReduction::Deferred;
+    AttentionAccumulator<Traits> accum;
+
+    auto process_tile = [&](int it, int buf) {
+        const uint8_t* bK = sK + buf * kBC * kHeadDim;
+        const uint8_t* bV = sV + buf * kBC * kHeadDim;
+        const int kv0 = (first + it) * kBC;
+        typename Traits::ScoreFragment scores;
+        Mma::scores_fp8_from_smem(sQ, bK, lane, scores);
+        if (HasMask || seq_len - kv0 < kBC) mask.apply(scores, kv0);
+        accum.template update_softmax<kReduction>(scores, scale_log2, row_count);
+        Mma::values_fp8(scores, bV, lane, accum.output);
     };
 
     if (ntiles >= kStages) {
@@ -844,16 +1191,25 @@ inline void launch_paged_decode(AttentionParams& p, cudaStream_t stream, Allocat
             if constexpr (FixedSplits) {
                 p.num_splits = p.kv_len > 0 ? (p.kv_len - 1) / p.kv_split_size + 1 : 1;
             } else {
-                constexpr int kDecodeCtasPerSm = (HeadDim <= 128) ? 4 : 3;
+                constexpr int kDecodeCtasPerSm = (HeadDim == 256 && !Fp8) ? 2 : 4;
                 configure_kv_splits(p, blocks, kDecodeCtasPerSm);
             }
-            const bool direct = p.num_splits == 1 && (FixedSplits || HeadDim <= 128);
+            const bool direct = p.num_splits == 1;
             allocate(direct);
             if (direct) p.o_part = nullptr;
             const bool flat_z = static_cast<int64_t>(p.batch) * p.kv_head <= 65535;
             const dim3 grid(flat_z ? blocks / p.kv_head : blocks, p.num_splits,
                             flat_z ? p.batch * p.kv_head : p.batch);
-            paged_decode_kernel<T, HeadDim, Fp8, HasMask, FixedSplits><<<grid, 32, 0, stream>>>(p);
+            if constexpr (HeadDim == 256 && !Fp8) {
+                paged_decode_d256_splitd_kernel<T, HasMask, FixedSplits>
+                    <<<grid, 64, 0, stream>>>(p);
+            } else if constexpr (HeadDim == 256 && Fp8) {
+                paged_decode_d256_fp8_sq_kernel<T, HasMask, FixedSplits>
+                    <<<grid, 32, 0, stream>>>(p);
+            } else {
+                paged_decode_kernel<T, HeadDim, Fp8, HasMask, FixedSplits>
+                    <<<grid, 32, 0, stream>>>(p);
+            }
             ASTRAI_LAUNCH_CHECK();
             if (!direct) {
                 split_kv_combine_kernel<T, HeadDim, FixedSplits, false>

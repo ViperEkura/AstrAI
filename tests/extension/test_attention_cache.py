@@ -664,13 +664,14 @@ def test_multiquery_cache_matches_token_decode(dtype):
 
 @pytest.mark.cuda
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_decode_bitwise_across_graphs(dtype):
+@pytest.mark.parametrize("dim", [32, 128, 256])
+def test_decode_bitwise_across_graphs(dtype, dim):
     if not is_available("attention") or not torch.cuda.is_available():
         pytest.skip("native CUDA attention required")
 
     torch.manual_seed(91)
     device = "cuda"
-    page_size, heads, kv_heads, dim = 16, 16, 4, 128
+    page_size, heads, kv_heads = 16, 16, 4
     lengths = (1, 64, 65, 2048, 4096, 4097, 8193, 16384)
     pages = max(lengths) // page_size
     k_cache = torch.randn(

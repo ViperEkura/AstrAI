@@ -240,6 +240,36 @@ template <typename Traits> struct AttentionMma {
             }
         }
     }
+
+    static DEVICE_FORCEINLINE void
+    scores_fp8_from_smem(const T* sQ_warp, const uint8_t* keys, int lane, ScoreFragment& scores) {
+        const int a_row = lane & 15;
+        const int group = lane >> 2;
+        const int tid_g = lane & 3;
+#pragma unroll
+        for (int n = 0; n < Traits::NC8; ++n) {
+#pragma unroll
+            for (int c = 0; c < Atom::kCRegs; ++c)
+                scores[n][c] = 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < Traits::KD; ++k) {
+            unsigned a[4];
+            const int a_col = k * Atom::Shape::kK + ((lane >> 4) << 3);
+            astrai::ldmatrix_x4_lane<false>(
+                a, smem_u32(sQ_warp + a_row * Traits::LD +
+                            Traits::SharedLayout::column(a_col, a_row)));
+#pragma unroll
+            for (int n = 0; n < Traits::NC8; ++n) {
+                const int row = n * 8 + group;
+                const uint8_t* row_ptr =
+                    keys + SharedFp8Layout<Traits::LD>::offset(row, k * 16) + tid_g * 2;
+                unsigned b[2] = {cvt_e4m3x2(*reinterpret_cast<const uint16_t*>(row_ptr)),
+                                 cvt_e4m3x2(*reinterpret_cast<const uint16_t*>(row_ptr + 8))};
+                Atom::fma(scores[n], a, b, scores[n]);
+            }
+        }
+    }
 };
 
 /* Store normalized m16n8 output rows (shared by dense, varlen, and direct-output kvcache). */

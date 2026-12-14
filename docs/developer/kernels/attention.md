@@ -121,12 +121,21 @@ the mode-specific `*_inst` entry points declared in `api/native/attention_launch
 
 For non-SplitKV causal dense/varlen prefill (`q_blocks <= 65535`), the launcher
 flips the grid to `(grid_batch * kv_head, q_blocks, 1)` so longest query tiles
-launch together in early waves, minimizing tail-wave imbalance.
+launch together in early waves, minimizing tail-wave imbalance. `varlen_fwd_kernel`
+recomputes output coordinates after the K/V loop so `D = 128` stays within 168
+registers (`3 CTAs/SM`, zero register spills).
 
 In `kvcache.cuh`, single-token decode (`s_q == 1`, both BF16/FP16 and FP8)
 skips the separate `append_kv` launch and fuses single-token persistence into
-the tail tile of `paged_decode_kernel`, while interior tiles (`ti + 1 < tiles_total`)
-run a branchless `load_paged_kv_cached` fast path with `SumReduction::Deferred`.
+the tail tile, while interior tiles (`ti + 1 < tiles_total`) run a branchless
+`load_paged_kv_cached` fast path with `SumReduction::Deferred`. Dimension-tuned
+decode kernels keep all 64 decode instantiations at zero register spills:
+`D <= 128` runs 1-warp `paged_decode_kernel` (`BC = 32` for non-FixedSplits
+`D = 32`, `BC = 16` for `D = 64/128`); `D = 256` BF16/FP16 runs 2-warp Split-D
+`paged_decode_d256_splitd_kernel` (each warp owns 128 dims, exchanging partial
+scores via 34 KB SMEM with bitwise-identical float32 addition); and `D = 256`
+FP8 runs 1-warp `paged_decode_d256_fp8_sq_kernel` (staging Q in 8 KB swizzled
+SMEM + 16 KB 1-byte FP8 KV via `AttentionMma::scores_fp8_from_smem`).
 Regular multi-token queries (`s_q > 1`, both BF16/FP16 and FP8) append via the
 vectorized `append_kv_kernel` (`uint4` for aligned BF16/FP16, 8-elem `cvt_byte` +
 `uint2` for FP8) and route through PackGQA Split-KV (`paged_prefill_kernel` with
@@ -136,7 +145,8 @@ already saturates the GPU.
 
 The split heuristic uses the FlashAttention-2 wave-efficiency rule: select the
 smallest eligible split count within 85% of the best estimated efficiency, up
-to 128, targeting 4 CTAs/SM for 1-warp `D <= 128` decode (3 CTAs/SM for `D = 256`).
+to 128, targeting 4 CTAs/SM for 1-warp decode (`D <= 128` and `D = 256` FP8)
+and 2 CTAs/SM for 2-warp `D = 256` BF16/FP16 Split-D decode.
 The grid reserves slots from the page-table capacity using `decode_min_block_n`.
 Inside a CUDA Graph, each request computes its active partition strictly from
 `(head_dim, live_length)` via `decode_block_n` (`64` for `D <= 64`, `64` for
@@ -173,6 +183,17 @@ L2-flushed single-layer GQA Paged Decode on RTX 5090 (BF16/FP8, CUDA 13.0,
 | `B=1, s_q=4, S=32768, H=32/8, D=128` (BF16) | 288.3 | 102.4 | 2.81× | 1,310.7 |
 | `B=4, s_q=4, S=8192, H=32/8, D=128` (BF16) | 249.9 | 118.8 | 2.10× | 1,130.2 |
 | `B=1, s_q=4, S=32768, H=32/8, D=128` (FP8) | — | 61.4 | — | 1,092.3 |
+
+Follow-up 4-dimension verification on RTX PRO 6000 Blackwell (188 SMs, 1,452.3 GB/s
+DRAM roofline, 256 MB L2 flush, vs `ea7251f`):
+- `D = 256` BF16 Split-D decode (`STACK: 0`): `B=1 S=2048` `22.5 -> 19.5 us` (`1.16×`),
+  `B=1 S=8192` `46.1 -> 36.9 us` (`1.25×`), `B=8 S=8192` `207.9 -> 201.7 us` (`1,331 GB/s`),
+  `B=16 S=4096` `217.1 -> 206.8 us` (`1.05×`).
+- `D = 256` FP8 `sQ` decode (`STACK: 0`): `B=1 S=32768` `62.5 -> 60.4 us` (`1.03×`),
+  `B=8 S=8192` `116.7 -> 114.7 us` (`1,170 GB/s`).
+- `D = 128` causal varlen (`168 regs, 3 CTAs/SM, STACK: 0`): `B=1 S=4096` `453.7 -> 425.2 us`
+  (`1.07×`), `B=1 S=8192` `1,770.6 -> 1,660.8 us` (`1.07×`, beating Torch SDPA `1,675.8 us`).
+- `D = 32` `BC = 32` decode (`STACK: 0`): `B=1 S=32768` `36.9 -> 35.8 us` (`1.03×`).
 
 Historical end-to-end CUDA Graph decode latency of the BF16 2B model on RTX 5090
 (16-token cache pages, 16-token decode tile, up to 128 adaptive splits):

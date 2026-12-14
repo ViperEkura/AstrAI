@@ -11,7 +11,6 @@ from astrai.extension.gated_deltanet.chunk import (
 from astrai.extension.gated_deltanet.step import (
     delta_rule_step,
     gdn_step,
-    gdn_step_dispatcher,
 )
 from astrai.extension.gated_deltanet.varlen import (
     chunk_gated_delta_rule_varlen as gdn_chunk_varlen,
@@ -27,7 +26,6 @@ __all__ = [
     "gdn_dispatcher",
     "gdn_fwd",
     "gdn_step",
-    "gdn_step_dispatcher",
     "l2norm",
     "recurrent_gated_delta_rule",
 ]

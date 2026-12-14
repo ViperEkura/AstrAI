@@ -20,14 +20,6 @@ gated_deltanet_fwd(torch::Tensor q,
                    double eps,
                    int64_t chunk);
 
-std::tuple<torch::Tensor, torch::Tensor> gated_deltanet_step(torch::Tensor q,
-                                                             torch::Tensor k,
-                                                             torch::Tensor v,
-                                                             torch::Tensor g,
-                                                             torch::Tensor beta,
-                                                             torch::Tensor state,
-                                                             double scale);
-
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 gated_deltanet_bwd(torch::Tensor q,
                    torch::Tensor k,

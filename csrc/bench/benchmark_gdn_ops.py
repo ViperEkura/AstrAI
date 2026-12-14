@@ -285,7 +285,7 @@ def benchmark_decode(
             1, 1, geom.q_heads, geom.head_dim, device=device, dtype=dtype
         ).transpose(1, 2)
 
-    def gated_deltanet_step():
+    def gdn_step():
         with torch.no_grad():
             out, _ = gdn.decode_step(token, state)
         return out
@@ -296,7 +296,7 @@ def benchmark_decode(
                 q_step, k_exp.transpose(1, 2), v_exp.transpose(1, 2)
             ).transpose(1, 2)
 
-    operations = {"attn(sdpa)": attn_step, "gated_deltanet_step": gated_deltanet_step}
+    operations = {"attn(sdpa)": attn_step, "gdn_step": gdn_step}
     samples = measure_operations(
         operations, warmup=warmup, iterations=iterations, trials=trials
     )
@@ -314,7 +314,7 @@ def benchmark_decode(
     }
     print(
         f"decode,{geom.name},{context},{result['step']['attn(sdpa)']['median_ms']:.4f},"
-        f"{result['step']['gated_deltanet_step']['median_ms']:.4f},"
+        f"{result['step']['gdn_step']['median_ms']:.4f},"
         f"{result['state_bytes']['gated_deltanet_recurrent']},"
         f"{result['state_bytes']['attn_kv_fp16']}"
     )

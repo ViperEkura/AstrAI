@@ -14,7 +14,7 @@ maps to one family of translation units under `csrc/` (headers live in the `csrc
 | `attention` | `attention/attention.cpp` + `attention/instantiations/*.cu` | Dense attention |
 | `attention_varlen` | `attention/varlen.cpp` + `attention/instantiations/*.cu` | Forward attention over contiguous packed segments |
 | `attention_with_kvcache` | `attention/cache.cpp` + `attention/instantiations/*.cu` | Append K/V and attend over BF16/FP16 or E4M3 FP8 physical pages |
-| `newton_schulz` | `newton_schulz/{bindings,entry}.cpp` + `kernels.cu` | Generic BF16 SYRK/SYMM with measured tile dispatch |
+| `newton_schulz` | `newton_schulz/{bindings,entry}.cpp` + `kernels.cu` | Strategy-routed BF16 Newton-Schulz (fused small-M, RankK SYRK, vectorized normalize) |
 | `rotary_emb` | `rotary_emb/{entry.cpp,kernels.cu}` | Fused rotary forward and input gradient |
 | `swiglu` | `swiglu/{entry.cpp,kernels.cu}` | Fused SwiGLU forward and both input gradients |
 | `cross_entropy` | `cross_entropy/{entry.cpp,kernels.cu}` | Fused cross-entropy, chunked linear cross-entropy, and chunked linear logprobs |
@@ -32,8 +32,7 @@ Additionally, optimized `.cuh` variants with tensor-core MMA (Matrix Multiply-Ac
 
 | Operator | Doc | Kernel module | Python entry |
 |---|---|---|---|
-| SYRK / SYMM | [symmetric.md](symmetric.md) | `csrc/newton_schulz/` | `astrai/extension/newton_schulz/{ops,binding,plan}.py` |
-| Muon Newton-Schulz | [muon_ns.md](muon_ns.md) | SYRK/SYMM or Torch | `astrai/extension/newton_schulz/ops.py` |
+| Muon Newton-Schulz / SYRK | [muon_ns.md](muon_ns.md) | `csrc/newton_schulz/` (headers: `csrc/include/kernel/newton_schulz/`) | `astrai/extension/newton_schulz.py` |
 | Quantize (FP8 / int8) | [quantize.md](quantize.md) | `csrc/quantize/` (bindings + entry; headers: `csrc/include/`) | `astrai/extension/float8/{quantize,autocast,state}.py` (`fp8_autocast`, Module-owned `state.py`) |
 | GEMM / Linear (bf16 · fp8 · w8a16 · w8a8) | [gemm.md](gemm.md) | `csrc/gemm/` (headers: `csrc/include/`) | `astrai/extension/gemm/{binding,plan,autotune}.py` |
 | Attention (decode / paged / split-Q prefill, MMA variants) | [attention.md](attention.md) | `csrc/attention/` (module `attention`; headers: `csrc/include/`) | `astrai/extension/attention/{__init__,cuda,flash,native}.py` |

@@ -33,7 +33,7 @@ from astrai.extension.gemm import (
     tile_vocabulary,
 )
 from astrai.extension.mla import mla_absorb_step, mla_attention
-from astrai.extension.newton_schulz import newton_schulz, symm_out, syrk_out
+from astrai.extension.newton_schulz import newton_schulz, syrk_out
 from astrai.extension.rotary import apply_rotary_emb
 from astrai.extension.runtime import (
     KERNEL_NAMES,
@@ -96,7 +96,6 @@ __all__ = [
     "snapshot_op_selection",
     "state",
     "swiglu",
-    "symm_out",
     "syrk_out",
     "tile_vocabulary",
     "use_op_selection",

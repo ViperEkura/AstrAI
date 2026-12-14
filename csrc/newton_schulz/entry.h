@@ -26,6 +26,8 @@ torch::Tensor iterate(torch::Tensor x,
                       float c,
                       std::vector<Choice> choices);
 
+torch::Tensor normalize(torch::Tensor x, float eps);
+
 } // namespace astrai::newton_schulz
 
 namespace astrai::newton_schulz::symmetric {
@@ -76,5 +78,38 @@ void launch_symmetric(bool rank_k,
                       bool column_input,
                       bool column_output,
                       cudaStream_t stream);
+
+void launch_ns_normalize(const void* src,
+                         void* dst,
+                         float* partial,
+                         int num_partial_blocks,
+                         int batch,
+                         int64_t elems_per_batch,
+                         float eps,
+                         bool src_is_fp32,
+                         cudaStream_t stream);
+
+void launch_ns_fused_small_m(const void* x_in,
+                             void* work,
+                             void* spare,
+                             void* gram,
+                             void* poly,
+                             float* tri_part,
+                             int* tile_cnt,
+                             int* bar_cnt,
+                             int* bar_gen,
+                             int batch,
+                             int m,
+                             int n,
+                             int steps,
+                             int sk1,
+                             float a,
+                             float b,
+                             float c,
+                             int ctas_per_batch,
+                             cudaStream_t stream);
+
+int ns_device_sms();
+int ns_fused_small_m_max_concurrent_ctas();
 
 } // namespace astrai::newton_schulz::symmetric

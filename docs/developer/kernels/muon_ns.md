@@ -13,19 +13,32 @@ The reusable `backend.newton_schulz.newton_schulz` function owns this recurrence
 its scratch buffers and layout selection. It accepts coefficients,
 iteration count and epsilon from the caller. Muon owns momentum, Nesterov,
 weight decay, learning-rate adjustment and parameter routing, then calls NS.
-The native `csrc/newton_schulz/` family contains the SYRK and SYMM kernels
-and a C++ iteration entry point. Python still selects plans and allocates
-scratch; `kernel.newton_schulz.iterate` launches all selected stages in one
-extension call. Each matrix product remains a separate GPU kernel because
-successive iterations depend on fully materialized BF16 results. External
-operator overrides retain the Python iteration fallback.
+The native `csrc/newton_schulz/` family contains the SYRK and SYMM kernels,
+a deterministic vectorized Frobenius normalization op (`ns_normalize`), a
+single-launch persistent small-M recurrence kernel (`M <= 512`), and a hybrid
+C++ iteration entry point (`ns_iterate`). Python still selects plans and
+allocates scratch; `ns_iterate` executes the full recurrence in one extension
+call:
+- **Normalization (`ns_normalize`)**: deterministic two-pass `uint4`/`float4`
+  Frobenius norm + scale (BF16 in-place or FP32→BF16, zero `atomicAdd`, zero
+  memset needed for CUDA Graph replay).
+- **Small matrices (`M <= 512`, row-major)**: single-launch persistent kernel
+  running all iterations with lock-free per-batch barriers, tile-atomic Split-K
+  on Stage 1, and direct coalesced Stage 2/3 to eliminate launch overhead.
+- **Medium/large matrices (`M >= 1024`)**: vectorized `uint4` symmetric-mirror
+  triangular SYRK kernels for Stage 1 (`X @ X.T`) and Stage 2 (`b * A + c * A^2`),
+  paired with cuBLAS (`at::addmm_out` / `at::baddbmm_out`) for Stage 3
+  (`a * X + B @ X`) where dense GEMM achieves peak throughput. Column-major
+  views from tall inputs are kept column-major whenever column-major SYRK is
+  CUDA-capable to avoid extra layout-transition copies.
+External operator overrides retain the Python iteration fallback.
 
 The NS backend resolves the three [symmetric operations](symmetric.md) once
 before its loop, using separate dispatch decisions for the Gram matrix,
 polynomial and final update. Default automatic dispatch uses the native NS
 resource cost model for legal BF16 shapes, layouts and batch sizes. Optional
 user-supplied plan rows override it. Unsupported inputs retain Torch operations.
-Native planning uses actual kernel residency and wave-weighted input,
+Native planning uses actual kernel residency and occupancy-weighted wave input,
 epilogue and local-memory traffic. It counts triangular SYRK blocks and
 partial-tile output traffic; its relative work does not predict absolute
 execution time. It performs no online benchmark. See the

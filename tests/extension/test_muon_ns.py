@@ -51,7 +51,12 @@ def test_syrk_and_polynomial_match_normalized_torch(shape):
 def test_newton_schulz_production_shapes_have_bounded_error(shape, dtype):
     torch.manual_seed(17)
     gradient = torch.randn(shape, device="cuda", dtype=dtype)
-    expected = newton_schulz(gradient.clone(), COEFFICIENTS, 5, 1e-7)
+    saved = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+    try:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+        expected = newton_schulz(gradient.clone(), COEFFICIENTS, 5, 1e-7)
+    finally:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = saved
     actual = newton_schulz(gradient.clone(), COEFFICIENTS, 5, 1e-7, backend="auto")
     difference = (actual.float() - expected.float()).abs()
     assert torch.isfinite(actual).all()
@@ -173,12 +178,71 @@ def test_native_iteration_matches_python_dispatch(monkeypatch, batch_size):
     fused_input = source.clone()
     fused = module.newton_schulz(fused_input, COEFFICIENTS, 5, backend="auto")
     assert called
+    repeat = module.newton_schulz(source.clone(), COEFFICIENTS, 5, backend="auto")
+    assert torch.equal(fused, repeat)
 
     monkeypatch.setattr(module, "_choice", lambda operation, selected: None)
     reference_input = source.clone()
     reference = module.newton_schulz(reference_input, COEFFICIENTS, 5, backend="auto")
     assert torch.equal(fused_input, reference_input)
-    assert torch.equal(fused, reference)
+    difference = (fused.float() - reference.float()).abs()
+    assert difference.max().item() <= 0.005
+    assert (difference.norm() / reference.float().norm()).item() <= 0.01
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("shape", [(256, 1536), (4, 512, 1536)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_normalize_matches_torch_and_graph_replay(shape, dtype):
+    from astrai.extension.newton_schulz.binding import normalize
+
+    torch.manual_seed(61)
+    source = torch.randn(shape, device="cuda", dtype=dtype)
+    expected = source.bfloat16().clone()
+    norm = (
+        expected.norm()
+        if expected.ndim == 2
+        else expected.norm(dim=(-2, -1), keepdim=True)
+    )
+    expected.div_(norm.clamp_min(1e-7))
+    actual_in = source.clone()
+    actual = normalize(actual_in, 1e-7)
+    assert actual.dtype == torch.bfloat16
+    if dtype == torch.bfloat16:
+        assert actual.data_ptr() == actual_in.data_ptr()
+    else:
+        assert torch.equal(actual_in, source)
+    assert torch.equal(actual, expected)
+
+    graph_in = source.clone()
+    normalize(graph_in.clone(), 1e-7)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_out = normalize(graph_in, 1e-7)
+    fresh = torch.randn_like(source)
+    graph_in.copy_(fresh)
+    graph.replay()
+    assert torch.equal(graph_out, normalize(fresh.clone(), 1e-7))
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("shape", [(512, 1536), (8, 256, 1536)])
+def test_fused_small_m_graph_replay_and_accuracy(shape):
+    torch.manual_seed(73)
+    gradient = torch.randn(shape, device="cuda", dtype=torch.float32)
+    expected = newton_schulz(gradient.clone(), COEFFICIENTS, 5, 1e-7)
+    actual = newton_schulz(gradient.clone(), COEFFICIENTS, 5, 1e-7, backend="auto")
+    relative = (actual.float() - expected.float()).norm() / expected.float().norm()
+    assert relative.item() <= 0.01
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = newton_schulz(gradient, COEFFICIENTS, 5, 1e-7, backend="auto")
+    gradient.copy_(torch.randn_like(gradient))
+    graph.replay()
+    assert torch.equal(
+        output, newton_schulz(gradient, COEFFICIENTS, 5, 1e-7, backend="auto")
+    )
 
 
 def test_auto_backend_uses_torch_path_for_cpu_tensors():

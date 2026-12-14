@@ -71,9 +71,14 @@ ns_plan_op(std::string operation,
         std::move(output_layout), addend, static_cast<int>(device), std::move(mode));
 }
 
+torch::Tensor ns_normalize_op(torch::Tensor x, double eps) {
+    return astrai::newton_schulz::normalize(std::move(x), static_cast<float>(eps));
+}
+
 } // namespace
 
 TORCH_LIBRARY_FRAGMENT(astrai, m) {
+    m.def("ns_normalize(Tensor(a!) x, float eps=1e-7) -> Tensor");
     m.def("ns_iterate(Tensor x, Tensor(a!) gram, Tensor(b!) polynomial, Tensor(c!) work, "
           "Tensor(d!) spare, Tensor(e!)? final_buf, int steps, float a, float b, float c, "
           "int[] choice_trans, str[] choice_tiles, int[] choice_rasters) -> Tensor");
@@ -90,6 +95,7 @@ TORCH_LIBRARY_FRAGMENT(astrai, m) {
 }
 
 TORCH_LIBRARY_IMPL(astrai, CUDA, m) {
+    m.impl("ns_normalize", &ns_normalize_op);
     m.impl("ns_iterate", &ns_iterate_op);
     m.impl("ns_syrk_out", &ns_syrk_out_op);
     m.impl("ns_symm_out", &ns_symm_out_op);

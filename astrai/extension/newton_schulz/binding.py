@@ -14,10 +14,16 @@ _ns_plan_op = require_op("newton_schulz", "ns_plan")
 _ns_syrk_out_op = require_op("newton_schulz", "ns_syrk_out")
 _ns_symm_out_op = require_op("newton_schulz", "ns_symm_out")
 _ns_iterate_op = require_op("newton_schulz", "ns_iterate")
+_ns_normalize_op = require_op("newton_schulz", "ns_normalize")
 
 
 def is_available() -> bool:
     return _available("newton_schulz")
+
+
+def normalize(x: Tensor, eps: float = 1e-7) -> Tensor:
+    """Fused vectorized Frobenius normalization (BF16 in-place or FP32 -> BF16)."""
+    return _ns_normalize_op(x, float(eps))
 
 
 def tiles(operation: str) -> List[Dict[str, Any]]:

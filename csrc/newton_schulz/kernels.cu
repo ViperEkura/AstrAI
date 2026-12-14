@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -18,6 +19,7 @@
 #include <kernel/gemm/epilogue.cuh>
 #include <kernel/gemm/mainloop.cuh>
 #include <kernel/gemm/scheduler.cuh>
+#include <kernel/newton_schulz/fused_ns.cuh>
 #include <launcher/kernel_resources.cuh>
 #include <policy/gemm/cost.h>
 #include <utils/device.cuh>
@@ -129,25 +131,80 @@ __global__ void __launch_bounds__(Policy<Tile, RankK, ColumnInput, ColumnOutput>
         epilogue.stage(acc);
         __syncthreads();
         constexpr int dim = Traits::kBlockM;
-        for (int index = threadIdx.x; index < dim * dim; index += blockDim.x) {
-            int r = index / dim, c = index % dim;
-            const int gr = block.x * dim + r, gc = block.y * dim + c;
-            if (gr >= p.m || gc >= p.n) continue;
-            if (block.x == block.y && r < c) {
-                const int tmp = r;
-                r = c;
-                c = tmp;
+        const bool full_u4 = (block.x * dim + dim <= p.m) && (block.y * dim + dim <= p.n) &&
+                             (p.out_ld % 8 == 0) &&
+                             ((reinterpret_cast<uintptr_t>(output) & 15) == 0);
+        if (full_u4) {
+            constexpr int chunks = dim / 8;
+            if (block.x == block.y) {
+                for (int index = threadIdx.x; index < dim * dim; index += blockDim.x) {
+                    const int r = index / dim, c = index % dim;
+                    if (r < c) *epilogue.out_elem(r, c) = *epilogue.out_elem(c, r);
+                }
+                __syncthreads();
+                for (int ch = threadIdx.x; ch < dim * chunks; ch += blockDim.x) {
+                    const int r = ch / chunks, c = ch % chunks;
+                    const int gr = block.x * dim + r, gc = block.y * dim + c * 8;
+                    *reinterpret_cast<uint4*>(output + static_cast<int64_t>(gr) * p.out_ld + gc) =
+                        *reinterpret_cast<const uint4*>(epilogue.out_chunk(r, c));
+                }
+            } else {
+                for (int ch = threadIdx.x; ch < dim * chunks; ch += blockDim.x) {
+                    const int r = ch / chunks, c = ch % chunks;
+                    const int gr = block.x * dim + r, gc = block.y * dim + c * 8;
+                    *reinterpret_cast<uint4*>(output + static_cast<int64_t>(gr) * p.out_ld + gc) =
+                        *reinterpret_cast<const uint4*>(epilogue.out_chunk(r, c));
+                }
+                for (int ch = threadIdx.x; ch < dim * chunks; ch += blockDim.x) {
+                    const int r = ch / chunks, c = ch % chunks;
+                    const int gr = block.y * dim + r, gc = block.x * dim + c * 8;
+                    __nv_bfloat16 tr[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) tr[j] = *epilogue.out_elem(c * 8 + j, r);
+                    *reinterpret_cast<uint4*>(output + static_cast<int64_t>(gr) * p.out_ld + gc) =
+                        *reinterpret_cast<const uint4*>(tr);
+                }
             }
-            output[static_cast<int64_t>(gr) * p.out_ld + gc] = *epilogue.out_elem(r, c);
-        }
-        if (block.x != block.y) {
+        } else {
             for (int index = threadIdx.x; index < dim * dim; index += blockDim.x) {
-                const int r = index / dim, c = index % dim;
-                const int gr = block.y * dim + r, gc = block.x * dim + c;
-                if (gr < p.m && gc < p.n)
-                    output[static_cast<int64_t>(gr) * p.out_ld + gc] = *epilogue.out_elem(c, r);
+                int r = index / dim, c = index % dim;
+                const int gr = block.x * dim + r, gc = block.y * dim + c;
+                if (gr >= p.m || gc >= p.n) continue;
+                if (block.x == block.y && r < c) {
+                    const int tmp = r;
+                    r = c;
+                    c = tmp;
+                }
+                output[static_cast<int64_t>(gr) * p.out_ld + gc] = *epilogue.out_elem(r, c);
+            }
+            if (block.x != block.y) {
+                for (int index = threadIdx.x; index < dim * dim; index += blockDim.x) {
+                    const int r = index / dim, c = index % dim;
+                    const int gr = block.y * dim + r, gc = block.x * dim + c;
+                    if (gr < p.m && gc < p.n)
+                        output[static_cast<int64_t>(gr) * p.out_ld + gc] = *epilogue.out_elem(c, r);
+                }
             }
         }
+    }
+}
+
+template <auto KernelFn> void ensure_max_smem(size_t smem_bytes) {
+    if (smem_bytes <= 48 * 1024) return;
+    int dev = 0;
+    C10_CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev >= 0 && dev < 64) {
+        static std::atomic<size_t> configured[64]{};
+        const size_t prev = configured[dev].load(std::memory_order_relaxed);
+        if (prev >= smem_bytes) return;
+        C10_CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void*>(KernelFn),
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(smem_bytes)));
+        configured[dev].store(smem_bytes, std::memory_order_relaxed);
+    } else {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void*>(KernelFn),
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(smem_bytes)));
     }
 }
 
@@ -177,11 +234,7 @@ void launch_tile(GemmParams p,
     const auto* props = at::cuda::getCurrentDeviceProperties();
     TORCH_CHECK(P::kSmemBytes <= props->sharedMemPerBlockOptin,
                 "tile exceeds device shared memory limit");
-    if constexpr (P::kSmemBytes > 48 * 1024) {
-        C10_CUDA_CHECK(
-            cudaFuncSetAttribute(symmetric_kernel<Tile, RankK, ColumnInput, ColumnOutput>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, P::kSmemBytes));
-    }
+    ensure_max_smem<&symmetric_kernel<Tile, RankK, ColumnInput, ColumnOutput>>(P::kSmemBytes);
     dim3 grid;
     if constexpr (RankK) {
         const int tiles = (p.m + T::kBlockM - 1) / T::kBlockM;
@@ -245,7 +298,8 @@ void append_plans(std::vector<PlanRow>& rows,
             const double load_bytes = k_steps * r.k_tile * (r.bm * q.ba + r.bn * q.bb);
             const double mma_insts = k_steps * (r.k_tile / q.mma_k) * (r.bm / 16.0) * (r.bn / 8.0);
             const double local_bytes = 2.0 * res.local_bytes * r.threads;
-            const double model = waves * (load_bytes + epilogue_bytes + local_bytes);
+            const double wave_cost = 1.0 + 0.35 * (resident - 1.0);
+            const double model = waves * wave_cost * (load_bytes + epilogue_bytes + local_bytes);
             const double score = mode == "model" ? model : geom;
             if (!std::isfinite(score)) return;
             const double operands = (double)q.k * ((double)q.m * q.ba + (double)q.n * q.bb);
@@ -354,7 +408,12 @@ plan_rows(std::string operation,
         append_plans<RankK, ColIn, ColOut>(ranked, q, addend, mode);
     });
     std::stable_sort(ranked.begin(), ranked.end(), [&mode](const PlanRow& a, const PlanRow& b) {
-        return a.score != b.score ? a.score < b.score : (mode == "model" && a.k_steps < b.k_steps);
+        if (a.score != b.score) return a.score < b.score;
+        if (mode == "model") {
+            if (a.ints[1] != b.ints[1]) return a.ints[1] > b.ints[1];
+            return a.k_steps < b.k_steps;
+        }
+        return false;
     });
     tiles.reserve(ranked.size());
     sources.reserve(ranked.size());
@@ -404,6 +463,86 @@ tiles_list(std::string operation) {
         },
         Tiles{});
     return {std::move(names), std::move(layouts_out), std::move(dims_out)};
+}
+
+void launch_ns_normalize(const void* src,
+                         void* dst,
+                         float* partial,
+                         int num_partial_blocks,
+                         int batch,
+                         int64_t elems_per_batch,
+                         float eps,
+                         bool src_is_fp32,
+                         cudaStream_t stream) {
+    constexpr int kThreads = 256;
+    const int64_t vec_blocks = (elems_per_batch + kThreads * 8 - 1) / (kThreads * 8);
+    const int scale_blocks =
+        static_cast<int>(std::clamp<int64_t>(vec_blocks, 1, 1024));
+    const dim3 sum_grid(num_partial_blocks, batch);
+    const dim3 scale_grid(scale_blocks, batch);
+    auto* d_bf16 = static_cast<__nv_bfloat16*>(dst);
+    if (src_is_fp32) {
+        const auto* s_f32 = static_cast<const float*>(src);
+        detail::ns_sumsq_kernel<float>
+            <<<sum_grid, kThreads, 0, stream>>>(s_f32, partial, elems_per_batch);
+        detail::ns_scale_kernel<float><<<scale_grid, kThreads, 0, stream>>>(
+            s_f32, d_bf16, partial, num_partial_blocks, elems_per_batch, eps);
+    } else {
+        const auto* s_bf16 = static_cast<const __nv_bfloat16*>(src);
+        detail::ns_sumsq_kernel<__nv_bfloat16>
+            <<<sum_grid, kThreads, 0, stream>>>(s_bf16, partial, elems_per_batch);
+        detail::ns_scale_kernel<__nv_bfloat16><<<scale_grid, kThreads, 0, stream>>>(
+            s_bf16, d_bf16, partial, num_partial_blocks, elems_per_batch, eps);
+    }
+}
+
+void launch_ns_fused_small_m(const void* x_in,
+                             void* work,
+                             void* spare,
+                             void* gram,
+                             void* poly,
+                             float* tri_part,
+                             int* tile_cnt,
+                             int* bar_cnt,
+                             int* bar_gen,
+                             int batch,
+                             int m,
+                             int n,
+                             int steps,
+                             int sk1,
+                             float a,
+                             float b,
+                             float c,
+                             int ctas_per_batch,
+                             cudaStream_t stream) {
+    const dim3 grid(ctas_per_batch, batch);
+    detail::ns_fused_small_m_kernel<64, 32><<<grid, 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x_in), static_cast<__nv_bfloat16*>(work),
+        static_cast<__nv_bfloat16*>(spare), static_cast<__nv_bfloat16*>(gram),
+        static_cast<__nv_bfloat16*>(poly), tri_part, tile_cnt, bar_cnt, bar_gen, m, n, steps, sk1,
+        a, b, c);
+}
+
+int ns_device_sms() { return at::cuda::getCurrentDeviceProperties()->multiProcessorCount; }
+
+int ns_fused_small_m_max_concurrent_ctas() {
+    int dev = 0;
+    C10_CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev >= 0 && dev < 64) {
+        static std::atomic<int> cached[64]{};
+        const int prev = cached[dev].load(std::memory_order_relaxed);
+        if (prev > 0) return prev;
+        int per_sm = 0;
+        C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &per_sm, detail::ns_fused_small_m_kernel<64, 32>, 128, 0));
+        const int total = per_sm * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+        cached[dev].store(total, std::memory_order_relaxed);
+        return total;
+    }
+    int per_sm = 0;
+    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &per_sm, detail::ns_fused_small_m_kernel<64, 32>, 128, 0));
+    return per_sm * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
 }
 
 } // namespace astrai::newton_schulz::symmetric

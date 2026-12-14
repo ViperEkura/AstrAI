@@ -126,6 +126,11 @@ def revision() -> int:
     return _store.revision
 
 
+def cuda_enabled() -> bool:
+    """Return whether heuristic or explicit CUDA plans are active."""
+    return _store.heuristic or bool(_store.plans)
+
+
 def layout(x: Tensor) -> Optional[str]:
     """Recognize dense BLAS layouts without materializing a transpose."""
     if x.ndim not in (2, 3):

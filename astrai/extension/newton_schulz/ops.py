@@ -274,7 +274,10 @@ def symm_out(
 def _use_row_work(x: Tensor, steps: int, backend: str) -> bool:
     if backend != "auto" or x.is_contiguous() or steps <= 1:
         return False
-    return plan.probe("syrk", x, input_layout="row").backend == "cuda"
+    return (
+        plan.probe("syrk", x).backend != "cuda"
+        and plan.probe("syrk", x, input_layout="row").backend == "cuda"
+    )
 
 
 def _choice(operation: str, selected) -> Optional[Tuple[bool, str, int]]:
@@ -303,13 +306,33 @@ def newton_schulz(
     if backend not in ("torch", "auto"):
         raise ValueError("backend must be torch or auto")
     a, b, c = coefficients
-    x = matrix.bfloat16()
-    tall = x.size(-2) > x.size(-1)
-    if tall:
-        x = x.transpose(-2, -1)
-    x.div_(
-        (x.norm() if x.ndim == 2 else x.norm(dim=(-2, -1), keepdim=True)).clamp(min=eps)
+    use_cuda_norm = (
+        backend == "auto"
+        and matrix.is_cuda
+        and matrix.dtype in (torch.bfloat16, torch.float32)
+        and matrix.is_contiguous()
+        and matrix.data_ptr() % 16 == 0
+        and (matrix.size(-2) * matrix.size(-1)) % 8 == 0
+        and not matrix.requires_grad
+        and not torch.are_deterministic_algorithms_enabled()
+        and plan.cuda_enabled()
+        and cuda.is_available()
     )
+    if use_cuda_norm:
+        x = cuda.normalize(matrix, eps)
+        tall = x.size(-2) > x.size(-1)
+        if tall:
+            x = x.transpose(-2, -1)
+    else:
+        x = matrix.bfloat16()
+        tall = x.size(-2) > x.size(-1)
+        if tall:
+            x = x.transpose(-2, -1)
+        x.div_(
+            (x.norm() if x.ndim == 2 else x.norm(dim=(-2, -1), keepdim=True)).clamp(
+                min=eps
+            )
+        )
     if steps == 0:
         return x.transpose(-2, -1) if tall else x
     gram = torch.empty(

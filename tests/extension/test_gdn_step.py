@@ -183,3 +183,32 @@ def test_gate_grad_and_dtype_mismatch_fall_back():
         gdn_step_dispatcher.select(q, k, v, g.bfloat16(), beta, state)
         is backend._torch_step
     )
+
+
+@pytest.mark.cuda
+@skip_no_step
+def test_single_token_prefill_routes_through_the_decode_step():
+    from astrai.model.components.attention import GDN
+
+    torch.manual_seed(0)
+    layer = (
+        GDN(
+            dim=1024,
+            n_heads=8,
+            gdn_num_key_heads=8,
+            gdn_num_value_heads=8,
+            gdn_key_head_dim=128,
+            gdn_value_head_dim=128,
+            n_layers=1,
+        )
+        .cuda()
+        .to(torch.bfloat16)
+        .eval()
+    )
+    x = torch.randn(1, 1, 1024, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        prefill_out, prefill_state = layer.prefill(x)
+        decode_out, decode_state = layer.decode_step(x, None)
+    torch.testing.assert_close(prefill_out, decode_out, atol=0, rtol=0)
+    torch.testing.assert_close(prefill_state.recurrent, decode_state.recurrent)
+    torch.testing.assert_close(prefill_state.conv, decode_state.conv)

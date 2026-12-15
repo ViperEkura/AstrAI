@@ -39,7 +39,7 @@ Additionally, optimized `.cuh` variants with tensor-core MMA (Matrix Multiply-Ac
 | Quantize (FP8 / int8) | [quantize.md](quantize.md) | `csrc/quantize/` (bindings + entry; headers: `csrc/include/`) | `astrai/extension/float8/{quantize,autocast,state}.py` (`fp8_autocast`, Module-owned `state.py`) |
 | GEMM / Linear (bf16 · fp8 · w8a16 · w8a8) | [gemm.md](gemm.md) | `csrc/gemm/` (headers: `csrc/include/`) | `astrai/extension/gemm/{binding,plan,autotune}.py` |
 | Attention & MLA (GQA + FlashMLA varlen fwd/bwd & paged decode) | [attention.md](attention.md) | `csrc/attention/` (module `attention`; headers: `csrc/include/`) | `astrai/extension/attention/{__init__,cuda,flash,native,mla}.py` |
-| Gated DeltaNet (chunked fwd prep / fused decode step / bwd output stage) | [attention.md](attention.md) (§GDN) | `csrc/gated_deltanet/` (headers: `csrc/include/`) | `astrai/extension/gated_deltanet/{chunk,step,varlen}.py` |
+| Gated DeltaNet (chunked fwd+bwd / step) | [attention.md](attention.md) (§GDN) | `csrc/gated_deltanet/` (module `gated_deltanet`; headers: `csrc/include/`) | `astrai/extension/gated_deltanet/{rule,chunk,step,varlen}.py` |
 | Rotary embedding | [rotary.md](rotary.md) | `csrc/rotary_emb/` | `astrai/extension/rotary.py` |
 | SwiGLU | [swiglu.md](swiglu.md) | `csrc/swiglu/` | `astrai/extension/swiglu.py` |
 | Cross-entropy | [cross_entropy.md](cross_entropy.md) | `csrc/cross_entropy/` | `astrai/extension/cross_entropy.py`; `astrai/trainer/strategy/supervised.py` |

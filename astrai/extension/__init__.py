@@ -28,7 +28,7 @@ from astrai.extension.float8 import (
     quantize_mxfp8,
     quantize_scaled,
 )
-from astrai.extension.gated_deltanet import gdn_chunk, gdn_chunk_varlen, gdn_step
+from astrai.extension.gated_deltanet import gdn, gdn_chunk, gdn_chunk_varlen, gdn_step
 from astrai.extension.gemm import (
     PLANNER_MODES,
     autotune,
@@ -87,6 +87,7 @@ __all__ = [
     "fp8_load_state_dict",
     "fp8_reset",
     "fp8_state_dict",
+    "gdn",
     "gdn_chunk",
     "gdn_chunk_varlen",
     "gdn_step",

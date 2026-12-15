@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from astrai.extension.gated_deltanet import gdn_chunk, gdn_chunk_varlen, gdn_step
+from astrai.extension.gated_deltanet import gdn
 from astrai.model.components.attention.common import AttnFactory
 from astrai.model.components.conv import Conv1d
 from astrai.model.components.initialization import should_initialize
@@ -270,14 +270,14 @@ class GDN(nn.Module):
                 self._convolve_packed(mixed, offsets), x.shape[0], x.shape[1]
             )
             log_decay, beta = self._gates(x)
-            core, _ = gdn_chunk_varlen(q, k, v, log_decay, beta, offsets)
+            core, _ = gdn(q, k, v, log_decay, beta, cu_seqlens=offsets)
             return self._finalize(core, self.z_proj(x))
         valid = self._padding_mask(x, attn_mask)
         q, k, v = self._project_qkv(x)
         log_decay, beta = self._gates(x)
         # Right padding has no later valid tokens, so updates on padded rows
         # cannot affect valid outputs. Zero padded outputs for the caller.
-        core, _ = gdn_chunk(q, k, v, log_decay, beta)
+        core, _ = gdn(q, k, v, log_decay, beta)
         if valid is not None:
             core = core * valid[:, :, None, None].to(core.dtype)
         return self._finalize(core, self.z_proj(x))
@@ -319,6 +319,10 @@ class GDN(nn.Module):
         """
         if x.ndim != 3:
             raise ValueError("Gated DeltaNet prefill expects [batch, seq, hidden]")
+        if cu_seqlens is None and x.shape[1] == 1:
+            # A single-token prefill is a decode step; chunking it would pad
+            # 63 inert rows.
+            return self.decode_step(x, state)
         if cu_seqlens is not None:
             if state is not None:
                 raise ValueError(
@@ -329,7 +333,7 @@ class GDN(nn.Module):
         mixed = self._mix_qkv(x)
         q, k, v = self._project_qkv(x, previous_conv, mixed)
         log_decay, beta = self._gates(x)
-        core, recurrent = gdn_chunk(
+        core, recurrent = gdn(
             q,
             k,
             v,
@@ -353,13 +357,13 @@ class GDN(nn.Module):
             self._convolve_packed(mixed, offsets), x.shape[0], x.shape[1]
         )
         log_decay, beta = self._gates(x)
-        core, recurrent = gdn_chunk_varlen(
+        core, recurrent = gdn(
             q,
             k,
             v,
             log_decay,
             beta,
-            offsets,
+            cu_seqlens=offsets,
             output_final_state=True,
         )
         windows = torch.stack(
@@ -392,8 +396,13 @@ class GDN(nn.Module):
         convolved = F.silu(self.conv(window.transpose(1, 2))).transpose(1, 2)
         q, k, v = self._split_qkv(convolved, x.shape[0], 1)
         log_decay, beta = self._gates(x)
-        core, recurrent = gdn_step(
-            q[:, 0], k[:, 0], v[:, 0], log_decay[:, 0], beta[:, 0], state.recurrent
+        core, recurrent = gdn(
+            q[:, 0],
+            k[:, 0],
+            v[:, 0],
+            log_decay[:, 0],
+            beta[:, 0],
+            initial_state=state.recurrent,
         )
         return (
             self._finalize(core.unsqueeze(1), self.z_proj(x)),
@@ -489,12 +498,17 @@ class GDN(nn.Module):
             g_seg = log_decay_all[start:end].unsqueeze(0)
             beta_seg = beta_all[start:end].unsqueeze(0)
             if seg_len == 1:
-                core_1, next_rec = gdn_step(
-                    q[:, 0], k[:, 0], v[:, 0], g_seg[:, 0], beta_seg[:, 0], seg_prev_rec
+                core_1, next_rec = gdn(
+                    q[:, 0],
+                    k[:, 0],
+                    v[:, 0],
+                    g_seg[:, 0],
+                    beta_seg[:, 0],
+                    initial_state=seg_prev_rec,
                 )
                 cores.append(core_1)
             else:
-                core_seg, next_rec = gdn_chunk(
+                core_seg, next_rec = gdn(
                     q,
                     k,
                     v,

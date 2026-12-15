@@ -292,6 +292,57 @@ def _torch_chunked(
     )
 
 
+def _chunk_cuda_capable(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    *,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    initial_state: Optional[Tensor] = None,
+    output_final_state: bool = False,
+) -> bool:
+    """Shapes the fused bf16 CUDA chunk operator handles (forward + backward).
+
+    It requires the layer's projection layout (token axis contiguous), the
+    kernels' native 64-token chunk and a 128-wide head; anything else falls
+    back to the Torch body (or the legacy preparation kernel path).
+    """
+    if query.dim() != 4 or key.dim() != 4 or value.dim() != 4:
+        return False
+    seq = query.shape[1]
+    return (
+        query.is_cuda
+        and query.dtype == key.dtype == value.dtype == torch.bfloat16
+        and g.dtype == beta.dtype == torch.float32
+        and query.shape == key.shape == value.shape
+        and query.size(3) == 128
+        and query.size(0) > 0
+        and query.size(2) > 0
+        and seq > 0
+        and chunk_size == DEFAULT_CHUNK_SIZE
+        and g.shape == beta.shape == query.shape[:3]
+        and query.numel() <= 2**31 - 1
+        and all(
+            t.stride(1) == 1 and t.stride(3) == seq and t.stride(2) == seq * 128
+            for t in (query, key, value)
+        )
+        and g.is_contiguous()
+        and beta.is_contiguous()
+        and (
+            initial_state is None
+            or (
+                initial_state.device == query.device
+                and initial_state.dtype == torch.float32
+                and initial_state.shape == (query.size(0), query.size(2), 128, 128)
+                and initial_state.is_contiguous()
+            )
+        )
+        and is_available("gated_deltanet")
+    )
+
+
 def _cuda_chunked(
     query: Tensor,
     key: Tensor,
@@ -303,14 +354,58 @@ def _cuda_chunked(
     initial_state: Optional[Tensor] = None,
     output_final_state: bool = False,
 ) -> Tuple[Tensor, Optional[Tensor]]:
-    """Kernel path: take the kernel's prepared tensors into the same body.
+    """CUDA path: fused chunk operator, else the prepared Torch body.
 
-    The kernel returns bf16 for q/k/v and the gate scan at the requested width.
-    The body is ~1.5x faster at 128 tokens per chunk (half the serial chunk
-    updates, larger matmuls), so the wide window is requested whenever the
-    sequence allows it. The gate is already the chunk-local cumsum, so it must
-    not be scanned twice.
+    The fused operator owns the whole chunked forward and backward for bf16,
+    head-dim-128, 64-token-chunk calls.  The preparation kernel plus the shared
+    Torch body remains for the wider forward-only windows (128/256) that the
+    fused kernels do not take.
     """
+    if _chunk_cuda_capable(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        chunk_size=chunk_size,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+    ):
+        seq = query.shape[1]
+        pad = (-seq) % _PREP_CHUNK
+        q_in, k_in, v_in, g_in, beta_in = query, key, value, g, beta
+        if pad:
+            # The fused kernels scan at 64-token granularity. Pad the time axis
+            # with inert rows (beta=0, g=0) and slice the result back; the
+            # padding neither decays nor writes into the state.
+            q_in, k_in, v_in = (
+                F.pad(x.permute(0, 2, 3, 1), (0, pad)).contiguous().permute(0, 3, 1, 2)
+                for x in (query, key, value)
+            )
+            g_in = F.pad(g, (0, 0, 0, pad))
+            beta_in = F.pad(beta, (0, 0, 0, pad))
+        state = (
+            initial_state
+            if initial_state is not None
+            else torch.empty(0, device=query.device, dtype=torch.float32)
+        )
+        output, final_state, _, _, _ = _gdn_fwd_op(
+            q_in,
+            k_in,
+            v_in,
+            g_in,
+            beta_in,
+            1e-6,
+            DEFAULT_CHUNK_SIZE,
+            state,
+            output_final_state,
+            0.0,
+            1,
+        )
+        if pad:
+            output = output[:, :seq].contiguous()
+        return output, final_state if output_final_state else None
+
     seq_len = query.shape[1]
     chunk_size = _body_chunk_size(chunk_size, seq_len, training=False)
     q_hat, k_hat, v_hat, g_hat, beta_hat = _cuda_prepare(
@@ -345,6 +440,19 @@ def _cuda_capable(
     initial_state: Optional[Tensor] = None,
     output_final_state: bool = False,
 ) -> bool:
+    if _chunk_cuda_capable(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        chunk_size=chunk_size,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+    ):
+        return True
+    if needs_backward(query, key, value, g, beta, initial_state):
+        return False
     seq = query.size(1) if query.dim() == 4 else 0
     return (
         query.is_cuda
@@ -354,7 +462,6 @@ def _cuda_capable(
         and query.dtype == torch.bfloat16
         and g.dtype == torch.float32
         and beta.dtype == torch.float32
-        and not needs_backward(query, key, value, g, beta, initial_state)
         and (
             chunk_size == _PREP_CHUNK
             or (chunk_size in (_BODY_CHUNK, _WIDE_BODY_CHUNK) and seq % chunk_size == 0)

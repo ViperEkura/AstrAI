@@ -9,7 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from astrai.extension import gdn_chunk, op_backend
+from astrai.extension import gdn, gdn_chunk, gdn_step, op_backend
 from astrai.extension.gated_deltanet import chunk as backend
 from astrai.extension.gated_deltanet import (
     chunk_from_prepared,
@@ -266,3 +266,221 @@ def test_cuda_prep_falls_back_for_non_bf16_inputs(dtype):
         assert gdn_dispatcher.select(q, k, v, g, beta) is backend._torch_chunked
         out, _ = gdn_chunk(q, k, v, g, beta)
     assert out.dtype == dtype and out.shape == (1, 64, 2, 128)
+
+
+def _cuda_projection(batch, seq, heads, dim=128, dtype=torch.bfloat16):
+    """Projection layout the layer hands the chunk operator: token axis inner."""
+    return torch.randn(batch, heads, dim, seq, device="cuda", dtype=dtype).permute(
+        0, 3, 1, 2
+    )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not backend.is_available("gated_deltanet"),
+    reason="CUDA + gated_deltanet extension required",
+)
+def test_fused_cuda_chunk_forward_and_state_match_the_reference():
+    torch.manual_seed(0)
+    batch, seq, heads = 2, 128, 2
+    q = _cuda_projection(batch, seq, heads)
+    k = _cuda_projection(batch, seq, heads)
+    v = _cuda_projection(batch, seq, heads)
+    g = (-0.5 * torch.rand(batch, seq, heads, device="cuda")).contiguous()
+    beta = torch.rand(batch, seq, heads, device="cuda").contiguous()
+
+    assert gdn_dispatcher.select(q, k, v, g, beta) is backend._cuda_chunked
+    with torch.no_grad():
+        output, state = chunk_gated_delta_rule(
+            q, k, v, g, beta, output_final_state=True
+        )
+        reference, reference_state = chunk_gated_delta_rule(
+            q.float(), k.float(), v.float(), g, beta, output_final_state=True
+        )
+    assert output.dtype == torch.bfloat16
+    assert state.dtype == torch.float32
+    torch.testing.assert_close(output.float(), reference, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state, reference_state, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not backend.is_available("gated_deltanet"),
+    reason="CUDA + gated_deltanet extension required",
+)
+def test_fused_cuda_chunk_gradients_match_the_reference():
+    torch.manual_seed(1)
+    batch, seq, heads = 2, 128, 2
+    q = _cuda_projection(batch, seq, heads)
+    k = _cuda_projection(batch, seq, heads)
+    v = _cuda_projection(batch, seq, heads)
+    g = (-0.5 * torch.rand(batch, seq, heads, device="cuda")).contiguous()
+    beta = torch.rand(batch, seq, heads, device="cuda").contiguous()
+    weights = torch.randn(batch, seq, heads, 128, device="cuda", dtype=torch.bfloat16)
+    weight_h = torch.randn(batch, heads, 128, 128, device="cuda")
+
+    actual = [x.clone().requires_grad_(True) for x in (q, k, v, g, beta)]
+    output, state = chunk_gated_delta_rule(*actual, output_final_state=True)
+    ((output.float() * weights.float()).sum() + (state * weight_h).sum()).backward()
+
+    expected_inputs = [x.float().clone().requires_grad_(True) for x in (q, k, v)]
+    expected_g = g.clone().requires_grad_(True)
+    expected_beta = beta.clone().requires_grad_(True)
+    expected_output, expected_state = chunk_gated_delta_rule(
+        *expected_inputs, expected_g, expected_beta, output_final_state=True
+    )
+    (
+        (expected_output * weights.float()).sum() + (expected_state * weight_h).sum()
+    ).backward()
+    expected = [
+        *(x.grad for x in expected_inputs),
+        expected_g.grad,
+        expected_beta.grad,
+    ]
+    for got, want in zip(actual, expected):
+        got = got.grad.float()
+        want = want.float()
+        relative = (got - want).abs().sum() / (want.abs().sum() + 1e-9)
+        assert relative < 1e-2
+        cosine = torch.nn.functional.cosine_similarity(
+            got.flatten(), want.flatten(), dim=0
+        )
+        assert cosine > 0.999
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not backend.is_available("gated_deltanet"),
+    reason="CUDA + gated_deltanet extension required",
+)
+@pytest.mark.parametrize("seq", [64, 70])
+def test_fused_cuda_chunk_continues_an_initial_state(seq):
+    torch.manual_seed(2)
+    batch, heads = 1, 2
+    q = _cuda_projection(batch, seq, heads)
+    k = _cuda_projection(batch, seq, heads)
+    v = _cuda_projection(batch, seq, heads)
+    g = (-0.5 * torch.rand(batch, seq, heads, device="cuda")).contiguous()
+    beta = torch.rand(batch, seq, heads, device="cuda").contiguous()
+    state = (0.1 * torch.randn(batch, heads, 128, 128, device="cuda")).contiguous()
+    with torch.no_grad():
+        output, final = chunk_gated_delta_rule(
+            q, k, v, g, beta, initial_state=state, output_final_state=True
+        )
+        reference, reference_final = chunk_gated_delta_rule(
+            q.float(),
+            k.float(),
+            v.float(),
+            g,
+            beta,
+            initial_state=state,
+            output_final_state=True,
+        )
+    torch.testing.assert_close(output.float(), reference, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(final, reference_final, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not backend.is_available("gated_deltanet"),
+    reason="CUDA + gated_deltanet extension required",
+)
+def test_fused_cuda_chunk_handles_unaligned_sequence_lengths():
+    torch.manual_seed(3)
+    batch, seq, heads = 1, 70, 2
+    q = _cuda_projection(batch, seq, heads)
+    k = _cuda_projection(batch, seq, heads)
+    v = _cuda_projection(batch, seq, heads)
+    g = (-0.5 * torch.rand(batch, seq, heads, device="cuda")).contiguous()
+    beta = torch.rand(batch, seq, heads, device="cuda").contiguous()
+    weights = torch.randn(batch, seq, heads, 128, device="cuda", dtype=torch.bfloat16)
+
+    actual = [x.clone().requires_grad_(True) for x in (q, k, v, g, beta)]
+    output, state = chunk_gated_delta_rule(*actual, output_final_state=True)
+    (output.float() * weights.float()).sum().backward()
+
+    expected_inputs = [x.float().clone().requires_grad_(True) for x in (q, k, v)]
+    expected_g = g.clone().requires_grad_(True)
+    expected_beta = beta.clone().requires_grad_(True)
+    expected_output, expected_state = chunk_gated_delta_rule(
+        *expected_inputs, expected_g, expected_beta, output_final_state=True
+    )
+    (expected_output * weights.float()).sum().backward()
+    assert output.shape == (batch, seq, heads, 128)
+    torch.testing.assert_close(output.float(), expected_output, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state, expected_state, atol=1e-2, rtol=1e-2)
+    expected = [
+        *(x.grad for x in expected_inputs),
+        expected_g.grad,
+        expected_beta.grad,
+    ]
+    for got, want in zip(actual, expected):
+        relative = (got.grad.float() - want.float()).abs().sum() / (
+            want.float().abs().sum() + 1e-9
+        )
+        assert relative < 1e-2
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not backend.is_available("gated_deltanet"),
+    reason="CUDA + gated_deltanet extension required",
+)
+def test_fused_cuda_chunk_expands_shared_key_heads_like_the_layer():
+    from astrai.extension import op_backend
+    from astrai.model.components.attention import GDN
+
+    torch.manual_seed(4)
+    layer = (
+        GDN(
+            dim=4 * 128,
+            n_heads=4,
+            gdn_num_key_heads=2,
+            gdn_num_value_heads=4,
+            gdn_key_head_dim=128,
+            gdn_value_head_dim=128,
+            n_layers=1,
+        )
+        .cuda()
+        .to(torch.bfloat16)
+        .eval()
+    )
+    x = torch.randn(1, 70, 4 * 128, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        fused = layer(x)
+        with op_backend(gdn="torch"):
+            reference = layer(x)
+    torch.testing.assert_close(fused.float(), reference.float(), atol=2e-2, rtol=2e-2)
+
+
+def test_unified_gdn_entry_covers_chunk_varlen_and_step():
+    q, k, v, g, beta = _inputs(batch=2, seq=8, heads=2, key_dim=4, value_dim=3)
+    chunk_out, chunk_state = gdn(q, k, v, g, beta, output_final_state=True)
+    want_out, want_state = gdn_chunk(q, k, v, g, beta, output_final_state=True)
+    torch.testing.assert_close(chunk_out, want_out)
+    torch.testing.assert_close(chunk_state, want_state)
+
+    cu_seqlens = [0, 3, 8]
+    var_out, var_state = gdn(
+        q, k, v, g, beta, cu_seqlens=cu_seqlens, output_final_state=True
+    )
+    want_var_out, want_var_state = chunk_gated_delta_rule_varlen(
+        q, k, v, g, beta, cu_seqlens, output_final_state=True
+    )
+    torch.testing.assert_close(var_out, want_var_out)
+    torch.testing.assert_close(var_state, want_var_state)
+
+    state0 = torch.zeros(2, 2, 4, 3)
+    step_out, step_state = gdn(
+        q[:, 0], k[:, 0], v[:, 0], g[:, 0], beta[:, 0], initial_state=state0
+    )
+    want_step_out, want_step_state = gdn_step(
+        q[:, 0], k[:, 0], v[:, 0], g[:, 0], beta[:, 0], state0
+    )
+    torch.testing.assert_close(step_out, want_step_out)
+    torch.testing.assert_close(step_state, want_step_state)
+
+    with pytest.raises(ValueError, match="initial_state"):
+        gdn(q, k, v, g, beta, cu_seqlens=cu_seqlens, initial_state=state0)
+    with pytest.raises(ValueError, match="initial_state"):
+        gdn(q[:, 0], k[:, 0], v[:, 0], g[:, 0], beta[:, 0])

@@ -39,10 +39,21 @@ set(ASTRAI_TORCH_LIBS ${ASTRAI_TORCH_IMPORT_LIBS} CUDA::cudart)
 
 # Headers, libraries and PIC for one target. Called once per module rather than
 # being spread over the kernel table.
+set(ASTRAI_CUDA_EXTRA_INCLUDE_DIRS "")
+foreach(_cuda_inc IN LISTS CUDAToolkit_INCLUDE_DIRS)
+    if(IS_DIRECTORY "${_cuda_inc}/cccl")
+        list(APPEND ASTRAI_CUDA_EXTRA_INCLUDE_DIRS "${_cuda_inc}/cccl")
+    endif()
+endforeach()
+
 function(astrai_link_torch target)
     target_include_directories(${target} PRIVATE
         "${ASTRAI_INCLUDE_DIR}"
         "${ASTRAI_GENERATED_DIR}"
         ${TORCH_INCLUDE_DIRS})
+    if(ASTRAI_CUDA_EXTRA_INCLUDE_DIRS)
+        target_include_directories(${target} SYSTEM PRIVATE
+            ${ASTRAI_CUDA_EXTRA_INCLUDE_DIRS})
+    endif()
     target_link_libraries(${target} PRIVATE ${ASTRAI_TORCH_LIBS})
 endfunction()

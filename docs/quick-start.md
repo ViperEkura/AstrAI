@@ -14,11 +14,13 @@ This guide walks you through installing AstrAI, downloading a model, running inf
 git clone https://github.com/ViperEkura/AstrAI.git
 cd AstrAI
 
-# Kernels auto-build when nvcc + CUDA are detected; skip with CSRC_KERNELS=false
+# Mode 1: pure PyTorch backend (uses `uv pip` interchangeably with `pip`)
 pip install -e .
 
-# Force the CUDA kernel build (fused attention, rotary embedding, FP8 GEMM)
-# CSRC_KERNELS=true pip install -e . --no-build-isolation
+# Mode 2 (optional): build CUDA kernels (fused attention, rotary embedding, FP8 GEMM)
+# Install torch, setuptools and wheel into the active environment first (requires CUDA Toolkit):
+# pip install "torch==2.13.0" setuptools wheel
+# pip install --no-build-isolation -e .
 
 # With dev dependencies (pytest, ruff)
 # pip install -e ".[dev]"

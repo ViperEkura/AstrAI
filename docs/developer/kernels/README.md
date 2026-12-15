@@ -54,8 +54,9 @@ Required-reading gates: tile-vocabulary / planner / fp8-recipe changes →
 ## Build System
 ### Auto-detection
 
-By default, kernels are built when **both** of these conditions are met:
-1. `nvcc` is available on `PATH`
+By default (under `--no-build-isolation` where `torch` is already installed),
+kernels are built when **both** of these conditions are met:
+1. `nvcc` is detected (`CUDACXX`, `PATH`, active Python env, `CUDA_HOME`/`CUDA_PATH`, bundled `nvidia/cu*`, or `/usr/local/cuda`)
 2. `torch.cuda.is_available()` returns `True`
 
 `CSRC_KERNELS=false` disables compilation. `CSRC_KERNELS=true` forces the
@@ -65,8 +66,11 @@ build path; building without a visible GPU also requires an explicit
 ### Manual build
 
 ```bash
-# During install
-CSRC_KERNELS=true pip install -e . --no-build-isolation
+# During install (ensure torch==2.13.0, setuptools and wheel are installed first)
+pip install "torch==2.13.0" setuptools wheel
+pip install --no-build-isolation -e .
+# Force the build explicitly (e.g. cross-compiling without a visible GPU)
+CSRC_KERNELS=true pip install --no-build-isolation -e .
 
 # Rebuild after editing .cu/.cuh files
 CSRC_KERNELS=true python setup.py build_ext --inplace

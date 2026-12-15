@@ -65,7 +65,9 @@ Attention 等算子提供可选择的 Torch 和加速后端；模块边界与扩
 git clone https://github.com/ViperEkura/AstrAI.git
 cd AstrAI
 pip install -e .
-# 或 pip install --no-build-isolation -e . 编译可选 CUDA 内核（否则走 PyTorch 原生后端）
+# 或编译可选 CUDA 内核（需先在当前环境安装 torch==2.13.0、setuptools、wheel 与 CUDA Toolkit）
+# pip install "torch==2.13.0" setuptools wheel
+# pip install --no-build-isolation -e .
 python scripts/demo/download.py
 python scripts/demo/stream_chat.py
 ```
@@ -83,9 +85,8 @@ python scripts/demo/stream_chat.py --raw --prompt "很久很久以前"
 python scripts/tools/server.py --param_path ./params --device cuda
 ```
 
-检测到 CUDA 和 nvcc 时会构建可选 CUDA 扩展。
-使用 `CSRC_KERNELS=false pip install -e .` 跳过扩展，
-详见[内核构建说明](developer/kernels/README.md)。
+使用 `--no-build-isolation` 时，只要当前环境已有 `torch` 且检测到 GPU 与 `nvcc`（`CUDACXX`、`PATH`、`CUDA_HOME` 或 `/usr/local/cuda`），会自动构建可选 CUDA 扩展；使用 `uv` 时将上述 `pip` 替换为 `uv pip` 即可。
+设置 `CSRC_KERNELS=false` 可跳过扩展，详见[内核构建说明](developer/kernels/README.md)。
 
 ## 文档
 

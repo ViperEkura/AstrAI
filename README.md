@@ -71,7 +71,9 @@ Requires Python 3.12+ and PyTorch 2.13.0. The demo requires CUDA.
 git clone https://github.com/ViperEkura/AstrAI.git
 cd AstrAI
 pip install -e .
-# or pip install --no-build-isolation -e . to build optional CUDA kernels (otherwise uses PyTorch backend)
+# Or build optional CUDA kernels (requires torch==2.13.0, setuptools, wheel and CUDA Toolkit installed first)
+# pip install "torch==2.13.0" setuptools wheel
+# pip install --no-build-isolation -e .
 python scripts/demo/download.py
 python scripts/demo/stream_chat.py
 ```
@@ -91,8 +93,10 @@ python scripts/demo/stream_chat.py --raw --prompt "Once upon a time"
 python scripts/tools/server.py --param_path ./params --device cuda
 ```
 
-The optional CUDA kernels build when CUDA and nvcc are detected.
-Use `CSRC_KERNELS=false pip install -e .` to skip the extension.
+With `--no-build-isolation`, optional CUDA kernels build automatically when `torch`,
+a GPU, and `nvcc` are detected (`CUDACXX`, `PATH`, `CUDA_HOME`, or `/usr/local/cuda`).
+The same commands work with `uv pip` in place of `pip`.
+Use `CSRC_KERNELS=false` to skip the extension.
 See [kernel build instructions](docs/developer/kernels/README.md) for details.
 
 ## Documentation

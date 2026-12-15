@@ -25,7 +25,7 @@ def _should_build():
     try:
         import torch
 
-        return shutil.which("nvcc") is not None and torch.cuda.is_available()
+        return _find_nvcc() is not None and torch.cuda.is_available()
     except Exception:
         return False
 
@@ -98,8 +98,10 @@ class _CMakeBuildExt(_build_ext):
         torch_home = _torch_prefix()
         if not torch_home:
             raise RuntimeError(
-                "torch not found; cannot build kernels. "
-                "Activate the environment or set TORCH_HOME."
+                "torch not found; cannot build CUDA kernels. "
+                "Install `torch`, `setuptools`, and `wheel` into the active "
+                "environment first, then run with `--no-build-isolation`, "
+                "or set TORCH_HOME."
             )
 
         nvcc_ver = _cuda_toolkit_version()
@@ -201,16 +203,20 @@ class _CMakeBuildExt(_build_ext):
         # Leave CMAKE_BUILD_PARALLEL_LEVEL unset during configure so
         # options.cmake applies its memory-bounded formula, then reuse the
         # resolved ASTRAI_JOBS for `cmake --build`.
-        nvcc = env.get("CUDACXX") or _find_nvcc()
-        if nvcc:
-            resolved_nvcc = str(Path(shutil.which(nvcc) or nvcc).resolve())
-            env["CUDACXX"] = resolved_nvcc
-            toolkit_root = Path(resolved_nvcc).parent.parent
-            if (
-                not env.get("CUDAToolkit_ROOT")
-                and (toolkit_root / "include" / "cuda_runtime.h").is_file()
-            ):
-                cfg.append(f"-DCUDAToolkit_ROOT={toolkit_root}")
+        nvcc = _find_nvcc()
+        if not nvcc:
+            raise RuntimeError(
+                "nvcc not found; install a CUDA Toolkit (or set CUDA_HOME / CUDACXX), "
+                "or skip CUDA kernels with `CSRC_KERNELS=false`."
+            )
+        resolved_nvcc = str(Path(shutil.which(nvcc) or nvcc).resolve())
+        env["CUDACXX"] = resolved_nvcc
+        toolkit_root = Path(resolved_nvcc).parent.parent
+        if (
+            not env.get("CUDAToolkit_ROOT")
+            and (toolkit_root / "include" / "cuda_runtime.h").is_file()
+        ):
+            cfg.append(f"-DCUDAToolkit_ROOT={toolkit_root}")
         subprocess.run(cfg, check=True, env=env)
         build_env = dict(env)
         build_env["CMAKE_BUILD_PARALLEL_LEVEL"] = (
@@ -255,8 +261,15 @@ class _CMakeBuildExt(_build_ext):
 
 
 def _find_nvcc():
-    """nvcc path: PATH first, then active Python env, bundled cu*, and standard locations."""
+    """nvcc path: CUDACXX, PATH, active Python env, CUDA_HOME, bundled cu*, and /usr/local/cuda."""
     nvcc_name = "nvcc.exe" if os.name == "nt" else "nvcc"
+    cudacxx = os.environ.get("CUDACXX", "").strip()
+    if cudacxx:
+        resolved = shutil.which(cudacxx)
+        if resolved:
+            return resolved
+        if Path(cudacxx).is_file():
+            return cudacxx
     nvcc = shutil.which("nvcc")
     if nvcc:
         return nvcc

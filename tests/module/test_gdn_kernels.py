@@ -57,18 +57,19 @@ def make_prep_layer(device):
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not prep_available(), reason="gated deltanet kernel not built")
-def test_prep_kernel_matches_the_torch_preparation(cuda_device):
+@pytest.mark.parametrize("chunk", [64, 128, 256])
+def test_prep_kernel_matches_the_torch_preparation(cuda_device, chunk):
     """Normalization and the gate scan, checked against the torch steps directly."""
     layer = make_prep_layer(cuda_device)
-    x = torch.randn(1, 128, 256, device=cuda_device, dtype=torch.bfloat16)
+    x = torch.randn(1, 256, 256, device=cuda_device, dtype=torch.bfloat16)
     with torch.no_grad():
         q, k, v = (t.detach() for t in layer._project_qkv(x))
         g, beta = (t.detach() for t in layer._gates(x))
-        q_hat, k_hat, v_hat, g_hat, beta_hat = gdn_fwd(q, k, v, g, beta, 1e-6, 64)
+        q_hat, k_hat, v_hat, g_hat, beta_hat = gdn_fwd(q, k, v, g, beta, 1e-6, chunk)
         q_ref = l2norm(_to_heads_fp32(q)).to(torch.bfloat16)
         k_ref = l2norm(_to_heads_fp32(k)).to(torch.bfloat16)
         v_ref = _to_heads_fp32(v).to(torch.bfloat16)
-        g_ref = chunk_local_cumsum(_to_heads_fp32(g), CHUNK)
+        g_ref = chunk_local_cumsum(_to_heads_fp32(g), chunk)
         beta_ref = _to_heads_fp32(beta)
     assert v_hat.shape == v_ref.shape and torch.equal(v_hat, v_ref)
     assert torch.equal(beta_hat, beta_ref)

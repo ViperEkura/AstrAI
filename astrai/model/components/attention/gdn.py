@@ -120,11 +120,23 @@ class GDN(nn.Module):
         return torch.cat((self.q_proj(x), self.k_proj(x), self.v_proj(x)), dim=-1)
 
     def _share_key_heads(self, q: Tensor, k: Tensor):
-        """Repeat key heads across value heads (Qwen uses 32 value : 16 key)."""
+        """Repeat key heads across value heads (Qwen uses 32 value : 16 key).
+
+        The repeat runs on the head-major view and the result is permuted back,
+        so q/k keep the projection layout (token axis contiguous). Repeating on
+        the ``[B, T, H, D]`` view would materialize a plain contiguous tensor and
+        silently drop the kernel path, whose entry check requires that layout.
+        """
         repeat = self.n_value_heads // self.n_key_heads
         if repeat == 1:
             return q, k
-        return q.repeat_interleave(repeat, dim=2), k.repeat_interleave(repeat, dim=2)
+
+        def expand(x: Tensor) -> Tensor:
+            head_major = x.permute(0, 2, 3, 1)  # [B, H, D, T], T contiguous
+            widened = head_major.repeat_interleave(repeat, dim=1).contiguous()
+            return widened.permute(0, 3, 1, 2)  # [B, T, repeat * H, D]
+
+        return expand(q), expand(k)
 
     def _split_qkv(self, mixed: Tensor, batch: int, seq_len: int):
         q_size = self.n_key_heads * self.key_dim

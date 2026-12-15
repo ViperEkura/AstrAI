@@ -208,8 +208,12 @@ gated_deltanet_fwd(torch::Tensor q,
     TORCH_CHECK(std::isfinite(eps) && eps > 0.0 && std::isfinite(static_cast<float>(eps)) &&
                     static_cast<float>(eps) > 0.0f,
                 "eps must be finite and positive");
+    /* The gate scan is one block per chunk with the block size equal to the chunk,
+     * so only chunk widths a block can hold are accepted; the projection pass is
+     * independent of it and stays tiled at kTile. */
     TORCH_CHECK(q.size(0) > 0 && q.size(1) > 0 && q.size(2) > 0 && q.size(3) == kHeadDim &&
-                    chunk == kTile && q.size(1) % kTile == 0 &&
+                    (chunk == kTile || chunk == 2 * kTile || chunk == 4 * kTile) &&
+                    q.size(1) % kTile == 0 && q.size(1) % chunk == 0 &&
                     q.numel() <= std::numeric_limits<int>::max(),
                 "invalid GatedDeltaNet forward shape or chunk");
 

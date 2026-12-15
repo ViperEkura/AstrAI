@@ -60,15 +60,24 @@ def parse_case(value: str) -> RotaryCase:
     return RotaryCase(name, layout, fields[0], fields[1], fields[2], fields[3])
 
 
-def torch_apply(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
-    """The complex-multiply fallback (mirrors backend.rotary._torch_apply)."""
-    cos, sin = freqs_cis[..., 0], freqs_cis[..., 1]
+def torch_apply(
+    x: torch.Tensor, freqs_cis: torch.Tensor, interleaved: bool = True
+) -> torch.Tensor:
+    """Real-valued fallback matching astrai.extension.rotary._torch_apply."""
+    cos = freqs_cis[..., 0].unsqueeze(-2)
+    sin = freqs_cis[..., 1].unsqueeze(-2)
     dtype = x.dtype
-    x_ = x.float().reshape(*x.shape[:-1], -1, 2)
-    x_complex = torch.view_as_complex(x_)
-    freqs_cis_complex = torch.complex(cos, sin).unsqueeze(-2)
-    x_rotated = x_complex * freqs_cis_complex
-    return torch.view_as_real(x_rotated).flatten(-2).to(dtype)
+    xf = x.float()
+    if interleaved:
+        x0, x1 = xf[..., 0::2], xf[..., 1::2]
+        y0 = x0 * cos - x1 * sin
+        y1 = x0 * sin + x1 * cos
+        return torch.stack((y0, y1), dim=-1).flatten(-2).to(dtype)
+    half = xf.shape[-1] // 2
+    x0, x1 = xf[..., :half], xf[..., half:]
+    y0 = x0 * cos - x1 * sin
+    y1 = x0 * sin + x1 * cos
+    return torch.cat((y0, y1), dim=-1).to(dtype)
 
 
 def build_freqs(head_dim: int, positions: torch.Tensor) -> torch.Tensor:
@@ -82,7 +91,12 @@ def build_freqs(head_dim: int, positions: torch.Tensor) -> torch.Tensor:
 
 
 def benchmark_case(
-    case: RotaryCase, *, warmup: int, iterations: int, trials: int
+    case: RotaryCase,
+    *,
+    warmup: int,
+    iterations: int,
+    trials: int,
+    interleaved: bool = True,
 ) -> Dict[str, object]:
     if case.layout == "packed":
         tokens = case.batch * case.seq_len
@@ -102,8 +116,8 @@ def benchmark_case(
         positions = torch.randint(0, 65536, (case.batch, case.seq_len), device="cuda")
     freqs_cis = build_freqs(case.head_dim, positions)
     operations: Dict[str, Callable[[], torch.Tensor]] = {
-        "torch": lambda: torch_apply(x, freqs_cis),
-        "cuda": lambda: rotary_emb(x, freqs_cis),
+        "torch": lambda: torch_apply(x, freqs_cis, interleaved),
+        "cuda": lambda: rotary_emb(x, freqs_cis, interleaved),
     }
     samples = measure_operations(
         operations, warmup=warmup, iterations=iterations, trials=trials
@@ -158,6 +172,13 @@ def benchmark_case(
 )
 @click.option("--trials", type=click.IntRange(min=1), default=10, show_default=True)
 @click.option("--seed", type=int, default=0, show_default=True)
+@click.option(
+    "--mode",
+    type=click.Choice(["interleaved", "half"]),
+    default="interleaved",
+    show_default=True,
+    help="Rotary coordinate pairing: interleaved (2n, 2n+1) or half (n, n + d/2).",
+)
 def benchmark_command(
     output: Optional[Path],
     case_values: Tuple[str, ...],
@@ -165,6 +186,7 @@ def benchmark_command(
     iterations: int,
     trials: int,
     seed: int,
+    mode: str,
 ) -> None:
     if not torch.cuda.is_available():
         raise click.ClickException("CUDA is required")
@@ -192,7 +214,11 @@ def benchmark_command(
         for case in cases:
             results.append(
                 benchmark_case(
-                    case, warmup=warmup, iterations=iterations, trials=trials
+                    case,
+                    warmup=warmup,
+                    iterations=iterations,
+                    trials=trials,
+                    interleaved=(mode == "interleaved"),
                 )
             )
             torch.cuda.empty_cache()

@@ -17,7 +17,10 @@ def _dispatchers():
         mla_varlen_dispatcher,
     )
     from astrai.extension.gated_deltanet import gdn_dispatcher, gdn_step_dispatcher
-    from astrai.extension.newton_schulz import symm_dispatcher, syrk_dispatcher
+    from astrai.extension.newton_schulz import (
+        newton_schulz_dispatcher,
+        syrk_dispatcher,
+    )
     from astrai.extension.rotary import rotary_dispatcher
     from astrai.extension.swiglu import swiglu_dispatcher
 
@@ -28,10 +31,10 @@ def _dispatchers():
         mla_dispatcher,
         mla_kvcache_dispatcher,
         mla_varlen_dispatcher,
+        newton_schulz_dispatcher,
         rotary_dispatcher,
         swiglu_dispatcher,
         syrk_dispatcher,
-        symm_dispatcher,
     ]
 
 

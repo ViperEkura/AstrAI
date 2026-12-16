@@ -66,7 +66,11 @@ def test_concurrent_submission_cancellation_and_stats():
 
 def test_generation_loop_activates_full_selection_in_worker_thread():
     with op_backend(
-        attention="torch", rotary="torch", swiglu="torch", syrk="torch", symm="torch"
+        attention="torch",
+        rotary="torch",
+        swiglu="torch",
+        syrk="torch",
+        newton_schulz="torch",
     ):
         scheduler, _, _ = make_real_scheduler("cpu")
     observed = []
@@ -75,7 +79,7 @@ def test_generation_loop_activates_full_selection_in_worker_thread():
         observed.append(
             tuple(
                 snapshot_op_selection().choice(op)[0]
-                for op in ("attention", "rotary", "swiglu", "syrk", "symm")
+                for op in ("attention", "rotary", "swiglu", "syrk", "newton_schulz")
             )
         )
         scheduler.stop_event.set()

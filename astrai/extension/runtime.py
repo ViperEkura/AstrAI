@@ -43,11 +43,9 @@ _REQUIRED_OPS: Dict[str, Tuple[str, ...]] = {
     ),
     "quantize": ("quantize", "quantize_scaled", "quantize_mxfp8"),
     "newton_schulz": (
-        "ns_iterate",
+        "newton_schulz",
         "ns_syrk_out",
-        "ns_symm_out",
-        "ns_plan",
-        "ns_tiles",
+        "ns_normalize",
     ),
     "gemm": ("gemm", "gemm_config", "gemm_info", "gemm_probe"),
 }
@@ -139,10 +137,10 @@ _BUILTIN_OPERATIONS = (
     "mla_attention",
     "mla_kvcache",
     "mla_varlen",
+    "newton_schulz",
     "rotary",
     "swiglu",
     "syrk",
-    "symm",
 )
 _EMPTY_MAP: Mapping[str, Any] = MappingProxyType({})
 _STRICT_ORIGINS = frozenset(("explicit", "context", "context_family"))

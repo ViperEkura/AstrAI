@@ -14,6 +14,7 @@ maps to one family of translation units under `csrc/` (headers live in the `csrc
 | `attention` | `attention/attention.cpp` + `attention/instantiations/*.cu` | Dense attention |
 | `attention_varlen` | `attention/varlen.cpp` + `attention/instantiations/*.cu` | Forward attention over contiguous packed segments |
 | `attention_with_kvcache` | `attention/cache.cpp` + `attention/instantiations/*.cu` | Append K/V and attend over BF16/FP16 or E4M3 FP8 physical pages |
+| `mla_varlen_fwd` / `mla_varlen_bwd` / `mla_with_kvcache` | `attention/mla.cpp` + `attention/instantiations/mla_*.cu` | Asymmetric MLA varlen forward/backward training and multi-batch paged FlashMLA decode |
 | `newton_schulz` | `newton_schulz/{bindings,entry}.cpp` + `kernels.cu` | Strategy-routed BF16 Newton-Schulz (fused small-M, RankK SYRK, vectorized normalize) |
 | `rotary_emb` | `rotary_emb/{entry.cpp,kernels.cu}` | Fused rotary forward and input gradient |
 | `swiglu` | `swiglu/{entry.cpp,kernels.cu}` | Fused SwiGLU forward and both input gradients |
@@ -25,8 +26,9 @@ Additionally, optimized `.cuh` variants with tensor-core MMA (Matrix Multiply-Ac
 
 | Variant | File | Optimization |
 |---------|------|--------------|
-| Split-KV MMA decode | `csrc/include/kernel/attention/mainloop.cuh` | Split KV across warps + MMA (sm_80+) |
-| Split-Q MMA prefill | `csrc/include/kernel/attention/mainloop.cuh` | Split Q across warps + MMA (sm_80+) |
+| Split-Q dense MMA forward | `csrc/include/kernel/attention/dense.cuh` | PackGQA + wave-balanced causal grid + swizzled MMA (`sm_80+`) |
+| Split-Q varlen MMA forward | `csrc/include/kernel/attention/varlen.cuh` | Packed THD PackGQA + swizzled MMA (`sm_80+`) |
+| Paged KV-cache decode / multi-query / prefill | `csrc/include/kernel/attention/kvcache.cuh` | Adaptive Split-KV, 1-warp/4-warp PackGQA, swizzled FP8 E4M3 (`sm_80+`) |
 
 ## Kernel index
 
@@ -35,9 +37,8 @@ Additionally, optimized `.cuh` variants with tensor-core MMA (Matrix Multiply-Ac
 | Muon Newton-Schulz / SYRK | [muon_ns.md](muon_ns.md) | `csrc/newton_schulz/` (headers: `csrc/include/kernel/newton_schulz/`) | `astrai/extension/newton_schulz.py` |
 | Quantize (FP8 / int8) | [quantize.md](quantize.md) | `csrc/quantize/` (bindings + entry; headers: `csrc/include/`) | `astrai/extension/float8/{quantize,autocast,state}.py` (`fp8_autocast`, Module-owned `state.py`) |
 | GEMM / Linear (bf16 · fp8 · w8a16 · w8a8) | [gemm.md](gemm.md) | `csrc/gemm/` (headers: `csrc/include/`) | `astrai/extension/gemm/{binding,plan,autotune}.py` |
-| Attention (decode / paged / split-Q prefill, MMA variants) | [attention.md](attention.md) | `csrc/attention/` (module `attention`; headers: `csrc/include/`) | `astrai/extension/attention/{__init__,cuda,flash,native}.py` |
+| Attention & MLA (GQA + FlashMLA varlen fwd/bwd & paged decode) | [attention.md](attention.md) | `csrc/attention/` (module `attention`; headers: `csrc/include/`) | `astrai/extension/attention/{__init__,cuda,flash,native,mla}.py` |
 | Gated DeltaNet (chunked fwd prep / fused decode step / bwd output stage) | [attention.md](attention.md) (§GDN) | `csrc/gated_deltanet/` (headers: `csrc/include/`) | `astrai/extension/gated_deltanet/{chunk,step,varlen}.py` |
-| MLA (fused absorbed decode preparation) | [attention.md](attention.md) (§MLA) | `csrc/mla/` (headers: `csrc/include/`) | `astrai/extension/mla/{attention,absorb}.py` |
 | Rotary embedding | [rotary.md](rotary.md) | `csrc/rotary_emb/` | `astrai/extension/rotary.py` |
 | SwiGLU | [swiglu.md](swiglu.md) | `csrc/swiglu/` | `astrai/extension/swiglu.py` |
 | Cross-entropy | [cross_entropy.md](cross_entropy.md) | `csrc/cross_entropy/` | `astrai/extension/cross_entropy.py`; `astrai/trainer/strategy/supervised.py` |
@@ -52,8 +53,9 @@ Required-reading gates: tile-vocabulary / planner / fp8-recipe changes →
 ## Build System
 ### Auto-detection
 
-By default, kernels are built when **both** of these conditions are met:
-1. `nvcc` is available on `PATH`
+By default (under `--no-build-isolation` where `torch` is already installed),
+kernels are built when **both** of these conditions are met:
+1. `nvcc` is detected (`CUDACXX`, `PATH`, active Python env, `CUDA_HOME`/`CUDA_PATH`, bundled `nvidia/cu*`, or `/usr/local/cuda`)
 2. `torch.cuda.is_available()` returns `True`
 
 `CSRC_KERNELS=false` disables compilation. `CSRC_KERNELS=true` forces the
@@ -63,8 +65,11 @@ build path; building without a visible GPU also requires an explicit
 ### Manual build
 
 ```bash
-# During install
-CSRC_KERNELS=true pip install -e . --no-build-isolation
+# During install (ensure torch==2.13.0, setuptools and wheel are installed first)
+pip install "torch==2.13.0" setuptools wheel
+pip install --no-build-isolation -e .
+# Force the build explicitly (e.g. cross-compiling without a visible GPU)
+CSRC_KERNELS=true pip install --no-build-isolation -e .
 
 # Rebuild after editing .cu/.cuh files
 CSRC_KERNELS=true python setup.py build_ext --inplace
@@ -265,7 +270,7 @@ of model, cache, fallback, and backend-selection policy.
 
 ### Operator Modules
 
-`astrai.extension` is organized vertically by operator (`attention/`, `mla/`,
+`astrai.extension` is organized vertically by operator (`attention/`,
 `gated_deltanet/`, `newton_schulz/`, `gemm/`, `float8/`, `rotary.py`, `swiglu.py`,
 `cross_entropy.py`), sharing one lightweight `astrai.extension.runtime` module:
 
@@ -300,7 +305,7 @@ context is strict when unsupported. `ASTR_OPS` and `set_op(...)` are soft
 process defaults.
 
 The families are named `attention`, `gdn`, `mla`, `rotary`, `swiglu`, `syrk` and
-`symm` (with sub-ops such as `gdn_chunk`/`gdn_step` and `mla_attention`/`mla_absorb`).
+`symm` (with sub-ops such as `gdn_chunk`/`gdn_step` and `mla_attention`/`mla_varlen`/`mla_kvcache`).
 Each `OpDispatcher` subclass auto-registers its `operation` and optional `family`
 name in `runtime/context.py` via `__init_subclass__`.
 `tests/extension/test_families.py` pins that.
@@ -310,11 +315,10 @@ ships Muon, so `ShardedMuon` subclasses `torch.optim.Muon` and runs torch's own
 single-tensor step. The in-tree part is only the Newton-Schulz kernels behind
 `use_ns_kernels`, which replace the orthogonalization inside that step.
 
-`mla` is the one family with no compiled implementation: the absorbed-decode
-kernel it was prototyped with measured 0.4x-1.2x of torch's scaled dot product
-attention on an RTX 5060 Ti, so it was dropped and the reference is the only
-implementation. `MLADispatcher.select` is where a faster kernel would be added;
-until then asking for anything but `torch` fails loudly.
+Within `mla` (hosted inside `astrai/extension/attention/mla.py` and `_C_attention`),
+`mla_varlen`, `mla_attention`, and `mla_kvcache` all dispatch to native CUDA
+kernels for BF16/FP16 training and inference, with PyTorch (`varlen_attn` / SDPA)
+reference fallbacks.
 
 ```python
 from astrai.extension import attention, op_backend
@@ -426,8 +430,7 @@ csrc/
 │   ├── memory/             # Operand staging, cp.async pipelines, and TMA descriptors
 │   ├── mma/                # Tensor-core instructions and fragments
 │   └── arith/, datatype/, utils/  # Shared primitives
-├── attention/              # Pure host bindings/entries (.cpp) + per-(hdim, dtype) CUDA instantiations
-├── mla/                    # One module: fused decode preparation
+├── attention/              # Pure host bindings/entries (.cpp) + per-(hdim, dtype) & MLA CUDA instantiations
 ├── gemm/                   # Pure host bindings, entry and dtype instantiations
 │   ├── plan/               # Host planner and measured rows
 │   └── fp8/                # Training composition and persistent state

@@ -27,4 +27,13 @@ void launch_attention_kvcache_inst(AttentionParams& p,
 
 void launch_append_kv_op(AttentionParams& p, DType dtype, bool fp8_cache, cudaStream_t stream);
 
+template <int HeadDimQK, int HeadDimVO, DType Dtype>
+void launch_mla_varlen_fwd_inst(const MlaVarlenParams& p, cudaStream_t stream);
+
+template <int HeadDimQK, int HeadDimVO, DType Dtype>
+void launch_mla_varlen_bwd_inst(const MlaVarlenParams& p, cudaStream_t stream);
+
+template <DType Dtype>
+void launch_mla_kvcache_inst(MlaDecodeParams& p, cudaStream_t stream, SplitAllocHook alloc);
+
 } // namespace astrai::attention

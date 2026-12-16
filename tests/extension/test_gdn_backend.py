@@ -15,6 +15,7 @@ from astrai.extension.gated_deltanet import (
     chunk_from_prepared,
     gdn_dispatcher,
     l2norm,
+    recurrent_gated_delta_rule,
 )
 from astrai.extension.gated_deltanet import gdn_chunk as chunk_gated_delta_rule
 from astrai.extension.gated_deltanet import (
@@ -163,6 +164,36 @@ def test_zero_chunk_is_rejected():
         gdn_chunk(q, k, v, g, beta, chunk_size=0)
 
 
+@pytest.mark.parametrize("chunk_size", [32, 64, 128, 256])
+def test_multi_chunk_body_matches_the_per_token_reference(chunk_size):
+    q, k, v, g, beta = _inputs(batch=1, seq=130, heads=2, key_dim=8, value_dim=6)
+    output, state = gdn_chunk(
+        q, k, v, g, beta, chunk_size=chunk_size, output_final_state=True
+    )
+    reference, reference_state = recurrent_gated_delta_rule(
+        q, k, v, g, beta, output_final_state=True
+    )
+    torch.testing.assert_close(output, reference, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(state, reference_state, rtol=1e-4, atol=1e-4)
+
+
+def test_chunk_body_gradients_match_the_per_token_reference():
+    inputs = _inputs(batch=1, seq=70, heads=2, key_dim=4, value_dim=3)
+    outputs = []
+    for fn in (
+        lambda leaves: gdn_chunk(*leaves, chunk_size=32, output_final_state=True),
+        lambda leaves: recurrent_gated_delta_rule(*leaves, output_final_state=True),
+    ):
+        leaves = [tensor.clone().requires_grad_(True) for tensor in inputs]
+        output, state = fn(leaves)
+        (output.square().mean() + state.square().mean()).backward()
+        outputs.append((output.detach(), state.detach(), [x.grad for x in leaves]))
+    for actual, expected in zip(outputs[0][:2], outputs[1][:2]):
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+    for actual, expected in zip(outputs[0][2], outputs[1][2]):
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+
+
 def test_prepared_body_returns_the_same_state_on_a_partial_last_chunk():
     """A pre-scanned gate must not lose the last chunk's decay in the padding.
 
@@ -216,3 +247,22 @@ def test_cuda_capable_falls_back_cleanly_for_unsupported_kernel_shapes():
             beta = torch.rand(1, case["seq"], 2, device="cuda", dtype=case["g_dtype"])
             out, _ = gdn_chunk(q, k, v, g, beta, chunk_size=case["chunk"])
             assert out.shape == (1, case["seq"], 2, case["v_dim"])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_cuda_prep_falls_back_for_non_bf16_inputs(dtype):
+    def proj_layout(batch, seq, heads, dim):
+        return torch.randn(batch, heads, dim, seq, device="cuda", dtype=dtype).permute(
+            0, 3, 1, 2
+        )
+
+    q = proj_layout(1, 64, 2, 128)
+    k = proj_layout(1, 64, 2, 128)
+    v = proj_layout(1, 64, 2, 128)
+    g = -torch.rand(1, 64, 2, device="cuda", dtype=torch.float32)
+    beta = torch.rand(1, 64, 2, device="cuda", dtype=torch.float32)
+    with torch.no_grad():
+        assert gdn_dispatcher.select(q, k, v, g, beta) is backend._torch_chunked
+        out, _ = gdn_chunk(q, k, v, g, beta)
+    assert out.dtype == dtype and out.shape == (1, 64, 2, 128)

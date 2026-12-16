@@ -46,8 +46,14 @@ if(_build_attention)
         attention/attention.cpp
         attention/varlen.cpp
         attention/cache.cpp
+        attention/mla.cpp
         attention/bindings.cpp
         attention/instantiations/kv_append.cu
+        attention/instantiations/mla_decode.cu
+        attention/instantiations/mla_prefill_bf16.cu
+        attention/instantiations/mla_prefill_fp16.cu
+        attention/instantiations/mla_bwd_bf16.cu
+        attention/instantiations/mla_bwd_fp16.cu
         attention/instantiations/attn_hdim32_bf16.cu
         attention/instantiations/attn_hdim32_fp16.cu
         attention/instantiations/attn_hdim64_bf16.cu
@@ -87,13 +93,6 @@ if(_build_gated_deltanet)
         gated_deltanet/gated_deltanet_step.cu
         gated_deltanet/gated_deltanet_bwd.cu
         gated_deltanet/bindings.cpp)
-endif()
-
-astrai_kernel_enabled(mla _build_mla)
-if(_build_mla)
-    astrai_kernel_module(mla
-        mla/mla_step.cu
-        mla/bindings.cpp)
 endif()
 
 astrai_kernel_enabled(newton_schulz _build_newton_schulz)

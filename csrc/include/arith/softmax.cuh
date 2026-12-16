@@ -12,8 +12,7 @@
 #include <cuda_runtime.h>
 #include <utils/define.cuh>
 
-namespace astrai {
-namespace attention {
+namespace astrai::attention {
 
 // Flash-attention style running state: rescale-on-max (m, l) pair.
 struct SoftmaxState {
@@ -62,6 +61,47 @@ DEVICE_FORCEINLINE float quad_sum(float x) {
     return x + __shfl_xor_sync(0xffffffff, x, 2);
 }
 
+DEVICE_FORCEINLINE float quad_max(float x) {
+    x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, 1));
+    return fmaxf(x, __shfl_xor_sync(0xffffffff, x, 2));
+}
+
+// Warp-local Split-KV weight reduction (zero SMEM, zero CTA barriers) shared by GQA & MLA combine.
+template <int Groups>
+DEVICE_FORCEINLINE void warp_split_weights(const float* mlp,
+                                           int active_splits,
+                                           float scale_log2,
+                                           int lane,
+                                           float (&weights)[Groups],
+                                           float& max_m,
+                                           float& sum_l) {
+    float maxima[Groups], sums[Groups];
+    max_m = -FLT_MAX;
+#pragma unroll
+    for (int i = 0; i < Groups; ++i) {
+        const int s = 32 * i + lane;
+        const float ls = s < active_splits ? mlp[2 * s + 1] : 0.0f;
+        maxima[i] = (s < active_splits && ls > 0.0f) ? mlp[2 * s] : -FLT_MAX;
+        sums[i] = ls;
+        max_m = fmaxf(max_m, maxima[i]);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        max_m = fmaxf(max_m, __shfl_xor_sync(0xffffffffu, max_m, offset));
+    }
+    sum_l = 0.0f;
+#pragma unroll
+    for (int i = 0; i < Groups; ++i) {
+        weights[i] =
+            (sums[i] > 0.0f && max_m > -FLT_MAX) ? exp2f((maxima[i] - max_m) * scale_log2) : 0.0f;
+        sum_l += sums[i] * weights[i];
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum_l += __shfl_xor_sync(0xffffffffu, sum_l, offset);
+    }
+}
+
 enum class SumReduction { PerTile, Deferred };
 
 template <typename Traits> struct AttentionAccumulator {
@@ -84,8 +124,7 @@ template <typename Traits> struct AttentionAccumulator {
 #pragma unroll
             for (int n = 0; n < Traits::NC8; ++n)
                 m = fmaxf(m, fmaxf(scores[n][2 * r], scores[n][2 * r + 1]));
-            m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 1));
-            m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 2));
+            m = quad_max(m);
             const float corr = exp2f((state.m - m) * scale_log2);
             state.m = m;
             const float scaled_max = softmax_scaled_max(m, scale_log2);
@@ -133,5 +172,4 @@ template <typename Traits> struct AttentionAccumulator {
     }
 };
 
-} // namespace attention
-} // namespace astrai
+} // namespace astrai::attention

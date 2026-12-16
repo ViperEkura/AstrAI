@@ -180,11 +180,11 @@ overridden. Supported parallel layouts and CPU state offload are documented in
 
 | Type | Class | Description |
 |------|-------|-------------|
-| Cosine | `CosineScheduler` | Linear warmup → cosine decay to `min_rate` |
+| Cosine | `CosineScheduler` | Linear warmup → smooth cosine interpolation from `base_lr` to `min_rate * base_lr` |
 | SGDR | `SGDRScheduler` | Cosine annealing with warm restarts (`t_mult=2`) |
 | WSD | `WSDScheduler` | Warmup-Stable-Decay with quadratic decay |
 
-Created by `SchedulerFactory.create(schedule_type, optimizer, **kwargs)`. Valid types: `"cosine"`, `"sgdr"`, `"wsd"`. The training CLI always creates a scheduler and defaults `--schedule_type` to `"cosine"`.
+Created by `SchedulerFactory.create(schedule_type, optimizer, **kwargs)`. Valid types: `"cosine"`, `"sgdr"`, `"wsd"`. The training CLI always creates a scheduler and defaults `--schedule_type` to `"cosine"` and `--min_rate` to `0.01`.
 
 ## Gradient Checkpointing
 

@@ -48,10 +48,13 @@ class InferenceWorkspace:
         head_dim: int,
         device: torch.device,
         dtype: torch.dtype,
+        *,
+        split_head_dim: int | None = None,
     ):
         self.max_batch_size = max_batch_size
         self.head_dim = head_dim
         self.device = device
+        o_part_dim = max(head_dim, split_head_dim) if split_head_dim else head_dim
 
         # Invariant: all workspace buffers are plain (non-inference)
         # tensors.  The scheduler's loop thread mutates them in-place every
@@ -103,10 +106,10 @@ class InferenceWorkspace:
             # Split-KV partial-result buffers for decode (persistent, one
             # global alloc per process — mirrors FlashInfer's workspace
             # pattern).  Shape:
-            # [max_batch_size, max_q_heads, MAX_SPLITS, head_dim] (o_part)
-            # [max_batch_size, max_q_heads, MAX_SPLITS, 2]     (ml_part)
+            # [max_batch_size, max_q_heads, MAX_SPLITS, o_part_dim] (o_part)
+            # [max_batch_size, max_q_heads, MAX_SPLITS, 2]          (ml_part)
             self.o_part = torch.empty(
-                (max_batch_size, max_q_heads, MAX_SPLITS, head_dim),
+                (max_batch_size, max_q_heads, MAX_SPLITS, o_part_dim),
                 dtype=torch.float32,
                 device=device,
             )

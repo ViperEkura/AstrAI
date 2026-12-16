@@ -227,7 +227,7 @@ See the [rollout example](training.md#configuring-asynchronous-rollout-from-the-
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `--schedule_type` | LR scheduler type (`cosine`, `sgdr`, `wsd`) | cosine |
-| `--min_rate` | Minimum LR as fraction of base LR | None (all current schedulers use their effective default of 0.01) |
+| `--min_rate` | Minimum LR as fraction of base LR (`cosine`/`sgdr`/`wsd` interpolate smoothly from `1.0` to `min_rate`) | 0.01 |
 | `--cycle_length` | SGDR first cycle length in steps | None (total_steps - warmup_steps) |
 | `--t_mult` | SGDR cycle length multiplier per restart | 2 |
 | `--stable_steps` | WSD stable plateau steps | None (80% of post-warmup steps) |

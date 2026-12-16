@@ -554,8 +554,8 @@ _SPECS = [
         "min_rate",
         "LR Schedule",
         type=float,
-        default=None,
-        help="Minimum LR as fraction of base LR.",
+        default=0.01,
+        help="Minimum LR as fraction of base LR (schedulers decay smoothly to min_rate * base_lr).",
     ),
     OptSpec(
         "cycle_length",

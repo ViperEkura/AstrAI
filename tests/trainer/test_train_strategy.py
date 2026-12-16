@@ -37,12 +37,31 @@ def test_cosine_scheduler_warms_up_then_decays_to_floor():
     assert lrs[0] == pytest.approx(0.1 * base_lr)  # warmup starts at the floor
     assert lrs[1] == pytest.approx(0.5 * base_lr)  # halfway through warmup
     assert lrs[2] == pytest.approx(base_lr)  # warmup complete
-    expected_mid = base_lr * 0.5 * (1.0 + math.cos(math.pi * 0.25))
+    expected_mid = base_lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * 0.25)))
     assert lrs[3] == pytest.approx(expected_mid)  # quarter into decay
-    assert lrs[5] > 0.1 * base_lr  # 3/4 into decay: not clamped yet
-    assert lrs[6] == pytest.approx(0.1 * base_lr)  # clamped at min_rate floor
+    assert lrs[5] > 0.1 * base_lr  # 3/4 into decay: still annealing smoothly
+    assert lrs[6] == pytest.approx(0.1 * base_lr)  # reaches min_rate at decay end
     assert lrs[7] == pytest.approx(0.1 * base_lr)  # stays at the floor
     assert all(lr >= 0.1 * base_lr - 1e-12 for lr in lrs)
+
+
+def test_cosine_scheduler_anneals_smoothly_without_early_plateau():
+    """With min_rate=0.25, decay must stay strictly decreasing until the final step."""
+    base_lr = 1.0
+    model = torch.nn.Linear(4, 2)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=base_lr)
+    scheduler = SchedulerFactory.create(
+        "cosine", optimizer, warmup_steps=0, lr_decay_steps=12, min_rate=0.25
+    )
+
+    lrs = _stepped_lrs(scheduler, optimizer, n_steps=12)
+    # Smooth interpolation stays strictly decreasing through the final step
+    # rather than clamping flat at 2/3 progress.
+    assert lrs[8] > 0.25 * base_lr
+    assert lrs[9] > 0.25 * base_lr
+    assert lrs[11] > 0.25 * base_lr
+    assert all(lrs[i] > lrs[i + 1] for i in range(12))
+    assert lrs[12] == pytest.approx(0.25 * base_lr)
 
 
 def test_cosine_scheduler_decays_to_zero_with_min_rate_zero():

@@ -664,13 +664,14 @@ def test_multiquery_cache_matches_token_decode(dtype):
 
 @pytest.mark.cuda
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_decode_bitwise_across_graphs(dtype):
+@pytest.mark.parametrize("dim", [32, 128, 256])
+def test_decode_bitwise_across_graphs(dtype, dim):
     if not is_available("attention") or not torch.cuda.is_available():
         pytest.skip("native CUDA attention required")
 
     torch.manual_seed(91)
     device = "cuda"
-    page_size, heads, kv_heads, dim = 16, 16, 4, 128
+    page_size, heads, kv_heads = 16, 16, 4
     lengths = (1, 64, 65, 2048, 4096, 4097, 8193, 16384)
     pages = max(lengths) // page_size
     k_cache = torch.randn(
@@ -780,3 +781,59 @@ def test_multiquery_split_graph_replay(dtype):
                     attn_mask=visible,
                 ).transpose(0, 1)
                 torch.testing.assert_close(actual.float(), ref, rtol=0.035, atol=0.012)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize(("sq", "hq", "hkv"), [(4, 16, 4), (8, 32, 4)])
+def test_multiquery_packgqa_1warp_and_4warp(head_dim, sq, hq, hkv):
+    """Multi-query PackGQA Split-KV (1-warp & 4-warp) and strided append match single-token decode."""
+    if not torch.cuda.is_available() or not is_available("attention"):
+        pytest.skip("native CUDA attention required")
+    torch.manual_seed(211 + head_dim + sq)
+    batch, seq, page = 2, 1024, 16
+    pages_per_req = (seq + sq + page - 1) // page
+    num_pages = batch * pages_per_req
+    dtype = torch.bfloat16
+
+    q = torch.randn(batch, sq, hq, head_dim, device="cuda", dtype=dtype)
+    # Non-contiguous head stride exercises scalar fallback in append_kv.
+    k_pad = torch.randn(batch, sq, hkv * 2, head_dim, device="cuda", dtype=dtype)
+    v_pad = torch.randn(batch, sq, hkv * 2, head_dim, device="cuda", dtype=dtype)
+    k, v = k_pad[:, :, ::2], v_pad[:, :, ::2]
+
+    past = torch.tensor([seq - 13, seq], device="cuda", dtype=torch.int32)
+    pages = torch.randperm(num_pages, device="cuda", dtype=torch.int32).reshape(
+        batch, pages_per_req
+    )
+    kc = torch.randn(num_pages, page, hkv, head_dim, device="cuda", dtype=dtype) * 0.5
+    vc = torch.randn_like(kc)
+    step_k, step_v = kc.clone(), vc.clone()
+
+    with op_backend(attention="cuda"):
+        out = attention(
+            q,
+            k,
+            v,
+            k_cache=kc,
+            v_cache=vc,
+            cache_seqlens=past,
+            page_table=pages,
+            is_causal=True,
+        )
+        steps = [
+            attention(
+                q[:, i],
+                k[:, i],
+                v[:, i],
+                k_cache=step_k,
+                v_cache=step_v,
+                cache_seqlens=past + i,
+                page_table=pages,
+                is_causal=True,
+            )
+            for i in range(sq)
+        ]
+    torch.testing.assert_close(out, torch.stack(steps, dim=1), rtol=0.03, atol=0.015)
+    torch.testing.assert_close(kc, step_k, rtol=0, atol=0)
+    torch.testing.assert_close(vc, step_v, rtol=0, atol=0)

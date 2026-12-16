@@ -17,6 +17,43 @@ namespace astrai::gdn {
 constexpr int kChunk = 64;
 constexpr int kHeadDim = 128;
 
+struct PackedMetaParams {
+    const int* cu_seqlens; // [docs + 1] int32 packed token offsets
+    int* chunk_offsets;    // [docs + 1] per-document chunk prefix
+    int* chunk_token;      // [nt] packed token start of each chunk slot
+    int* chunk_rows;       // [nt] valid rows in each chunk (0 for unused slot)
+    int docs;
+    int nt;
+    int total_tokens;
+};
+
+void launch_gdn_packed_meta(const PackedMetaParams& params, cudaStream_t stream);
+
+struct PackedPrepParams {
+    const void* q;        // [B, T, H, 128] bf16, projection layout
+    const void* k;
+    const void* v;
+    const float* g;       // [B, T, H] fp32
+    const float* beta;    // [B, T, H] fp32
+    void* qh;             // [B, H, T, 128] bf16
+    void* kh;
+    void* vh;
+    float* gh;            // [B, H, T] fp32
+    float* beta_h;        // [B, H, T] fp32
+    int64_t q_batch_stride;
+    int64_t k_batch_stride;
+    int64_t v_batch_stride;
+    const int* chunk_token;
+    const int* chunk_rows;
+    int batch;
+    int heads;
+    int seq;
+    int nt;
+    float eps;
+};
+
+void launch_gdn_packed_prep(const PackedPrepParams& params, cudaStream_t stream);
+
 struct WyFwdParams {
     const void* k;      // [B, H, T, 128] bf16, L2-normalized
     const float* beta;  // [B, H, T] fp32
@@ -26,6 +63,9 @@ struct WyFwdParams {
     int batch;
     int heads;
     int seq;
+    const int* chunk_token;
+    const int* chunk_rows;
+    int nt;
 };
 
 void launch_gdn_wy_fwd(const WyFwdParams& params, cudaStream_t stream);
@@ -41,6 +81,9 @@ struct WuFwdParams {
     int batch;
     int heads;
     int seq;
+    const int* chunk_token;
+    const int* chunk_rows;
+    int nt;
 };
 
 void launch_gdn_wu_fwd(const WuFwdParams& params, cudaStream_t stream);
@@ -57,6 +100,11 @@ struct FwdHParams {
     int batch;
     int heads;
     int seq;
+    const int* chunk_token;
+    const int* chunk_rows;
+    const int* chunk_offsets;
+    int nt;
+    int docs;
 };
 
 void launch_gdn_fwd_h(const FwdHParams& params, cudaStream_t stream);
@@ -72,6 +120,9 @@ struct FwdOParams {
     int batch;
     int heads;
     int seq;
+    const int* chunk_token;
+    const int* chunk_rows;
+    int nt;
 };
 
 void launch_gdn_fwd_o(const FwdOParams& params, cudaStream_t stream);
@@ -88,6 +139,9 @@ struct BwdDvLocalParams {
     int batch;
     int heads;
     int seq;
+    const int* chunk_token;
+    const int* chunk_rows;
+    int nt;
 };
 
 void launch_gdn_bwd_dv_local(const BwdDvLocalParams& params, cudaStream_t stream);
@@ -107,6 +161,11 @@ struct BwdDhuParams {
     int batch;
     int heads;
     int seq;
+    const int* chunk_token;
+    const int* chunk_rows;
+    const int* chunk_offsets;
+    int nt;
+    int docs;
 };
 
 void launch_gdn_bwd_dhu(const BwdDhuParams& params, cudaStream_t stream);
@@ -129,6 +188,9 @@ struct BwdDqkwgParams {
     int batch;
     int heads;
     int seq;
+    const int* chunk_token;
+    const int* chunk_rows;
+    int nt;
 };
 
 void launch_gdn_bwd_dqkwg(const BwdDqkwgParams& params, cudaStream_t stream);
@@ -149,6 +211,9 @@ struct WyBwdParams {
     int batch;
     int heads;
     int seq;
+    const int* chunk_token;
+    const int* chunk_rows;
+    int nt;
 };
 
 void launch_gdn_wy_bwd(const WyBwdParams& params, cudaStream_t stream);
@@ -173,6 +238,9 @@ struct BwdPrepParams {
     int heads;
     int seq;
     float eps;
+    const int* chunk_token;
+    const int* chunk_rows;
+    int nt;
 };
 
 void launch_gdn_bwd_prep(const BwdPrepParams& params, cudaStream_t stream);
@@ -185,6 +253,9 @@ struct BwdGatesParams {
     int batch;
     int heads;
     int seq;
+    const int* chunk_token;
+    const int* chunk_rows;
+    int nt;
 };
 
 void launch_gdn_bwd_gates(const BwdGatesParams& params, cudaStream_t stream);

@@ -238,10 +238,11 @@ A boolean right-padding mask is passed as `[batch, seq]`. The model prepares
 one mask per attention type: a causal query/key mask for GQA or MLA, and the
 original two-dimensional padding mask for GDN. The same mask is reused by
 layers of that type. Packed batches use a four-dimensional document-boundary
-mask for softmax attention. GDN cannot use that mask: its recurrent and
-convolution states would need a reset at every document boundary. Until
-boundary resets are implemented, train any model containing GDN on unpacked
-sequences; the model rejects packed document masks before entering the blocks.
+mask for softmax attention. GDN resets its recurrent and convolution states at
+document boundaries, but it takes those boundaries as `cu_seqlens` rather than
+that mask; the model still rejects a four-dimensional document mask on GDN. Pass
+`cu_seqlens` to the GDN forward/prefill calls to train or prefill packed
+documents.
 
 The GDN head counts and dimensions default to `attention.num_heads` and
 `hidden_size / attention.num_heads` when omitted. Key heads are repeated across
@@ -301,7 +302,9 @@ Interface contract:
 
 - `chunk`/`recurrent` take `[B, T, H, D]` q/k/v and `[B, T, H]` gates, and
   return `[B, T, H, V]`. `_step` takes a single token as `[B, H, D]` / `[B, H]`.
-- The state is `[B, H, K, V]` float32 in all three, starting at zeros. Its shape
+- The state is `[B, H, K, V]` float32 in all three, starting at zeros (or an
+  explicit `initial_state`). Packed calls use one state per document,
+  `[B, docs, H, K, V]`, and accept an initial state of the same shape. Its shape
   does not depend on the number of steps, so decode memory is constant in the
   history length.
 - All math is float32 internally; outputs are cast back to the input dtype.
@@ -313,9 +316,13 @@ Interface contract:
 recurrent matrix) and are validated to reproduce the training forward token for
 token. Cached inference routes through slot-indexed `RecurrentStateStorage`
 attached to `PrefillKVCache` / `DecodeKVCache` (`GDN._forward_cached`).
-Packed documents are supported through `cu_seqlens`, which gathers the segments
-into a padded batch and runs one chunked pass, so a segment's state never sees
-the token before it.
+Packed documents are supported through `cu_seqlens`. The fused CUDA path builds
+per-document chunk metadata on device and indexes the packed token axis directly;
+a segment's state never sees the token before it. Token intermediates stay
+packed, there is no `documents x longest` padding, and the model's packed
+convolution runs as one halo-buffered depthwise pass rather than a per-document
+Python loop. Unsupported dtypes or head/chunk sizes fall back to the Torch
+padded implementation.
 
 Numerical agreement: the chunked and per-token paths agree to ~1e-6 absolute in
 float32 on these shapes, and their input gradients agree to ~1e-4.
@@ -347,7 +354,23 @@ and the output is sliced back; the padding neither decays nor writes into the
 state, so the float32 final state stays exact (forward and backward both work).
 Anything outside those conditions falls back to the float32 Torch body (and
 forward-only chunk widths 128/256 keep using the preparation kernel plus that
-shared body). The kernels mirror FLA's chunked gated delta rule algorithm
+shared body).
+
+The same operator has a packed mode selected by the optional `cu_seqlens` tensor
+on `gated_deltanet_fwd`. A small metadata kernel turns the device-side offsets
+into per-document chunk prefixes and per-chunk token starts/valid row counts;
+no host synchronization over offsets is needed. Packed token intermediates stay
+`[B, H, T, D]` (only chunk-indexed workspaces use the upper-bound chunk count),
+partial chunks zero-fill their shared tiles, the recurrence grid includes the
+document axis, and the backward stages follow the same chunk view. Packed
+initial/final states are `[B, docs, H, K, V]`. The C++ autograd Function saves
+`cu_seqlens`; the legacy `gated_deltanet_bwd` surface is unchanged. The model's
+packed convolution scatters each document's halo/carry window and concatenated
+tokens into one buffer, applies one depthwise convolution, and gathers the token
+outputs/windows on device, so it adds no Torch operator and no per-document
+Python loop.
+
+The kernels mirror FLA's chunked gated delta rule algorithm
 (see `gated_deltanet_chunk_fwd.cu` / `gated_deltanet_chunk_bwd.cu`):
 
 | Stage | Kernel | Math |

@@ -13,6 +13,7 @@
 
 #include <api/native/gated_deltanet.h>
 #include "gdn_mma.cuh"
+#include "gdn_chunk_view.cuh"
 
 #include <utils/launch.cuh>
 
@@ -48,16 +49,22 @@ __device__ __forceinline__ void solve_unit_lower(const float* __restrict__ src,
     }
 }
 
+template <bool Packed>
 __global__ void __launch_bounds__(kThreads) wy_fwd_kernel(const bf16* __restrict__ k,
                                                           const float* __restrict__ g,
                                                           const float* __restrict__ beta,
                                                           bf16* __restrict__ aw,
                                                           bf16* __restrict__ au,
                                                           int heads,
-                                                          int seq) {
+                                                          int seq,
+                                                          const int* __restrict__ chunk_token,
+                                                          const int* __restrict__ chunk_rows,
+                                                          int nt) {
     const int c = blockIdx.x;
     const int bh = blockIdx.y;
-    const int nt = seq / kChunk;
+    const ChunkView view = load_chunk_view<Packed>(c, chunk_token, chunk_rows);
+    const int rows = Packed ? view.rows : kChunk;
+    if (rows == 0) return;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -72,17 +79,19 @@ __global__ void __launch_bounds__(kThreads) wy_fwd_kernel(const bf16* __restrict
     // The ungated inverse aliases sK: it is only written after A was formed.
     float* sInvA = reinterpret_cast<float*>(sK);
 
-    const bf16* k_chunk = k + ((int64_t)bh * seq + c * kChunk) * kDim;
+    const int64_t token_base = (int64_t)bh * seq + view.token0;
+    const bf16* k_chunk = k + token_base * kDim;
     for (int i = tid; i < kChunk * (kDim / 8); i += kThreads) {
         const int row = i / (kDim / 8);
         const int col = (i % (kDim / 8)) * 8;
-        *reinterpret_cast<uint4*>(sK + row * kStride128 + col) =
-            *reinterpret_cast<const uint4*>(k_chunk + row * kDim + col);
+        uint4 pack = make_uint4(0u, 0u, 0u, 0u);
+        if (row < rows)
+            pack = *reinterpret_cast<const uint4*>(k_chunk + row * kDim + col);
+        *reinterpret_cast<uint4*>(sK + row * kStride128 + col) = pack;
     }
     if (tid < kChunk) {
-        const int64_t off = (int64_t)bh * seq + c * kChunk + tid;
-        sG[tid] = g[off];
-        sBeta[tid] = beta[off];
+        sG[tid] = load_gate_value(g, token_base, tid, rows);
+        sBeta[tid] = load_beta_value(beta, token_base, tid, rows);
     }
     __syncthreads();
 
@@ -165,6 +174,7 @@ constexpr int kWuSharedBytes = 2 * kChunk * kStride128 * static_cast<int>(sizeof
                                2 * kChunk * kStride64 * static_cast<int>(sizeof(bf16)) +
                                kChunk * static_cast<int>(sizeof(float));
 
+template <bool Packed>
 __global__ void __launch_bounds__(kThreads) wu_fwd_kernel(const bf16* __restrict__ k,
                                                           const bf16* __restrict__ v,
                                                           const float* __restrict__ beta,
@@ -173,10 +183,15 @@ __global__ void __launch_bounds__(kThreads) wu_fwd_kernel(const bf16* __restrict
                                                           bf16* __restrict__ w,
                                                           bf16* __restrict__ u,
                                                           int heads,
-                                                          int seq) {
+                                                          int seq,
+                                                          const int* __restrict__ chunk_token,
+                                                          const int* __restrict__ chunk_rows,
+                                                          int nt) {
     const int c = blockIdx.x;
     const int bh = blockIdx.y;
-    const int nt = seq / kChunk;
+    const ChunkView view = load_chunk_view<Packed>(c, chunk_token, chunk_rows);
+    const int rows = Packed ? view.rows : kChunk;
+    if (rows == 0) return;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -188,16 +203,19 @@ __global__ void __launch_bounds__(kThreads) wu_fwd_kernel(const bf16* __restrict
     bf16* sAu = sAw + kChunk * kStride64;
     float* sBeta = reinterpret_cast<float*>(sAu + kChunk * kStride64);
 
-    const int64_t token0 = (int64_t)bh * seq + c * kChunk;
+    const int64_t token0 = (int64_t)bh * seq + view.token0;
     const bf16* k_chunk = k + token0 * kDim;
     const bf16* v_chunk = v + token0 * kDim;
     for (int i = tid; i < kChunk * (kDim / 8); i += kThreads) {
         const int row = i / (kDim / 8);
         const int col = (i % (kDim / 8)) * 8;
-        *reinterpret_cast<uint4*>(sK + row * kStride128 + col) =
-            *reinterpret_cast<const uint4*>(k_chunk + row * kDim + col);
-        *reinterpret_cast<uint4*>(sV + row * kStride128 + col) =
-            *reinterpret_cast<const uint4*>(v_chunk + row * kDim + col);
+        uint4 kp = make_uint4(0u, 0u, 0u, 0u), vp = make_uint4(0u, 0u, 0u, 0u);
+        if (row < rows) {
+            kp = *reinterpret_cast<const uint4*>(k_chunk + row * kDim + col);
+            vp = *reinterpret_cast<const uint4*>(v_chunk + row * kDim + col);
+        }
+        *reinterpret_cast<uint4*>(sK + row * kStride128 + col) = kp;
+        *reinterpret_cast<uint4*>(sV + row * kStride128 + col) = vp;
     }
     const int64_t aw_base = ((int64_t)bh * nt + c) * kChunk * kChunk;
     for (int i = tid; i < kChunk * kChunk / 8; i += kThreads) {
@@ -208,7 +226,7 @@ __global__ void __launch_bounds__(kThreads) wu_fwd_kernel(const bf16* __restrict
         *reinterpret_cast<uint4*>(sAu + row * kStride64 + col) =
             *reinterpret_cast<const uint4*>(au + aw_base + row * kChunk + col);
     }
-    if (tid < kChunk) sBeta[tid] = beta[token0 + tid];
+    if (tid < kChunk) sBeta[tid] = load_beta_value(beta, token0, tid, rows);
     __syncthreads();
 
     const int row = warp * 16;
@@ -229,7 +247,7 @@ __global__ void __launch_bounds__(kThreads) wu_fwd_kernel(const bf16* __restrict
     bf16* w_chunk = w + token0 * kDim;
 #pragma unroll
     for (int n = 0; n < 16; ++n)
-        st_c_bf16(acc[n], w_chunk, kDim, row, n * 8, lane);
+        st_c_bf16_rows(acc[n], w_chunk, kDim, row, n * 8, lane, rows);
 
     // u = Au @ (beta * v)
 #pragma unroll
@@ -247,7 +265,7 @@ __global__ void __launch_bounds__(kThreads) wu_fwd_kernel(const bf16* __restrict
     bf16* u_chunk = u + token0 * kDim;
 #pragma unroll
     for (int n = 0; n < 16; ++n)
-        st_c_bf16(acc[n], u_chunk, kDim, row, n * 8, lane);
+        st_c_bf16_rows(acc[n], u_chunk, kDim, row, n * 8, lane, rows);
 }
 
 // ---------------------------------------------------------------- fwd_h
@@ -262,7 +280,7 @@ constexpr int fwd_h_shared_bytes() {
            2 * kChunk * static_cast<int>(sizeof(float));
 }
 
-template <int BV>
+template <int BV, bool Packed>
 __global__ void __launch_bounds__(kThreads) fwd_h_kernel(const bf16* __restrict__ k,
                                                          const bf16* __restrict__ w,
                                                          const bf16* __restrict__ u,
@@ -272,14 +290,23 @@ __global__ void __launch_bounds__(kThreads) fwd_h_kernel(const bf16* __restrict_
                                                          bf16* __restrict__ h_out,
                                                          bf16* __restrict__ v_new,
                                                          int heads,
-                                                         int seq) {
+                                                         int seq,
+                                                         const int* __restrict__ chunk_token,
+                                                         const int* __restrict__ chunk_rows,
+                                                         const int* __restrict__ chunk_offsets,
+                                                         int nt,
+                                                         int docs) {
     constexpr int kSF = BV + 4;
     constexpr int kSB = BV + 8;
     constexpr int kST = kChunk + 4;
     constexpr int kN = BV / 8;
     const int v0 = blockIdx.x * BV;
-    const int bh = blockIdx.y;
-    const int nt = seq / kChunk;
+    const int bh_state = blockIdx.y;
+    const int h = bh_state % heads;
+    const int bd = bh_state / heads;
+    const int doc = bd % docs;
+    const int b = bd / docs;
+    const int bh = b * heads + h;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -300,13 +327,17 @@ __global__ void __launch_bounds__(kThreads) fwd_h_kernel(const bf16* __restrict_
         float4 val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (h0 != nullptr)
             val = *reinterpret_cast<const float4*>(
-                h0 + ((int64_t)bh * kDim + kk) * kDim + v0 + col);
+                h0 + ((int64_t)bh_state * kDim + kk) * kDim + v0 + col);
         *reinterpret_cast<float4*>(sH + kk * kSF + col) = val;
     }
     __syncthreads();
 
-    for (int c = 0; c < nt; ++c) {
-        const int64_t token0 = (int64_t)bh * seq + c * kChunk;
+    const int c_begin = Packed ? chunk_offsets[doc] : 0;
+    const int c_end = Packed ? chunk_offsets[doc + 1] : nt;
+    for (int c = c_begin; c < c_end; ++c) {
+        const ChunkView view = load_chunk_view<Packed>(c, chunk_token, chunk_rows);
+        const int rows = Packed ? view.rows : kChunk;
+        const int64_t token0 = (int64_t)bh * seq + view.token0;
         const int64_t hbase = ((int64_t)bh * nt + c) * kDim * kDim;
         for (int idx = tid; idx < kDim * (BV / 8); idx += kThreads) {
             const int kk = idx / (BV / 8);
@@ -320,9 +351,10 @@ __global__ void __launch_bounds__(kThreads) fwd_h_kernel(const bf16* __restrict_
             *reinterpret_cast<uint4*>(h_out + hbase + kk * kDim + v0 + col) = out;
         }
         if (tid < kChunk) {
-            const float gv = g[token0 + tid];
+            const float gv = load_gate_value(g, token0, tid, rows);
+            const float glast = load_gate_value(g, token0, kChunk - 1, rows);
             sExpW[tid] = __expf(gv);
-            sExpK[tid] = __expf(g[token0 + kChunk - 1] - gv);
+            sExpK[tid] = __expf(glast - gv);
         }
         __syncthreads();
         const float e_last = sExpW[kChunk - 1];
@@ -331,7 +363,9 @@ __global__ void __launch_bounds__(kThreads) fwd_h_kernel(const bf16* __restrict_
         for (int idx = tid; idx < kChunk * (kDim / 8); idx += kThreads) {
             const int row = idx / (kDim / 8);
             const int col = (idx % (kDim / 8)) * 8;
-            const uint4 pack = *reinterpret_cast<const uint4*>(w_chunk + row * kDim + col);
+            uint4 pack = make_uint4(0u, 0u, 0u, 0u);
+            if (row < rows)
+                pack = *reinterpret_cast<const uint4*>(w_chunk + row * kDim + col);
             const float sc = sExpW[row];
             uint4 out;
             const float2 f0 = unpack2(pack.x);
@@ -349,8 +383,9 @@ __global__ void __launch_bounds__(kThreads) fwd_h_kernel(const bf16* __restrict_
         for (int idx = tid; idx < kChunk * (BV / 8); idx += kThreads) {
             const int row = idx / (BV / 8);
             const int col = (idx % (BV / 8)) * 8;
-            const uint4 pack =
-                *reinterpret_cast<const uint4*>(u_chunk + row * kDim + v0 + col);
+            uint4 pack = make_uint4(0u, 0u, 0u, 0u);
+            if (row < rows)
+                pack = *reinterpret_cast<const uint4*>(u_chunk + row * kDim + v0 + col);
             *reinterpret_cast<uint4*>(sVn + row * kSB + col) = pack;
         }
         __syncthreads();
@@ -384,8 +419,8 @@ __global__ void __launch_bounds__(kThreads) fwd_h_kernel(const bf16* __restrict_
                 const bf16 vn1 = to_bf16(un1 - acc[n][2 + e]);
                 sVn[r0 * kSB + col + e] = vn0;
                 sVn[r1 * kSB + col + e] = vn1;
-                vn_chunk[r0 * kDim + j] = vn0;
-                vn_chunk[r1 * kDim + j] = vn1;
+                if (r0 < rows) vn_chunk[r0 * kDim + j] = vn0;
+                if (r1 < rows) vn_chunk[r1 * kDim + j] = vn1;
             }
         }
         __syncthreads();
@@ -395,8 +430,8 @@ __global__ void __launch_bounds__(kThreads) fwd_h_kernel(const bf16* __restrict_
         const int d = tid;
 #pragma unroll 4
         for (int t = 0; t < kChunk; ++t) {
-            sKt[d * kST + t] =
-                to_bf16(to_f32(k_chunk[t * kDim + d]) * sExpK[t]);
+            const float kv = t < rows ? to_f32(k_chunk[t * kDim + d]) : 0.0f;
+            sKt[d * kST + t] = to_bf16(kv * sExpK[t]);
         }
         __syncthreads();
 
@@ -444,7 +479,8 @@ __global__ void __launch_bounds__(kThreads) fwd_h_kernel(const bf16* __restrict_
         for (int idx = tid; idx < kDim * (BV / 4); idx += kThreads) {
             const int kk = idx / (BV / 4);
             const int col = (idx % (BV / 4)) * 4;
-            *reinterpret_cast<float4*>(ht + ((int64_t)bh * kDim + kk) * kDim + v0 + col) =
+            *reinterpret_cast<float4*>(
+                ht + ((int64_t)bh_state * kDim + kk) * kDim + v0 + col) =
                 *reinterpret_cast<const float4*>(sH + kk * kSF + col);
         }
     }
@@ -458,6 +494,7 @@ constexpr int kFwdOSharedBytes = kChunk * kStride128 * static_cast<int>(sizeof(b
                                  kDim * kStride128 * static_cast<int>(sizeof(bf16)) +
                                  kChunk * static_cast<int>(sizeof(float));
 
+template <bool Packed>
 __global__ void __launch_bounds__(kThreads) fwd_o_kernel(const bf16* __restrict__ q,
                                                          const bf16* __restrict__ k,
                                                          const bf16* __restrict__ v_new,
@@ -466,12 +503,17 @@ __global__ void __launch_bounds__(kThreads) fwd_o_kernel(const bf16* __restrict_
                                                          bf16* __restrict__ o,
                                                          float scale,
                                                          int heads,
-                                                         int seq) {
+                                                         int seq,
+                                                         const int* __restrict__ chunk_token,
+                                                         const int* __restrict__ chunk_rows,
+                                                         int nt) {
     const int c = blockIdx.x;
     const int bh = blockIdx.y;
+    const ChunkView view = load_chunk_view<Packed>(c, chunk_token, chunk_rows);
+    const int rows = Packed ? view.rows : kChunk;
+    if (rows == 0) return;
     const int hh = bh % heads;
     const int b = bh / heads;
-    const int nt = seq / kChunk;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -483,18 +525,21 @@ __global__ void __launch_bounds__(kThreads) fwd_o_kernel(const bf16* __restrict_
     bf16* sH = sA + kChunk * kStride64;
     float* sG = reinterpret_cast<float*>(sH + kDim * kStride128);
 
-    const int64_t token0 = (int64_t)bh * seq + c * kChunk;
+    const int64_t token0 = (int64_t)bh * seq + view.token0;
     const bf16* q_chunk = q + token0 * kDim;
     const bf16* k_chunk = k + token0 * kDim;
     for (int i = tid; i < kChunk * (kDim / 8); i += kThreads) {
         const int row = i / (kDim / 8);
         const int col = (i % (kDim / 8)) * 8;
-        *reinterpret_cast<uint4*>(sQ + row * kStride128 + col) =
-            *reinterpret_cast<const uint4*>(q_chunk + row * kDim + col);
-        *reinterpret_cast<uint4*>(sK + row * kStride128 + col) =
-            *reinterpret_cast<const uint4*>(k_chunk + row * kDim + col);
+        uint4 qp = make_uint4(0u, 0u, 0u, 0u), kp = make_uint4(0u, 0u, 0u, 0u);
+        if (row < rows) {
+            qp = *reinterpret_cast<const uint4*>(q_chunk + row * kDim + col);
+            kp = *reinterpret_cast<const uint4*>(k_chunk + row * kDim + col);
+        }
+        *reinterpret_cast<uint4*>(sQ + row * kStride128 + col) = qp;
+        *reinterpret_cast<uint4*>(sK + row * kStride128 + col) = kp;
     }
-    if (tid < kChunk) sG[tid] = g[token0 + tid];
+    if (tid < kChunk) sG[tid] = load_gate_value(g, token0, tid, rows);
     __syncthreads();
 
     // A_fwd = (q k^T) * exp(G_i - G_j), lower inclusive.
@@ -539,8 +584,10 @@ __global__ void __launch_bounds__(kThreads) fwd_o_kernel(const bf16* __restrict_
     for (int i = tid; i < kChunk * (kDim / 8); i += kThreads) {
         const int rr = i / (kDim / 8);
         const int cc = (i % (kDim / 8)) * 8;
-        *reinterpret_cast<uint4*>(sK + rr * kStride128 + cc) =
-            *reinterpret_cast<const uint4*>(vn_chunk + rr * kDim + cc);
+        uint4 vp = make_uint4(0u, 0u, 0u, 0u);
+        if (rr < rows)
+            vp = *reinterpret_cast<const uint4*>(vn_chunk + rr * kDim + cc);
+        *reinterpret_cast<uint4*>(sK + rr * kStride128 + cc) = vp;
     }
     const int64_t hbase = ((int64_t)bh * nt + c) * kDim * kDim;
     for (int i = tid; i < kDim * (kDim / 8); i += kThreads) {
@@ -576,72 +623,97 @@ __global__ void __launch_bounds__(kThreads) fwd_o_kernel(const bf16* __restrict_
             mma_acc(out_acc[n], a, bfr);
         }
     }
-    bf16* o_row = o + ((int64_t)b * seq + c * kChunk) * heads * kDim + hh * kDim;
+    bf16* o_row = o + ((int64_t)b * seq + view.token0) * heads * kDim + hh * kDim;
     const int row_stride = heads * kDim;
 #pragma unroll
     for (int n = 0; n < 16; ++n)
-        st_c_bf16_scaled(out_acc[n], o_row, row_stride, row, n * 8, lane, scale);
+        st_c_bf16_scaled_rows(out_acc[n], o_row, row_stride, row, n * 8, lane, scale, rows);
 }
 
 } // namespace
 
-void launch_gdn_wy_fwd(const WyFwdParams& p, cudaStream_t stream) {
+template <bool Packed>
+void launch_wy_fwd_impl(const WyFwdParams& p, cudaStream_t stream) {
     static bool configured = false;
     if (!configured) {
-        ASTRAI_CUDA_CHECK(cudaFuncSetAttribute(wy_fwd_kernel,
+        ASTRAI_CUDA_CHECK(cudaFuncSetAttribute(wy_fwd_kernel<Packed>,
                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                kWySharedBytes));
         configured = true;
     }
-    const int nt = p.seq / kChunk;
-    const dim3 grid(nt, p.batch * p.heads);
-    wy_fwd_kernel<<<grid, kThreads, kWySharedBytes, stream>>>(
+    const dim3 grid(p.nt, p.batch * p.heads);
+    wy_fwd_kernel<Packed><<<grid, kThreads, kWySharedBytes, stream>>>(
         reinterpret_cast<const bf16*>(p.k), p.g, p.beta, reinterpret_cast<bf16*>(p.aw),
-        reinterpret_cast<bf16*>(p.au), p.heads, p.seq);
+        reinterpret_cast<bf16*>(p.au), p.heads, p.seq, p.chunk_token, p.chunk_rows,
+        p.nt);
     ASTRAI_LAUNCH_CHECK();
 }
 
-void launch_gdn_wu_fwd(const WuFwdParams& p, cudaStream_t stream) {
+void launch_gdn_wy_fwd(const WyFwdParams& p, cudaStream_t stream) {
+    if (p.chunk_token != nullptr)
+        launch_wy_fwd_impl<true>(p, stream);
+    else
+        launch_wy_fwd_impl<false>(p, stream);
+}
+
+template <bool Packed>
+void launch_wu_fwd_impl(const WuFwdParams& p, cudaStream_t stream) {
     static bool configured = false;
     if (!configured) {
-        ASTRAI_CUDA_CHECK(cudaFuncSetAttribute(wu_fwd_kernel,
+        ASTRAI_CUDA_CHECK(cudaFuncSetAttribute(wu_fwd_kernel<Packed>,
                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                kWuSharedBytes));
         configured = true;
     }
-    const int nt = p.seq / kChunk;
-    const dim3 grid(nt, p.batch * p.heads);
-    wu_fwd_kernel<<<grid, kThreads, kWuSharedBytes, stream>>>(
+    const dim3 grid(p.nt, p.batch * p.heads);
+    wu_fwd_kernel<Packed><<<grid, kThreads, kWuSharedBytes, stream>>>(
         reinterpret_cast<const bf16*>(p.k), reinterpret_cast<const bf16*>(p.v), p.beta,
         reinterpret_cast<const bf16*>(p.aw), reinterpret_cast<const bf16*>(p.au),
-        reinterpret_cast<bf16*>(p.w), reinterpret_cast<bf16*>(p.u), p.heads, p.seq);
+        reinterpret_cast<bf16*>(p.w), reinterpret_cast<bf16*>(p.u), p.heads, p.seq,
+        p.chunk_token, p.chunk_rows, p.nt);
+    ASTRAI_LAUNCH_CHECK();
+}
+
+void launch_gdn_wu_fwd(const WuFwdParams& p, cudaStream_t stream) {
+    if (p.chunk_token != nullptr)
+        launch_wu_fwd_impl<true>(p, stream);
+    else
+        launch_wu_fwd_impl<false>(p, stream);
+}
+
+template <int BV, bool Packed>
+void launch_fwd_h_impl(const FwdHParams& p, cudaStream_t stream) {
+    constexpr int kBytes = fwd_h_shared_bytes<BV>();
+    static bool configured = false;
+    if (!configured) {
+        ASTRAI_CUDA_CHECK(cudaFuncSetAttribute(fwd_h_kernel<BV, Packed>,
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               kBytes));
+        configured = true;
+    }
+    const dim3 grid(128 / BV, p.batch * p.heads * p.docs);
+    fwd_h_kernel<BV, Packed><<<grid, kThreads, kBytes, stream>>>(
+        reinterpret_cast<const bf16*>(p.k), reinterpret_cast<const bf16*>(p.w),
+        reinterpret_cast<const bf16*>(p.u), p.g, reinterpret_cast<const float*>(p.h0),
+        reinterpret_cast<float*>(p.ht), reinterpret_cast<bf16*>(p.h),
+        reinterpret_cast<bf16*>(p.v_new), p.heads, p.seq, p.chunk_token, p.chunk_rows,
+        p.chunk_offsets, p.nt, p.docs);
     ASTRAI_LAUNCH_CHECK();
 }
 
 template <int BV>
 void launch_fwd_h_tpl(const FwdHParams& p, cudaStream_t stream) {
-    constexpr int kBytes = fwd_h_shared_bytes<BV>();
-    static bool configured = false;
-    if (!configured) {
-        ASTRAI_CUDA_CHECK(cudaFuncSetAttribute(fwd_h_kernel<BV>,
-                                               cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                               kBytes));
-        configured = true;
-    }
-    const dim3 grid(128 / BV, p.batch * p.heads);
-    fwd_h_kernel<BV><<<grid, kThreads, kBytes, stream>>>(
-        reinterpret_cast<const bf16*>(p.k), reinterpret_cast<const bf16*>(p.w),
-        reinterpret_cast<const bf16*>(p.u), p.g, reinterpret_cast<const float*>(p.h0),
-        reinterpret_cast<float*>(p.ht), reinterpret_cast<bf16*>(p.h),
-        reinterpret_cast<bf16*>(p.v_new), p.heads, p.seq);
-    ASTRAI_LAUNCH_CHECK();
+    if (p.chunk_token != nullptr)
+        launch_fwd_h_impl<BV, true>(p, stream);
+    else
+        launch_fwd_h_impl<BV, false>(p, stream);
 }
 
 void launch_gdn_fwd_h(const FwdHParams& p, cudaStream_t stream) {
     // Keep about 64 blocks in flight: smaller V tiles give the sequential
     // recurrence enough blocks to fill the GPU, larger ones avoid repeating
     // the per-chunk k/w staging once batch*heads already supplies them.
-    const int bh = p.batch * p.heads;
+    const int bh = p.batch * p.heads * p.docs;
     const int bv = bh >= 32 ? 64 : (bh >= 16 ? 32 : 16);
     if (bv == 16)
         launch_fwd_h_tpl<16>(p, stream);
@@ -651,21 +723,29 @@ void launch_gdn_fwd_h(const FwdHParams& p, cudaStream_t stream) {
         launch_fwd_h_tpl<64>(p, stream);
 }
 
-void launch_gdn_fwd_o(const FwdOParams& p, cudaStream_t stream) {
+template <bool Packed>
+void launch_fwd_o_impl(const FwdOParams& p, cudaStream_t stream) {
     static bool configured = false;
     if (!configured) {
-        ASTRAI_CUDA_CHECK(cudaFuncSetAttribute(fwd_o_kernel,
+        ASTRAI_CUDA_CHECK(cudaFuncSetAttribute(fwd_o_kernel<Packed>,
                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                kFwdOSharedBytes));
         configured = true;
     }
-    const int nt = p.seq / kChunk;
-    const dim3 grid(nt, p.batch * p.heads);
-    fwd_o_kernel<<<grid, kThreads, kFwdOSharedBytes, stream>>>(
+    const dim3 grid(p.nt, p.batch * p.heads);
+    fwd_o_kernel<Packed><<<grid, kThreads, kFwdOSharedBytes, stream>>>(
         reinterpret_cast<const bf16*>(p.q), reinterpret_cast<const bf16*>(p.k),
         reinterpret_cast<const bf16*>(p.v_new), reinterpret_cast<const bf16*>(p.h), p.g,
-        reinterpret_cast<bf16*>(p.o), p.scale, p.heads, p.seq);
+        reinterpret_cast<bf16*>(p.o), p.scale, p.heads, p.seq, p.chunk_token,
+        p.chunk_rows, p.nt);
     ASTRAI_LAUNCH_CHECK();
+}
+
+void launch_gdn_fwd_o(const FwdOParams& p, cudaStream_t stream) {
+    if (p.chunk_token != nullptr)
+        launch_fwd_o_impl<true>(p, stream);
+    else
+        launch_fwd_o_impl<false>(p, stream);
 }
 
 } // namespace astrai::gdn

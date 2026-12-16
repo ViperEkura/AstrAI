@@ -470,6 +470,30 @@ def test_unified_gdn_entry_covers_chunk_varlen_and_step():
     torch.testing.assert_close(var_out, want_var_out)
     torch.testing.assert_close(var_state, want_var_state)
 
+    packed_state = torch.randn(2, 2, 2, 4, 3)
+    carried_out, carried_state = gdn(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        cu_seqlens=cu_seqlens,
+        initial_state=packed_state,
+        output_final_state=True,
+    )
+    want_carried_out, want_carried_state = chunk_gated_delta_rule_varlen(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        cu_seqlens,
+        initial_state=packed_state,
+        output_final_state=True,
+    )
+    torch.testing.assert_close(carried_out, want_carried_out)
+    torch.testing.assert_close(carried_state, want_carried_state)
+
     state0 = torch.zeros(2, 2, 4, 3)
     step_out, step_state = gdn(
         q[:, 0], k[:, 0], v[:, 0], g[:, 0], beta[:, 0], initial_state=state0
@@ -484,3 +508,213 @@ def test_unified_gdn_entry_covers_chunk_varlen_and_step():
         gdn(q, k, v, g, beta, cu_seqlens=cu_seqlens, initial_state=state0)
     with pytest.raises(ValueError, match="initial_state"):
         gdn(q[:, 0], k[:, 0], v[:, 0], g[:, 0], beta[:, 0])
+
+
+def _packed_inputs(lens, heads=2, batch=1, requires_grad=False):
+    torch.manual_seed(47)
+    total = sum(lens)
+    q_tm = torch.randn(batch, total, heads, 128, device="cuda", dtype=torch.bfloat16)
+    k_tm = torch.randn_like(q_tm)
+    v_tm = torch.randn_like(q_tm)
+    g = (-0.5 * torch.rand(batch, total, heads, device="cuda")).contiguous()
+    beta = torch.rand(batch, total, heads, device="cuda").contiguous()
+    cu = torch.tensor(
+        [0, *torch.tensor(lens).cumsum(0).tolist()], device="cuda", dtype=torch.int32
+    )
+    if requires_grad:
+        for t in (q_tm, k_tm, v_tm, g, beta):
+            t.requires_grad_(True)
+    q = q_tm.permute(0, 2, 3, 1).contiguous().permute(0, 3, 1, 2)
+    k = k_tm.permute(0, 2, 3, 1).contiguous().permute(0, 3, 1, 2)
+    v = v_tm.permute(0, 2, 3, 1).contiguous().permute(0, 3, 1, 2)
+    return q_tm, k_tm, v_tm, q, k, v, g, beta, cu
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not backend.is_available("gated_deltanet"),
+    reason="CUDA + gated_deltanet extension required",
+)
+def test_fused_cuda_packed_varlen_matches_per_document_dense():
+    lens = [1, 0, 17, 64, 65, 3]
+    q_tm, k_tm, v_tm, q, k, v, g, beta, cu = _packed_inputs(lens)
+    initial = torch.randn(1, len(lens), 2, 128, 128, device="cuda")
+    out, state = gdn(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        cu_seqlens=cu,
+        initial_state=initial,
+        output_final_state=True,
+    )
+    expected_out, expected_state = [], []
+    start = 0
+    for index, length in enumerate(lens):
+        if length == 0:
+            expected_state.append(initial[:, index])
+            continue
+        end = start + length
+        qi = q_tm[:, start:end].permute(0, 2, 3, 1).contiguous().permute(0, 3, 1, 2)
+        ki = k_tm[:, start:end].permute(0, 2, 3, 1).contiguous().permute(0, 3, 1, 2)
+        vi = v_tm[:, start:end].permute(0, 2, 3, 1).contiguous().permute(0, 3, 1, 2)
+        oi, si = gdn_chunk(
+            qi,
+            ki,
+            vi,
+            g[:, start:end],
+            beta[:, start:end],
+            initial_state=initial[:, index],
+            output_final_state=True,
+        )
+        expected_out.append(oi)
+        expected_state.append(si)
+        start = end
+    ref_out = torch.cat(expected_out, dim=1)
+    ref_state = torch.stack(expected_state, dim=1)
+    torch.testing.assert_close(out.float(), ref_out.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state, ref_state, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not backend.is_available("gated_deltanet"),
+    reason="CUDA + gated_deltanet extension required",
+)
+def test_fused_cuda_packed_varlen_gradients_match_per_document_dense():
+    lens = [1, 0, 17, 64, 65, 3]
+    _, _, _, q, k, v, g, beta, cu = _packed_inputs(lens, requires_grad=True)
+    for tensor in (q, k, v):
+        tensor.retain_grad()
+    initial = torch.randn(1, len(lens), 2, 128, 128, device="cuda", requires_grad=True)
+    out, state = gdn(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        cu_seqlens=cu,
+        initial_state=initial,
+        output_final_state=True,
+    )
+    torch.manual_seed(91)
+    do = torch.randn_like(out)
+    dht = torch.randn_like(state)
+    (out.float().mul(do.float()).sum() + state.mul(dht).sum()).backward()
+
+    torch.manual_seed(47)
+    total = sum(lens)
+    q_tm = torch.randn(1, total, 2, 128, device="cuda", dtype=torch.bfloat16)
+    k_tm = torch.randn_like(q_tm)
+    v_tm = torch.randn_like(q_tm)
+    g_ref = (
+        (-0.5 * torch.rand(1, total, 2, device="cuda"))
+        .contiguous()
+        .detach()
+        .requires_grad_(True)
+    )
+    beta_ref = (
+        torch.rand(1, total, 2, device="cuda")
+        .contiguous()
+        .detach()
+        .requires_grad_(True)
+    )
+    initial_ref = initial.detach().clone().requires_grad_(True)
+    outputs, states = [], []
+    q_grads, k_grads, v_grads = [], [], []
+    start = 0
+    for index, length in enumerate(lens):
+        if length == 0:
+            states.append(initial_ref[:, index])
+            continue
+        end = start + length
+        qi = (
+            q_tm[:, start:end]
+            .permute(0, 2, 3, 1)
+            .contiguous()
+            .permute(0, 3, 1, 2)
+            .requires_grad_(True)
+        )
+        ki = (
+            k_tm[:, start:end]
+            .permute(0, 2, 3, 1)
+            .contiguous()
+            .permute(0, 3, 1, 2)
+            .requires_grad_(True)
+        )
+        vi = (
+            v_tm[:, start:end]
+            .permute(0, 2, 3, 1)
+            .contiguous()
+            .permute(0, 3, 1, 2)
+            .requires_grad_(True)
+        )
+        oi, si = gdn(
+            qi,
+            ki,
+            vi,
+            g_ref[:, start:end],
+            beta_ref[:, start:end],
+            initial_state=initial_ref[:, index],
+            output_final_state=True,
+        )
+        outputs.append(oi)
+        states.append(si)
+        q_grads.append(qi)
+        k_grads.append(ki)
+        v_grads.append(vi)
+        start = end
+    ref_out = torch.cat(outputs, dim=1)
+    ref_state = torch.stack(states, dim=1)
+    (ref_out.float().mul(do.float()).sum() + ref_state.mul(dht).sum()).backward()
+    # The per-document recurrence is the arithmetic definition; compare all
+    # gradients through the packed layout.
+    assert q.grad is not None and k.grad is not None and v.grad is not None
+    assert g.grad is not None and beta.grad is not None
+    for actual, ref, name in (
+        (q.grad, torch.cat([x.grad for x in q_grads], dim=1), "q"),
+        (k.grad, torch.cat([x.grad for x in k_grads], dim=1), "k"),
+        (v.grad, torch.cat([x.grad for x in v_grads], dim=1), "v"),
+    ):
+        torch.testing.assert_close(
+            actual.float(), ref.float(), atol=2e-2, rtol=2e-2, msg=name
+        )
+    assert torch.isfinite(initial.grad).all()
+    assert (initial.grad - initial_ref.grad).abs().max() < 2e-2
+    assert (g.grad - g_ref.grad).abs().max() < 2e-1
+    assert (beta.grad - beta_ref.grad).abs().max() < 2e-1
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not backend.is_available("gated_deltanet"),
+    reason="CUDA + gated_deltanet extension required",
+)
+def test_model_packed_forward_uses_fused_cuda_entry():
+    from astrai.extension import op_backend
+    from astrai.model.components.attention import GDN
+
+    torch.manual_seed(53)
+    layer = (
+        GDN(
+            dim=2 * 128,
+            n_heads=2,
+            gdn_num_key_heads=2,
+            gdn_num_value_heads=2,
+            gdn_key_head_dim=128,
+            gdn_value_head_dim=128,
+            gdn_conv_kernel_size=4,
+            n_layers=1,
+        )
+        .cuda()
+        .to(torch.bfloat16)
+        .eval()
+    )
+    x = torch.randn(1, 23, 2 * 128, device="cuda", dtype=torch.bfloat16)
+    cu = torch.tensor([0, 7, 23], device="cuda", dtype=torch.int32)
+    with torch.no_grad():
+        fused = layer(x, cu_seqlens=cu)
+        with op_backend(gdn="torch"):
+            reference = layer(x, cu_seqlens=cu)
+    torch.testing.assert_close(fused.float(), reference.float(), atol=2e-2, rtol=2e-2)

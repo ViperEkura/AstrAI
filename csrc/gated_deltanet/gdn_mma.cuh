@@ -213,6 +213,85 @@ __device__ __forceinline__ void st_c_bf16_scaled(const float c[4],
 }
 
 // Row index and column pair owned by a lane inside a C tile.
+
+// Row-masked C stores for packed chunks (rows may be < 64 for a partial chunk).
+__device__ __forceinline__ void st_c_bf16_rows(const float c[4],
+                                               bf16* out,
+                                               int ld,
+                                               int row,
+                                               int col,
+                                               int lane,
+                                               int rows) {
+    if (rows == 64) {
+        *reinterpret_cast<unsigned*>(out + (row + (lane >> 2)) * ld + col + 2 * (lane & 3)) =
+            pack2f(c[0], c[1]);
+        *reinterpret_cast<unsigned*>(out + (row + (lane >> 2) + 8) * ld + col + 2 * (lane & 3)) =
+            pack2f(c[2], c[3]);
+        return;
+    }
+    const int gid = lane >> 2;
+    const int tid = lane & 3;
+    const int off = col + 2 * tid;
+    if (row + gid < rows)
+        *reinterpret_cast<unsigned*>(out + (row + gid) * ld + off) = pack2f(c[0], c[1]);
+    if (row + gid + 8 < rows)
+        *reinterpret_cast<unsigned*>(out + (row + gid + 8) * ld + off) = pack2f(c[2], c[3]);
+}
+
+__device__ __forceinline__ void st_c_bf16_scaled_rows(const float c[4],
+                                                      bf16* out,
+                                                      int ld,
+                                                      int row,
+                                                      int col,
+                                                      int lane,
+                                                      float scale,
+                                                      int rows) {
+    if (rows == 64) {
+        *reinterpret_cast<unsigned*>(out + (row + (lane >> 2)) * ld + col + 2 * (lane & 3)) =
+            pack2f(c[0] * scale, c[1] * scale);
+        *reinterpret_cast<unsigned*>(out + (row + (lane >> 2) + 8) * ld + col + 2 * (lane & 3)) =
+            pack2f(c[2] * scale, c[3] * scale);
+        return;
+    }
+    const int gid = lane >> 2;
+    const int tid = lane & 3;
+    const int off = col + 2 * tid;
+    if (row + gid < rows)
+        *reinterpret_cast<unsigned*>(out + (row + gid) * ld + off) =
+            pack2f(c[0] * scale, c[1] * scale);
+    if (row + gid + 8 < rows)
+        *reinterpret_cast<unsigned*>(out + (row + gid + 8) * ld + off) =
+            pack2f(c[2] * scale, c[3] * scale);
+}
+
+__device__ __forceinline__ void ld_c_bf16_rows(float c[4],
+                                               const bf16* in,
+                                               int ld,
+                                               int row,
+                                               int col,
+                                               int lane,
+                                               int rows) {
+    if (rows == 64) {
+        const int gid = lane >> 2;
+        const int off = col + 2 * (lane & 3);
+        const float2 a = unpack2(ldu(in + (row + gid) * ld + off));
+        const float2 b = unpack2(ldu(in + (row + gid + 8) * ld + off));
+        c[0] = a.x; c[1] = a.y; c[2] = b.x; c[3] = b.y;
+        return;
+    }
+    const int gid = lane >> 2;
+    const int tid = lane & 3;
+    const int off = col + 2 * tid;
+    const int r0 = row + gid;
+    const int r1 = r0 + 8;
+    const float2 a = r0 < rows ? unpack2(ldu(in + r0 * ld + off)) : make_float2(0.0f, 0.0f);
+    const float2 b = r1 < rows ? unpack2(ldu(in + r1 * ld + off)) : make_float2(0.0f, 0.0f);
+    c[0] = a.x;
+    c[1] = a.y;
+    c[2] = b.x;
+    c[3] = b.y;
+}
+
 __device__ __forceinline__ int c_row0(int row, int lane) { return row + (lane >> 2); }
 __device__ __forceinline__ int c_row1(int row, int lane) { return row + (lane >> 2) + 8; }
 __device__ __forceinline__ int c_col(int col, int lane) { return col + 2 * (lane & 3); }

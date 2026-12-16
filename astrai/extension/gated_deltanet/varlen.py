@@ -17,7 +17,7 @@ from astrai.extension.gated_deltanet.chunk import (
 from astrai.extension.gated_deltanet.step import delta_rule_step
 
 
-def chunk_gated_delta_rule_varlen(
+def _gdn_chunk_varlen_torch(
     query: Tensor,
     key: Tensor,
     value: Tensor,
@@ -26,15 +26,17 @@ def chunk_gated_delta_rule_varlen(
     cu_seqlens,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     output_final_state: bool = False,
+    initial_state: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Optional[Tensor]]:
-    """Packed documents: every segment starts the recurrence from a zero state.
+    """Torch fallback for packed documents, each from its own (or zero) state.
 
-    A segment's state must never see the token before it, which the dense
-    operator cannot express because its state carry is per batch row. The
-    segments are instead gathered into a padded batch and evaluated in one
-    chunked pass, so the cost is a single call over ``documents x longest``
-    rather than one call per document. Padding is inert: a padded row carries a
-    zero gate and a zero write, and its state is dropped with the segment.
+    The fused CUDA path consumes ``cu_seqlens`` natively and never materializes
+    the rectangular padded batch. This fallback keeps the same contract for
+    unsupported dtypes/shapes: segments are gathered into a padded batch and
+    evaluated in one chunked pass, so the cost is one call over
+    ``documents x longest`` rather than one call per document. Padding is inert:
+    a padded row carries a zero gate and a zero write, and its state is dropped
+    with the segment.
 
     Args:
         query/key/value: ``[B, T, H, D]`` packed tokens.
@@ -42,6 +44,7 @@ def chunk_gated_delta_rule_varlen(
         cu_seqlens: ``documents + 1`` offsets into the token axis.
         chunk_size: as :func:`chunk_gated_delta_rule`.
         output_final_state: also return ``[B, documents, H, K, V]``.
+        initial_state: optional ``[B, documents, H, K, V]`` float32.
 
     Returns:
         ``(output [B, T, H, V], final_state or None)``.
@@ -59,14 +62,25 @@ def chunk_gated_delta_rule_varlen(
     lengths = [b - a for a, b in zip(offsets, offsets[1:])]
     documents = len(lengths)
     longest = max(lengths) if lengths else 0
+    if initial_state is not None:
+        expected = (batch, documents, heads, key_dim, value_dim)
+        if (
+            initial_state.shape != expected
+            or initial_state.dtype != torch.float32
+            or initial_state.device != value.device
+        ):
+            raise ValueError(
+                "packed initial_state must be [B, documents, H, K, V] float32"
+            )
     if longest == 0:
-        return torch.zeros_like(value), (
-            torch.zeros(
+        final_state = (
+            initial_state.clone()
+            if initial_state is not None
+            else torch.zeros(
                 batch, documents, heads, key_dim, value_dim, device=value.device
             )
-            if output_final_state
-            else None
         )
+        return torch.zeros_like(value), (final_state if output_final_state else None)
 
     def _padded(source: Tensor) -> Tensor:
         """``[B, T, ...]`` → ``[B, documents, longest, ...]``, zero padded."""
@@ -84,6 +98,11 @@ def chunk_gated_delta_rule_varlen(
     padded_beta, _ = _padded(beta)
 
     flat = lambda x: x.reshape(batch * documents, longest, *x.shape[3:])  # noqa: E731
+    flat_state = (
+        initial_state.reshape(batch * documents, heads, key_dim, value_dim)
+        if initial_state is not None
+        else None
+    )
     out, state = gdn_chunk(
         flat(padded_q),
         flat(padded_k),
@@ -91,6 +110,7 @@ def chunk_gated_delta_rule_varlen(
         flat(padded_g),
         flat(padded_beta),
         chunk_size=chunk_size,
+        initial_state=flat_state,
         output_final_state=output_final_state,
     )
     out = out.reshape(batch, documents, longest, heads, v_width)
@@ -154,6 +174,33 @@ def recurrent_gated_delta_rule(
         outputs.append(output)
     stacked = torch.stack(outputs, dim=2)
     return _from_heads(stacked, dtype), (state if output_final_state else None)
+
+
+def chunk_gated_delta_rule_varlen(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    cu_seqlens,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    output_final_state: bool = False,
+    initial_state: Optional[Tensor] = None,
+) -> Tuple[Tensor, Optional[Tensor]]:
+    """Packed-document compatibility entry backed by the unified dispatcher."""
+    from astrai.extension.gated_deltanet.rule import gdn
+
+    return gdn(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        chunk_size=chunk_size,
+        cu_seqlens=cu_seqlens,
+    )
 
 
 gdn_chunk_varlen = chunk_gated_delta_rule_varlen

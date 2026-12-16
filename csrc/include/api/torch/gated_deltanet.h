@@ -54,7 +54,8 @@ gated_deltanet_fwd_cuda(const torch::Tensor& q,
                         const c10::optional<torch::Tensor>& initial_state,
                         bool output_final_state,
                         double scale,
-                        int64_t mode);
+                        int64_t mode,
+                        const c10::optional<torch::Tensor>& cu_seqlens);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 gated_deltanet_fwd_autograd(const torch::Tensor& q,
@@ -67,6 +68,7 @@ gated_deltanet_fwd_autograd(const torch::Tensor& q,
                             const c10::optional<torch::Tensor>& initial_state,
                             bool output_final_state,
                             double scale,
-                            int64_t mode);
+                            int64_t mode,
+                            const c10::optional<torch::Tensor>& cu_seqlens);
 
 } // namespace astrai::gdn

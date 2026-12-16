@@ -17,7 +17,7 @@ from astrai.extension.gated_deltanet import (
     gdn_chunk_varlen as chunk_gated_delta_rule_varlen,
 )
 from astrai.extension.gated_deltanet import recurrent_gated_delta_rule
-from astrai.model.components.attention import GDN, MLA
+from astrai.model.components.attention import GDN, MLA, GDNState
 from astrai.model.components.rope import RotaryEmbedding
 from astrai.model.components.vision import (
     PatchEmbed,
@@ -710,3 +710,39 @@ def test_mla_cached_prefill_honors_attn_mask_with_past_tokens():
 
     torch.testing.assert_close(masked_cached, ref_full[:, 4:], rtol=1e-5, atol=1e-5)
     assert not torch.allclose(masked_cached, unmasked_cached)
+
+
+def test_gdn_packed_prefill_carries_per_document_state():
+    """Packed prompt continuation must carry each document's own conv/recurrent state."""
+    torch.manual_seed(83)
+    layer = GDN(dim=16, n_heads=2, gdn_num_key_heads=2, gdn_conv_kernel_size=4)
+    layer.eval()
+    x = torch.randn(1, 14, 16)
+    first_boundaries = [0, 3, 8, 14]
+    second_boundaries = [0, 2, 6, 12]
+    # Build per-document initial states from the first document prompts.
+    conv, rec = [], []
+    for start, end in zip(first_boundaries, first_boundaries[1:]):
+        _, state = layer.prefill(x[:, start:end])
+        conv.append(state.conv[0])
+        rec.append(state.recurrent[0])
+    state = GDNState(conv=torch.stack(conv, dim=0), recurrent=torch.stack(rec, dim=0))
+    x2 = torch.randn(1, 12, 16)
+    packed_out, packed_state = layer.prefill(
+        x2, state=state, cu_seqlens=torch.tensor(second_boundaries)
+    )
+    outs, convs, recs = [], [], []
+    for index, (start, end) in enumerate(zip(second_boundaries, second_boundaries[1:])):
+        out, next_state = layer.prefill(
+            x2[:, start:end],
+            state=GDNState(
+                conv=state.conv[index : index + 1],
+                recurrent=state.recurrent[index : index + 1],
+            ),
+        )
+        outs.append(out)
+        convs.append(next_state.conv[0])
+        recs.append(next_state.recurrent[0])
+    assert torch.allclose(packed_out, torch.cat(outs, dim=1), atol=1e-6)
+    assert torch.allclose(packed_state.conv, torch.stack(convs), atol=1e-6)
+    assert torch.allclose(packed_state.recurrent, torch.stack(recs), atol=1e-6)

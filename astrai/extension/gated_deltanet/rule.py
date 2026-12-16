@@ -6,9 +6,12 @@ from typing import Optional, Tuple
 
 from torch import Tensor
 
-from astrai.extension.gated_deltanet.chunk import DEFAULT_CHUNK_SIZE, gdn_chunk
+from astrai.extension.gated_deltanet.chunk import (
+    DEFAULT_CHUNK_SIZE,
+    gdn_chunk,
+    gdn_chunk_varlen,
+)
 from astrai.extension.gated_deltanet.step import gdn_step
-from astrai.extension.gated_deltanet.varlen import chunk_gated_delta_rule_varlen
 
 
 def gdn(
@@ -26,19 +29,15 @@ def gdn(
     """Run the gated delta rule over a dense batch, packed segments or one token.
 
     ``[B, T, H, D]`` tokens with ``[B, T, H]`` gates use the chunked operator;
-    ``cu_seqlens`` selects the packed-document path (each document starts from
-    a zero state).  ``[B, H, D]`` tokens with ``[B, H]`` gates are one decode
+    ``cu_seqlens`` selects the packed-document path (per-document state may be
+    carried through ``initial_state``).  ``[B, H, D]`` tokens with ``[B, H]`` gates are one decode
     step and require ``initial_state``; the returned state is always present for
     that form.  The state is float32 and has shape ``[B, H, K, V]`` (packed
     calls return one state per document when ``output_final_state`` is set).
     """
     if query.dim() == 4 and g.dim() == 3:
         if cu_seqlens is not None:
-            if initial_state is not None:
-                raise ValueError(
-                    "packed Gated DeltaNet does not take initial_state; segments start from zero"
-                )
-            return chunk_gated_delta_rule_varlen(
+            return gdn_chunk_varlen(
                 query,
                 key,
                 value,
@@ -46,6 +45,7 @@ def gdn(
                 beta,
                 cu_seqlens,
                 chunk_size=chunk_size,
+                initial_state=initial_state,
                 output_final_state=output_final_state,
             )
         return gdn_chunk(

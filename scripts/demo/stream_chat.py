@@ -18,6 +18,11 @@ except ImportError:
     pass
 
 from astrai import build_engine
+from astrai.inference.server.thinking_parser import (
+    ThinkingStreamParser,
+    prompt_starts_in_thinking,
+    split_thinking,
+)
 from astrai.tokenize.tokenizer import StreamDecoder
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -104,9 +109,11 @@ def execute_tool(name: str, a: dict[str, Any], *, approve: ApproveFn | None = No
     return {"error": f"Unknown tool: {name}"}
 
 
-def split_output(raw: str, think_on: bool) -> tuple[str, str, list[dict[str, Any]]]:
-    rc, rest = ("", raw)
-    if think_on and "</think>" in raw:
+def split_output(
+    raw: str, think_on: bool, *, starts_in_thinking: bool = False
+) -> tuple[str, str, list[dict[str, Any]]]:
+    rc, rest = split_thinking(raw, starts_in_thinking=starts_in_thinking)
+    if not rc and think_on and "</think>" in raw:
         rc, rest = raw.split("</think>", 1)
         rc, rest = rc.strip(), rest.lstrip("\n")
     calls = []
@@ -222,26 +229,38 @@ def run_turn(engine, tok, smap, st, query: str, args, base_kw, on_event, on_tool
         if rem <= 16:
             on_event("full", ptoks, args.max_seq_len)
             break
-        dec, pieces, mode = (
-            StreamDecoder(tok),
-            [],
-            "think" if st["think_on"] else "text",
-        )
-        on_event("step", st["think_on"])
+        starts_think = prompt_starts_in_thinking(prompt)
+        dec, pieces = StreamDecoder(tok), []
+        think_parser = ThinkingStreamParser(starts_in_thinking=starts_think)
+        in_think_ui = starts_think
+        in_tool = False
+        on_event("step", starts_think)
+
+        def _dispatch(ev_kind: str, text: str) -> None:
+            nonlocal in_think_ui, in_tool
+            if not text:
+                return
+            if ev_kind == "reasoning_content":
+                if not in_think_ui:
+                    on_event("step", True)
+                    in_think_ui = True
+                on_event("think", text)
+                return
+            if in_think_ui:
+                on_event("think_end")
+                in_think_ui = False
+            if text == "<tool_call>":
+                in_tool = True
+            elif text == "</tool_call>":
+                in_tool = False
+            elif not in_tool:
+                on_event("text", text)
 
         def on_token(tid: int, _d=dec, _p=pieces) -> None:
-            nonlocal mode
             piece = smap[tid] if tid in smap else _d.push(tid)
             _p.append(piece)
-            if mode == "think" and piece == "</think>":
-                on_event("think_end")
-                mode = "text"
-            elif mode == "text" and piece == "<tool_call>":
-                mode = "tool"
-            elif mode == "tool" and piece == "</tool_call>":
-                mode = "text"
-            elif mode != "tool":
-                on_event(mode, piece)
+            for ev_kind, text in think_parser.feed(piece):
+                _dispatch(ev_kind, text)
 
         gen_kw = {
             **base_kw,
@@ -252,8 +271,12 @@ def run_turn(engine, tok, smap, st, query: str, args, base_kw, on_event, on_tool
             "thinking_budget": st["budget"] if st["think_on"] else None,
         }
         n_gen, ttft_ms, tps = stream_tokens(engine, prompt, on_token, **gen_kw)
-        on_event("step_end", mode == "think")
-        rc, content, calls = split_output("".join(pieces), st["think_on"])
+        for ev_kind, text in think_parser.finalize():
+            _dispatch(ev_kind, text)
+        on_event("step_end", in_think_ui)
+        rc, content, calls = split_output(
+            "".join(pieces), st["think_on"], starts_in_thinking=starts_think
+        )
         msg: dict[str, Any] = {"role": "assistant", "content": content}
         if rc:
             msg["reasoning_content"] = rc

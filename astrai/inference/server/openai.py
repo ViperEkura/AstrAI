@@ -15,6 +15,11 @@ from astrai.inference.server.sse import (
     StopInfo,
     sse_event,
 )
+from astrai.inference.server.thinking_parser import (
+    ThinkingStreamParser,
+    prompt_starts_in_thinking,
+    split_thinking,
+)
 from astrai.inference.server.tool_parser import BaseToolParser, SimpleJsonToolParser
 from astrai.tokenize.chat_template import ToolCallValidationError
 
@@ -127,6 +132,10 @@ class OpenAIResponseBuilder(ResponseBuilder):
         if tools:
             tool_choice = _resolve_tool_choice(request)
             self._parser = SimpleJsonToolParser(tools=tools, tool_choice=tool_choice)
+        self._starts_in_thinking = prompt_starts_in_thinking(prompt)
+        self._thinking_parser = ThinkingStreamParser(
+            starts_in_thinking=self._starts_in_thinking
+        )
         self._content_started = False
         self._body = ""
 
@@ -171,11 +180,29 @@ class OpenAIResponseBuilder(ResponseBuilder):
     def format_stream_start(self, ctx: GenContext) -> List[str]:
         return [self._chunk({"role": "assistant"}, created=ctx.created)]
 
+    def _emit_parsed_events(
+        self,
+        parsed_events: List[Tuple[str, str]],
+        *,
+        created: int = 0,
+        **kwargs,
+    ) -> List[str]:
+        events: List[str] = []
+        for kind, text in parsed_events:
+            if not text:
+                continue
+            if kind == "reasoning_content":
+                events.append(self._chunk({"reasoning_content": text}, created=created))
+            elif self._parser is not None:
+                self._body += text
+                events.extend(self._format_tool_chunk(**kwargs))
+            else:
+                events.append(self._chunk({"content": text}, created=created))
+        return events
+
     def format_chunk(self, token: str, **kwargs) -> List[str]:
-        if self._parser is not None:
-            self._body += token
-            return self._format_tool_chunk(**kwargs)
-        return [self._chunk({"content": token})]
+        parsed = self._thinking_parser.feed(token)
+        return self._emit_parsed_events(parsed, **kwargs)
 
     def _format_tool_chunk(self, **kwargs) -> List[str]:
         deltas = self._parser.feed(
@@ -194,7 +221,9 @@ class OpenAIResponseBuilder(ResponseBuilder):
         return events
 
     def format_stream_end(self, ctx: GenContext, stop: StopInfo) -> List[str]:
-        events: List[str] = []
+        events: List[str] = self._emit_parsed_events(
+            self._thinking_parser.finalize(), created=ctx.created
+        )
         if self._parser is not None:
             for d in self._parser.finalize(self._body):
                 if "content" in d:
@@ -212,16 +241,18 @@ class OpenAIResponseBuilder(ResponseBuilder):
     def format_response(
         self, ctx: GenContext, content: str, stop: StopInfo
     ) -> Dict[str, Any]:
-        message: Dict[str, Any] = {"role": "assistant", "content": content}
+        reasoning_content, final_content = split_thinking(
+            content, starts_in_thinking=self._starts_in_thinking
+        )
+        message: Dict[str, Any] = {"role": "assistant", "content": final_content}
+        if reasoning_content:
+            message["reasoning_content"] = reasoning_content
         finish_reason = "length" if stop.finish_reason == "length" else "stop"
         if self._parser is not None:
-            parsed = self._parser.parse_complete(content)
+            parsed = self._parser.parse_complete(final_content)
             if parsed and parsed.get("tool_calls"):
-                message = {
-                    "role": "assistant",
-                    "content": parsed.get("content"),
-                    "tool_calls": parsed["tool_calls"],
-                }
+                message["content"] = parsed.get("content")
+                message["tool_calls"] = parsed["tool_calls"]
                 finish_reason = "tool_calls"
         return {
             "id": self._resp_id,

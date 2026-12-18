@@ -1,7 +1,14 @@
 """Guard that astrai/config/ has no static imports from upper layers."""
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
+
+from astrai.config import STRATEGY_CAPABILITIES, StrategyCapabilities
+from astrai.trainer.strategy import BaseStrategy, StrategyFactory
 
 FORBIDDEN_PREFIXES = (
     "astrai.model",
@@ -25,3 +32,33 @@ def test_config_package_has_no_upper_layer_imports():
                 if node.module.startswith(FORBIDDEN_PREFIXES):
                     violations.append(f"{py_file.name}:{node.lineno}: {node.module}")
     assert not violations, f"astrai/config imports upper layers: {violations}"
+
+
+def test_strategy_capabilities_are_immutable_and_root_imports_are_torch_free():
+    with pytest.raises(TypeError):
+        STRATEGY_CAPABILITIES["custom"] = StrategyCapabilities()  # type: ignore[index]
+
+    probe = (
+        "import sys, astrai, astrai.envs, astrai.logging; "
+        "from astrai.config import ComponentSpec, TrainConfig; "
+        "TrainConfig("
+        "model=ComponentSpec(type='autoregressive_lm'), "
+        "dataset=ComponentSpec(type='online_grpo'), "
+        "optimizer=ComponentSpec(type='adamw'), "
+        "scheduler=ComponentSpec(type='cosine'), "
+        "strategy='online_grpo', strategy_kwargs={'group_size': 2}); "
+        "assert 'torch' not in sys.modules; "
+        "assert 'astrai.trainer' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", probe], check=True)
+
+
+def test_strategy_factory_rejects_conflicting_builtin_capabilities():
+    class _Dummy(BaseStrategy):
+        def compute_loss(self, batch):
+            raise NotImplementedError
+
+    with pytest.raises(ValueError, match="capabilities conflict"):
+        StrategyFactory.register("dpo", capabilities=StrategyCapabilities(online=True))(
+            _Dummy
+        )

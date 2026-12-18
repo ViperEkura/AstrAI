@@ -12,6 +12,7 @@ from astrai.config.cli import (
     merge_yaml_into_kwargs,
 )
 from astrai.inference import run_server
+from astrai.logging import setup_logging
 
 _DTYPES = ["bfloat16", "float16", "float32"]
 _SERVER_KEYS = (
@@ -173,4 +174,5 @@ def server_command(ctx, config_path, **kwargs):
 
 
 if __name__ == "__main__":
+    setup_logging()
     server_command()

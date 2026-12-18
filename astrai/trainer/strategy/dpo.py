@@ -12,7 +12,7 @@ from torch import Tensor
 
 from astrai.trainer.rollout import RolloutResult
 from astrai.trainer.strategy.base import BaseStrategy
-from astrai.trainer.strategy.factory import StrategyCapabilities, StrategyFactory
+from astrai.trainer.strategy.factory import StrategyFactory
 from astrai.trainer.strategy.ops import (
     LossOutput,
     get_logprobs,
@@ -20,9 +20,7 @@ from astrai.trainer.strategy.ops import (
 )
 
 
-@StrategyFactory.register(
-    "dpo", capabilities=StrategyCapabilities(reference_model=True)
-)
+@StrategyFactory.register("dpo")
 class DPOStrategy(BaseStrategy):
     """Direct Preference Optimization strategy.
 
@@ -154,6 +152,4 @@ class DPOStrategy(BaseStrategy):
 
 
 # Online DPO uses the same objective with a rollout runner.
-StrategyFactory.register(
-    "online_dpo", capabilities=StrategyCapabilities(online=True, reference_model=True)
-)(DPOStrategy)
+StrategyFactory.register("online_dpo")(DPOStrategy)

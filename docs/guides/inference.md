@@ -3,7 +3,7 @@
 ## Engine API
 
 ```python
-from astrai import build_engine
+from astrai.inference import build_engine
 
 engine = build_engine("./params")
 try:

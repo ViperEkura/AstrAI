@@ -38,6 +38,7 @@ from astrai.config.train_config import (
     ROLLOUT_MODES,
     START_METHODS,
 )
+from astrai.logging import setup_logging
 from astrai.model import ValueModel
 from astrai.optimization.optimizer import OptimizerFactory
 from astrai.trainer import Trainer, TrainRuntimeDependencies
@@ -1131,4 +1132,5 @@ def train(param_path: str, resume: bool = False, dry_run: bool = False, **kwargs
 
 
 if __name__ == "__main__":
+    setup_logging()
     train_command()

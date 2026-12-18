@@ -7,6 +7,7 @@ import torch
 from tqdm import tqdm
 
 from astrai.inference import build_engine
+from astrai.logging import setup_logging
 
 
 def processor(
@@ -152,4 +153,5 @@ def generate_command(**kwargs):
 
 
 if __name__ == "__main__":
+    setup_logging()
     generate_command()

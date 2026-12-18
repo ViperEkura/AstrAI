@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass as plain_dataclass
 from dataclasses import field
-from typing import Any, Dict, Optional, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 from pydantic.dataclasses import dataclass
 
@@ -74,9 +75,35 @@ class StrategyCapabilities:
     min_group_size: int = 1
 
 
+#: Immutable capability table for built-in training strategies.
+#: Kept in ``astrai.config`` so config validation never depends on importing ``astrai.trainer``.
+STRATEGY_CAPABILITIES: Mapping[str, StrategyCapabilities] = MappingProxyType(
+    {
+        "seq": StrategyCapabilities(),
+        "sft": StrategyCapabilities(),
+        "dpo": StrategyCapabilities(reference_model=True),
+        "online_dpo": StrategyCapabilities(online=True, reference_model=True),
+        "grpo": StrategyCapabilities(
+            reference_model=True, old_model=True, initialize_old_model=True
+        ),
+        "online_grpo": StrategyCapabilities(
+            online=True,
+            reference_model=True,
+            old_model=True,
+            async_round=True,
+            min_group_size=2,
+        ),
+        "online_ppo": StrategyCapabilities(
+            online=True, reference_model=True, critic=True
+        ),
+    }
+)
+
+
 __all__ = [
     "ComponentSpec",
     "LoRAConfig",
     "PrecisionConfig",
+    "STRATEGY_CAPABILITIES",
     "StrategyCapabilities",
 ]

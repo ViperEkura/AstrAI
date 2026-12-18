@@ -8,6 +8,7 @@ from typing import List, Optional, Tuple
 import torch
 
 from astrai.config.inference_config import load_generation_config
+from astrai.logging import setup_logging
 from astrai.parallel.launcher import die_with_parent
 from astrai.tokenize import AutoTokenizer
 from astrai.torch_utils import resolve_dtype
@@ -60,6 +61,7 @@ def _ack_weight_sync(conn, request_id: int, version: int) -> None:
 
 
 def run_rollout_worker(conn, spec: RolloutWorkerSpec):
+    setup_logging()
     die_with_parent()
     channel = None
     failed = False

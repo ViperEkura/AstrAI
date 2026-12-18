@@ -37,6 +37,7 @@ from astrai.config.train_config import (
     TrainConfig,
 )
 from astrai.config.types import (
+    STRATEGY_CAPABILITIES,
     ComponentSpec,
     LoRAConfig,
     PrecisionConfig,
@@ -61,6 +62,7 @@ __all__ = [
     "PipelineConfig",
     "PrecisionConfig",
     "ProcessingConfig",
+    "STRATEGY_CAPABILITIES",
     "StrategyCapabilities",
     "CheckpointConfig",
     "DataLoaderConfig",

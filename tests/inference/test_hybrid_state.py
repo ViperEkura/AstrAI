@@ -123,7 +123,7 @@ def test_stateful_chunked_prefill_and_decode_matches_dense_forward(cfg_fn):
     mgr = CacheManager(pool)
     ws = InferenceWorkspace(
         max_batch_size=2,
-        max_q_heads=cfg.num_attention_heads,
+        max_q_heads=cfg.backbone.attention.num_heads,
         head_dim=layout.head_dim,
         device=torch.device("cpu"),
         dtype=torch.float32,

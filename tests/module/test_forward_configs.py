@@ -29,7 +29,7 @@ def test_gated_deltanet_forward_backward_and_causal_prefix():
     )
     model = AutoRegressiveLM(config)
     model.train()
-    input_ids = torch.randint(0, config.vocab_size, (2, 8))
+    input_ids = torch.randint(0, config.backbone.vocab_size, (2, 8))
     outputs = model(input_ids)
     outputs["logits"].square().mean().backward()
 
@@ -51,7 +51,7 @@ def test_gated_deltanet_forward_backward_and_causal_prefix():
 def test_gated_deltanet_rejects_packed_document_mask():
     config = ModelConfig(**TINY_CONFIG, attn_type="gdn")
     model = AutoRegressiveLM(config)
-    input_ids = torch.randint(0, config.vocab_size, (1, 4))
+    input_ids = torch.randint(0, config.backbone.vocab_size, (1, 4))
     mask = torch.ones(1, 1, 4, 4, dtype=torch.bool).tril()
     # A dense document mask cannot reset the recurrence at a boundary; the error
     # has to say which interface can.
@@ -101,7 +101,7 @@ def test_moe_per_layer_ffn_resolution(overrides, expected):
 def test_moe_aux_loss_only_emitted_during_training():
     config = ModelConfig(**MOE_CONFIG, topk_method="greedy")
     model = AutoRegressiveLM(config)
-    input_ids = torch.randint(0, config.vocab_size, (2, 8))
+    input_ids = torch.randint(0, config.backbone.vocab_size, (2, 8))
 
     outputs = model(input_ids)
     assert outputs["aux_loss"].ndim == 0
@@ -251,10 +251,10 @@ def test_router_diagnostics_follow_model_mode(moe, training):
     config = ModelConfig(**(MOE_CONFIG if moe else TINY_CONFIG))
     model = AutoRegressiveLM(config).train(training)
     with torch.set_grad_enabled(training):
-        output = model(torch.randint(0, config.vocab_size, (2, 8)))
+        output = model(torch.randint(0, config.backbone.vocab_size, (2, 8)))
     assert ("router_stats" in output) == (moe and training)
     if moe and training:
-        assert len(output["router_stats"]) == config.num_hidden_layers
+        assert len(output["router_stats"]) == config.backbone.num_hidden_layers
         for stats in output["router_stats"]:
             assert stats["probs"].shape == (16, 4)
             assert stats["topk_indices"].shape == (16, 2)

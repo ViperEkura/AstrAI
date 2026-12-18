@@ -3,14 +3,14 @@
 import logging
 from functools import partial
 from pathlib import Path
-from typing import Dict, Optional, Self, Tuple
+from typing import Callable, Dict, Optional, Self, Tuple
 
 import torch
 import torch.distributed as dist
 from torch import nn
 from torch.optim import Optimizer
 
-from astrai.config.train_config import TrainConfig, _TrainRuntimeDependencies
+from astrai.config.train_config import TrainConfig
 from astrai.inference.core.loop import EngineLoop
 from astrai.model.automodel import validate_model_state_dict
 from astrai.model.components.lora import LoRALinear, inject_lora
@@ -38,7 +38,10 @@ from astrai.trainer.components import (
 )
 from astrai.trainer.context.metric import MetricHistory
 from astrai.trainer.context.resume import PreloadedState, ResumeLoader
-from astrai.trainer.context.state import TrainContext
+from astrai.trainer.context.state import (
+    TrainContext,
+    TrainRuntimeDependencies,
+)
 from astrai.trainer.optional_extras import (
     component_extra_keys,
     load_component_extra,
@@ -55,9 +58,20 @@ class TrainContextBuilder:
     def __init__(
         self,
         config: TrainConfig,
+        *,
+        runtime: Optional[TrainRuntimeDependencies] = None,
+        reward_model_fn: Optional[Callable] = None,
+        critic_model_fn: Optional[Callable] = None,
+        critic_optimizer_fn: Optional[Callable] = None,
     ):
         self.config = config
-        self.runtime = _TrainRuntimeDependencies.capture(config)
+        self.runtime = TrainRuntimeDependencies.resolve(
+            runtime,
+            reward_model_fn=reward_model_fn,
+            critic_model_fn=critic_model_fn,
+            critic_optimizer_fn=critic_optimizer_fn,
+        )
+        self.runtime.validate_for(config)
         self._param_path: Optional[str] = None
         self._resume: bool = False
         self._topology: Optional[ParallelTopology] = None
@@ -560,6 +574,7 @@ class TrainContextBuilder:
             validate=self._validate_rollout_configuration,
             engine_core_cls=EngineLoop,
             tokenizer_cls=AutoTokenizer,
+            reward_model_fn=self.runtime.reward_model_fn,
         )
 
     def _validate_rollout_configuration(self, executor: BaseExecutor) -> None:

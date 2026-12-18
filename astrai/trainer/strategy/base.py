@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 from typing import (
+    Any,
     Callable,
     ClassVar,
     Dict,
@@ -92,6 +93,10 @@ class BaseStrategy(ABC):
     def supports_online(self) -> bool:
         """Whether this strategy can operate with a rollout runner."""
         return False
+
+    def stateful_components(self) -> Dict[str, Any]:
+        """Return checkpointable strategy-owned components keyed by extra name."""
+        return {}
 
     def prepare_from_rollout(self, result: RolloutResult) -> Dict[str, Tensor]:
         """Map a :class:`RolloutResult` to the batch expected by :meth:`compute_loss`."""

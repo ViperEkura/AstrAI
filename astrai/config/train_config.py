@@ -5,11 +5,8 @@ from dataclasses import (
     fields,
     is_dataclass,
 )
-from dataclasses import (
-    dataclass as plain_dataclass,
-)
 from math import isfinite
-from typing import Any, Callable, Dict, List, Literal, Optional, Type
+from typing import Any, Dict, List, Literal, Optional, Type
 
 from pydantic import ConfigDict, ValidationInfo, field_validator, model_validator
 from pydantic.dataclasses import dataclass
@@ -49,19 +46,6 @@ def _check_non_negative(v, name: str):
     if v is not None and ((isinstance(v, float) and not isfinite(v)) or v < 0):
         raise ValueError(f"{name} must be non-negative, got {v}")
     return v
-
-
-@plain_dataclass(frozen=True)
-class _TrainRuntimeDependencies:
-    reward_model_fn: Optional[Callable]
-    critic_model_fn: Optional[Callable]
-    critic_optimizer_fn: Optional[Callable]
-
-    @classmethod
-    def capture(cls, config: "TrainConfig") -> "_TrainRuntimeDependencies":
-        return cls(
-            **{item.name: getattr(config, item.name, None) for item in fields(cls)}
-        )
 
 
 @dataclass(config=ConfigDict(extra="forbid"))
@@ -300,20 +284,14 @@ class TrainConfig(BaseConfig):
     neftune_alpha: float = 0.0
     moe_aux_loss_coef: float = 0.01
 
-    reward_model_fn: Optional[Callable] = None
-    critic_model_fn: Optional[Callable] = None
-    critic_optimizer_fn: Optional[Callable] = None
     executor_kwargs: Dict[str, Any] = field(default_factory=dict)
     strategy_kwargs: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize JSON-compatible training metadata for checkpoints."""
         values: Dict[str, Any] = {}
-        runtime_names = {item.name for item in fields(_TrainRuntimeDependencies)}
         for item in fields(self):
             value = getattr(self, item.name)
-            if item.name in runtime_names and value is not None:
-                continue
             if is_dataclass(value):
                 value = asdict(value)
             elif isinstance(value, tuple):
@@ -482,15 +460,6 @@ class TrainConfig(BaseConfig):
             ):
                 raise ValueError("async_round validation is not supported yet")
         if capabilities.online:
-            if self.reward_model_fn is None:
-                raise ValueError(
-                    f"reward_model_fn is required for online RL strategy "
-                    f"{self.strategy!r}"
-                )
-            if capabilities.critic and self.critic_model_fn is None:
-                raise ValueError(
-                    f"critic_model_fn is required for strategy {self.strategy!r}"
-                )
             if p.nprocs > 1 and p.dp_mode != "ddp":
                 raise ValueError(
                     f"multi-process online RL strategy {self.strategy!r} requires "

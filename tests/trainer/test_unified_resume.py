@@ -15,7 +15,6 @@ from astrai.trainer.callbacks import TrainCallback
 from astrai.trainer.context import TrainContext, TrainContextBuilder
 from astrai.trainer.context.resume import PreloadedState, ResumeLoader
 from astrai.trainer.trainer import Trainer
-from tests.support.rollout import ConstantRewardModel
 from tests.support.trainer import create_train_config, make_resume_metadata
 
 
@@ -202,7 +201,6 @@ def test_async_contract_records_padded_extent_and_locks_layout(tmp_path):
         dp_mode="ddp",
         batch_per_device=2,
         grad_accum_steps=1,
-        reward_model_fn=ConstantRewardModel,
         rollout_mode="async_round",
         rollout_devices=["cuda:2", "cuda:3"],
     )

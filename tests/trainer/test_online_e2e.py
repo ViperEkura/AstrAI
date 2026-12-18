@@ -81,7 +81,6 @@ def _online_config(env, *, dataset_length=4, **overrides):
         rollout_top_k=0,
         rollout_top_p=1.0,
         rollout_max_tokens=4,
-        reward_model_fn=LengthRewardModel,
     )
     defaults.update(overrides)
     parallel = defaults.pop("parallel", None) or _extract_group(
@@ -140,14 +139,15 @@ def test_online_rollout_end_to_end(online_env, strategy, strategy_kwargs, with_c
     model_config = online_env["transformer_config"]
 
     config_kwargs = {"strategy": strategy, "strategy_kwargs": strategy_kwargs}
+    runtime_kwargs = {"reward_model_fn": LengthRewardModel}
     if with_critic:
-        config_kwargs["critic_model_fn"] = partial(
+        runtime_kwargs["critic_model_fn"] = partial(
             make_online_value_model, model_config
         )
-        config_kwargs["critic_optimizer_fn"] = make_online_optimizer
+        runtime_kwargs["critic_optimizer_fn"] = make_online_optimizer
     train_config = _online_config(online_env, rollout_temperature=0.8, **config_kwargs)
 
-    trainer = Trainer(train_config)
+    trainer = Trainer(train_config, **runtime_kwargs)
     trainer.train(param_path=test_dir)
 
     checkpoint_dir = os.path.join(test_dir, "ckpt", "epoch_0_step_2")
@@ -218,7 +218,6 @@ def test_configured_rollout_metrics_reduce_and_resume(online_env, tmp_path):
         start_method="spawn",
         master_port=str(find_free_port()),
         rl_update_epochs=2,
-        reward_model_fn=ExperimentReward,
         callbacks=[
             ComponentSpec(
                 type=f"{__name__}:ExperimentMetrics",
@@ -226,9 +225,13 @@ def test_configured_rollout_metrics_reduce_and_resume(online_env, tmp_path):
             )
         ],
     )
-    Trainer(config).train(param_path=online_env["test_dir"])
+    Trainer(config, reward_model_fn=ExperimentReward).train(
+        param_path=online_env["test_dir"]
+    )
     first = Path(config.checkpoint.ckpt_dir) / "epoch_0_step_2"
-    Trainer(replace(config, n_epoch=2)).train(param_path=str(first), resume=True)
+    Trainer(replace(config, n_epoch=2), reward_model_fn=ExperimentReward).train(
+        param_path=str(first), resume=True
+    )
     last = Path(config.checkpoint.ckpt_dir) / "epoch_1_step_4"
     published = [
         row
@@ -324,7 +327,7 @@ def test_ddp_online_grpo_end_to_end(online_env):
         dp_mode="ddp",
     )
 
-    Trainer(train_config).train(param_path=test_dir)
+    Trainer(train_config, reward_model_fn=LengthRewardModel).train(param_path=test_dir)
 
     expected_steps = (len(dataset) + _DDP_TEST_WORLD_SIZE - 1) // _DDP_TEST_WORLD_SIZE
     assert Path(test_dir, "ckpt", f"epoch_0_step_{expected_steps}").is_dir()
@@ -347,7 +350,6 @@ def test_async_round_ddp_two_learners_two_workers(online_env):
         rollout_temperature=0.7,
         rollout_top_p=0.9,
         ckpt_interval=5000,
-        reward_model_fn=ExperimentReward,
         callbacks=[
             ComponentSpec(
                 type=f"{__name__}:ExperimentMetrics",
@@ -355,7 +357,7 @@ def test_async_round_ddp_two_learners_two_workers(online_env):
             )
         ],
     )
-    Trainer(config).train(param_path=test_dir)
+    Trainer(config, reward_model_fn=ExperimentReward).train(param_path=test_dir)
     checkpoint = Checkpoint.load(os.path.join(test_dir, "ckpt", "epoch_1_step_1"))
     assert checkpoint.meta["policy_version"] == 1
     assert checkpoint.consumed_samples == 4
@@ -400,7 +402,7 @@ def test_async_round_online_grpo_five_gpus(online_env, monkeypatch):
         rollout_top_p=0.9,
         ckpt_interval=5000,
     )
-    Trainer(config).train(param_path=test_dir)
+    Trainer(config, reward_model_fn=LengthRewardModel).train(param_path=test_dir)
 
     checkpoint = Checkpoint.load(os.path.join(test_dir, "ckpt", "epoch_1_step_3"))
     assert checkpoint.meta["policy_version"] == 3
@@ -419,7 +421,7 @@ def test_async_round_online_grpo_five_gpus(online_env, monkeypatch):
     )
 
     resume_config = replace(config, n_epoch=2)
-    Trainer(resume_config).train(
+    Trainer(resume_config, reward_model_fn=LengthRewardModel).train(
         param_path=os.path.join(test_dir, "ckpt", "epoch_1_step_3"), resume=True
     )
     resumed = Checkpoint.load(os.path.join(test_dir, "ckpt", "epoch_2_step_6"))
@@ -456,7 +458,7 @@ def test_async_round_version_commit_failure_checkpoint_resumes_once(
 
     monkeypatch.setattr(NCCLWeightChannel, "mark_committed", fail_after_commit)
     with pytest.raises(RuntimeError, match="injected version commit failure"):
-        Trainer(config).train(param_path=test_dir)
+        Trainer(config, reward_model_fn=LengthRewardModel).train(param_path=test_dir)
     checkpoint_path = os.path.join(test_dir, "ckpt", "epoch_0_step_1")
     checkpoint = Checkpoint.load(checkpoint_path)
     assert checkpoint.meta["policy_version"] == 1
@@ -464,7 +466,9 @@ def test_async_round_version_commit_failure_checkpoint_resumes_once(
     assert checkpoint.consumed_samples == 4
 
     monkeypatch.setattr(NCCLWeightChannel, "mark_committed", original_publication)
-    Trainer(config).train(param_path=checkpoint_path, resume=True)
+    Trainer(config, reward_model_fn=LengthRewardModel).train(
+        param_path=checkpoint_path, resume=True
+    )
     resumed = Checkpoint.load(os.path.join(test_dir, "ckpt", "epoch_1_step_2"))
     assert resumed.meta["policy_version"] == 2
     assert resumed.meta["optimizer_step"] == 2
@@ -544,7 +548,7 @@ def test_online_replay_publishes_each_update_and_reference(online_env):
     test_dir = online_env["test_dir"]
 
     config = _online_config(online_env, rl_update_epochs=2, rl_minibatch_prompts=1)
-    Trainer(config).train(param_path=test_dir)
+    Trainer(config, reward_model_fn=LengthRewardModel).train(param_path=test_dir)
 
     checkpoint_dir = os.path.join(test_dir, "ckpt", "epoch_0_step_8")
     checkpoint = Checkpoint.load(checkpoint_dir)
@@ -571,7 +575,7 @@ def test_online_accumulation_commits_complete_rollout_windows(online_env):
         rl_update_epochs=2,
         rl_minibatch_prompts=1,
     )
-    Trainer(config).train(param_path=test_dir)
+    Trainer(config, reward_model_fn=LengthRewardModel).train(param_path=test_dir)
     checkpoint = Checkpoint.load(os.path.join(test_dir, "ckpt", "epoch_0_step_8"))
     assert checkpoint.meta["policy_version"] == 8
     assert checkpoint.meta["optimizer_step"] == 8
@@ -608,7 +612,7 @@ def test_online_ddp_accumulation_keeps_policy_versions_aligned(online_env):
         rl_update_epochs=2,
         rl_minibatch_prompts=2,
     )
-    Trainer(config).train(param_path=test_dir)
+    Trainer(config, reward_model_fn=LengthRewardModel).train(param_path=test_dir)
     checkpoint = Checkpoint.load(os.path.join(test_dir, "ckpt", "epoch_0_step_4"))
     assert checkpoint.meta["policy_version"] == 4
     assert checkpoint.meta["optimizer_step"] == 4
@@ -629,7 +633,9 @@ def test_online_rollout_window_resumes_after_dp_resize(online_env):
         rl_update_epochs=2,
         rl_minibatch_prompts=2,
     )
-    Trainer(old, callbacks=[_StopAtFour()]).train(param_path=test_dir)
+    Trainer(old, callbacks=[_StopAtFour()], reward_model_fn=LengthRewardModel).train(
+        param_path=test_dir
+    )
     first = os.path.join(test_dir, "ckpt", "epoch_0_step_4")
     saved = Checkpoint.load(first)
     assert saved.consumed_samples == 4
@@ -648,7 +654,7 @@ def test_online_rollout_window_resumes_after_dp_resize(online_env):
         rl_update_epochs=2,
         rl_minibatch_prompts=2,
     )
-    Trainer(new).train(param_path=first, resume=True)
+    Trainer(new, reward_model_fn=LengthRewardModel).train(param_path=first, resume=True)
     final = Checkpoint.load(os.path.join(test_dir, "ckpt", "epoch_0_step_8"))
     assert final.meta["policy_version"] == 8
     assert final.meta["optimizer_step"] == 8
@@ -673,7 +679,7 @@ def test_online_ddp_flushes_tail_with_empty_rank(online_env):
         epoch_tail_policy="flush",
         rl_minibatch_prompts=2,
     )
-    Trainer(config).train(param_path=test_dir)
+    Trainer(config, reward_model_fn=LengthRewardModel).train(param_path=test_dir)
     checkpoint = Checkpoint.load(os.path.join(test_dir, "ckpt", "epoch_0_step_3"))
     assert checkpoint.meta["policy_version"] == 3
     assert checkpoint.consumed_samples == 5

@@ -4,6 +4,7 @@ from typing import Optional, TypedDict
 import torch.nn as nn
 from torch import Tensor
 
+from astrai.config.model_config import TransformerConfig
 from astrai.model.components.attention import AttnFactory
 from astrai.model.components.mlp import FFNFactory, RouterStats
 from astrai.model.components.norm import RMSNorm
@@ -17,11 +18,19 @@ class DecoderOutput(TypedDict):
 
 
 class DecoderBlock(nn.Module):
-    def __init__(self, config, layer_id: int, attention_type: Optional[str] = None):
+    def __init__(
+        self,
+        config: TransformerConfig,
+        layer_id: int,
+        attention_type: Optional[str] = None,
+    ):
         super().__init__()
-        backbone = getattr(config, "backbone", config)
-        cfg = asdict(backbone)
-        attention_config = backbone.attention
+        if not isinstance(config, TransformerConfig):
+            raise TypeError(
+                f"DecoderBlock requires TransformerConfig, got {type(config).__name__}"
+            )
+        cfg = asdict(config)
+        attention_config = config.attention
         cfg.update(attention_config.module_kwargs())
         attn_type = attention_type or attention_config.type_for_layer(layer_id)
         cfg.update(

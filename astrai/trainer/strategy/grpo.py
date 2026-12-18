@@ -2,7 +2,7 @@
 
 import math
 from numbers import Real
-from typing import Dict, Iterator, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -250,6 +250,9 @@ class GRPOStrategy(BaseStrategy):
             policy_output.get("router_stats"),
             normalizer=float(self._response_count(masks)),
         )
+
+    def stateful_components(self) -> Dict[str, Any]:
+        return {"reference_model": self.ref_model} if self.ref_model is not None else {}
 
     def supports_online(self) -> bool:
         return True

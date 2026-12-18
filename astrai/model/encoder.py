@@ -17,8 +17,11 @@ class EmbeddingEncoder(AutoModel):
     def __init__(self, config: ModelConfig):
         super().__init__(config)
         self.model = TransformerModel(config)
-        self.pooling_type = config.pooling_type or "mean"
-        self.normalize_embeddings = config.normalize_embeddings or False
+        emb = config.embedding
+        self.pooling_type = (emb.pooling_type if emb is not None else None) or "mean"
+        self.normalize_embeddings = (
+            emb.normalize_embeddings if emb is not None else None
+        ) or False
         self.apply(init_module_weights)
 
     def load_state_dict(self, state_dict: Mapping[str, Any], strict=True, assign=False):

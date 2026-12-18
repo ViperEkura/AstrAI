@@ -21,12 +21,43 @@ Adding a component = one :class:`Extra` row (run-owned) or one
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, Literal, Optional, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Literal,
+    Optional,
+    Protocol,
+    Tuple,
+    Union,
+    runtime_checkable,
+)
 
+from astrai.config.train_config import CheckpointConfig, TrainConfig
 from astrai.extension.float8 import autocast
 from astrai.trainer.components import load_optimizer_state_dict
 
 logger = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class Stateful(Protocol):
+    """Component whose checkpoint state round-trips via state_dict/load_state_dict."""
+
+    def state_dict(self) -> Dict[str, Any]: ...
+
+    def load_state_dict(self, state_dict: Dict[str, Any]) -> Any: ...
+
+
+def _checkpoint_config(
+    config: Union[TrainConfig, CheckpointConfig, None],
+) -> Optional[CheckpointConfig]:
+    if isinstance(config, TrainConfig):
+        return config.checkpoint
+    if isinstance(config, CheckpointConfig):
+        return config
+    return None
 
 
 def _fp8_snapshot(_context: Any) -> Optional[Dict]:
@@ -56,7 +87,7 @@ def _optimizer_restore(context: Any, state: Dict) -> None:
                 "Loading pipeline optimizer state requires the saved layer partition"
             )
         state = state["pipeline_stages"][context.topology.pp_rank]
-    elif getattr(context.config, "pp_size", 1) > 1:
+    elif context.config.parallel.pp_size > 1:
         raise ValueError(
             "Loading an unpartitioned optimizer into PP requires load_state_dict.optimizer=false"
         )
@@ -84,7 +115,7 @@ def _scheduler_restore(context: Any, state: Dict) -> None:
 
 
 def _grad_snr_snapshot(context: Any) -> Optional[Dict]:
-    tracker = getattr(context, "grad_snr_tracker", None)
+    tracker = context.grad_snr_tracker
     return tracker.state_dict() if tracker is not None else None
 
 
@@ -190,6 +221,8 @@ class ComponentExtra:
     kind: ExtraKind = "module"
     save_flag: Optional[str] = None
     allow_missing_flag: Optional[str] = None
+    should_save: Callable[[CheckpointConfig], bool] = lambda _ckpt: True
+    allows_missing: Callable[[CheckpointConfig], bool] = lambda _ckpt: False
     purpose: str = ""
 
 
@@ -210,6 +243,8 @@ COMPONENT_EXTRAS: Tuple[ComponentExtra, ...] = (
         attribute="ref_model",
         save_flag="save_reference_model",
         allow_missing_flag="allow_reference_reanchor",
+        should_save=lambda ckpt: ckpt.save_reference_model,
+        allows_missing=lambda ckpt: ckpt.allow_reference_reanchor,
         purpose="the policy is regularised towards it (KL / DPO anchor)",
     ),
 )
@@ -245,24 +280,33 @@ def component_extra_keys(*attributes: str) -> Tuple[str, ...]:
     return tuple(e.key for e in COMPONENT_EXTRAS if e.attribute in wanted)
 
 
-def component_optimizers(strategy):
+def _strategy_components(strategy: Any) -> Dict[str, Stateful]:
+    if strategy is None:
+        return {}
+    return strategy.stateful_components()
+
+
+def component_optimizers(strategy: Any) -> Tuple[Stateful, ...]:
     """Enumerate all strategy optimizers before any rank starts snapshotting."""
+    components = _strategy_components(strategy)
     return tuple(
-        component
+        components[entry.key]
         for entry in COMPONENT_EXTRAS
-        if entry.kind == "optimizer"
-        and (component := getattr(strategy, entry.attribute, None)) is not None
+        if entry.kind == "optimizer" and entry.key in components
     )
 
 
-def snapshot_component_extras(strategy, config: Any = None) -> Dict[str, Any]:
+def snapshot_component_extras(
+    strategy: Any, config: Union[TrainConfig, CheckpointConfig, None] = None
+) -> Dict[str, Any]:
     """Collect every declared component extra the strategy currently owns."""
+    ckpt = _checkpoint_config(config)
+    components = _strategy_components(strategy)
     extra: Dict[str, Any] = {}
     for entry in COMPONENT_EXTRAS:
-        ckpt = getattr(config, "checkpoint", config)
-        if entry.save_flag is not None and not getattr(ckpt, entry.save_flag, True):
+        if ckpt is not None and not entry.should_save(ckpt):
             continue
-        component = getattr(strategy, entry.attribute, None)
+        component = components.get(entry.key)
         if component is None:
             continue
         state_dict = component.state_dict()
@@ -293,8 +337,8 @@ def require_component_extras(
 def load_component_extra(
     extra: Dict[str, Any],
     key: str,
-    target: Any,
-    config: Any = None,
+    target: Stateful,
+    config: Union[TrainConfig, CheckpointConfig, None] = None,
 ) -> bool:
     """Restore one declared extra into its component, enforcing the policy.
 
@@ -309,8 +353,8 @@ def load_component_extra(
         return True
 
     allow_flag = entry.allow_missing_flag
-    ckpt = getattr(config, "checkpoint", config)
-    if allow_flag is not None and getattr(ckpt, allow_flag, False):
+    ckpt = _checkpoint_config(config)
+    if allow_flag is not None and ckpt is not None and entry.allows_missing(ckpt):
         logger.warning(
             "resume checkpoint has no %r extra: keeping the reconstructed %s "
             "(%s=True) — %s",

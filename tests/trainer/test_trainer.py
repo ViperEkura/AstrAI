@@ -79,7 +79,7 @@ def _config(**overrides):
     )
 
 
-def test_checkpoint_snapshot_does_not_copy_runtime_objects():
+def test_checkpoint_snapshot_is_pure_config_without_runtime_objects():
     class RuntimeFactory:
         def __call__(self):
             raise AssertionError("Snapshot must not invoke runtime factories")
@@ -87,11 +87,14 @@ def test_checkpoint_snapshot_does_not_copy_runtime_objects():
         def __deepcopy__(self, memo):
             raise AssertionError("Snapshot must not copy runtime factories")
 
-    snapshot = _config(
+    config = _config()
+    trainer = Trainer(
+        config,
         reward_model_fn=RuntimeFactory(),
         critic_model_fn=RuntimeFactory(),
         critic_optimizer_fn=RuntimeFactory(),
-    ).to_dict()
+    )
+    snapshot = trainer.train_config.to_dict()
     assert snapshot["dataset"]["type"].endswith(":NoCopyDataset")
     assert snapshot["dataset"]["params"] == {}
     assert "model_fn" not in snapshot

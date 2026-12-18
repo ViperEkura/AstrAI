@@ -122,7 +122,7 @@ class GPUModelRunner:
         # during capture.
         config = model.config
         layout = cache_layout_from_config(config)
-        max_q_heads = config.num_attention_heads
+        max_q_heads = config.backbone.attention.num_heads
         head_dim = layout.head_dim
         self._n_kv_layers = layout.n_kv_layers
         graph_device = torch.device(self.device).type == "cuda"

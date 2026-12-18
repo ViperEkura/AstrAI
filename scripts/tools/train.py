@@ -35,7 +35,7 @@ from astrai.config.train_config import (
 from astrai.model import ValueModel
 from astrai.model.components.mlp import MLP
 from astrai.optimization.optimizer import OptimizerFactory
-from astrai.trainer import Trainer
+from astrai.trainer import Trainer, TrainRuntimeDependencies
 from astrai.trainer.rollout.reward import build_reward_factory
 from astrai.trainer.strategy import StrategyFactory
 
@@ -811,10 +811,10 @@ def build_train_config(
     # Load config
     config_path = os.path.join(param_path, "config.json")
     config = ModelConfig.from_file(config_path)
-    config.neftune_alpha = neftune_alpha
+    config.backbone.neftune_alpha = neftune_alpha
 
     if window_size is None:
-        window_size = config.max_position_embeddings
+        window_size = config.backbone.max_position_embeddings
 
     strategy_kwargs = {
         "beta": kwargs.pop("dpo_beta"),
@@ -1014,21 +1014,22 @@ def build_train_config(
         checkpoint=checkpoint_cfg,
         rollout=rollout_cfg,
         gradient_checkpointing_modules=grad_ckpt_modules,
-        reward_model_fn=reward_model_fn,
-        critic_model_fn=critic_model_fn,
         compile_mode=compile_mode,
         executor_kwargs=executor_kwargs,
         strategy_kwargs=strategy_kwargs,
         **kwargs,
+    ), TrainRuntimeDependencies(
+        reward_model_fn=reward_model_fn,
+        critic_model_fn=critic_model_fn,
     )
 
 
 def train(param_path: str, resume: bool = False, dry_run: bool = False, **kwargs):
-    config = build_train_config(param_path=param_path, **kwargs)
+    config, runtime = build_train_config(param_path=param_path, **kwargs)
     if dry_run:
         print_dry_run(config, param_path, resume)
     else:
-        trainer = Trainer(config)
+        trainer = Trainer(config, runtime=runtime)
         trainer.train(param_path=param_path, resume=resume)
 
 

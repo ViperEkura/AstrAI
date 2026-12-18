@@ -306,8 +306,8 @@ def evaluate_subject(
     answers = []
     shot_counts = []
     max_model_len = min(
-        model.config.max_position_embeddings,
-        max_seq_len or model.config.max_position_embeddings,
+        model.config.backbone.max_position_embeddings,
+        max_seq_len or model.config.backbone.max_position_embeddings,
     )
     for item in test_data:
         if rng is not None:

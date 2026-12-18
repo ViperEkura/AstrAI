@@ -101,9 +101,12 @@ class GenerationBenchmark:
             raise ValueError(f"unsupported cache type: {self.cache_type}")
 
         return BlockPool(
-            n_layers=self.config.num_hidden_layers,
-            n_kv_heads=self.config.num_key_value_heads,
-            head_dim=self.config.hidden_size // self.config.num_attention_heads,
+            n_layers=self.config.backbone.num_hidden_layers,
+            n_kv_heads=self.config.backbone.attention.num_kv_heads,
+            head_dim=(
+                self.config.backbone.hidden_size
+                // self.config.backbone.attention.num_heads
+            ),
             max_batch_size=batch_size,
             max_seq_len=max_seq_len,
             device=self.device,
@@ -138,7 +141,7 @@ class GenerationBenchmark:
     ) -> List:
         token_ids = torch.randint(
             0,
-            self.config.vocab_size,
+            self.config.backbone.vocab_size,
             (batch_size, prompt_len),
             device=self.device,
         )
@@ -180,7 +183,7 @@ class GenerationBenchmark:
     ):
         batch_size = len(requests)
         input_ids = torch.randint(
-            0, self.config.vocab_size, (batch_size,), device=self.device
+            0, self.config.backbone.vocab_size, (batch_size,), device=self.device
         )
         assert all(task_cache.alloc(requests, [seq_len + 1] * len(requests)))
         kv_cache = workspace.bind(
@@ -210,7 +213,7 @@ class GenerationBenchmark:
 
         input_ids = torch.randint(
             0,
-            self.config.vocab_size,
+            self.config.backbone.vocab_size,
             (batch_size * prompt_length,),
             device=self.device,
         )
@@ -378,7 +381,9 @@ class GenerationBenchmark:
             end_event: Optional[torch.cuda.Event] = None,
         ) -> None:
             input_ids_buf.copy_(
-                torch.randint(0, self.config.vocab_size, (b,), device=self.device)
+                torch.randint(
+                    0, self.config.backbone.vocab_size, (b,), device=self.device
+                )
             )
             if not all(task_cache.alloc(requests, [seq_len + 1] * b)):
                 raise RuntimeError("failed to extend KV slots for fixed-KV benchmark")
@@ -454,7 +459,9 @@ class GenerationBenchmark:
 
         def _decode_graph_step(seq_len):
             input_ids_buf.copy_(
-                torch.randint(0, self.config.vocab_size, (b,), device=self.device)
+                torch.randint(
+                    0, self.config.backbone.vocab_size, (b,), device=self.device
+                )
             )
             assert all(task_cache.alloc(requests, [seq_len + 1] * len(requests)))
             kv_cache = workspace.bind(

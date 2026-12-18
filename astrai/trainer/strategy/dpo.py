@@ -1,6 +1,7 @@
 """Direct preference optimization objective."""
 
 from typing import (
+    Any,
     Dict,
 )
 
@@ -105,6 +106,9 @@ class DPOStrategy(BaseStrategy):
             policy_output.get("router_stats"),
             normalizer=float(chosen_ids.shape[0]),
         )
+
+    def stateful_components(self) -> Dict[str, Any]:
+        return {"reference_model": self.ref_model} if self.ref_model is not None else {}
 
     def supports_online(self) -> bool:
         return True

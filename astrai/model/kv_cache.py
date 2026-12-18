@@ -6,6 +6,8 @@ from typing import Optional, Sequence, Tuple, Union
 import torch
 from torch import Tensor
 
+from astrai.config.model_config import ModelConfig
+
 
 @dataclass(frozen=True)
 class LatentSpec:
@@ -59,31 +61,19 @@ class CacheLayout:
         return self.latent_spec is not None
 
 
-def cache_layout_from_config(config) -> CacheLayout:
+def cache_layout_from_config(config: ModelConfig) -> CacheLayout:
     """Derive paged KV, MLA latent, and recurrent-state layout from a model config."""
-    n_layers = config.num_hidden_layers
-    attention = getattr(config, "attention", None)
-    if attention is not None:
-        layer_types = tuple(attention.type_for_layer(i) for i in range(n_layers))
-        gqa_head_dim = attention.gqa.head_dim
-        gdn_cfg = attention.gdn
-        mla_cfg = attention.mla
-        n_heads = attention.num_heads
-        n_kv_heads = attention.num_kv_heads
-    else:
-        attn_type = getattr(config, "attn_type", "gqa")
-        layer_types = (attn_type,) * n_layers
-        gqa_head_dim = getattr(config, "head_dim", None)
-        gdn_cfg = None
-        mla_cfg = None
-        n_heads = config.num_attention_heads
-        n_kv_heads = config.num_key_value_heads
-
-    head_dim = (
-        gqa_head_dim
-        or getattr(config, "head_dim", None)
-        or (config.hidden_size // n_heads)
-    )
+    if not isinstance(config, ModelConfig):
+        raise TypeError(
+            f"cache_layout_from_config requires ModelConfig, got {type(config).__name__}"
+        )
+    backbone = config.backbone
+    n_layers = backbone.num_hidden_layers
+    attention = backbone.attention
+    layer_types = tuple(attention.type_for_layer(i) for i in range(n_layers))
+    n_heads = attention.num_heads
+    n_kv_heads = attention.num_kv_heads
+    head_dim = attention.gqa.head_dim or (backbone.hidden_size // n_heads)
 
     kv_indices = []
     kv_count = 0
@@ -115,12 +105,8 @@ def cache_layout_from_config(config) -> CacheLayout:
     latent_spec: Optional[LatentSpec] = None
     latent_layer_indices: Optional[Tuple[Optional[int], ...]] = None
     if mla_count > 0:
-        if mla_cfg is not None:
-            kv_lora_rank = mla_cfg.kv_lora_rank
-            qk_rope_head_dim = mla_cfg.qk_rope_head_dim
-        else:
-            kv_lora_rank = getattr(config, "kv_lora_rank", None)
-            qk_rope_head_dim = getattr(config, "qk_rope_head_dim", None)
+        kv_lora_rank = attention.mla.kv_lora_rank
+        qk_rope_head_dim = attention.mla.qk_rope_head_dim
         if not kv_lora_rank or not qk_rope_head_dim:
             raise ValueError(
                 "MLA layers require positive kv_lora_rank and qk_rope_head_dim"
@@ -135,22 +121,12 @@ def cache_layout_from_config(config) -> CacheLayout:
     recurrent_spec: Optional[RecurrentSpec] = None
     recurrent_layer_indices: Optional[Tuple[Optional[int], ...]] = None
     if rec_count > 0:
-        if gdn_cfg is not None:
-            n_key_heads = gdn_cfg.num_key_heads or n_heads
-            n_value_heads = gdn_cfg.num_value_heads or n_heads
-            key_dim = gdn_cfg.key_head_dim or (config.hidden_size // n_heads)
-            value_dim = gdn_cfg.value_head_dim or (config.hidden_size // n_heads)
-            conv_kernel_size = gdn_cfg.conv_kernel_size
-        else:
-            n_key_heads = getattr(config, "gdn_num_key_heads", None) or n_heads
-            n_value_heads = getattr(config, "gdn_num_value_heads", None) or n_heads
-            key_dim = getattr(config, "gdn_key_head_dim", None) or (
-                config.hidden_size // n_heads
-            )
-            value_dim = getattr(config, "gdn_value_head_dim", None) or (
-                config.hidden_size // n_heads
-            )
-            conv_kernel_size = getattr(config, "gdn_conv_kernel_size", 4)
+        gdn_cfg = attention.gdn
+        n_key_heads = gdn_cfg.num_key_heads or n_heads
+        n_value_heads = gdn_cfg.num_value_heads or n_heads
+        key_dim = gdn_cfg.key_head_dim or (backbone.hidden_size // n_heads)
+        value_dim = gdn_cfg.value_head_dim or (backbone.hidden_size // n_heads)
+        conv_kernel_size = gdn_cfg.conv_kernel_size
         conv_channels = 2 * n_key_heads * key_dim + n_value_heads * value_dim
         recurrent_spec = RecurrentSpec(
             n_layers=rec_count,

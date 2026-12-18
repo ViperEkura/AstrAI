@@ -34,7 +34,7 @@ def _make_tiny_moe_config(**overrides) -> ModelConfig:
 
 
 def _make_batch(config, batch_size=2, seq_len=8, with_extra=False):
-    vocab = config.vocab_size
+    vocab = config.backbone.vocab_size
     batch = {
         "input_ids": torch.randint(0, vocab, (batch_size, seq_len)),
         "target_ids": torch.randint(0, vocab, (batch_size, seq_len)),
@@ -58,22 +58,22 @@ def test_model_forward_contract_uses_dense_training_and_packed_inference():
     config = ModelConfig(**TINY_CONFIG)
     model = AutoRegressiveLM(config).eval()
     dense = model(torch.tensor([[1, 2, 3]]))
-    assert dense["logits"].shape == (1, 3, config.vocab_size)
+    assert dense["logits"].shape == (1, 3, config.backbone.vocab_size)
 
     pool = BlockPool(
-        n_layers=config.num_hidden_layers,
-        n_kv_heads=config.num_key_value_heads,
-        head_dim=config.hidden_size // config.num_attention_heads,
+        n_layers=config.backbone.num_hidden_layers,
+        n_kv_heads=config.backbone.attention.num_kv_heads,
+        head_dim=config.backbone.hidden_size // config.backbone.attention.num_heads,
         max_batch_size=1,
-        max_seq_len=config.max_position_embeddings,
+        max_seq_len=config.backbone.max_position_embeddings,
         device="cpu",
         dtype=torch.float32,
     )
     cache = CacheManager(pool)
     workspace = InferenceWorkspace(
         1,
-        config.num_attention_heads,
-        config.hidden_size // config.num_attention_heads,
+        config.backbone.attention.num_heads,
+        config.backbone.hidden_size // config.backbone.attention.num_heads,
         torch.device("cpu"),
         torch.float32,
     )
@@ -84,7 +84,7 @@ def test_model_forward_contract_uses_dense_training_and_packed_inference():
         position_ids=torch.arange(3),
         kv_cache=bind_cache(cache, workspace, [req_t], start_pos=0),
     )
-    assert packed["logits"].shape == (3, config.vocab_size)
+    assert packed["logits"].shape == (3, config.backbone.vocab_size)
 
     with pytest.raises(ValueError, match="training input_ids"):
         model(torch.tensor([1, 2, 3]))
@@ -103,19 +103,19 @@ def test_cached_prefill_key_mask_matches_dense_attention():
     key_mask = torch.tensor([[True, False, True, True]])
 
     pool = BlockPool(
-        n_layers=config.num_hidden_layers,
-        n_kv_heads=config.num_key_value_heads,
-        head_dim=config.hidden_size // config.num_attention_heads,
+        n_layers=config.backbone.num_hidden_layers,
+        n_kv_heads=config.backbone.attention.num_kv_heads,
+        head_dim=config.backbone.hidden_size // config.backbone.attention.num_heads,
         max_batch_size=1,
-        max_seq_len=config.max_position_embeddings,
+        max_seq_len=config.backbone.max_position_embeddings,
         device="cpu",
         dtype=torch.float32,
     )
     cache = CacheManager(pool)
     workspace = InferenceWorkspace(
         1,
-        config.num_attention_heads,
-        config.hidden_size // config.num_attention_heads,
+        config.backbone.attention.num_heads,
+        config.backbone.hidden_size // config.backbone.attention.num_heads,
         torch.device("cpu"),
         torch.float32,
     )
@@ -148,19 +148,19 @@ def test_forward_logits_positions_projects_only_requested_rows():
     last_rows = torch.tensor([len(prompts[0]) - 1, len(prompts) - 1 + len(prompts[1])])
 
     pool = BlockPool(
-        n_layers=config.num_hidden_layers,
-        n_kv_heads=config.num_key_value_heads,
-        head_dim=config.hidden_size // config.num_attention_heads,
+        n_layers=config.backbone.num_hidden_layers,
+        n_kv_heads=config.backbone.attention.num_kv_heads,
+        head_dim=config.backbone.hidden_size // config.backbone.attention.num_heads,
         max_batch_size=2,
-        max_seq_len=config.max_position_embeddings,
+        max_seq_len=config.backbone.max_position_embeddings,
         device="cpu",
         dtype=torch.float32,
     )
     cache = CacheManager(pool)
     workspace = InferenceWorkspace(
         2,
-        config.num_attention_heads,
-        config.hidden_size // config.num_attention_heads,
+        config.backbone.attention.num_heads,
+        config.backbone.hidden_size // config.backbone.attention.num_heads,
         torch.device("cpu"),
         torch.float32,
     )
@@ -182,8 +182,8 @@ def test_forward_logits_positions_projects_only_requested_rows():
         full = model(input_ids, **kwargs)
         sliced = model(input_ids, logits_positions=last_rows, **kwargs)
 
-    assert full["logits"].shape == (5, config.vocab_size)
-    assert sliced["logits"].shape == (2, config.vocab_size)
+    assert full["logits"].shape == (5, config.backbone.vocab_size)
+    assert sliced["logits"].shape == (2, config.backbone.vocab_size)
     # Projecting M=2 rows vs M=5 rows may pick different GEMM kernels and
     # differ in the last float32 bits — assert_close, not bit equality.
     torch.testing.assert_close(sliced["logits"], full["logits"][last_rows])
@@ -230,8 +230,8 @@ def test_moe_metrics_flow_through_wrapped_model(cpu_device):
     strategy = SEQStrategy(wrapped, cpu_device, moe_aux_loss_coef=0.01)
     output = strategy.compute_loss_output(
         {
-            "input_ids": torch.randint(0, config.vocab_size, (2, 8)),
-            "target_ids": torch.randint(0, config.vocab_size, (2, 8)),
+            "input_ids": torch.randint(0, config.backbone.vocab_size, (2, 8)),
+            "target_ids": torch.randint(0, config.backbone.vocab_size, (2, 8)),
         }
     )
 

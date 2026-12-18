@@ -36,7 +36,13 @@ class TransformerModel(nn.Module):
 
     def __init__(self, config: ModelConfig):
         super().__init__()
-        self.config = config
+        if not isinstance(config, ModelConfig):
+            raise TypeError(
+                f"TransformerModel requires ModelConfig, got {type(config).__name__}"
+            )
+        backbone = config.backbone
+        self.config = backbone
+        config = backbone
         attention = config.attention
         self.layer_types = tuple(
             attention.type_for_layer(layer_id)

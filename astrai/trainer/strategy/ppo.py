@@ -1,6 +1,6 @@
 """Proximal policy optimization objective with critic and GAE."""
 
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -131,6 +131,16 @@ class PPOStrategy(BaseStrategy):
         return rollout_result_to_batch(
             result, advantages=result.advantages, returns=result.returns
         )
+
+    def stateful_components(self) -> Dict[str, Any]:
+        components: Dict[str, Any] = {}
+        if self.critic is not None:
+            components["value_model"] = self.critic
+        if self.critic_optimizer is not None:
+            components["value_optimizer"] = self.critic_optimizer
+        if self.ref_model is not None:
+            components["reference_model"] = self.ref_model
+        return components
 
     def supports_online(self) -> bool:
         return True

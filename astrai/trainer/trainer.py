@@ -1,7 +1,7 @@
 import logging
 import random
 from functools import partial
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -25,7 +25,11 @@ from astrai.trainer.callbacks.metrics import (
     reduce_rollout_metrics,
 )
 from astrai.trainer.components import resolve_component, stop_loader_workers
-from astrai.trainer.context import TrainContext, TrainContextBuilder
+from astrai.trainer.context import (
+    TrainContext,
+    TrainContextBuilder,
+    TrainRuntimeDependencies,
+)
 from astrai.trainer.rollout import slice_batch
 from astrai.trainer.session import TrainSession
 from astrai.trainer.step_plan import learner_update_slices
@@ -60,9 +64,23 @@ def _invoke_callback(hook, context: TrainContext, key: str, value: Any):
 
 class Trainer:
     def __init__(
-        self, train_config: TrainConfig, callbacks: Optional[List[TrainCallback]] = None
+        self,
+        train_config: TrainConfig,
+        callbacks: Optional[List[TrainCallback]] = None,
+        *,
+        runtime: Optional[TrainRuntimeDependencies] = None,
+        reward_model_fn: Optional[Callable] = None,
+        critic_model_fn: Optional[Callable] = None,
+        critic_optimizer_fn: Optional[Callable] = None,
     ):
         self.train_config = train_config
+        self.runtime = TrainRuntimeDependencies.resolve(
+            runtime,
+            reward_model_fn=reward_model_fn,
+            critic_model_fn=critic_model_fn,
+            critic_optimizer_fn=critic_optimizer_fn,
+        )
+        self.runtime.validate_for(train_config)
         default_callbacks = self._get_default_callbacks()
         self.callbacks = (
             default_callbacks + callbacks if callbacks else default_callbacks
@@ -440,7 +458,7 @@ class Trainer:
     def _run_session(self, param_path: Optional[str], resume: bool):
         with TrainSession(
             lambda: (
-                TrainContextBuilder(self.train_config)
+                TrainContextBuilder(self.train_config, runtime=self.runtime)
                 .with_param_path(param_path, resume=resume)
                 .build()
             ),

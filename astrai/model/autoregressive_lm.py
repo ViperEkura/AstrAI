@@ -32,39 +32,42 @@ class AutoRegressiveLM(AutoModel):
 
     def __init__(self, config: ModelConfig):
         super().__init__(config)
+        backbone = config.backbone
         self.model = TransformerModel(config)
-        self.lm_head = LinearCrossEntropyHead(config.hidden_size, config.vocab_size)
+        self.lm_head = LinearCrossEntropyHead(backbone.hidden_size, backbone.vocab_size)
 
-        if config.vision is not None:
-            self.vision_tower = VisionTower(config.vision)
+        if backbone.vision is not None:
+            self.vision_tower = VisionTower(backbone.vision)
             merged_width = (
-                config.vision.hidden_size * config.vision.spatial_merge_size**2
+                backbone.vision.hidden_size * backbone.vision.spatial_merge_size**2
             )
             self.projector = Projector(
-                merged_width, config.hidden_size, config.vision.activation
+                merged_width, backbone.hidden_size, backbone.vision.activation
             )
-            levels = config.vision.deepstack_layers or []
+            levels = backbone.vision.deepstack_layers or []
             self.deep_stack = (
                 DeepStack(
                     len(levels),
                     merged_width,
-                    config.hidden_size,
-                    config.vision.norm_eps,
+                    backbone.hidden_size,
+                    backbone.vision.norm_eps,
                 )
                 if levels
                 else None
             )
-            if len(levels) > config.num_hidden_layers:
+            if len(levels) > backbone.num_hidden_layers:
                 raise ValueError(
                     f"{len(levels)} deep-stack levels for "
-                    f"{config.num_hidden_layers} decoder layers"
+                    f"{backbone.num_hidden_layers} decoder layers"
                 )
         else:
             self.vision_tower = None
             self.projector = None
             self.deep_stack = None
 
-        if self.config.tie_word_embeddings is True:
+        if (
+            self.config.lm.tie_word_embeddings if self.config.lm is not None else None
+        ) is True:
             self.lm_head.weight = self.model.embed_tokens.weight
 
         self.apply(init_module_weights)
@@ -75,7 +78,9 @@ class AutoRegressiveLM(AutoModel):
 
         state_dict = dict(state_dict)
 
-        if self.config.tie_word_embeddings is True:
+        if (
+            self.config.lm.tie_word_embeddings if self.config.lm is not None else None
+        ) is True:
             # same tensor for embed and lm_head
             if embed_key in state_dict:
                 state_dict[lm_head_key] = state_dict[embed_key]
@@ -87,7 +92,9 @@ class AutoRegressiveLM(AutoModel):
             destination=destination, prefix=prefix, keep_vars=keep_vars
         )
 
-        if self.config.tie_word_embeddings is True:
+        if (
+            self.config.lm.tie_word_embeddings if self.config.lm is not None else None
+        ) is True:
             lm_head_key = prefix + "lm_head.weight"
             if lm_head_key in state_dict:
                 del state_dict[lm_head_key]
@@ -121,10 +128,10 @@ class AutoRegressiveLM(AutoModel):
             inputs_embeds, image_mask, levels = self._visual_front_end(
                 input_ids, pixel_values, grid_thw, image_mask, deepstack
             )
-            if position_ids is None and self.config.mrope_section:
+            if position_ids is None and self.config.backbone.mrope_section:
                 position_ids = mrope_positions(
                     grid_thw,
-                    self.config.vision.spatial_merge_size,
+                    self.config.backbone.vision.spatial_merge_size,
                     image_mask,
                 )
             if deepstack is None:
@@ -180,11 +187,11 @@ class AutoRegressiveLM(AutoModel):
                 "pixels need input_ids with image placeholders, or an explicit "
                 "image_mask"
             )
-        if self.config.image_token_id is None:
+        if self.config.backbone.image_token_id is None:
             raise ValueError(
                 "the config has no image_token_id; pass image_mask explicitly"
             )
-        return input_ids == self.config.image_token_id
+        return input_ids == self.config.backbone.image_token_id
 
     def _visual_front_end(
         self,
@@ -203,11 +210,11 @@ class AutoRegressiveLM(AutoModel):
         merged, features = self.vision_tower(
             pixel_values,
             grid_thw,
-            deep_stack=self.config.vision.deepstack_layers,
+            deep_stack=self.config.backbone.vision.deepstack_layers,
         )
         visual = self.projector(merged)
         if input_ids is None:
-            embeds = visual.new_zeros(*mask.shape, self.config.hidden_size)
+            embeds = visual.new_zeros(*mask.shape, self.config.backbone.hidden_size)
         else:
             embeds = self.model.embed_tokens(input_ids)
         inputs_embeds = scatter_visual_embeddings(embeds, mask, visual)

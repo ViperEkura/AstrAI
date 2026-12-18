@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 import torch
 
-from astrai.config.base import BaseConfig
+from astrai.config.model_config import ModelConfig
 from astrai.serialization.hf_config import convert_hf_config, load_hf_mapping
 
 logger = logging.getLogger(__name__)
@@ -98,16 +98,8 @@ def _interleave_rope_rows(
     return tensor.index_select(0, indices.flatten())
 
 
-def _mla_dim(config: BaseConfig, name: str) -> Optional[int]:
-    """Read one MLA shape from the nested block, then the legacy flat field."""
-    attention = getattr(config, "attention", None)
-    mla = getattr(attention, "mla", None) if attention is not None else None
-    value = getattr(mla, name, None) if mla is not None else None
-    return value if value is not None else getattr(config, name, None)
-
-
 def _convert_mla_tensor(
-    config: BaseConfig, name: str, tensor: torch.Tensor, key: str
+    config: ModelConfig, name: str, tensor: torch.Tensor, key: str
 ) -> torch.Tensor:
     """Reorder the rotary rows of one MLA projection to interleaved pairs.
 
@@ -117,15 +109,17 @@ def _convert_mla_tensor(
     grouping already matches :func:`split_kv_b_projection`, which is checked
     here rather than assumed.
     """
-    nope = _mla_dim(config, "qk_nope_head_dim")
-    rope = _mla_dim(config, "qk_rope_head_dim")
-    lora = _mla_dim(config, "kv_lora_rank")
+    backbone = config.backbone
+    mla = backbone.attention.mla
+    nope = mla.qk_nope_head_dim
+    rope = mla.qk_rope_head_dim
+    lora = mla.kv_lora_rank
     if nope is None or rope is None or lora is None:
         raise ValueError(
             f"{key}: MLA conversion needs qk_nope_head_dim, qk_rope_head_dim and "
             "kv_lora_rank on the config"
         )
-    heads = config.num_attention_heads
+    heads = backbone.attention.num_heads
     if name in ("q_proj", "q_b_proj"):
         expected = heads * (nope + rope)
         if tensor.shape[0] != expected:
@@ -143,7 +137,7 @@ def _convert_mla_tensor(
             )
         return _interleave_rope_rows(tensor, expected, rope, offset=lora)
     if name == "kv_b_proj":
-        value_dim = _mla_dim(config, "v_head_dim") or (nope + rope)
+        value_dim = mla.v_head_dim or (nope + rope)
         expected = heads * (nope + value_dim)
         if tensor.shape[0] != expected:
             raise ValueError(
@@ -154,7 +148,7 @@ def _convert_mla_tensor(
 
 
 def _convert_mla_norm_tensor(
-    config: BaseConfig, tensor: torch.Tensor, key: str
+    config: ModelConfig, tensor: torch.Tensor, key: str
 ) -> torch.Tensor:
     """Reorder an MLA per-head norm weight the same way as its Q/K rows.
 
@@ -162,8 +156,9 @@ def _convert_mla_norm_tensor(
     rope channels move exactly like the rope rows of the projection. A weight
     that is not one head wide (the latent norm) is left alone.
     """
-    nope = _mla_dim(config, "qk_nope_head_dim")
-    rope = _mla_dim(config, "qk_rope_head_dim")
+    mla = config.backbone.attention.mla
+    nope = mla.qk_nope_head_dim
+    rope = mla.qk_rope_head_dim
     if nope is None or rope is None:
         raise ValueError(
             f"{key}: MLA norm conversion needs qk_nope_head_dim and "
@@ -193,14 +188,15 @@ def looks_like_hf_state_dict(state_dict: Mapping[str, Any]) -> bool:
     return any(marker in key for key in state_dict for marker in _HF_MARKERS)
 
 
-def _is_dense_mlp_layer(config: BaseConfig, layer_id: int) -> bool:
+def _is_dense_mlp_layer(config: ModelConfig, layer_id: int) -> bool:
     """Return whether a layer uses dense MLP instead of routed experts."""
-    if getattr(config, "ffn_type", "mlp") != "moe":
+    backbone = config.backbone
+    if backbone.ffn_type != "moe":
         return True
-    mlp_only = getattr(config, "mlp_only_layers", None) or []
+    mlp_only = backbone.mlp_only_layers or []
     if layer_id in mlp_only:
         return True
-    step = getattr(config, "decoder_sparse_step", 1) or 1
+    step = backbone.decoder_sparse_step or 1
     return step > 1 and (layer_id + 1) % step != 0
 
 
@@ -214,7 +210,7 @@ def adapt_config(
 
 def convert_hf_weights(
     state_dict: Mapping[str, Any],
-    config: BaseConfig,
+    config: ModelConfig,
     mapping: Optional[Mapping[str, Any]] = None,
     *,
     strict: bool = False,
@@ -233,12 +229,18 @@ def convert_hf_weights(
     weight_options = mapping.get("weights", {}) if mapping is not None else {}
     norm_offset = weight_options.get("norm_weight_offset", 0)
     skip_prefixes = tuple(weight_options.get("skip_prefixes", []))
-    ffn_type = getattr(config, "ffn_type", "mlp")
-    attn_type = getattr(config, "attn_type", "gqa")
+    if not isinstance(config, ModelConfig):
+        raise TypeError(
+            f"convert_hf_weights requires ModelConfig, got {type(config).__name__}"
+        )
+    backbone = config.backbone
+    ffn_type = backbone.ffn_type
+    attn = backbone.attention
+    attn_type = attn.default_type
     permute_rope = attn_type != "mla"
     head_dim = None
     if permute_rope:
-        head_dim = config.hidden_size // config.num_attention_heads
+        head_dim = backbone.hidden_size // attn.num_heads
         if head_dim % 2 != 0:
             raise ValueError(
                 f"head_dim={head_dim} is odd; rotary permutation requires even"
@@ -264,8 +266,9 @@ def convert_hf_weights(
             layer, name, suffix = linear.groups()
             root = f"model.layers.{layer}.attention."
             if name == "in_proj_qkv" and suffix == "weight":
-                q_size = config.gdn_num_key_heads * config.gdn_key_head_dim
-                v_size = config.gdn_num_value_heads * config.gdn_value_head_dim
+                gdn = backbone.attention.gdn
+                q_size = gdn.num_key_heads * gdn.key_head_dim
+                v_size = gdn.num_value_heads * gdn.value_head_dim
                 q, k, v = tensor.split((q_size, q_size, v_size), dim=0)
                 converted[root + "q_proj.weight"] = q
                 converted[root + "k_proj.weight"] = k
@@ -334,20 +337,20 @@ def convert_hf_weights(
             if m:
                 layer, projection, suffix = m.groups()
                 root = f"model.layers.{layer}.attention."
-                hd = getattr(config, "head_dim", None) or (
-                    config.hidden_size // config.num_attention_heads
-                    if permute_rope
-                    else None
+                gqa = attn.gqa
+                n_heads = attn.num_heads
+                hd = gqa.head_dim or (
+                    backbone.hidden_size // n_heads if permute_rope else None
                 )
-                rd = getattr(config, "rotary_dim", None) or hd
+                rd = gqa.rotary_dim or hd
                 new_key = root + f"{projection}_proj.{suffix}"
-                if projection == "q" and getattr(config, "use_gated_attention", False):
-                    expected = config.num_attention_heads * hd
+                if projection == "q" and attn.output_gate:
+                    expected = n_heads * hd
                     if tensor.shape[0] == 2 * expected:
                         if suffix != "weight":
                             raise ValueError(f"{key}: gated Q bias is not supported")
                         # HF stores [query, gate] for each attention head.
-                        paired = tensor.reshape(config.num_attention_heads, 2, hd, -1)
+                        paired = tensor.reshape(n_heads, 2, hd, -1)
                         converted[root + "gate.weight"] = (
                             paired[:, 1].reshape(expected, -1).contiguous()
                         )
@@ -365,16 +368,16 @@ def convert_hf_weights(
                     tensor = _interleave_rope_rows(tensor, hd, rd)
             elif (m := _Q_NORM.match(key)) is not None:
                 new_key = f"model.layers.{m.group(1)}.attention.q_norm.weight"
-                hd = getattr(config, "head_dim", None) or head_dim
-                rd = getattr(config, "rotary_dim", None) or hd
+                hd = attn.gqa.head_dim or head_dim
+                rd = attn.gqa.rotary_dim or hd
                 if attn_type == "mla":
                     tensor = _convert_mla_norm_tensor(config, tensor, key)
                 elif permute_rope and tensor.shape[0] == hd:
                     tensor = _interleave_rope_rows(tensor, hd, rd)
             elif (m := _K_NORM.match(key)) is not None:
                 new_key = f"model.layers.{m.group(1)}.attention.k_norm.weight"
-                hd = getattr(config, "head_dim", None) or head_dim
-                rd = getattr(config, "rotary_dim", None) or hd
+                hd = attn.gqa.head_dim or head_dim
+                rd = attn.gqa.rotary_dim or hd
                 if attn_type == "mla":
                     tensor = _convert_mla_norm_tensor(config, tensor, key)
                 elif permute_rope and tensor.shape[0] == hd:

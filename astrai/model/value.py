@@ -30,7 +30,7 @@ class ValueModel(AutoModel):
     def __init__(self, config: ModelConfig):
         super().__init__(config)
         self.model = TransformerModel(config)
-        self.value_head = Linear(config.hidden_size, 1, bias=True)
+        self.value_head = Linear(config.backbone.hidden_size, 1, bias=True)
         self.apply(init_module_weights)
         # Zero head so training starts from V(s) == 0 and the first GAE
         # advantages are driven purely by rewards.

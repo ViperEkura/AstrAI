@@ -17,7 +17,7 @@ from astrai.serialization import Checkpoint
 from astrai.trainer.callbacks.metric_util import GradSNRTracker
 from astrai.trainer.context.metric import MetricHistory
 from astrai.trainer.rollout import RolloutEvaluator, RolloutRunner
-from astrai.trainer.strategy import BaseStrategy
+from astrai.trainer.strategy import BaseStrategy, StrategyFactory
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,53 @@ def samples_per_step(config: TrainConfig, dp_size: int) -> int:
     it is counted.
     """
     return config.batch_per_device * dp_size * config.grad_accum_steps
+
+
+@dataclass(frozen=True)
+class TrainRuntimeDependencies:
+    """Non-serializable runtime factories injected into Trainer and builder."""
+
+    reward_model_fn: Optional[Callable] = None
+    critic_model_fn: Optional[Callable] = None
+    critic_optimizer_fn: Optional[Callable] = None
+
+    @classmethod
+    def resolve(
+        cls,
+        runtime: Optional["TrainRuntimeDependencies"] = None,
+        *,
+        reward_model_fn: Optional[Callable] = None,
+        critic_model_fn: Optional[Callable] = None,
+        critic_optimizer_fn: Optional[Callable] = None,
+    ) -> "TrainRuntimeDependencies":
+        has_kwargs = any(
+            fn is not None
+            for fn in (reward_model_fn, critic_model_fn, critic_optimizer_fn)
+        )
+        if runtime is not None and has_kwargs:
+            raise ValueError(
+                "Pass either runtime=TrainRuntimeDependencies(...) or individual "
+                "runtime factory kwargs, not both"
+            )
+        if runtime is not None:
+            return runtime
+        return cls(
+            reward_model_fn=reward_model_fn,
+            critic_model_fn=critic_model_fn,
+            critic_optimizer_fn=critic_optimizer_fn,
+        )
+
+    def validate_for(self, config: TrainConfig) -> None:
+        capabilities = StrategyFactory.capabilities(config.strategy)
+        if capabilities.online and self.reward_model_fn is None:
+            raise ValueError(
+                f"reward_model_fn is required for online RL strategy "
+                f"{config.strategy!r}"
+            )
+        if capabilities.critic and self.critic_model_fn is None:
+            raise ValueError(
+                f"critic_model_fn is required for strategy {config.strategy!r}"
+            )
 
 
 @dataclass

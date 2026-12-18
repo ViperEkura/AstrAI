@@ -95,7 +95,11 @@ def _load_training_policy(path, cfg, monkeypatch, *, resume=False, **overrides):
         strategy="seq",
         dataset=ComponentSpec(
             type="tests.support.rollout:RandomTokenDataset",
-            params={"length": 2, "max_length": 4, "vocab_size": cfg.vocab_size},
+            params={
+                "length": 2,
+                "max_length": 4,
+                "vocab_size": cfg.backbone.vocab_size,
+            },
         ),
         optimizer=ComponentSpec(type="torch.optim:SGD", params={"lr": 0.1}),
         scheduler=ComponentSpec(
@@ -217,7 +221,9 @@ MOE_KWARGS = {
 
 
 def _hf_keyed_state_dict(model, cfg):
-    return to_hf_keys(model.state_dict(), cfg.hidden_size // cfg.num_attention_heads)
+    return to_hf_keys(
+        model.state_dict(), cfg.backbone.hidden_size // cfg.backbone.attention.num_heads
+    )
 
 
 def _assert_hf_roundtrip(cfg, convert_cfg=None):
@@ -243,7 +249,7 @@ def _assert_hf_directory_load(tmp_path, cfg, raw_config):
     )
     _write_mapping(tmp_path, mapping)
     loaded = AutoModel.from_pretrained(tmp_path).eval()
-    input_ids = torch.randint(0, cfg.vocab_size, (1, 8))
+    input_ids = torch.randint(0, cfg.backbone.vocab_size, (1, 8))
     with torch.no_grad():
         torch.testing.assert_close(
             loaded(input_ids)["logits"], model(input_ids)["logits"]
@@ -337,9 +343,11 @@ def test_convert_hf_weights_interleaves_mla_rope_rows():
     cfg = make_tiny_config(
         attn_type="mla", kv_lora_rank=4, qk_nope_head_dim=4, qk_rope_head_dim=4
     )
-    hidden = cfg.hidden_size
-    kv_a_rows = cfg.kv_lora_rank + cfg.qk_rope_head_dim
-    q_rows = cfg.num_attention_heads * (cfg.qk_nope_head_dim + cfg.qk_rope_head_dim)
+    bb = cfg.backbone
+    mla = bb.attention.mla
+    hidden = bb.hidden_size
+    kv_a_rows = mla.kv_lora_rank + mla.qk_rope_head_dim
+    q_rows = bb.attention.num_heads * (mla.qk_nope_head_dim + mla.qk_rope_head_dim)
 
     def labelled(rows):
         return torch.arange(rows).float().unsqueeze(1).repeat(1, hidden)
@@ -498,7 +506,7 @@ def test_from_pretrained_hf_directory_sharded(tmp_path):
 
     _write_mapping(tmp_path)
     loaded = AutoModel.from_pretrained(tmp_path).eval()
-    input_ids = torch.randint(0, cfg.vocab_size, (1, 8))
+    input_ids = torch.randint(0, cfg.backbone.vocab_size, (1, 8))
     with torch.no_grad():
         torch.testing.assert_close(
             loaded(input_ids)["logits"], model(input_ids)["logits"]
@@ -542,12 +550,13 @@ def _hf_reference_attn(
 
 
 def _run_converted_gqa(x, hf_sd, cfg):
+    bb = cfg.backbone
     attn = GQA(
-        dim=cfg.hidden_size,
-        n_heads=cfg.num_attention_heads,
-        n_kv_heads=cfg.num_key_value_heads,
-        use_qk_norm=cfg.use_qk_norm,
-        norm_eps=cfg.rms_norm_eps,
+        dim=bb.hidden_size,
+        n_heads=bb.attention.num_heads,
+        n_kv_heads=bb.attention.num_kv_heads,
+        use_qk_norm=bb.attention.qk_norm,
+        norm_eps=bb.rms_norm_eps,
         use_gated_attention=False,
         layer_id=0,
     ).eval()
@@ -558,7 +567,7 @@ def _run_converted_gqa(x, hf_sd, cfg):
         if k.startswith("model.layers.0.attention.")
     }
     attn.load_state_dict(local, strict=True)
-    head_dim = cfg.hidden_size // cfg.num_attention_heads
+    head_dim = cfg.backbone.hidden_size // cfg.backbone.attention.num_heads
     seq = x.shape[1]
     rot = get_rotary_emb(head_dim, seq)[None, :seq].expand(x.shape[0], seq, -1, -1)
     with torch.no_grad():
@@ -707,7 +716,7 @@ def test_from_pretrained_gated_zero_centered_hf_directory(tmp_path, monkeypatch)
     cfg = make_tiny_config(use_gated_attention=True, use_qk_norm=True)
     reference = AutoRegressiveLM(cfg).eval()
     hf_state = to_hf_keys(reference.state_dict(), head_dim=4)
-    for layer_id in range(cfg.num_hidden_layers):
+    for layer_id in range(cfg.backbone.num_hidden_layers):
         root = f"model.layers.{layer_id}.self_attn."
         q = hf_state.pop(root + "q_proj.weight").reshape(2, 4, 8)
         gate = hf_state.pop(root + "gate.weight").reshape(2, 4, 8)
@@ -1164,7 +1173,7 @@ def test_composable_model_config_roundtrips_nested_and_legacy_flat():
     )
     lm_dict = lm_cfg.to_dict()
     assert "backbone" in lm_dict and "lm" in lm_dict and "embedding" not in lm_dict
-    assert ModelConfig.from_dict(lm_dict).tie_word_embeddings is True
+    assert ModelConfig.from_dict(lm_dict).lm.tie_word_embeddings is True
 
     val_cfg = ModelConfig(model_type="value_model", backbone=backbone)
     val_dict = val_cfg.to_dict()
@@ -1181,8 +1190,8 @@ def test_composable_model_config_roundtrips_nested_and_legacy_flat():
     emb_dict = emb_cfg.to_dict()
     assert "embedding" in emb_dict and "lm" not in emb_dict
     restored_emb = ModelConfig.from_dict(emb_dict)
-    assert restored_emb.pooling_type == "cls"
-    assert restored_emb.normalize_embeddings is True
+    assert restored_emb.embedding.pooling_type == "cls"
+    assert restored_emb.embedding.normalize_embeddings is True
 
     # Legacy flat config.json remains fully loadable
     legacy = {
@@ -1196,5 +1205,5 @@ def test_composable_model_config_roundtrips_nested_and_legacy_flat():
         "tie_word_embeddings": False,
     }
     loaded_legacy = ModelConfig.from_dict(legacy)
-    assert loaded_legacy.hidden_size == 32
-    assert loaded_legacy.tie_word_embeddings is False
+    assert loaded_legacy.backbone.hidden_size == 32
+    assert loaded_legacy.lm.tie_word_embeddings is False

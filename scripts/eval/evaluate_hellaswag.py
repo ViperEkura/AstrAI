@@ -72,7 +72,8 @@ def build_item(row: Dict):
 
 def evaluate(model, tokenizer, items, device, batch_size, details=None):
     max_model_len = (
-        getattr(model, "_max_seq_len", None) or model.config.max_position_embeddings
+        getattr(model, "_max_seq_len", None)
+        or model.config.backbone.max_position_embeddings
     )
     encoded = []
     for it in items:

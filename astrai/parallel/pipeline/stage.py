@@ -56,7 +56,9 @@ class DecoderStage(nn.Module):
         self.num_stages = len(boundaries) - 1
         self.is_first = begin == 0
         self.is_last = end == len(layers)
-        self.tie_word_embeddings = bool(lm.config.tie_word_embeddings)
+        self.tie_word_embeddings = bool(
+            lm.config.lm.tie_word_embeddings if lm.config.lm is not None else False
+        )
 
         self.total_moe_layers = sum(
             1

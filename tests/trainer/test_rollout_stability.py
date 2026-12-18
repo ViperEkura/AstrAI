@@ -301,7 +301,7 @@ def test_train_cli_parses_rollout_thinking_and_closure_flags(
     monkeypatch.setattr(
         train_module,
         "Trainer",
-        lambda config: (
+        lambda config, **_kwargs: (
             captured.append(config)
             or type("T", (), {"train": lambda self, **kw: None})()
         ),

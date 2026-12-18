@@ -30,7 +30,7 @@ def _read_dataset_from_spawned_config(config, queue):
 def training_configs(monkeypatch):
     configs = []
 
-    def capture(config):
+    def capture(config, **_kwargs):
         configs.append(config)
         return SimpleNamespace(train=lambda **kwargs: None)
 

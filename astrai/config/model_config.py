@@ -417,71 +417,6 @@ class TransformerConfig(BaseConfig):
             raise ValueError(f"unsupported topk_method: {self.topk_method!r}")
         return self
 
-    # Read-only aliases for callers expecting the previous flat attention schema.
-    @property
-    def attn_type(self):
-        return self.attention.default_type
-
-    @property
-    def layer_types(self):
-        return self.attention.layers
-
-    @property
-    def num_attention_heads(self):
-        return self.attention.num_heads
-
-    @property
-    def num_key_value_heads(self):
-        return self.attention.num_kv_heads
-
-    @property
-    def use_qk_norm(self):
-        return self.attention.qk_norm
-
-    @property
-    def use_gated_attention(self):
-        return self.attention.output_gate
-
-    @property
-    def head_dim(self):
-        return self.attention.gqa.head_dim
-
-    @property
-    def rotary_dim(self):
-        return self.attention.gqa.rotary_dim
-
-    @property
-    def gdn_num_key_heads(self):
-        return self.attention.gdn.num_key_heads
-
-    @property
-    def gdn_num_value_heads(self):
-        return self.attention.gdn.num_value_heads
-
-    @property
-    def gdn_key_head_dim(self):
-        return self.attention.gdn.key_head_dim
-
-    @property
-    def gdn_value_head_dim(self):
-        return self.attention.gdn.value_head_dim
-
-    @property
-    def gdn_conv_kernel_size(self):
-        return self.attention.gdn.conv_kernel_size
-
-    @property
-    def kv_lora_rank(self):
-        return self.attention.mla.kv_lora_rank
-
-    @property
-    def qk_nope_head_dim(self):
-        return self.attention.mla.qk_nope_head_dim
-
-    @property
-    def qk_rope_head_dim(self):
-        return self.attention.mla.qk_rope_head_dim
-
 
 @dataclass(config=ConfigDict(extra="forbid"))
 class LMHeadConfig:
@@ -616,22 +551,6 @@ class ModelConfig(BaseConfig):
         if self.source_model_type is not None:
             result["source_model_type"] = self.source_model_type
         return result
-
-    def __getattr__(self, name: str) -> Any:
-        if name.startswith("_"):
-            raise AttributeError(name)
-        if name == "tie_word_embeddings":
-            lm = self.__dict__.get("lm")
-            return lm.tie_word_embeddings if lm is not None else None
-        if name in ("pooling_type", "normalize_embeddings"):
-            emb = self.__dict__.get("embedding")
-            return getattr(emb, name) if emb is not None else None
-        backbone = self.__dict__.get("backbone")
-        if backbone is not None and hasattr(backbone, name):
-            return getattr(backbone, name)
-        raise AttributeError(
-            f"{type(self).__name__!r} object has no attribute {name!r}"
-        )
 
 
 __all__ = [

@@ -78,8 +78,9 @@ def _configure_async_round(
     policy_version: int,
     param_path: Optional[str],
     model_factory: Optional[Callable],
+    reward_model_fn: Optional[Callable],
 ) -> None:
-    if str(getattr(inference_model.config, "ffn_type", "mlp")) == "moe":
+    if inference_model.config.backbone.ffn_type == "moe":
         raise ValueError(
             "async_round currently supports dense models only: MoE auxiliary "
             "loss is not equivalent across learner microbatches"
@@ -98,7 +99,7 @@ def _configure_async_round(
         source=inference_model,
         model_fn=model_factory,
         param_path=param_path,
-        reward_model=cfg.reward_model_fn(),
+        reward_model=reward_model_fn(),
         policy_version=policy_version,
         model_dtype=next(context.model.parameters()).dtype,
     )
@@ -115,6 +116,7 @@ def configure_rollout(
     engine_core_cls: Type,
     tokenizer_cls: Type,
     model_factory: Optional[Callable] = None,
+    reward_model_fn: Optional[Callable] = None,
 ) -> None:
     cfg = config
     if not StrategyFactory.capabilities(cfg.strategy).online:
@@ -145,7 +147,7 @@ def configure_rollout(
         if context.checkpoint is not None
         else context.optimizer_step
     )
-    max_seq_len = getattr(inference_model.config, "max_position_embeddings", None)
+    max_seq_len = inference_model.config.backbone.max_position_embeddings
     if cfg.rollout.pool_seq_len is not None:
         max_seq_len = (
             min(max_seq_len, cfg.rollout.pool_seq_len)
@@ -174,6 +176,7 @@ def configure_rollout(
             policy_version,
             param_path,
             model_factory,
+            reward_model_fn,
         )
         return
 
@@ -193,7 +196,7 @@ def configure_rollout(
         params=params,
         output_device=train_device,
     )
-    reward_model = cfg.reward_model_fn()
+    reward_model = reward_model_fn()
     val_params = replace(generator.params, **cfg.rollout.val_overrides())
     context.val_evaluator = RolloutEvaluator(
         generator=generator, reward_model=reward_model, params=val_params

@@ -118,7 +118,7 @@ class ParallelTopology:
     def cp_mesh(self) -> Optional[DeviceMesh]:
         """1-D ``DeviceMesh`` over the cp dimension, consumed by the
         experimental ``context_parallel`` API.  ``None`` when the dimension
-        is inactive (no mesh) — :class:`astrai.parallel.cp.CPState` gates
+        is inactive (no mesh) — :class:`astrai.parallel.runtime.cp.CPState` gates
         on this."""
         return self.mesh["cp"] if self.mesh is not None else None
 

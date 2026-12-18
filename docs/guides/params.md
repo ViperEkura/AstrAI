@@ -145,12 +145,12 @@ changing its sampling interval during a full resume is rejected.
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `--dp_size` | Data-parallel replicas; total processes = `dp_size × cp_size × tp_size × pp_size` | 1 |
+| `--dp_size` | Data-parallel replicas; total processes = `dp_size × pp_size × cp_size × tp_size` | 1 |
 | `--cp_size` | Context parallelism: shard sequences across contiguous ranks (`seq` pretraining) | 1 |
 | `--tp_size` | Tensor-parallel group size: shards Linear projections over features (attention heads / ffn channels) | 1 |
-| `--pp_size` | Pipeline stages per data replica (`seq` pretraining with `none`/`ddp`) | 1 |
-| `--pp_split_points` | First decoder layer of each subsequent pipeline stage (repeatable) | () |
-| `--pp_checkpoint_counts` | Leading decoder blocks to recompute per pipeline stage (repeatable) | () |
+| `--pp_size` | Pipeline stages per data replica (`seq` pretraining with `none`/`ddp`/`fsdp`) | 1 |
+| `--pp_split_points` | First decoder layer of each subsequent pipeline stage (repeatable; maps to `parallel.pp.split_points`) | () |
+| `--pp_checkpoint_counts` | Leading decoder blocks to recompute per pipeline stage (repeatable; maps to `activation_checkpointing.per_stage_layers`) | () |
 | `--dp_mode` | Parallel strategy (`none`, `ddp`, `fsdp`) | fsdp |
 | `--device_type` | Device type | cuda |
 | `--start_method` | Multiprocessing start method (`spawn`, `fork`, `forkserver`) | spawn |

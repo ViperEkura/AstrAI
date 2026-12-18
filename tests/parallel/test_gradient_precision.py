@@ -15,10 +15,8 @@ from torch import nn
 from astrai.config import ComponentSpec, PrecisionConfig
 from astrai.optimization.optimizer import MuonAdamW
 from astrai.optimization.optimizer.precision import PrecisionOptimizer
-from astrai.parallel.executor import DDPExecutor, NoneExecutor
-from astrai.parallel.executor.gradients import parameter_gradient
-from astrai.parallel.setup import setup_parallel
-from astrai.parallel.topology import ParallelTopology
+from astrai.parallel import DDPExecutor, NoneExecutor, ParallelTopology, setup_parallel
+from astrai.parallel.runtime.gradients import parameter_gradient
 from astrai.trainer.callbacks import GradientClippingCallback, MetricCallback
 from astrai.trainer.callbacks.metric_util import GradSNRTracker, grad_norm
 from astrai.trainer.components import build_optimizer_component
@@ -795,7 +793,7 @@ def _weighted_diagnostic_check(
 def test_weighted_gradient_diagnostics_preserve_ddp_updates(
     tmp_path, backend, gradient_dtype
 ):
-    from astrai.parallel.setup import find_free_port
+    from astrai.parallel.comm import find_free_port
 
     mp.spawn(
         _weighted_diagnostic_check,

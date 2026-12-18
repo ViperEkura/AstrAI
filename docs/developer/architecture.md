@@ -158,6 +158,259 @@ the other groups do not create independent update loops.
 See [lifecycle](trainer/lifecycle.md), [strategies](trainer/strategy.md),
 [callbacks](trainer/callbacks.md) and [rollout](trainer/rollout.md).
 
+### Parallelism architecture
+
+`astrai/parallel/` follows DeepSpeed's three-tier separation of responsibilities
+(`launcher/`, `comm/`, `runtime/`, including `runtime/pipe/`) while remaining
+built directly on PyTorch 2.x FSDP2, DTensor, and a TorchTitan-style unified
+parallelization pipeline (`parallelizer.py`). There is no runtime dependency on
+DeepSpeed.
+
+External callers (`Trainer`, callbacks, `TrainContext`) interact with
+`BaseExecutor` as a single facade (`runtime/engine.py`). Step scheduling
+(`GradAccumSchedule` and `Pipeline1F1BSchedule`), pipeline boundaries, and
+gradient synchronization remain encapsulated inside the executor.
+
+#### Layered system view
+
+```mermaid
+flowchart TB
+    subgraph L1["L1. Entrypoints and Launcher"]
+        CLI_T["scripts/tools/train.py"]
+        CLI_I["scripts/tools/generate.py / server.py"]
+        CLI_D["scripts/tools/preprocess.py"]
+        LNCH["parallel/launcher/ (launch.py)"]
+    end
+
+    subgraph L2["L2. Config and Validation"]
+        TC["TrainConfig + ModelConfig"]
+        PC["ParallelConfig (dp, pp, cp, tp)"]
+        AC["ActivationCheckpointingConfig"]
+        VAL["validate_parallel_plan"]
+    end
+
+    subgraph L3["L3. Runtime and Engine Facade"]
+        BLD["TrainContextBuilder / TrainContext"]
+        TRN["Trainer and Callbacks"]
+        ENG["parallel/runtime/engine.py (BaseExecutor + StepSchedule)"]
+        INF["InferenceEngine / server / worker"]
+    end
+
+    subgraph L4["L4. Parallelism and Communication Subsystems"]
+        COMM["parallel/comm/ (dist, topology, p2p)"]
+        PAR["parallel/runtime/parallelizer.py"]
+        GRAD["parallel/runtime/gradients.py"]
+        DP["parallel/runtime/dp.py (DDP / FSDP2)"]
+        TP["parallel/runtime/tp.py (DTensor)"]
+        CP["parallel/runtime/cp.py (CPState)"]
+        PIPE["parallel/runtime/pipe/ (stage, engine)"]
+        STRAT["trainer/strategy/ and rollout"]
+    end
+
+    subgraph L5["L5. Shared Compute, Data and IO"]
+        MOD["model/ (incl. masking.py)"]
+        OPT["optimization/ (optimizer, scheduler, offload, partition, precision)"]
+        EXT["extension/ and csrc/ (CUDA kernels)"]
+        SER["serialization/ (checkpoint)"]
+        DAT["data/ and tokenize/"]
+        CACHE["inference/ (cache, core)"]
+    end
+
+    CLI_T --> LNCH
+    CLI_T --> TC
+    CLI_I --> TC
+    CLI_I --> INF
+    CLI_D --> DAT
+
+    TC --> PC
+    TC --> AC
+    PC --> VAL
+    AC --> VAL
+    LNCH --> COMM
+
+    TC --> BLD
+    VAL --> BLD
+    BLD --> TRN
+    BLD --> PAR
+    BLD --> ENG
+    TRN --> ENG
+    TRN --> STRAT
+
+    ENG --> COMM
+    ENG --> GRAD
+    ENG --> CP
+    ENG --> PIPE
+    DP --> ENG
+    DP --> GRAD
+    PAR --> COMM
+    PAR --> ENG
+    PAR --> TP
+    PAR --> PIPE
+    PIPE --> COMM
+    PIPE --> GRAD
+    PIPE --> CP
+    PIPE --> TP
+    STRAT --> CP
+    STRAT --> INF
+
+    PAR --> MOD
+    PIPE --> MOD
+    TP --> MOD
+    OPT --> GRAD
+    OPT --> COMM
+    MOD --> EXT
+    STRAT --> DAT
+    INF --> MOD
+    INF --> CACHE
+    TRN --> SER
+    OPT --> SER
+```
+
+#### Internal dependency graph (DAG)
+
+All runtime imports inside `astrai/parallel/` are top-level and strictly
+acyclic (`runtime/pipe/engine.py` references `BaseExecutor` only under
+`TYPE_CHECKING`):
+
+```mermaid
+flowchart TB
+    DIST["comm/dist.py"]
+    TOPO["comm/topology.py"]
+    P2P["comm/p2p.py"]
+    LAUNCH["launcher/launch.py"]
+
+    GRAD["runtime/gradients.py"]
+    CP["runtime/cp.py"]
+    TP["runtime/tp.py"]
+    PSTAGE["runtime/pipe/stage.py"]
+    PENGINE["runtime/pipe/engine.py"]
+    ENGINE["runtime/engine.py"]
+    DP["runtime/dp.py"]
+    PAR["runtime/parallelizer.py"]
+
+    DIST --> TOPO
+    TOPO --> P2P
+    DIST --> LAUNCH
+
+    TOPO --> CP
+    TOPO --> TP
+    DIST --> PSTAGE
+    TOPO --> PSTAGE
+
+    P2P --> PENGINE
+    GRAD --> PENGINE
+    CP --> PENGINE
+    TP --> PENGINE
+    PSTAGE --> PENGINE
+
+    DIST --> ENGINE
+    TOPO --> ENGINE
+    GRAD --> ENGINE
+    CP --> ENGINE
+    PSTAGE --> ENGINE
+    PENGINE --> ENGINE
+
+    DIST --> DP
+    TOPO --> DP
+    GRAD --> DP
+    ENGINE --> DP
+
+    TOPO --> PAR
+    ENGINE --> PAR
+    TP --> PAR
+    PSTAGE --> PAR
+```
+
+#### DeepSpeed concept mapping
+
+| DeepSpeed component | Responsibility | AstrAI implementation |
+| :--- | :--- | :--- |
+| `deepspeed/launcher/` | Process spawning, signal forwarding and cleanup | `astrai/parallel/launcher/launch.py` and `LauncherConfig` |
+| `deepspeed/comm/` | Process-group init, rank helpers, mesh topology and P2P | `astrai/parallel/comm/{dist,topology,p2p}.py` |
+| `DeepSpeedConfigModel` | Strict, serializable hierarchical config | `TrainConfig`, `ParallelConfig(dp, pp, cp, tp)`, `ActivationCheckpointingConfig`, `ModelConfig` |
+| `deepspeed.initialize` | Build-time model parallelization pipeline | `TrainContextBuilder` and `astrai/parallel/runtime/parallelizer.py` |
+| `deepspeed/runtime/engine.py` | Single execution facade hiding parallel schedules | `astrai/parallel/runtime/engine.py` (`BaseExecutor` + internal `StepSchedule`) |
+| `deepspeed/runtime/zero/` | Parameter/gradient sharding, offload and precision | `astrai/parallel/runtime/dp.py` (DDP/FSDP2), `runtime/gradients.py`, `astrai/optimization/optimizer/` |
+| `deepspeed/runtime/tensor_parallel/` | Tensor-parallel module sharding | `astrai/parallel/runtime/tp.py` (DTensor `parallelize_module`) |
+| `deepspeed/runtime/sequence_parallel/` | Context and sequence parallelism | `astrai/parallel/runtime/cp.py` (`CPState`) and `TPConfig.sequence_parallel` |
+| `deepspeed/runtime/pipe/` | Pipeline stages, 1F1B schedule and checkpoint gathering | `astrai/parallel/runtime/pipe/{stage,engine}.py` |
+| `deepspeed/runtime/activation_checkpointing/` | Selective and per-stage recomputation | `ActivationCheckpointingConfig` and `runtime/parallelizer.py` |
+| `deepspeed/runtime/checkpointing/` | Distributed weight and `Stateful` persistence | `astrai/serialization/checkpoint.py`, `runtime/pipe/stage.py`, `Stateful` protocol |
+| `deepspeed/ops/` | Custom CUDA kernels | `astrai/extension/` and `csrc/` |
+
+#### Initialization and parallel step flow
+
+```mermaid
+sequenceDiagram
+    participant CLI as train.py
+    participant Builder as TrainContextBuilder
+    participant Par as runtime/parallelizer
+    participant Eng as runtime/engine (BaseExecutor)
+    participant Sched as StepSchedule (internal)
+    participant Trainer as Trainer
+    participant Strat as Strategy
+    participant Opt as Optimizer / Checkpoint
+
+    Note over CLI,Opt: Initialization and parallelization
+    CLI->>Builder: build(TrainConfig, TrainRuntimeDependencies)
+    Builder->>Builder: comm/topology.build_topology (dp, pp, cp, tp)
+    Builder->>Par: parallelize_model(meta_model, config, topology, executor)
+    Par->>Par: before_shard -> PP stage -> TP (DTensor) -> AC -> DP/FSDP2 -> materialize
+    Par-->>Builder: parallelized_model, pp_boundaries
+    Builder->>Eng: prepare(model) and configure_execution(topology, schedule, boundaries)
+    Builder->>Opt: build optimizer, scheduler, restore Stateful checkpoint
+    Builder-->>CLI: TrainContext
+
+    Note over CLI,Opt: Training step (callers stay schedule-oblivious)
+    CLI->>Trainer: train()
+    loop Each training step
+        Trainer->>Eng: train_step(model, strategy, batch)
+        Eng->>Sched: run microbatches (GradAccum or 1F1B)
+        Sched->>Strat: forward and loss (via CPState if cp > 1)
+        Strat-->>Sched: microbatch loss / outputs
+        Sched->>Eng: backward and accumulate gradients
+        Eng-->>Trainer: reduced step metrics
+        Trainer->>Opt: optimizer.step() and zero_grad()
+        opt Checkpoint interval
+            Trainer->>Opt: save(model, optimizer, stateful_components)
+        end
+    end
+```
+
+#### 4D mesh topology
+
+`ParallelTopology` orders the 4D device mesh as `(dp, pp, cp, tp)` from
+outermost to innermost so the highest-bandwidth collective (`TP`) stays on
+contiguous intra-node NVLink ranks while `PP` and `DP` span nodes:
+
+```mermaid
+flowchart LR
+    subgraph N0["Node 0 - PP Stage 0 (Intra-node NVLink)"]
+        subgraph CP0["CP Rank 0"]
+            G0["GPU 0 (tp=0)"] ---|"NVLink TP All-Reduce / All-Gather"| G1["GPU 1 (tp=1)"]
+        end
+        subgraph CP1["CP Rank 1"]
+            G2["GPU 2 (tp=0)"] ---|"NVLink TP All-Reduce / All-Gather"| G3["GPU 3 (tp=1)"]
+        end
+        CP0 ---|"NVLink CP Ring / All-to-All"| CP1
+    end
+
+    subgraph N1["Node 1 - PP Stage 1 (Intra-node NVLink)"]
+        subgraph CP2["CP Rank 0"]
+            G4["GPU 4 (tp=0)"] ---|"NVLink TP All-Reduce / All-Gather"| G5["GPU 5 (tp=1)"]
+        end
+        subgraph CP3["CP Rank 1"]
+            G6["GPU 6 (tp=0)"] ---|"NVLink TP All-Reduce / All-Gather"| G7["GPU 7 (tp=1)"]
+        end
+        CP2 ---|"NVLink CP Ring / All-to-All"| CP3
+    end
+
+    N0 <==>|"Inter-node IB / RoCE - PP P2P Activations / Grads"| N1
+    DP_NOTE["DP Axis (outermost): replicates stages across node groups via FSDP2 / DDP"]
+    N0 -.-> DP_NOTE
+    N1 -.-> DP_NOTE
+```
+
 ### Update and publication flow
 
 ```mermaid

@@ -16,9 +16,7 @@ import torch.distributed as dist
 
 from astrai.data import RDSampler
 from astrai.extension import op_backend
-from astrai.parallel.cp import CPState, LossReduction
-from astrai.parallel.setup import spawn_parallel_fn
-from astrai.parallel.topology import ParallelTopology
+from astrai.parallel import CPState, LossReduction, ParallelTopology, spawn_parallel_fn
 from astrai.trainer.strategy import SEQStrategy, SFTStrategy
 from tests.support.capabilities import skip_no_multi_device
 from tests.support.models import make_seeded_gqa_model
@@ -57,8 +55,8 @@ def test_topology_decomposition(monkeypatch):
         seen_mesh["names"] = mesh_dim_names
         return _FakeMesh(shape, mesh_dim_names)
 
-    monkeypatch.setattr("astrai.parallel.topology._MESH_CACHE", {})
-    monkeypatch.setattr("astrai.parallel.topology.init_device_mesh", _fake_init)
+    monkeypatch.setattr("astrai.parallel.comm.topology._MESH_CACHE", {})
+    monkeypatch.setattr("astrai.parallel.comm.topology.init_device_mesh", _fake_init)
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: 16)
     coords = []

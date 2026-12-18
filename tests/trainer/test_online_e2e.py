@@ -17,7 +17,7 @@ from astrai.config import (
     TrainConfig,
 )
 from astrai.model.autoregressive_lm import AutoRegressiveLM
-from astrai.parallel.setup import find_free_port
+from astrai.parallel.comm import find_free_port
 from astrai.serialization import Checkpoint
 from astrai.trainer.callbacks import TrainCallback
 from astrai.trainer.rollout.async_round import AsyncRoundCoordinator

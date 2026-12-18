@@ -6,7 +6,7 @@ from typing import Dict, Optional
 import torch
 from torch.optim import SGD, AdamW
 
-from astrai.parallel.executor.gradients import parameter_gradient
+from astrai.parallel.runtime.gradients import parameter_gradient
 
 
 def state_dtype(name, value, dtype):

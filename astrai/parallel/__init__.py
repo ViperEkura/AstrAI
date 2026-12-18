@@ -1,30 +1,30 @@
-from astrai.parallel.cp import CPState, LossReduction, TokenLoss
-from astrai.parallel.executor import (
-    BaseExecutor,
-    DDPExecutor,
-    ExecutorFactory,
-    FSDPExecutor,
-    NoneExecutor,
-    RolloutCapabilities,
-    broadcast_state_dict,
-    strip_compile_prefix,
-)
-from astrai.parallel.schedule import (
-    GradAccumSchedule,
-    Pipeline1F1BSchedule,
-    StepSchedule,
-    build_step_schedule,
-    reduce_microbatch_output,
-)
-from astrai.parallel.setup import (
+"""Distributed training engine and parallelism (``launcher``, ``comm``, ``runtime``)."""
+
+from astrai.parallel.comm import (
+    ParallelTopology,
+    build_topology,
     get_current_device,
     get_rank,
     get_world_size,
     only_on_rank,
     setup_parallel,
-    spawn_parallel_fn,
 )
-from astrai.parallel.topology import ParallelTopology, build_topology
+from astrai.parallel.launcher import spawn_parallel_fn
+from astrai.parallel.runtime import (
+    BaseExecutor,
+    CPState,
+    DDPExecutor,
+    ExecutorFactory,
+    FSDPExecutor,
+    LossReduction,
+    NoneExecutor,
+    RolloutCapabilities,
+    TokenLoss,
+    broadcast_state_dict,
+    parallelize_model,
+    strip_compile_prefix,
+    validate_parallel_plan,
+)
 
 __all__ = [
     "BaseExecutor",
@@ -32,23 +32,20 @@ __all__ = [
     "DDPExecutor",
     "ExecutorFactory",
     "FSDPExecutor",
-    "GradAccumSchedule",
     "LossReduction",
     "NoneExecutor",
     "ParallelTopology",
-    "Pipeline1F1BSchedule",
     "RolloutCapabilities",
-    "StepSchedule",
     "TokenLoss",
     "broadcast_state_dict",
-    "build_step_schedule",
     "build_topology",
     "get_current_device",
     "get_rank",
     "get_world_size",
     "only_on_rank",
-    "reduce_microbatch_output",
+    "parallelize_model",
     "setup_parallel",
     "spawn_parallel_fn",
     "strip_compile_prefix",
+    "validate_parallel_plan",
 ]

@@ -11,8 +11,7 @@ from torch.optim.lr_scheduler import LRScheduler
 from torch.utils.data import DataLoader, Dataset
 
 from astrai.config.train_config import TrainConfig
-from astrai.parallel.executor import BaseExecutor
-from astrai.parallel.topology import ParallelTopology
+from astrai.parallel import BaseExecutor, ParallelTopology
 from astrai.serialization import Checkpoint
 from astrai.trainer.callbacks.metric_util import GradSNRTracker
 from astrai.trainer.context.metric import MetricHistory

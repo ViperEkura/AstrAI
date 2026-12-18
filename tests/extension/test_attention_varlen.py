@@ -103,7 +103,7 @@ def test_varlen_backward_matches_dense_cuda():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_packed_sft_cu_seqlens_matches_doc_mask():
     from astrai.model import AutoRegressiveLM
-    from astrai.trainer.strategy.ops import make_cu_seqlens, make_doc_boundary_mask
+    from astrai.model.masking import make_cu_seqlens, make_doc_boundary_mask
     from tests.support.models import make_tiny_config
 
     torch.manual_seed(23)

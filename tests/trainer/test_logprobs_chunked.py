@@ -17,7 +17,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from astrai.extension import is_available, op_backend
 from astrai.inference.core.loop import EngineLoop
-from astrai.parallel.setup import find_free_port
+from astrai.parallel.comm import find_free_port
 from astrai.trainer.backend import ColocatedBackend
 from astrai.trainer.callbacks.optimization import GradientCheckpointingCallback
 from astrai.trainer.context import TrainContext

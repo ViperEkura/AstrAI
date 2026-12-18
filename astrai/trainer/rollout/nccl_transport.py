@@ -8,7 +8,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from astrai.parallel.executor import strip_compile_prefix
+from astrai.parallel import strip_compile_prefix
 
 
 class NCCLWeightChannel:

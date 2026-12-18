@@ -8,7 +8,8 @@ import torch
 
 from astrai.config import TrainConfig
 from astrai.data import GlobalBatchSampler
-from astrai.parallel.setup import agree_stop, get_rank, spawn_parallel_fn
+from astrai.parallel import get_rank, spawn_parallel_fn
+from astrai.parallel.comm import agree_stop
 from astrai.signal_handler import flush_stop_log
 from astrai.trainer.callbacks import (
     CheckpointCallback,

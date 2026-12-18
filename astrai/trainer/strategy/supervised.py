@@ -12,15 +12,13 @@ from torch.distributed.tensor import DTensor
 from astrai.extension.cross_entropy import is_available as ce_available
 from astrai.extension.cross_entropy import linear_cross_entropy
 from astrai.model.components.linear import LinearCrossEntropyHead
-from astrai.parallel.cp import LossReduction, TokenLoss
+from astrai.model.masking import is_packed, make_cu_seqlens, make_doc_boundary_mask
+from astrai.parallel import LossReduction, TokenLoss
 from astrai.trainer.strategy.base import BaseStrategy
 from astrai.trainer.strategy.factory import StrategyFactory
 from astrai.trainer.strategy.ops import (
     ForwardResult,
     LossOutput,
-    _is_packed,
-    make_cu_seqlens,
-    make_doc_boundary_mask,
     move_to_device,
 )
 
@@ -177,7 +175,7 @@ class _CEStrategy(BaseStrategy):
     ) -> Dict[str, Optional[Tensor]]:
         input_mask = None
         cu_seqlens = None
-        if _is_packed(position_ids):
+        if is_packed(position_ids):
             if self._supports_varlen():
                 cu_seqlens = make_cu_seqlens(position_ids)
             else:
@@ -214,7 +212,7 @@ class SEQStrategy(_CEStrategy):
         return batch
 
     def shard_spec(self, batch: Dict[str, Tensor]) -> Tuple[List[Tensor], List[int]]:
-        if _is_packed(batch["position_ids"]):
+        if is_packed(batch["position_ids"]):
             raise NotImplementedError(
                 "packed multi-document SEQ cannot shard across cp ranks: "
                 "the doc-boundary attention mask cannot ride the ring "
@@ -249,7 +247,7 @@ class SFTStrategy(_CEStrategy):
     """Supervised Fine-tuning strategy with loss masking."""
 
     def shard_spec(self, batch: Dict[str, Tensor]) -> Tuple[List[Tensor], List[int]]:
-        if _is_packed(batch["position_ids"]):
+        if is_packed(batch["position_ids"]):
             raise NotImplementedError(
                 "packed multi-document SFT cannot shard across cp ranks: "
                 "the doc-boundary attention mask cannot ride the ring "

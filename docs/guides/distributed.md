@@ -125,9 +125,9 @@ ASTR_OPS=attention=torch python scripts/tools/train.py \
 
 How it works:
 
-- The world decomposes as `dp × cp × tp` (`astrai/parallel/topology.py`); cp requires `tp_size == 1` for now. Ranks in one cp group consume the **same** batches — the data sampler shards over dp groups only — and each rank holds a contiguous slice of every sequence.
-- All per-token computation (norms, projections, MLP, RoPE) runs locally on plain tensors. Only attention crosses ranks: the training forward routes through torch SDPA, which `torch.distributed.tensor.experimental.context_parallel` replaces with ring attention inside the loss computation (`astrai/parallel/cp.py`). The custom CUDA attention kernels and FlashAttention do not participate and CP fails loudly if they are active — `set_op("attention", "torch_native")`.
-- Strategies stay CP-oblivious: seq/sft implement the token-mean two-phase protocol (`forward_tokens` + `reduce_loss` in `_CEStrategy`), and `CPStrategy` decorates them — it shards the batch buffers between the phases and rescales the local reduction to the global mean (`CPState.mean_loss`: the true mean for logging, the cp-scaled loss for backward so DDP/FSDP's averaged gradient reduce reproduces the single-device gradient).
+- The world decomposes as `dp × pp × cp × tp` (`astrai/parallel/comm/topology.py`); cp requires `tp_size == 1` for now. Ranks in one cp group consume the **same** batches — the data sampler shards over dp groups only — and each rank holds a contiguous slice of every sequence.
+- All per-token computation (norms, projections, MLP, RoPE) runs locally on plain tensors. Only attention crosses ranks: the training forward routes through torch SDPA, which `torch.distributed.tensor.experimental.context_parallel` replaces with ring attention inside the loss computation (`astrai/parallel/runtime/cp.py`). The custom CUDA attention kernels and FlashAttention do not participate and CP fails loudly if they are active — `set_op("attention", "torch_native")`.
+- Strategies stay CP-oblivious: seq/sft implement the token-mean two-phase protocol (`forward_tokens` + `reduce_loss` in `_CEStrategy`), and `CPState.evaluate_token_mean` drives them inside `GradAccumSchedule` — it shards the batch buffers between the phases and rescales the local reduction to the global mean (`CPState.mean_loss`: the true mean for logging, the cp-scaled loss for backward so DDP/FSDP's averaged gradient reduce reproduces the single-device gradient).
 - Weights, optimizer state, and checkpoints are untouched — CP shards activations only.
 
 Constraints (enforced with explicit errors at launch):
@@ -158,7 +158,7 @@ python scripts/tools/train.py \
 
 How it works:
 
-- `astrai/parallel/tp.py` shards the one operator that carries weights: `Linear`. A plan maps module keys (fnmatch patterns over `named_modules()`) to split styles — `colwise` chunks the weight along dim 0 (attention q/k/v over heads, MLP up/gate over ffn channels; each rank computes its own output features, no communication) and `rowwise` chunks along dim 1 (attention o_proj, MLP down; each rank computes a partial sum, one all-reduce ends the forward).
+- `astrai/parallel/runtime/tp.py` shards the one operator that carries weights: `Linear`. A plan maps module keys (fnmatch patterns over `named_modules()`) to split styles — `colwise` chunks the weight along dim 0 (attention q/k/v over heads, MLP up/gate over ffn channels; each rank computes its own output features, no communication) and `rowwise` chunks along dim 1 (attention o_proj, MLP down; each rank computes a partial sum, one all-reduce ends the forward).
 - Everything between a colwise and a rowwise projection is per-feature elementwise (RoPE per head, SiLU per channel, norms over the fully reduced hidden), so the model code between the two ends of a shard never observes the split. The `lm_head` and the embedding stay replicated.
 - Communication rides megatron-style autograd functions: rowwise all-reduces on forward and passes gradients through; colwise passes the forward and all-reduces gradients on backward.
 - Every rank evaluates the **full** loss (the hidden state is whole at each rowwise boundary), so a rank's gradient on its own shard is already the exact single-device gradient — no loss rescaling. DDP/FSDP gradient sync is forced onto the dp group: tp peers hold different shards, and a world-group default would all-reduce unrelated shards together.
@@ -181,11 +181,15 @@ For the 24-layer 2B model on eight GPUs, set these fields in the training YAML:
 
 ```yaml
 parallel:
-  dp_mode: ddp
-  dp_size: 4
-  pp_size: 2
-  pp_split_points: [12]
-  pp_checkpoint_counts: [6, 0]
+  dp:
+    mode: ddp
+    size: 4
+  pp:
+    size: 2
+    split_points: [12]
+activation_checkpointing:
+  mode: full
+  per_stage_layers: [6, 0]
 training:
   batch_per_device: 1
   grad_accum_steps: 16
@@ -217,7 +221,7 @@ Effective batch = dp_size × batch_per_device × grad_accum_steps
 ```
 
 CP, TP and PP ranks share each batch, so none of these degrees scales the effective batch.
-The launcher starts `dp_size × cp_size × tp_size × pp_size` processes.
+The launcher starts `dp_size × pp_size × cp_size × tp_size` processes.
 
 Example: dp_size 4 × batch 4 × accum 8 = effective batch 256.
 
@@ -259,7 +263,7 @@ AstrAI auto-detects the launch method:
 
 ### Local (default)
 
-When you run `python scripts/tools/train.py --dp_size=4`, AstrAI derives the process count (`dp_size × cp_size × tp_size`) and uses `torch.multiprocessing.start_processes` to spawn the child processes. The parent process manages signal forwarding (SIGTERM/SIGINT) and waits for all children to finish.
+When you run `python scripts/tools/train.py --dp_size=4`, AstrAI derives the process count (`dp_size × pp_size × cp_size × tp_size`) and uses `torch.multiprocessing.start_processes` to spawn the child processes. The parent process manages signal forwarding (SIGTERM/SIGINT) and waits for all children to finish.
 
 ### Torchrun
 
@@ -277,7 +281,7 @@ torchrun --nproc_per_node=4 scripts/tools/train.py \
 
 When launched via `torchrun`, the launcher creates the worker processes. AstrAI reads `RANK`, `WORLD_SIZE`, and `LOCAL_RANK` from the environment and uses `TorchrunStrategy`; the parallelism degrees do not control process creation in this mode.
 
-The parallelism degrees still drive scheduler `total_steps`. Set them so `dp_size × cp_size × tp_size` equals the global `WORLD_SIZE` (including multi-node runs); a mismatched decomposition fails loudly at startup.
+The parallelism degrees still drive scheduler `total_steps`. Set them so `dp_size × pp_size × cp_size × tp_size` equals the global `WORLD_SIZE` (including multi-node runs); a mismatched decomposition fails loudly at startup.
 
 Raw Slurm variables such as `SLURM_PROCID`, `SLURM_NTASKS`, and `SLURM_LOCALID` are not recognized automatically. Launch through `torchrun`, or map the scheduler's variables to `RANK`, `WORLD_SIZE`, `LOCAL_RANK`, `MASTER_ADDR`, and `MASTER_PORT` before starting AstrAI. The same requirement applies to launchers that expose only OpenMPI-specific variables.
 
@@ -323,7 +327,7 @@ counts aligned with the actual update plan.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `--dp_size` | 1 | Data-parallel replicas; the launcher starts `dp_size × cp_size × tp_size` processes. Under `torchrun`, keep the product equal to the global `WORLD_SIZE` |
+| `--dp_size` | 1 | Data-parallel replicas; the launcher starts `dp_size × pp_size × cp_size × tp_size` processes. Under `torchrun`, keep the product equal to the global `WORLD_SIZE` |
 | `--dp_mode` | `fsdp` | `none`, `ddp`, or `fsdp` |
 | `--cp_size` | 1 | Context-parallel group size: shards sequences across contiguous ranks (seq pretraining, requires `ddp`/`fsdp` and the torch attention backend) |
 | `--tp_size` | 1 | Tensor-parallel group size: shards Linear projections over features (attention heads / ffn channels; refuses cp+tp, MoE, and LoRA) |

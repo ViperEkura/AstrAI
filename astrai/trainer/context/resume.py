@@ -15,8 +15,7 @@ from torch import nn
 
 from astrai.config.model_config import ModelConfig
 from astrai.config.train_config import TrainConfig
-from astrai.parallel.executor import strip_compile_prefix
-from astrai.parallel.topology import ParallelTopology
+from astrai.parallel import ParallelTopology, strip_compile_prefix
 from astrai.serialization import (
     HF_MAPPING_FILENAME,
     Checkpoint,

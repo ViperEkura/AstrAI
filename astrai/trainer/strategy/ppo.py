@@ -7,7 +7,7 @@ import torch.nn as nn
 from torch import Tensor
 from torch.optim import Optimizer
 
-from astrai.parallel.executor.gradients import clip_model_gradients
+from astrai.parallel.runtime.gradients import clip_model_gradients
 from astrai.trainer.rollout import RolloutResult
 from astrai.trainer.strategy.base import BaseStrategy
 from astrai.trainer.strategy.factory import StrategyCapabilities, StrategyFactory

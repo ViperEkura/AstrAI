@@ -188,20 +188,21 @@ Created by `SchedulerFactory.create(schedule_type, optimizer, **kwargs)`. Valid 
 
 ## Gradient Checkpointing
 
-Trades compute for memory by recomputing activations during backward pass. Specify module types via `gradient_checkpointing_modules`:
+Trades compute for memory by recomputing activations during backward pass. Configure it via the serializable `ActivationCheckpointingConfig` (with `mode` of `"none"`, `"full"`, or `"selective"`):
 
 ```python
-from astrai.model.components.mlp import MLP
+from astrai.config.train_config import ActivationCheckpointingConfig, TrainConfig
 
-config = TrainConfig(..., gradient_checkpointing_modules=[MLP])
+config = TrainConfig(
+    ...,
+    activation_checkpointing=ActivationCheckpointingConfig(
+        mode="selective",
+        targets=["astrai.model.components.mlp:MLP"],
+    ),
+)
 ```
 
-The training CLI's `--gradient_checkpointing` selects MLP modules, leaving
-attention forwards unwrapped. The callback wraps each selected module's
-`forward` with `torch.utils.checkpoint.checkpoint(use_reentrant=False)`,
-compatible with `torch.compile`. It uses `nn.Module.apply()` for traversal and
-works through DDP wrappers without manual unwrap. An empty list (default) is a
-no-op.
+In `"selective"` mode, `targets` uses strict `module:QualName` strings resolved via `isinstance` inside `astrai/parallel/runtime/parallelizer.py`. In `"full"` mode, use `every_n_layers` (or `per_stage_layers` when `pp.size > 1`) to wrap decoder blocks with `checkpoint_wrapper` (`use_reentrant=False` by default), compatible with `torch.compile`, DDP, and FSDP2.
 
 ## Checkpoint
 

@@ -9,7 +9,7 @@ import torch.distributed as dist
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
-from astrai.parallel.setup import get_rank, spawn_parallel_fn
+from astrai.parallel import get_rank, spawn_parallel_fn
 from astrai.serialization import Checkpoint
 from astrai.serialization import checkpoint as checkpoint_module
 from tests.support.capabilities import requires_nccl

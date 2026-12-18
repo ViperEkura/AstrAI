@@ -10,10 +10,10 @@ from torch.distributed.device_mesh import init_device_mesh
 
 from astrai.config import ComponentSpec, ModelConfig
 from astrai.model.autoregressive_lm import AutoRegressiveLM
-from astrai.parallel.executor.base import NoneExecutor
-from astrai.parallel.pipeline import DecoderStage, PipelineUpdate
-from astrai.parallel.schedule import Pipeline1F1BSchedule
-from astrai.parallel.setup import find_free_port
+from astrai.parallel import NoneExecutor
+from astrai.parallel.comm import find_free_port
+from astrai.parallel.runtime.engine import Pipeline1F1BSchedule
+from astrai.parallel.runtime.pipe import DecoderStage, PipelineUpdate
 from astrai.trainer.components import build_optimizer_component
 from astrai.trainer.strategy.supervised import SEQStrategy
 from tests.support.capabilities import requires_nccl

@@ -6,7 +6,7 @@ import torch.nn as nn
 from torch import Tensor
 
 from astrai.model.components.mlp import RouterStats
-from astrai.parallel.executor.gradients import parameter_gradient
+from astrai.parallel.runtime.gradients import parameter_gradient
 
 
 def grad_norm(

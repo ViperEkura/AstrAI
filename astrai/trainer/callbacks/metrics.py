@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 
 from astrai.parallel import only_on_rank
-from astrai.parallel.setup import get_current_device
+from astrai.parallel.comm import get_current_device
 from astrai.trainer.callbacks.base import RolloutMetricTotals, TrainCallback
 from astrai.trainer.callbacks.metric_util import (
     ctx_get_grad_norm,

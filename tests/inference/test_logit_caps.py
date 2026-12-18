@@ -1,3 +1,5 @@
+from collections import OrderedDict
+
 """Tests for unified LogitCap / BlockCap decoding-time constraints."""
 
 import pytest
@@ -360,3 +362,100 @@ def test_sampling_meta_distinguishes_block_cap_and_custom_cap():
     info_custom = _build_sampling_batch_info([r_block, r_custom], "cpu")
     assert info_custom.meta.has_caps is True
     assert info_custom.meta.has_custom_caps is True
+
+
+def test_block_cap_min_budget_remaining_skips_until_due():
+    # Starts open with budget=3 -> remaining=3
+    cap_open = BlockCap(
+        open_id=THINK_START, close_id=THINK_END, starts_open=True, max_tokens=3
+    )
+    req_open = _make_exec_req(caps=(cap_open,), output_ids=())
+    state = BlockCapBatchState.from_requests([req_open], "cpu", VOCAB)
+    assert state is not None
+    assert state._min_budget_remaining == 3
+    for _ in range(3):
+        state.advance(torch.tensor([5], dtype=torch.long))
+    assert state._min_budget_remaining == 0
+    logits = torch.zeros(1, VOCAB)
+    logits[0, THINK_END] = 2.0
+    out = state.apply(logits)
+    assert out[0, THINK_END].item() == 2.0
+    assert torch.isneginf(out[0, 5])
+
+    # Starts closed with budget=2 -> remaining=3 (1 step to open + 2 tokens)
+    cap_closed = BlockCap(
+        open_id=TOOL_START, close_id=TOOL_END, starts_open=False, max_tokens=2
+    )
+    req_closed = _make_exec_req(caps=(cap_closed,), output_ids=())
+    state_c = BlockCapBatchState.from_requests([req_closed], "cpu", VOCAB)
+    assert state_c is not None
+    assert state_c._min_budget_remaining == 3
+    state_c.advance(torch.tensor([TOOL_START], dtype=torch.long))
+    state_c.advance(torch.tensor([5], dtype=torch.long))
+    assert state_c._min_budget_remaining == 1
+    logits_c = torch.zeros(1, VOCAB)
+    logits_c[0, TOOL_END] = 1.5
+    assert state_c.apply(logits_c)[0, 5].item() == 0.0
+    state_c.advance(torch.tensor([6], dtype=torch.long))
+    assert state_c._min_budget_remaining == 0
+    out_c = state_c.apply(logits_c)
+    assert out_c[0, TOOL_END].item() == 1.5
+    assert torch.isneginf(out_c[0, 5])
+
+    # Zero budget forces close immediately
+    cap_zero = BlockCap(close_id=THINK_END, starts_open=True, max_tokens=0)
+    state_z = BlockCapBatchState.from_requests(
+        [_make_exec_req(caps=(cap_zero,))], "cpu", VOCAB
+    )
+    assert state_z is not None and state_z._min_budget_remaining == 0
+    assert torch.isneginf(state_z.apply(torch.zeros(1, VOCAB))[0, 5])
+
+    # Bounded host cache increments and evicts
+    cache = OrderedDict()
+
+    r1 = _make_exec_req(caps=(cap_open,), output_ids=(5, 6))
+    BlockCapBatchState.from_requests(
+        [r1], "cpu", VOCAB, host_cache=cache, max_cache_entries=2
+    )
+    assert cache[r1.identity] == (2, ((True, 2, 0),))
+    r1_next = _make_exec_req(caps=(cap_open,), output_ids=(5, 6, THINK_END))
+    object.__setattr__(r1_next, "identity", r1.identity)
+    BlockCapBatchState.from_requests(
+        [r1_next], "cpu", VOCAB, host_cache=cache, max_cache_entries=2
+    )
+    assert cache[r1.identity] == (3, ((False, 0, 1),))
+    r2 = _make_exec_req(caps=(cap_open,), output_ids=())
+    object.__setattr__(r2, "identity", type(r1.identity)("req-2", "tok-2"))
+    r3 = _make_exec_req(caps=(cap_open,), output_ids=())
+    object.__setattr__(r3, "identity", type(r1.identity)("req-3", "tok-3"))
+    BlockCapBatchState.from_requests(
+        [r2, r3], "cpu", VOCAB, host_cache=cache, max_cache_entries=2
+    )
+    assert len(cache) == 2 and r1.identity not in cache
+
+
+def test_apply_logit_caps_in_place_and_mixed_custom_cap():
+    class MaskZero:
+        def with_eos(self, eos_token_ids):
+            return self
+
+        def apply(self, logits_row, output_ids, filter_value=-float("inf")):
+            logits_row[0] = filter_value
+
+    cap = BlockCap(
+        open_id=THINK_START, close_id=THINK_END, starts_open=True, eos_token_ids=(EOS,)
+    )
+    reqs = [
+        _make_exec_req(caps=(cap,)),
+        _make_exec_req(caps=(cap, MaskZero())),
+    ]
+    logits = torch.ones(2, VOCAB)
+    ref = logits.clone()
+    out_copy = apply_logit_caps(logits, reqs)
+    assert torch.equal(logits, ref)  # default in_place=False
+
+    out_ip = apply_logit_caps(logits, reqs, in_place=True)
+    assert out_ip.data_ptr() == logits.data_ptr()
+    assert torch.equal(out_ip, out_copy)
+    assert torch.isneginf(out_ip[0, EOS]) and out_ip[0, 0].item() == 1.0
+    assert torch.isneginf(out_ip[1, EOS]) and torch.isneginf(out_ip[1, 0])

@@ -59,23 +59,29 @@ class BlockCap:
             return self
         return replace(self, eos_token_ids=eos_token_ids)
 
-    def _state(self, output_ids: Sequence[int]) -> Tuple[bool, int, int]:
-        """Return ``(in_block, tokens_in_block, completed_blocks)``."""
-        in_block = self.starts_open
-        tokens_in_block = 0
-        completed_blocks = 0
-        for tid in output_ids:
+    def advance_state(
+        self, state: Tuple[bool, int, int], token_ids: Sequence[int]
+    ) -> Tuple[bool, int, int]:
+        """Advance ``(in_block, tokens_in_block, completed_blocks)`` over new tokens."""
+        in_block, tokens_in_block, completed_blocks = state
+        close_id = self.close_id
+        open_id = self.open_id
+        for tid in token_ids:
             if in_block:
-                if tid == self.close_id:
+                if tid == close_id:
                     in_block = False
                     tokens_in_block = 0
                     completed_blocks += 1
                 else:
                     tokens_in_block += 1
-            elif self.open_id is not None and tid == self.open_id:
+            elif open_id is not None and tid == open_id:
                 in_block = True
                 tokens_in_block = 0
         return in_block, tokens_in_block, completed_blocks
+
+    def _state(self, output_ids: Sequence[int]) -> Tuple[bool, int, int]:
+        """Return ``(in_block, tokens_in_block, completed_blocks)``."""
+        return self.advance_state((self.starts_open, 0, 0), output_ids)
 
     def apply(
         self,

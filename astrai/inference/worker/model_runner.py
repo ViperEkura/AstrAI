@@ -1,4 +1,5 @@
 import logging
+from collections import OrderedDict
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
@@ -31,6 +32,7 @@ from astrai.inference.worker.pending import (
 )
 from astrai.inference.worker.sampler import (
     BlockCapBatchState,
+    BlockCapHostCache,
     apply_logit_caps,
     sample,
 )
@@ -103,6 +105,8 @@ class GPUModelRunner:
         # request set decodes one token per step).  Sampling params stay
         # constant; only positions advance.
         self._decode_cache: Optional[DecodeSteadyState] = None
+        self._cap_host_cache: BlockCapHostCache = OrderedDict()
+        self._cap_host_cache_limit = max(pool.max_batch_size * 4, 64)
 
         # The most recent submitted-but-not-necessarily-committed decode
         # step.  ``submit_decode`` consults it to refuse the one unsafe
@@ -454,7 +458,11 @@ class GPUModelRunner:
                 and cap_state is None
             ):
                 cap_state = BlockCapBatchState.from_requests(
-                    requests, logits.device, logits.size(-1)
+                    requests,
+                    logits.device,
+                    logits.size(-1),
+                    host_cache=self._cap_host_cache,
+                    max_cache_entries=self._cap_host_cache_limit,
                 )
                 self._decode_cache.cap_state = cap_state
 
@@ -524,7 +532,14 @@ class GPUModelRunner:
             {"seeds": seeds} if any(seed is not None for seed in seeds) else {}
         )
         if info.meta.has_caps:
-            logits = apply_logit_caps(logits, requests, cap_state=cap_state)
+            logits = apply_logit_caps(
+                logits,
+                requests,
+                cap_state=cap_state,
+                host_cache=self._cap_host_cache,
+                max_cache_entries=self._cap_host_cache_limit,
+                in_place=True,
+            )
         result = sample(
             logits,
             temperature=info.temperatures,

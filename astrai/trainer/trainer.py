@@ -12,7 +12,6 @@ from astrai.parallel.setup import agree_stop, get_rank, spawn_parallel_fn
 from astrai.signal_handler import flush_stop_log
 from astrai.trainer.callbacks import (
     CheckpointCallback,
-    GradientCheckpointingCallback,
     GradientClippingCallback,
     MetricCallback,
     ProgressBarCallback,
@@ -89,7 +88,6 @@ class Trainer:
     def _get_default_callbacks(self) -> List[TrainCallback]:
         cfg = self.train_config
         return [
-            GradientCheckpointingCallback(modules=cfg.gradient_checkpointing_modules),
             GradientClippingCallback(cfg.max_grad_norm),
             MetricCallback(
                 metrics=cfg.metrics,
@@ -300,7 +298,7 @@ class Trainer:
             context.strategy,
             chunks,
             topology=context.topology,
-            cp_size=context.config.parallel.cp_size,
+            cp_size=context.config.parallel.cp.size,
             on_microbatch_begin=lambda: self._call_callbacks("on_batch_begin", context),
             on_microbatch_end=lambda: self._call_callbacks("on_batch_end", context),
         )
@@ -479,13 +477,13 @@ class Trainer:
         cfg = self.train_config
         spawn_parallel_fn(
             self._trainer_loop,
-            backend=cfg.parallel.backend,
+            backend=cfg.launcher.backend,
             world_size=cfg.parallel.nprocs,
-            master_addr=cfg.parallel.master_addr,
-            master_port=cfg.parallel.master_port,
-            device_type=cfg.parallel.device_type,
-            start_method=cfg.parallel.start_method,
-            process_group_timeout=cfg.parallel.process_group_timeout,
+            master_addr=cfg.launcher.master_addr,
+            master_port=cfg.launcher.master_port,
+            device_type=cfg.launcher.device_type,
+            start_method=cfg.launcher.start_method,
+            process_group_timeout=cfg.launcher.process_group_timeout,
             param_path=param_path,
             resume=resume,
         )

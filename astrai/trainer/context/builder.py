@@ -14,17 +14,23 @@ from astrai.config.train_config import TrainConfig
 from astrai.inference.core.loop import EngineLoop
 from astrai.model.automodel import validate_model_state_dict
 from astrai.model.components.lora import LoRALinear, inject_lora
-from astrai.parallel.cp import CPState, CPStrategy, LossReduction
-from astrai.parallel.executor import (
+from astrai.model.transformer import init_module_weights
+from astrai.parallel import (
     BaseExecutor,
+    CPState,
     ExecutorFactory,
+    LossReduction,
+    ParallelTopology,
     broadcast_state_dict,
+    build_step_schedule,
+    build_topology,
+    get_current_device,
+    get_rank,
+    get_world_size,
     strip_compile_prefix,
 )
 from astrai.parallel.executor.gradients import MainGradientAccumulator
-from astrai.parallel.setup import get_current_device, get_rank, get_world_size
-from astrai.parallel.topology import ParallelTopology, build_topology
-from astrai.parallel.tp import TPState
+from astrai.parallel.parallelizer import parallelize_model, validate_parallel_plan
 from astrai.tokenize import AutoTokenizer
 from astrai.trainer.callbacks.metric_util import GradSNRTracker
 from astrai.trainer.components import (
@@ -113,38 +119,16 @@ class TrainContextBuilder:
             raise ValueError("async_round world_size must match configured nprocs")
         # Resolve the (dp, cp, tp) rank layout before anything consumes it.
         self._topology = build_topology(
-            cp_size=self.config.parallel.cp_size,
-            tp_size=self.config.parallel.tp_size,
-            device_type=self.config.parallel.device_type,
-            pp_size=self.config.parallel.pp_size,
+            cp_size=self.config.parallel.cp.size,
+            tp_size=self.config.parallel.tp.size,
+            device_type=self.config.launcher.device_type,
+            pp_size=self.config.parallel.pp.size,
         )
-        if self.config.optimizer.params.get("shard_state", False) and (
-            self._topology.cp_size > 1
-            or self._topology.tp_size > 1
-            or self.config.parallel.dp_mode == "fsdp"
-        ):
-            raise NotImplementedError(
-                "Optimizer state ownership requires replicated none/DDP parameters"
-            )
-        if self._topology.tp_size > 1:
-            self._validate_tp()
+        validate_parallel_plan(self.config)
 
         # Resolve persisted state.
         preloaded_state = self._load_preloaded_state()
-        if (
-            self._topology.tp_size > 1
-            and str(
-                (
-                    preloaded_state.model_config.get("backbone")
-                    or preloaded_state.model_config
-                ).get("ffn_type", "mlp")
-            )
-            == "moe"
-        ):
-            raise NotImplementedError(
-                "tp_size > 1 does not support MoE yet: expert dispatch and "
-                "the per-token aux loss assume full-feature router inputs"
-            )
+        validate_parallel_plan(self.config, preloaded_state.model_config)
 
         # Build the core training components and restore their persisted state.
         executor = self._create_executor()
@@ -179,25 +163,28 @@ class TrainContextBuilder:
 
     def _create_executor(self) -> BaseExecutor:
         cfg = self.config
-        if cfg.parallel.pp_size > 1:
-            from astrai.parallel.pipeline import PipelineExecutor
-
-            return PipelineExecutor(cfg, self._topology)
         kwargs = dict(cfg.executor_kwargs)
-        if cfg.parallel.dp_mode in ("none", "ddp"):
+        if cfg.parallel.dp.mode in ("none", "ddp"):
             kwargs["grad_accum_dtype"] = cfg.precision.gradient_dtype
         elif cfg.precision.gradient_dtype not in ("float32", "model"):
             raise NotImplementedError("Configurable gradient storage requires none/DDP")
-        if self._topology is not None and self._topology.tp_size > 1:
-            # Gradient sync must span the dp dimension only: tp peers hold
-            # different weight shards, and a world-group default would
-            # all-reduce unrelated shards together.
-            if cfg.parallel.dp_mode == "ddp":
+        if cfg.parallel.dp.mode == "fsdp":
+            kwargs.setdefault(
+                "reshard_after_forward", cfg.parallel.dp.reshard_after_forward
+            )
+        if self._topology is not None and (
+            self._topology.tp_size > 1 or self._topology.pp_size > 1
+        ):
+            # Restrict DP gradient sync & checkpoint domain to the dp dimension
+            # so TP weight shards and distinct PP stages never mix.
+            if cfg.parallel.dp.mode == "ddp":
                 kwargs.setdefault("process_group", self._topology.dp_group)
-            elif cfg.parallel.dp_mode == "fsdp":
+            elif cfg.parallel.dp.mode == "fsdp" and self._topology.mesh is not None:
                 kwargs.setdefault("mesh", self._topology.mesh["dp"])
+            elif cfg.parallel.dp.mode == "none":
+                kwargs.setdefault("checkpoint_group", self._topology.dp_group)
         return ExecutorFactory.create(
-            cfg.parallel.dp_mode,
+            cfg.parallel.dp.mode,
             grad_accum_steps=cfg.grad_accum_steps,
             **kwargs,
         )
@@ -243,9 +230,28 @@ class TrainContextBuilder:
     ) -> None:
         cfg = self.config
         device = get_current_device()
+        use_meta_pp = cfg.parallel.pp.size > 1 and cfg.lora is None
 
-        def before_wrap(model):
-            if cfg.parallel.pp_size == 1:
+        def _load_or_init_stage(stage: nn.Module) -> None:
+            if state.state_dict is None:
+                stage.apply(init_module_weights)
+                return
+            stage_keys = set(stage.state_dict())
+            local_sd = {k: v for k, v in state.state_dict.items() if k in stage_keys}
+            if (
+                getattr(stage, "tie_word_embeddings", False)
+                and getattr(stage, "is_last", False)
+                and "lm_head.weight" in stage_keys
+                and "lm_head.weight" not in local_sd
+                and "model.embed_tokens.weight" in state.state_dict
+            ):
+                local_sd["lm_head.weight"] = state.state_dict[
+                    "model.embed_tokens.weight"
+                ]
+            stage.load_state_dict(local_sd, strict=True)
+
+        def _before_shard(model: nn.Module) -> nn.Module:
+            if not use_meta_pp and cfg.parallel.pp.size == 1:
                 model = model.to(device=device)
             if cfg.lora is not None:
                 inject_lora(
@@ -264,43 +270,52 @@ class TrainContextBuilder:
                 validate_model_state_dict(
                     model, state.state_dict, allowed_missing_keys=allowed_missing
                 )
-                result = model.load_state_dict(
-                    state.state_dict, strict=not allowed_missing
-                )
-                missing = sorted(set(result.missing_keys) - allowed_missing)
-                if missing or result.unexpected_keys:
-                    raise RuntimeError(
-                        "Model state dict mismatch: "
-                        f"missing={missing}, unexpected={result.unexpected_keys}"
+                if not use_meta_pp:
+                    result = model.load_state_dict(
+                        state.state_dict, strict=not allowed_missing
                     )
+                    missing = sorted(set(result.missing_keys) - allowed_missing)
+                    if missing or result.unexpected_keys:
+                        raise RuntimeError(
+                            "Model state dict mismatch: "
+                            f"missing={missing}, unexpected={result.unexpected_keys}"
+                        )
                 context.pretrained_metadata.update(
                     loaded_tensor_count=len(state.state_dict),
                     allowed_new_parameters=sorted(allowed_missing),
                 )
-            if self._topology.tp_size > 1:
-                # Shard after the full weights are in and before the
-                # executor wraps/optimize: the shards are the parameters the
-                # optimizer and FSDP/DDP see from here on.  The context exits
-                # immediately by design — TPState.shard never restores.
-                with TPState(self._topology).shard(model):
-                    pass
             return model
 
-        def after_wrap(model):
-            if cfg.compile_mode is not None:
-                logger.info("torch.compile enabled (mode=%s)", cfg.compile_mode)
-                model = torch.compile(model, mode=cfg.compile_mode)
-            return model
-
-        def scheduler_for_context(optimizer):
-            return self._instantiate_scheduler(optimizer, context.dataset_len)
-
-        context.model, context.optimizer, context.scheduler = executor.prepare(
+        model, pp_boundaries = parallelize_model(
             lambda: self._instantiate_model(context.model_config),
-            self._instantiate_optimizer,
-            scheduler_for_context,
-            before_wrap=before_wrap,
-            after_wrap=after_wrap,
+            cfg,
+            self._topology,
+            executor,
+            device,
+            use_meta=use_meta_pp,
+            before_shard=_before_shard,
+            load_state_fn=_load_or_init_stage,
+        )
+        executor.configure_execution(topology=self._topology, boundaries=pp_boundaries)
+        if cfg.compile_mode is not None:
+            logger.info("torch.compile enabled (mode=%s)", cfg.compile_mode)
+            model = torch.compile(model, mode=cfg.compile_mode)
+
+        optimizer = self._instantiate_optimizer(model)
+        if executor._grad_accumulator is not None and not getattr(
+            optimizer, "supports_main_grad", False
+        ):
+            executor._grad_accumulator.close()
+            executor._grad_accumulator = None
+            raise TypeError(
+                "Main-gradient accumulation requires an optimizer supporting main_grad; "
+                "use PrecisionOptimizer or grad_accum_dtype='model'"
+            )
+        scheduler = self._instantiate_scheduler(optimizer, context.dataset_len)
+        context.model, context.optimizer, context.scheduler = (
+            model,
+            optimizer,
+            scheduler,
         )
 
     def _create_datasets(self, context: TrainContext) -> None:
@@ -400,11 +415,19 @@ class TrainContextBuilder:
             executor=executor,
             **kwargs,
         )
-        if cp_state is not None:
-            # Decorate, don't branch: the strategy stays CP-oblivious and
-            # implements the token-mean two-phase protocol; CPStrategy owns
-            # the shard entry and the loss rescale.
-            context.strategy = CPStrategy(context.strategy, cp_state)
+        executor.configure_execution(
+            topology=self._topology,
+            schedule=build_step_schedule(
+                executor,
+                self._topology,
+                batch_per_device=cfg.batch_per_device,
+                grad_accum_steps=cfg.grad_accum_steps,
+                cp=cp_state,
+                moe_aux_loss_coef=float(
+                    kwargs.get("moe_aux_loss_coef", cfg.moe_aux_loss_coef)
+                ),
+            ),
+        )
         self._restore_reference_model(context)
         return kwargs
 
@@ -429,21 +452,6 @@ class TrainContextBuilder:
             context.checkpoint.extra, "reference_model", ref_model, self.config
         )
 
-    def _validate_tp(self) -> None:
-        """Guard the tensor-parallel support surface at build time."""
-        cfg = self.config
-        if cfg.parallel.cp_size > 1:
-            raise NotImplementedError(
-                "cp_size > 1 combined with tp_size > 1 is not verified yet: "
-                "the ring-attention patch and head-sharded projections "
-                "interact on the SDPA inputs"
-            )
-        if cfg.lora is not None:
-            raise NotImplementedError(
-                "tp_size > 1 does not support LoRA yet: the LoRALinear "
-                "wrapper bypasses the sharded Linear forward"
-            )
-
     def _validate_cp(self, context: TrainContext) -> None:
         """Guard the context-parallel support surface at build time."""
         cfg = self.config
@@ -461,7 +469,7 @@ class TrainContextBuilder:
                 f"cp_size > 1 supports token-mean strategies (seq, sft) only; "
                 f"'{cfg.strategy}' additionally needs: {reason}"
             )
-        if cfg.parallel.dp_mode not in ("ddp", "fsdp"):
+        if cfg.parallel.dp.mode not in ("ddp", "fsdp"):
             raise ValueError(
                 "cp_size > 1 requires --dp_mode ddp or fsdp: unsynced "
                 "cp peers hold gradients of different sequence slices"

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from astrai.config import CheckpointConfig, ComponentSpec, ParallelConfig, TrainConfig
+from astrai.config import CheckpointConfig, ComponentSpec, TrainConfig
 from astrai.optimization.optimizer import OptimizerFactory
 from astrai.serialization import Checkpoint
 from astrai.serialization import checkpoint as checkpoint_module
@@ -15,7 +15,11 @@ from astrai.trainer.components import (
 )
 from astrai.trainer.context import TrainContextBuilder
 from tests.support.models import make_model
-from tests.support.trainer import _extract_group, make_resume_metadata
+from tests.support.trainer import (
+    _extract_group,
+    extract_parallel_groups,
+    make_resume_metadata,
+)
 
 
 def _config(**overrides):
@@ -37,13 +41,19 @@ def _config(**overrides):
         batch_per_device=2,
     )
     values.update(overrides)
-    parallel = _extract_group(
-        values, ParallelConfig, defaults={"device_type": "cpu", "dp_mode": "none"}
+    launcher, parallel, act_ckpt = extract_parallel_groups(
+        values, default_device="cpu", default_dp_mode="none"
     )
     checkpoint = _extract_group(
         values, CheckpointConfig, defaults={"ckpt_dir": "unused"}
     )
-    return TrainConfig(parallel=parallel, checkpoint=checkpoint, **values)
+    return TrainConfig(
+        launcher=launcher,
+        parallel=parallel,
+        activation_checkpointing=act_ckpt,
+        checkpoint=checkpoint,
+        **values,
+    )
 
 
 def _save_checkpoint(path, *, with_optimizer=True):

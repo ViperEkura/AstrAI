@@ -202,7 +202,7 @@ class ResumeLoader:
             )
         state.epoch = checkpoint.epoch
         meta = checkpoint.meta
-        if meta.get("pp_size", 1) != self.config.parallel.pp_size:
+        if meta.get("pp_size", 1) != self.config.parallel.pp.size:
             raise ValueError("Cannot resume: pipeline size changed")
         if meta.get("resume_contract_version") != 1:
             raise ValueError(
@@ -235,8 +235,8 @@ class ResumeLoader:
             raise ValueError("Checkpoint has an invalid optimizer_step")
         for key, current in (
             ("random_seed", self.config.random_seed),
-            ("cp_size", self.config.parallel.cp_size),
-            ("tp_size", self.config.parallel.tp_size),
+            ("cp_size", self.config.parallel.cp.size),
+            ("tp_size", self.config.parallel.tp.size),
             ("rollout_mode", self.config.rollout.mode),
             ("strategy", self.config.strategy),
             ("rl_update_epochs", self.config.rollout.rl_update_epochs),
@@ -258,12 +258,12 @@ class ResumeLoader:
                 f"{old_batch} to {new_batch}"
             )
         if saved_dp != self.topology.dp_size and (
-            meta.get("dp_mode") == "fsdp" or self.config.parallel.dp_mode == "fsdp"
+            meta.get("dp_mode") == "fsdp" or self.config.parallel.dp.mode == "fsdp"
         ):
             raise ValueError("FSDP optimizer state cannot resume across DP sizes")
         if saved_dp != self.topology.dp_size and (
             (saved_dp > 1 and meta.get("dp_mode") != "ddp")
-            or (self.topology.dp_size > 1 and self.config.parallel.dp_mode != "ddp")
+            or (self.topology.dp_size > 1 and self.config.parallel.dp.mode != "ddp")
         ):
             raise ValueError("DP resize requires DDP or single-device optimizer state")
         asynchronous = self.config.rollout.mode == "async_round"

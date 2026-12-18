@@ -41,7 +41,7 @@ def take_contract(config, checkpoint):
         config,
         "unused",
         True,
-        ParallelTopology(config.parallel.dp_size),
+        ParallelTopology(config.parallel.dp.size),
         lambda _: None,
     )
     loader._take_cursor(state, checkpoint, {"optimizer": False, "scheduler": False})
@@ -209,7 +209,9 @@ def test_async_contract_records_padded_extent_and_locks_layout(tmp_path):
     assert take_contract(config, checkpoint).epoch_sample_offset == 6
     changed = replace(
         config,
-        parallel=replace(config.parallel, dp_size=1, dp_mode="none"),
+        parallel=replace(
+            config.parallel, dp=replace(config.parallel.dp, size=1, mode="none")
+        ),
         batch_per_device=4,
     )
     with pytest.raises(ValueError, match="saved learner layout"):

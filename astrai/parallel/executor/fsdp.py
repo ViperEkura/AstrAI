@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from typing import Any, Optional
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.fsdp import (
     FSDPModule,
@@ -31,8 +32,8 @@ class FSDPExecutor(BaseExecutor):
     when minimizing FSDP overhead matters more (for example, short sequences).
     Accumulation keeps full parameters between microbatches to avoid
     repeated all-gathers; disable this if memory is constrained.
-    Skips the root model because ``ABC + Generic[T]`` in the MRO makes
-    ``fully_shard``'s dynamic ``__class__`` assignment fail at the CPython level.
+    Wraps decoder layers and direct children before the root model so FSDP2
+    overlaps parameter gathers and manages top-level prefetching uniformly.
     Original ``Parameter`` objects are preserved (as DTensors) — no
     ``FlatParameter``, no ``use_orig_params=True`` hack.
     """
@@ -82,6 +83,7 @@ class FSDPExecutor(BaseExecutor):
                     fully_shard(sub, **kwargs)
             else:
                 fully_shard(child, **kwargs)
+        fully_shard(model, **kwargs)
 
         logger.info(
             "FSDP wrapping applied to %d layers and %d direct children",
@@ -89,6 +91,21 @@ class FSDPExecutor(BaseExecutor):
             len(list(model.children())),
         )
         return model
+
+    @property
+    def checkpoint_group(self):
+        if self._mesh is None:
+            return None
+        return self._mesh.get_group()
+
+    def sync_gradients_now(self, model: nn.Module, dp_group=None) -> float:
+        # FSDP2 already reduced and averaged gradients by 1 / dp_size on the
+        # final backward op when requires_gradient_sync is re-enabled.
+        if self._mesh is not None:
+            return float(self._mesh.size())
+        if dp_group is not None and dist.is_initialized():
+            return float(dist.get_world_size(dp_group))
+        return 1.0
 
     def rollout_capabilities(self):
         if self.use_distributed:
@@ -119,7 +136,7 @@ class FSDPExecutor(BaseExecutor):
                 if self._keep_unsharded_during_accumulation:
                     module.set_reshard_after_backward(True, recurse=False)
 
-    def clip_grad_norm(self, model: nn.Module, max_norm: float) -> float:
+    def clip_local_grad_norm(self, model: nn.Module, max_norm: float) -> float:
         if not self.use_distributed:
             return super().clip_grad_norm(model, max_norm)
 

@@ -87,7 +87,7 @@ def _optimizer_restore(context: Any, state: Dict) -> None:
                 "Loading pipeline optimizer state requires the saved layer partition"
             )
         state = state["pipeline_stages"][context.topology.pp_rank]
-    elif context.config.parallel.pp_size > 1:
+    elif context.config.parallel.pp.size > 1:
         raise ValueError(
             "Loading an unpartitioned optimizer into PP requires load_state_dict.optimizer=false"
         )

@@ -10,9 +10,12 @@ from torch.distributed.device_mesh import init_device_mesh
 
 from astrai.config import ComponentSpec, ModelConfig
 from astrai.model.autoregressive_lm import AutoRegressiveLM
-from astrai.parallel.pipeline import DecoderStage, PipelineExecutor, PipelineUpdate
+from astrai.parallel.executor.base import NoneExecutor
+from astrai.parallel.pipeline import DecoderStage, PipelineUpdate
+from astrai.parallel.schedule import Pipeline1F1BSchedule
 from astrai.parallel.setup import find_free_port
 from astrai.trainer.components import build_optimizer_component
+from astrai.trainer.strategy.supervised import SEQStrategy
 from tests.support.capabilities import requires_nccl
 
 
@@ -55,14 +58,18 @@ def _compare(rank, rendezvous, device_type):
         opt = build_optimizer_component(
             sharded, stage, process_group=mesh["dp"].get_group()
         )
-        executor = PipelineExecutor(
+        stage_strategy = SEQStrategy(stage, str(device))
+        schedule = Pipeline1F1BSchedule(
+            NoneExecutor(grad_accum_steps=2),
             SimpleNamespace(
-                grad_accum_steps=2,
-                precision=SimpleNamespace(gradient_dtype="float32"),
-                parallel=SimpleNamespace(pp_size=2),
-                strategy_kwargs={},
+                dp_rank=rank // 2,
+                pp_rank=rank % 2,
+                cp_rank=0,
+                tp_rank=0,
+                pp_group=mesh["pp"].get_group(),
+                mesh=mesh,
             ),
-            SimpleNamespace(dp_rank=rank // 2, pp_rank=rank % 2, mesh=mesh),
+            grad_accum_steps=2,
         )
         for _ in range(2):
             tokens = torch.randint(64, (4, 9), device=device)
@@ -71,17 +78,17 @@ def _compare(rank, rendezvous, device_type):
             loss = F.cross_entropy(
                 reference(inputs)["logits"].flatten(0, 1), labels.flatten()
             )
-            # Validation must not depend on constructing a training schedule.
             with torch.no_grad():
-                measured_val = executor.validation_loss(
-                    stage, {"input_ids": inputs, "target_ids": labels}
+                measured_val = schedule.eval_step(
+                    stage, stage_strategy, {"input_ids": inputs, "target_ids": labels}
                 )
             torch.testing.assert_close(measured_val, loss)
-            assert executor.pipeline is None
             loss.backward()
             opt.zero_grad()
             part = slice(2 * (rank // 2), 2 * (rank // 2) + 2)
-            measured = update.backward(inputs[part], labels[part])
+            measured = update.backward(
+                inputs[part], labels[part], strategy=stage_strategy
+            )
             torch.testing.assert_close(measured, loss)
             full = dict(reference.named_parameters())
             for name, param in stage.named_parameters():
@@ -155,14 +162,18 @@ def test_train_cli_resumes_pipeline_window(tmp_path, device_type):
             "num_workers": 0,
         },
         "model": {"param_path": str(initial)},
-        "parallel": {
-            "pp_size": 2,
-            "dp_size": 2 if device_type == "cuda" else 1,
-            "dp_mode": "ddp" if device_type == "cuda" else "none",
+        "launcher": {
             "backend": "nccl" if device_type == "cuda" else "gloo",
             "device_type": device_type,
-            "pp_checkpoint_counts": [1, 0],
         },
+        "parallel": {
+            "pp": {"size": 2},
+            "dp": {
+                "size": 2 if device_type == "cuda" else 1,
+                "mode": "ddp" if device_type == "cuda" else "none",
+            },
+        },
+        "activation_checkpointing": {"mode": "full", "per_stage_layers": [1, 0]},
         "training": {
             "grad_accum_steps": 2 if device_type == "cuda" else 4,
             "batch_per_device": 1,
@@ -176,7 +187,7 @@ def test_train_cli_resumes_pipeline_window(tmp_path, device_type):
     }
 
     def run(*args):
-        config["parallel"]["master_port"] = find_free_port()
+        config["launcher"]["master_port"] = find_free_port()
         path = tmp_path / "train.yaml"
         path.write_text(yaml.safe_dump(config))
         subprocess.run(

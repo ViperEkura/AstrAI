@@ -9,13 +9,19 @@ import torch
 from click.core import ParameterSource
 
 from astrai.config import (
+    ActivationCheckpointingConfig,
     CheckpointConfig,
     ComponentSpec,
+    CPConfig,
     DataLoaderConfig,
+    DPConfig,
+    LauncherConfig,
     ModelConfig,
     ParallelConfig,
+    PPConfig,
     PrecisionConfig,
     RolloutConfig,
+    TPConfig,
     TrainConfig,
 )
 from astrai.config.cli import (
@@ -33,7 +39,6 @@ from astrai.config.train_config import (
     START_METHODS,
 )
 from astrai.model import ValueModel
-from astrai.model.components.mlp import MLP
 from astrai.optimization.optimizer import OptimizerFactory
 from astrai.trainer import Trainer, TrainRuntimeDependencies
 from astrai.trainer.rollout.reward import build_reward_factory
@@ -621,10 +626,17 @@ def train_command(ctx, config_path, dry_run, metrics, **kwargs):
     """Start model training (pretrain / SFT / DPO / GRPO)."""
     kwargs["metrics"] = metrics
     kwargs["precision"] = None
+    structured_blocks = {}
     component_blocks = {}
     callback_specs = []
+    explicit_keys: set[str] = set()
     if config_path:
         raw_config = load_yaml_config(config_path)
+        for sec in ("launcher", "parallel", "activation_checkpointing"):
+            if sec in raw_config and raw_config[sec] is not None:
+                if not isinstance(raw_config[sec], dict):
+                    raise click.UsageError(f"{sec} must be a mapping")
+                structured_blocks[sec] = raw_config[sec]
         callback_specs = raw_config.get("callbacks", [])
         if not isinstance(callback_specs, list):
             raise click.UsageError("callbacks must be a list of component specs")
@@ -665,13 +677,45 @@ def train_command(ctx, config_path, dry_run, metrics, **kwargs):
             sections=tuple(
                 section
                 for section in DEFAULT_YAML_SECTIONS
-                if section not in component_blocks
+                if section not in component_blocks and section not in structured_blocks
             ),
             allowed_keys=list(kwargs),
             strict_unknown=True,
         )
     for name, block in component_blocks.items():
         kwargs[f"{name}_spec"] = block
+
+    # Validate & apply structured YAML blocks (launcher, parallel, activation_checkpointing);
+    # explicit CLI flags always win over YAML block fields.
+    try:
+        if "launcher" in structured_blocks:
+            l_cfg = LauncherConfig(**structured_blocks["launcher"])
+            for f in fields(LauncherConfig):
+                if f.name not in explicit_keys:
+                    kwargs[f.name] = getattr(l_cfg, f.name)
+        if "parallel" in structured_blocks:
+            p_cfg = ParallelConfig(**structured_blocks["parallel"])
+            flat_map = {
+                "dp_size": p_cfg.dp.size,
+                "dp_mode": p_cfg.dp.mode,
+                "pp_size": p_cfg.pp.size,
+                "pp_split_points": list(p_cfg.pp.split_points),
+                "cp_size": p_cfg.cp.size,
+                "tp_size": p_cfg.tp.size,
+            }
+            for k, v in flat_map.items():
+                if k not in explicit_keys:
+                    kwargs[k] = v
+            kwargs["_parallel_base"] = p_cfg
+        if "activation_checkpointing" in structured_blocks:
+            ac_cfg = ActivationCheckpointingConfig(
+                **structured_blocks["activation_checkpointing"]
+            )
+            kwargs["_act_ckpt_base"] = ac_cfg
+            if "pp_checkpoint_counts" not in explicit_keys:
+                kwargs["pp_checkpoint_counts"] = list(ac_cfg.per_stage_layers)
+    except (TypeError, ValueError) as error:
+        raise click.UsageError(str(error)) from error
 
     settings = dict(kwargs.get("precision") or {})
     settings.setdefault("compute_dtype", "bfloat16")
@@ -717,17 +761,22 @@ def print_dry_run(config: TrainConfig, param_path: str, resume: bool) -> None:
         ("Optimizer", asdict(config.optimizer)),
         ("Scheduler", asdict(config.scheduler)),
         ("Precision", asdict(config.precision)),
-        ("DP mode", config.parallel.dp_mode),
+        ("DP mode", config.parallel.dp.mode),
         (
-            "DP / CP / TP",
-            (config.parallel.dp_size, config.parallel.cp_size, config.parallel.tp_size),
+            "DP / PP / CP / TP",
+            (
+                config.parallel.dp.size,
+                config.parallel.pp.size,
+                config.parallel.cp.size,
+                config.parallel.tp.size,
+            ),
         ),
         ("Learner GPUs", config.parallel.nprocs),
         ("Batch/device", config.batch_per_device),
         ("Grad accum", config.grad_accum_steps),
         (
             "Global batch",
-            config.batch_per_device * config.grad_accum_steps * config.parallel.dp_size,
+            config.batch_per_device * config.grad_accum_steps * config.parallel.dp.size,
         ),
         ("Epochs", config.n_epoch),
         ("Checkpoint dir", config.checkpoint.ckpt_dir),
@@ -735,12 +784,12 @@ def print_dry_run(config: TrainConfig, param_path: str, resume: bool) -> None:
         ("Load state dict", config.checkpoint.state_dict_load_options(resume)),
         ("Resume", resume),
     ]
-    if config.parallel.pp_size > 1:
+    if config.parallel.pp.size > 1:
         rows.extend(
             [
-                ("PP stages", config.parallel.pp_size),
-                ("PP split points", config.parallel.pp_split_points),
-                ("PP checkpoint counts", config.parallel.pp_checkpoint_counts),
+                ("PP stages", config.parallel.pp.size),
+                ("PP split points", config.parallel.pp.split_points),
+                ("Activation ckpt", asdict(config.activation_checkpointing)),
             ]
         )
     if config.callbacks:
@@ -971,7 +1020,9 @@ def build_train_config(
                 schedule_params["decay_steps"] = decay_steps
         scheduler_spec = ComponentSpec(type=schedule_type, params=schedule_params)
 
-    grad_ckpt_modules = [MLP] if gradient_checkpointing else []
+    grad_ckpt_targets = (
+        ["astrai.model.components.mlp:MLP"] if gradient_checkpointing else []
+    )
     compile_mode = kwargs.pop("compile_mode", None)
 
     load_state_dict = kwargs.pop("load_state_dict", None)
@@ -993,7 +1044,52 @@ def build_train_config(
                     break
         return cls(**out)
 
-    parallel_cfg = _pop_group(ParallelConfig)
+    parallel_base = kwargs.pop("_parallel_base", None)
+    launcher_cfg = _pop_group(LauncherConfig)
+    dp_kwargs = {}
+    if parallel_base is not None:
+        dp_kwargs["reshard_after_forward"] = parallel_base.dp.reshard_after_forward
+    dp_kwargs["size"] = kwargs.pop("dp_size", 1)
+    dp_kwargs["mode"] = kwargs.pop("dp_mode", "none")
+    pp_cfg = PPConfig(
+        size=kwargs.pop("pp_size", 1),
+        split_points=list(kwargs.pop("pp_split_points", ())),
+    )
+    cp_cfg = CPConfig(size=kwargs.pop("cp_size", 1))
+    tp_kwargs = {}
+    if parallel_base is not None:
+        tp_kwargs["sequence_parallel"] = parallel_base.tp.sequence_parallel
+        tp_kwargs["loss_parallel"] = parallel_base.tp.loss_parallel
+    tp_kwargs["size"] = kwargs.pop("tp_size", 1)
+    parallel_cfg = ParallelConfig(
+        dp=DPConfig(**dp_kwargs),
+        pp=pp_cfg,
+        cp=cp_cfg,
+        tp=TPConfig(**tp_kwargs),
+    )
+    ac_base = kwargs.pop("_act_ckpt_base", None)
+    pp_counts = list(kwargs.pop("pp_checkpoint_counts", ()))
+    if ac_base is not None:
+        act_ckpt_cfg = ActivationCheckpointingConfig(
+            mode=ac_base.mode,
+            targets=grad_ckpt_targets or list(ac_base.targets),
+            every_n_layers=ac_base.every_n_layers,
+            use_reentrant=ac_base.use_reentrant,
+            per_stage_layers=pp_counts or list(ac_base.per_stage_layers),
+        )
+    elif grad_ckpt_targets:
+        act_ckpt_cfg = ActivationCheckpointingConfig(
+            mode="selective",
+            targets=grad_ckpt_targets,
+            per_stage_layers=pp_counts,
+        )
+    elif pp_counts:
+        act_ckpt_cfg = ActivationCheckpointingConfig(
+            mode="full",
+            per_stage_layers=pp_counts,
+        )
+    else:
+        act_ckpt_cfg = ActivationCheckpointingConfig()
     dataloader_cfg = _pop_group(DataLoaderConfig)
     ckpt_kwargs = {
         f.name: kwargs.pop(f.name) for f in fields(CheckpointConfig) if f.name in kwargs
@@ -1009,11 +1105,12 @@ def build_train_config(
         precision=precision,
         optimizer=optimizer_spec,
         scheduler=scheduler_spec,
+        launcher=launcher_cfg,
         parallel=parallel_cfg,
+        activation_checkpointing=act_ckpt_cfg,
         dataloader=dataloader_cfg,
         checkpoint=checkpoint_cfg,
         rollout=rollout_cfg,
-        gradient_checkpointing_modules=grad_ckpt_modules,
         compile_mode=compile_mode,
         executor_kwargs=executor_kwargs,
         strategy_kwargs=strategy_kwargs,

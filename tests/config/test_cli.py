@@ -262,7 +262,7 @@ def test_dry_run_uses_resolved_components_without_starting_trainer(
         f"data:\n  data_root_path: {tmp_path}\n"
         "training:\n  train_type: seq\n  batch_per_device: 2\n"
         "  grad_accum_steps: 3\n"
-        "parallel:\n  dp_size: 2\n  dp_mode: ddp\n"
+        "parallel:\n  dp:\n    size: 2\n    mode: ddp\n"
         "optimizer:\n  type: torch.optim:SGD\n  params: {lr: 2e-5}\n"
     )
 

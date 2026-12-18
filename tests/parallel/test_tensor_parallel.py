@@ -16,7 +16,7 @@ import torch.distributed as dist
 
 from astrai.parallel.setup import spawn_parallel_fn
 from astrai.parallel.topology import ParallelTopology
-from astrai.parallel.tp import TPState
+from astrai.parallel.tp import apply_tensor_parallel, to_local_tensor
 from tests.support.capabilities import skip_no_multi_device
 from tests.support.models import make_seeded_gqa_model
 
@@ -65,46 +65,41 @@ def _tp_equivalence_worker():
 
     torch.manual_seed(11)
     input_ids = torch.randint(
-        0, model.config.vocab_size, (BATCH, SEQ_LEN), device=device
+        0, model.config.backbone.vocab_size, (BATCH, SEQ_LEN), device=device
     )
     target_ids = torch.randint(
-        0, model.config.vocab_size, (BATCH, SEQ_LEN), device=device
+        0, model.config.backbone.vocab_size, (BATCH, SEQ_LEN), device=device
     )
 
     # Both ranks hold identical weights, so each verifies the single-device
     # reference locally before the same model object is sharded in place.
     ref_logits, ref_loss, ref_grads = _reference(model, input_ids, target_ids)
 
-    tp = TPState(topology)
-    with tp.shard(model):
-        logits = model(input_ids=input_ids)["logits"]
-        # Output precision: the tp forward reproduces the single-device
-        # logits elementwise (only gemm-split accumulation-order noise;
-        # fp32 tiny model keeps it at float-eps level).
-        torch.testing.assert_close(logits, ref_logits, rtol=1e-5, atol=1e-5)
-        loss = (
-            torch.nn.functional.cross_entropy(
-                logits.flatten(0, 1), target_ids.flatten(), reduction="sum"
-            )
-            / target_ids.numel()
+    apply_tensor_parallel(model, topology.tp_mesh)
+    logits = model(input_ids=input_ids)["logits"]
+    torch.testing.assert_close(logits, ref_logits, rtol=1e-5, atol=1e-5)
+    loss = (
+        torch.nn.functional.cross_entropy(
+            logits.flatten(0, 1), target_ids.flatten(), reduction="sum"
         )
-        torch.testing.assert_close(loss, ref_loss, rtol=1e-5, atol=1e-5)
-        loss.backward()
+        / target_ids.numel()
+    )
+    torch.testing.assert_close(loss, ref_loss, rtol=1e-5, atol=1e-5)
+    loss.backward()
 
-        for name, param in model.named_parameters():
-            assert param.grad is not None, f"no grad for {name}"
-            ref_grad = ref_grads[name]
-            param_base = name.rsplit(".", 1)[0]
-            shard_key = next((k for k in _SHARD_DIMS if param_base.endswith(k)), None)
-            if shard_key is None:
-                # replicated parameter (embed/lm_head/norms): exact grad
-                torch.testing.assert_close(param.grad, ref_grad, rtol=1e-5, atol=1e-6)
-            else:
-                local = param.grad
-                expected = ref_grad.chunk(2, dim=_SHARD_DIMS[shard_key])[
-                    topology.tp_rank
-                ]
-                torch.testing.assert_close(local, expected, rtol=1e-4, atol=1e-5)
+    for name, param in model.named_parameters():
+        assert param.grad is not None, f"no grad for {name}"
+        ref_grad = ref_grads[name]
+        param_base = name.rsplit(".", 1)[0]
+        shard_key = next((k for k in _SHARD_DIMS if param_base.endswith(k)), None)
+        if shard_key is None:
+            torch.testing.assert_close(
+                to_local_tensor(param.grad), ref_grad, rtol=1e-5, atol=1e-6
+            )
+        else:
+            local = to_local_tensor(param.grad)
+            expected = ref_grad.chunk(2, dim=_SHARD_DIMS[shard_key])[topology.tp_rank]
+            torch.testing.assert_close(local, expected, rtol=1e-4, atol=1e-5)
 
 
 @pytest.mark.cuda

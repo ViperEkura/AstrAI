@@ -320,20 +320,22 @@ def apply_specs(
     fields_by_name: Dict[str, dataclasses.Field] = {}
     hints: Dict[str, t.Any] = {}
     if config_cls is not None:
-        top_hints = _resolve_hints(config_cls)
-        for f in dataclasses.fields(config_cls):
-            fields_by_name[f.name] = f
-            if f.name in top_hints:
-                hints[f.name] = top_hints[f.name]
-            sub_type = top_hints.get(f.name)
-            if isinstance(sub_type, type) and dataclasses.is_dataclass(sub_type):
-                sub_hints = _resolve_hints(sub_type)
-                for sf in dataclasses.fields(sub_type):
-                    for key in (sf.name, f"{f.name}_{sf.name}"):
-                        if key not in fields_by_name:
-                            fields_by_name[key] = sf
-                            if sf.name in sub_hints:
-                                hints[key] = sub_hints[sf.name]
+
+        def _collect(cls: Type, prefix: str = "") -> None:
+            cls_hints = _resolve_hints(cls)
+            for f in dataclasses.fields(cls):
+                sub_type = cls_hints.get(f.name)
+                if isinstance(sub_type, type) and dataclasses.is_dataclass(sub_type):
+                    _collect(sub_type, prefix=f.name)
+                    continue
+                keys = (f"{prefix}_{f.name}", f.name) if prefix else (f.name,)
+                for key in keys:
+                    if key not in fields_by_name:
+                        fields_by_name[key] = f
+                        if f.name in cls_hints:
+                            hints[key] = cls_hints[f.name]
+
+        _collect(config_cls)
 
     def decorator(func):
         for spec in reversed(specs):

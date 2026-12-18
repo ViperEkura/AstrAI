@@ -18,7 +18,9 @@ from astrai.data import DatasetFactory, seq_collate_fn
 from astrai.data.preprocess.core import prepare_sequences
 from astrai.data.preprocess.pipeline import Pipeline
 from astrai.model import AutoRegressiveLM
-from astrai.parallel.pipeline import DecoderStage, PipelineExecutor, PipelineUpdate
+from astrai.parallel.executor.base import NoneExecutor
+from astrai.parallel.pipeline import DecoderStage, PipelineUpdate
+from astrai.parallel.schedule import Pipeline1F1BSchedule
 from astrai.parallel.setup import find_free_port
 from astrai.serialization import save_bin
 from astrai.trainer.strategy import SEQStrategy, make_cu_seqlens, make_doc_boundary_mask
@@ -195,22 +197,20 @@ def _pipeline_packed_worker(rank, rendezvous):
         stage = DecoderStage(
             deepcopy(reference), [0, 2, 3], pp_rank, checkpoint_layers=1
         )
-        executor = PipelineExecutor(
-            SimpleNamespace(
-                batch_per_device=1,
-                grad_accum_steps=2,
-                data=SimpleNamespace(window_size=8),
-                precision=SimpleNamespace(gradient_dtype="float32"),
-                parallel=SimpleNamespace(pp_size=2),
-                strategy_kwargs={"loss_backend": "torch"},
-            ),
+        schedule = Pipeline1F1BSchedule(
+            NoneExecutor(grad_accum_steps=2),
             SimpleNamespace(
                 dp_rank=dp_rank,
                 pp_rank=pp_rank,
+                cp_rank=0,
+                tp_rank=0,
                 dp_size=2,
                 dp_group=mesh["dp"].get_group(),
+                pp_group=mesh["pp"].get_group(),
                 mesh=mesh,
             ),
+            batch_per_device=1,
+            grad_accum_steps=2,
         )
         # Prepare 4 packed samples (2 per DP rank), with varying packed lengths.
         samples = [
@@ -235,7 +235,8 @@ def _pipeline_packed_worker(rank, rendezvous):
         ref_strategy = SEQStrategy(reference, "cpu")
         with torch.no_grad():
             ref_val = ref_strategy(full_batch)["loss"]
-            pipe_val = executor.validation_loss(stage, full_batch)
+            stage_strategy = SEQStrategy(stage, "cpu", loss_backend="torch")
+            pipe_val = schedule.eval_step(stage, stage_strategy, full_batch)
             torch.testing.assert_close(pipe_val, ref_val, rtol=1e-5, atol=1e-5)
 
         ref_loss = ref_strategy(full_batch)["loss"]
@@ -244,7 +245,7 @@ def _pipeline_packed_worker(rank, rendezvous):
         # Feed per-DP-rank chunks (microbatch_size=1, grad_accum_steps=2) to PipelineExecutor.
         local_samples = samples[dp_rank * 2 : dp_rank * 2 + 2]
         chunks = [(seq_collate_fn([s]), 1) for s in local_samples]
-        pipe_loss = executor.backward_window(stage, chunks, window_samples=4)
+        pipe_loss, _ = schedule.step(stage, stage_strategy, chunks)
         torch.testing.assert_close(
             torch.tensor(pipe_loss), ref_loss.detach(), rtol=1e-5, atol=1e-5
         )
@@ -252,9 +253,9 @@ def _pipeline_packed_worker(rank, rendezvous):
         ref_grads = dict(reference.named_parameters())
         for name, param in stage.named_parameters():
             clean_name = name.replace("._checkpoint_wrapped_module", "")
-            assert param.main_grad is not None, name
+            assert param.grad is not None, name
             torch.testing.assert_close(
-                param.main_grad, ref_grads[clean_name].grad, rtol=1e-4, atol=1e-4
+                param.grad, ref_grads[clean_name].grad, rtol=1e-4, atol=1e-4
             )
     finally:
         dist.destroy_process_group()

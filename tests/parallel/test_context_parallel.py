@@ -16,7 +16,7 @@ import torch.distributed as dist
 
 from astrai.data import RDSampler
 from astrai.extension import op_backend
-from astrai.parallel.cp import CPState, CPStrategy, LossReduction
+from astrai.parallel.cp import CPState, LossReduction
 from astrai.parallel.setup import spawn_parallel_fn
 from astrai.parallel.topology import ParallelTopology
 from astrai.trainer.strategy import SEQStrategy, SFTStrategy
@@ -28,10 +28,12 @@ SEQ_LEN = 64
 BATCH = 2
 
 
-def test_topology_decomposition():
+def test_topology_decomposition(monkeypatch):
     trivial = ParallelTopology(world_size=1)
     assert trivial.is_trivial
-    assert trivial.dp_size == 1 and trivial.cp_group is None
+    assert (
+        trivial.dp_size == 1 and trivial.cp_group is None and trivial.pp_group is None
+    )
 
     with pytest.raises(ValueError, match="divisible"):
         ParallelTopology(world_size=3, cp_size=2)
@@ -39,13 +41,48 @@ def test_topology_decomposition():
     with pytest.raises(ValueError, match="divisible"):
         ParallelTopology(world_size=3, tp_size=2)
 
+    # Verify (dp, pp, cp, tp) ordering: TP is contiguous (stride 1), then CP, PP, DP.
+    seen_mesh = {}
+
+    class _FakeMesh:
+        def __init__(self, shape, names):
+            self.shape = shape
+            self.names = names
+
+        def get_group(self, name):
+            return f"group:{name}"
+
+    def _fake_init(device_type, shape, mesh_dim_names):
+        seen_mesh["shape"] = shape
+        seen_mesh["names"] = mesh_dim_names
+        return _FakeMesh(shape, mesh_dim_names)
+
+    monkeypatch.setattr("astrai.parallel.topology._MESH_CACHE", {})
+    monkeypatch.setattr("astrai.parallel.topology.init_device_mesh", _fake_init)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 16)
+    coords = []
+    for r in range(16):
+        monkeypatch.setattr(dist, "get_rank", lambda r=r: r)
+        topo = ParallelTopology(world_size=16, pp_size=2, cp_size=2, tp_size=2)
+        assert topo.dp_size == 2
+        assert topo.tp_group == "group:tp" and topo.pp_group == "group:pp"
+        coords.append((topo.dp_rank, topo.pp_rank, topo.cp_rank, topo.tp_rank))
+    assert seen_mesh == {"shape": (2, 2, 2, 2), "names": ("dp", "pp", "cp", "tp")}
+    assert coords[0] == (0, 0, 0, 0)
+    assert coords[1] == (0, 0, 0, 1)  # TP contiguous (stride 1)
+    assert coords[2] == (0, 0, 1, 0)  # CP stride 2
+    assert coords[4] == (0, 1, 0, 0)  # PP stride 4
+    assert coords[8] == (1, 0, 0, 0)  # DP stride 8
+
 
 def test_cp_strategy_requires_token_mean():
     class _SequenceReducer:
         loss_reduction = LossReduction.SEQUENCE
 
+    fake_cp = object.__new__(CPState)
     with pytest.raises(ValueError, match="token-mean"):
-        CPStrategy(_SequenceReducer(), cp=None)
+        fake_cp.evaluate_token_mean(_SequenceReducer(), {})
 
 
 def test_cp_normalizer_reuses_loss_collective(monkeypatch):
@@ -61,6 +98,7 @@ def test_cp_normalizer_reuses_loss_collective(monkeypatch):
         size = 2
         topology = SimpleNamespace(cp_group=None)
         mean_loss = CPState.mean_loss
+        evaluate_token_mean = CPState.evaluate_token_mean
 
         def shard(self, buffers, seq_dims):
             return nullcontext()
@@ -86,7 +124,7 @@ def test_cp_normalizer_reuses_loss_collective(monkeypatch):
         def token_loss_output(self, scaled, mean, forward):
             return {"loss": scaled, "metrics": {"task_loss": mean.item()}}
 
-    (output,) = CPStrategy(Inner(), FakeCP()).loss_outputs({})
+    output = FakeCP().evaluate_token_mean(Inner(), {})
     assert len(calls) == 1
     assert output["normalizer"] == 8.0
     assert output["metrics"]["task_loss"] == 0.75
@@ -157,7 +195,7 @@ def _assert_cp_matches_single_device(strategy, batch, topology):
     }
     strategy.model.zero_grad(set_to_none=True)
 
-    cp_out = CPStrategy(strategy, CPState(topology))(batch)
+    cp_out = CPState(topology).evaluate_token_mean(strategy, batch)
     torch.testing.assert_close(
         cp_out["metrics"]["task_loss"], ref_loss, rtol=1e-2, atol=1e-2
     )
@@ -179,10 +217,10 @@ def _cp_equivalence_worker():
     torch.manual_seed(11)
     batch = {
         "input_ids": torch.randint(
-            0, model.config.vocab_size, (BATCH, SEQ_LEN), device=device
+            0, model.config.backbone.vocab_size, (BATCH, SEQ_LEN), device=device
         ),
         "target_ids": torch.randint(
-            0, model.config.vocab_size, (BATCH, SEQ_LEN), device=device
+            0, model.config.backbone.vocab_size, (BATCH, SEQ_LEN), device=device
         ),
     }
 
@@ -205,10 +243,10 @@ def _sft_cp_worker():
     torch.manual_seed(23)
     batch = {
         "input_ids": torch.randint(
-            0, model.config.vocab_size, (BATCH, SEQ_LEN), device=device
+            0, model.config.backbone.vocab_size, (BATCH, SEQ_LEN), device=device
         ),
         "target_ids": torch.randint(
-            0, model.config.vocab_size, (BATCH, SEQ_LEN), device=device
+            0, model.config.backbone.vocab_size, (BATCH, SEQ_LEN), device=device
         ),
         "position_ids": (
             torch.arange(SEQ_LEN, device=device).unsqueeze(0).expand(BATCH, -1)

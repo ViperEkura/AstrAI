@@ -24,10 +24,16 @@ from astrai.config.preprocess_config import (
     ProcessingConfig,
 )
 from astrai.config.train_config import (
+    ActivationCheckpointingConfig,
     CheckpointConfig,
+    CPConfig,
     DataLoaderConfig,
+    DPConfig,
+    LauncherConfig,
     ParallelConfig,
+    PPConfig,
     RolloutConfig,
+    TPConfig,
     TrainConfig,
 )
 from astrai.config.types import (
@@ -58,8 +64,14 @@ __all__ = [
     "StrategyCapabilities",
     "CheckpointConfig",
     "DataLoaderConfig",
+    "ActivationCheckpointingConfig",
+    "CPConfig",
+    "DPConfig",
+    "LauncherConfig",
+    "PPConfig",
     "ParallelConfig",
     "RolloutConfig",
+    "TPConfig",
     "TrainConfig",
     "TransformerConfig",
     "VisionConfig",

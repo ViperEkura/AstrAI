@@ -3,11 +3,17 @@ from dataclasses import fields as dc_fields
 import torch
 
 from astrai.config import (
+    ActivationCheckpointingConfig,
     CheckpointConfig,
     ComponentSpec,
+    CPConfig,
     DataLoaderConfig,
+    DPConfig,
+    LauncherConfig,
     ParallelConfig,
+    PPConfig,
     RolloutConfig,
+    TPConfig,
     TrainConfig,
 )
 from astrai.model.value import ValueModel
@@ -30,6 +36,44 @@ def _extract_group(kwargs, cls, prefix: str = "", defaults=None):
     return cls(**out)
 
 
+def extract_parallel_groups(
+    kwargs, *, default_device: str = "cpu", default_dp_mode: str = "none"
+):
+    """Pop flat test kwargs into (LauncherConfig, ParallelConfig, ActivationCheckpointingConfig)."""
+    launcher = kwargs.pop("launcher", None)
+    if launcher is None:
+        launcher = _extract_group(
+            kwargs, LauncherConfig, defaults={"device_type": default_device}
+        )
+    parallel = kwargs.pop("parallel", None)
+    if parallel is None:
+        parallel = ParallelConfig(
+            dp=_extract_group(
+                kwargs, DPConfig, prefix="dp_", defaults={"mode": default_dp_mode}
+            ),
+            pp=_extract_group(kwargs, PPConfig, prefix="pp_"),
+            cp=_extract_group(kwargs, CPConfig, prefix="cp_"),
+            tp=_extract_group(kwargs, TPConfig, prefix="tp_"),
+        )
+    act_ckpt = kwargs.pop("activation_checkpointing", None)
+    if act_ckpt is None:
+        modules = kwargs.pop("gradient_checkpointing_modules", [])
+        pp_counts = list(kwargs.pop("pp_checkpoint_counts", []))
+        if modules:
+            act_ckpt = ActivationCheckpointingConfig(
+                mode="selective",
+                targets=[f"{m.__module__}:{m.__qualname__}" for m in modules],
+                per_stage_layers=pp_counts,
+            )
+        elif pp_counts:
+            act_ckpt = ActivationCheckpointingConfig(
+                mode="full", per_stage_layers=pp_counts
+            )
+        else:
+            act_ckpt = ActivationCheckpointingConfig()
+    return launcher, parallel, act_ckpt
+
+
 def create_train_config(
     dataset,
     test_dir: str,
@@ -44,11 +88,9 @@ def create_train_config(
     **kwargs,
 ):
     """Factory function to create common TrainConfig for tests."""
-    parallel = kwargs.pop("parallel", None)
-    if parallel is None:
-        parallel = _extract_group(
-            kwargs, ParallelConfig, defaults={"device_type": device}
-        )
+    launcher, parallel, act_ckpt = extract_parallel_groups(
+        kwargs, default_device=device
+    )
     dataloader = kwargs.pop("dataloader", None)
     if dataloader is None:
         dataloader = _extract_group(kwargs, DataLoaderConfig)
@@ -87,7 +129,9 @@ def create_train_config(
             type="cosine",
             params={"warmup_steps": 10, "lr_decay_steps": 10, "min_rate": 0.05},
         ),
+        launcher=launcher,
         parallel=parallel,
+        activation_checkpointing=act_ckpt,
         dataloader=dataloader,
         checkpoint=checkpoint,
         rollout=rollout,

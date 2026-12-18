@@ -6,7 +6,7 @@ from dataclasses import (
     is_dataclass,
 )
 from math import isfinite
-from typing import Any, Dict, List, Literal, Optional, Type
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import ConfigDict, ValidationInfo, field_validator, model_validator
 from pydantic.dataclasses import dataclass
@@ -49,43 +49,15 @@ def _check_non_negative(v, name: str):
 
 
 @dataclass(config=ConfigDict(extra="forbid"))
-class ParallelConfig(BaseConfig):
-    """Distributed parallelism and process-group settings."""
+class LauncherConfig(BaseConfig):
+    """Process launcher and distributed backend settings (decoupled from parallelism)."""
 
-    dp_size: int = 1
-    pp_size: int = 1
-    pp_split_points: List[int] = field(default_factory=list)
-    pp_checkpoint_counts: List[int] = field(default_factory=list)
-    cp_size: int = 1
-    tp_size: int = 1
-    dp_mode: str = "none"
     backend: str = "nccl"
+    device_type: str = "cuda"
+    start_method: str = "spawn"
     master_addr: str = "localhost"
     master_port: str = "29500"
     process_group_timeout: Optional[float] = None
-    start_method: str = "spawn"
-    device_type: str = "cuda"
-
-    @property
-    def nprocs(self) -> int:
-        """Total training processes: dp_size x cp_size x tp_size x pp_size."""
-        return self.dp_size * self.cp_size * self.tp_size * self.pp_size
-
-    @field_validator("dp_size", "cp_size", "tp_size")
-    def _validate_positive_int(cls, v: int, info: ValidationInfo) -> int:
-        return _check_positive_int(v, info.field_name)
-
-    @field_validator("pp_size")
-    def _validate_pp_size(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError("pp_size must be positive")
-        return v
-
-    @field_validator("dp_mode")
-    def _validate_dp_mode(cls, v: str) -> str:
-        if v not in DP_MODES:
-            raise ValueError(f"dp_mode must be one of {sorted(DP_MODES)}, got {v!r}")
-        return v
 
     @field_validator("backend")
     def _validate_backend(cls, v: str) -> str:
@@ -100,6 +72,135 @@ class ParallelConfig(BaseConfig):
                 f"start_method must be one of {sorted(START_METHODS)}, got {v!r}"
             )
         return v
+
+
+@dataclass(config=ConfigDict(extra="forbid"))
+class DPConfig(BaseConfig):
+    """Data-parallel (DDP / FSDP2) settings."""
+
+    mode: str = "none"
+    size: int = 1
+    reshard_after_forward: bool = False
+
+    @field_validator("size")
+    def _validate_size(cls, v: int) -> int:
+        return _check_positive_int(v, "dp.size")
+
+    @field_validator("mode")
+    def _validate_mode(cls, v: str) -> str:
+        if v not in DP_MODES:
+            raise ValueError(f"dp.mode must be one of {sorted(DP_MODES)}, got {v!r}")
+        return v
+
+
+@dataclass(config=ConfigDict(extra="forbid"))
+class PPConfig(BaseConfig):
+    """Pipeline-parallel stage settings."""
+
+    size: int = 1
+    split_points: List[int] = field(default_factory=list)
+
+    @field_validator("size")
+    def _validate_size(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError("pp.size must be positive")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_splits(self) -> "PPConfig":
+        if self.size == 1 and self.split_points:
+            raise ValueError("pipeline layer settings require pp_size > 1")
+        if self.split_points and len(self.split_points) != self.size - 1:
+            raise ValueError(
+                "pp.split_points needs one boundary between adjacent stages"
+            )
+        return self
+
+
+@dataclass(config=ConfigDict(extra="forbid"))
+class CPConfig(BaseConfig):
+    """Context-parallel settings."""
+
+    size: int = 1
+
+    @field_validator("size")
+    def _validate_size(cls, v: int) -> int:
+        return _check_positive_int(v, "cp.size")
+
+
+@dataclass(config=ConfigDict(extra="forbid"))
+class TPConfig(BaseConfig):
+    """Tensor-parallel settings."""
+
+    size: int = 1
+    sequence_parallel: bool = False
+    loss_parallel: bool = False
+
+    @field_validator("size")
+    def _validate_size(cls, v: int) -> int:
+        return _check_positive_int(v, "tp.size")
+
+
+@dataclass(config=ConfigDict(extra="forbid"))
+class ActivationCheckpointingConfig(BaseConfig):
+    """Unified, serializable activation checkpointing policy.
+
+    - ``mode="none"``: disabled.
+    - ``mode="full"``: checkpoint layers matching ``every_n_layers`` (or the
+      leading ``per_stage_layers[stage]`` layers per stage when specified).
+    - ``mode="selective"``: checkpoint modules matching ``targets`` (class name
+      such as ``"MLP"`` or qualified path ``"module:QualName"``).
+    """
+
+    mode: Literal["none", "full", "selective"] = "none"
+    targets: List[str] = field(default_factory=list)
+    every_n_layers: int = 1
+    use_reentrant: bool = False
+    per_stage_layers: List[int] = field(default_factory=list)
+
+    @field_validator("every_n_layers")
+    def _validate_every_n_layers(cls, v: int) -> int:
+        return _check_positive_int(v, "activation_checkpointing.every_n_layers")
+
+    @field_validator("per_stage_layers")
+    def _validate_per_stage_layers(cls, values: List[int]) -> List[int]:
+        for v in values:
+            _check_non_negative(v, "activation_checkpointing.per_stage_layers")
+        return values
+
+    @model_validator(mode="after")
+    def _validate_policy(self) -> "ActivationCheckpointingConfig":
+        if self.mode == "none" and (self.targets or self.per_stage_layers):
+            raise ValueError(
+                "activation_checkpointing.targets/per_stage_layers require "
+                "mode='full' or mode='selective'"
+            )
+        if self.mode == "selective" and not self.targets:
+            raise ValueError(
+                "activation_checkpointing.mode='selective' requires non-empty targets"
+            )
+        bad = [t for t in self.targets if ":" not in t]
+        if bad:
+            raise ValueError(
+                f"activation_checkpointing.targets must use 'module:QualName' "
+                f"format, got {bad}"
+            )
+        return self
+
+
+@dataclass(config=ConfigDict(extra="forbid"))
+class ParallelConfig(BaseConfig):
+    """Orthogonal 4D parallelism topology: world_size = dp x pp x cp x tp."""
+
+    dp: DPConfig = field(default_factory=DPConfig)
+    pp: PPConfig = field(default_factory=PPConfig)
+    cp: CPConfig = field(default_factory=CPConfig)
+    tp: TPConfig = field(default_factory=TPConfig)
+
+    @property
+    def nprocs(self) -> int:
+        """Total training processes: dp.size x pp.size x cp.size x tp.size."""
+        return self.dp.size * self.pp.size * self.cp.size * self.tp.size
 
 
 @dataclass(config=ConfigDict(extra="forbid"))
@@ -264,7 +365,11 @@ class TrainConfig(BaseConfig):
     callbacks: List[ComponentSpec] = field(default_factory=list)
     lora: Optional[LoRAConfig] = None
 
+    launcher: LauncherConfig = field(default_factory=LauncherConfig)
     parallel: ParallelConfig = field(default_factory=ParallelConfig)
+    activation_checkpointing: ActivationCheckpointingConfig = field(
+        default_factory=ActivationCheckpointingConfig
+    )
     dataloader: DataLoaderConfig = field(default_factory=DataLoaderConfig)
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
     rollout: RolloutConfig = field(default_factory=RolloutConfig)
@@ -274,7 +379,6 @@ class TrainConfig(BaseConfig):
     grad_accum_steps: int = 1
     epoch_tail_policy: Literal["drop", "flush"] = "drop"
     max_grad_norm: Optional[float] = 1.0
-    gradient_checkpointing_modules: List[Type] = field(default_factory=list)
     compile_mode: Optional[str] = None
     metrics: List[str] = field(default_factory=lambda: ["loss", "lr", "grad_norm"])
     grad_snr_interval: int = 1
@@ -374,25 +478,15 @@ class TrainConfig(BaseConfig):
     @model_validator(mode="after")
     def _validate_pipeline(self):
         p = self.parallel
-        if p.pp_size == 1:
-            if p.pp_split_points or p.pp_checkpoint_counts:
+        stage_ckpt = self.activation_checkpointing.per_stage_layers
+        if p.pp.size == 1:
+            if stage_ckpt:
                 raise ValueError("pipeline layer settings require pp_size > 1")
             return self
-        if (
-            self.strategy not in ("seq", "sft")
-            or p.cp_size != 1
-            or p.tp_size != 1
-            or p.dp_mode == "fsdp"
-        ):
-            raise ValueError(
-                "pipeline training supports SEQ/SFT with none/DDP and CP=TP=1"
-            )
-        if p.pp_split_points and len(p.pp_split_points) != p.pp_size - 1:
-            raise ValueError(
-                "pp_split_points needs one boundary between adjacent stages"
-            )
-        if p.pp_checkpoint_counts and len(p.pp_checkpoint_counts) != p.pp_size:
-            raise ValueError("pp_checkpoint_counts needs one count per pipeline stage")
+        if self.strategy not in ("seq", "sft") or p.cp.size != 1 or p.tp.size != 1:
+            raise ValueError("pipeline training supports SEQ/SFT with CP=TP=1")
+        if stage_ckpt and len(stage_ckpt) != p.pp.size:
+            raise ValueError("per_stage_layers needs one count per pipeline stage")
         if self.compile_mode or "grad_snr" in self.metrics:
             raise ValueError(
                 "pipeline training currently requires eager execution without grad_snr"
@@ -403,9 +497,9 @@ class TrainConfig(BaseConfig):
     def _validate_grad_snr(self):
         p = self.parallel
         if "grad_snr" in self.metrics and (
-            p.cp_size != 1
-            or p.tp_size != 1
-            or p.dp_mode not in ("none", "ddp")
+            p.cp.size != 1
+            or p.tp.size != 1
+            or p.dp.mode not in ("none", "ddp")
             or self.compile_mode is not None
             or self.strategy not in ("seq", "sft", "dpo")
             or self.rollout.mode != "sync"
@@ -432,15 +526,15 @@ class TrainConfig(BaseConfig):
             if not capabilities.async_round:
                 raise ValueError("async_round currently supports online_grpo only")
             if (
-                p.device_type != "cuda"
-                or (p.nprocs == 1 and p.dp_mode != "none")
-                or (p.nprocs > 1 and p.dp_mode != "ddp")
+                self.launcher.device_type != "cuda"
+                or (p.nprocs == 1 and p.dp.mode != "none")
+                or (p.nprocs > 1 and p.dp.mode != "ddp")
             ):
                 raise ValueError(
                     "async_round requires one CUDA learner with dp_mode='none' "
                     "or multiple CUDA learners with dp_mode='ddp'"
                 )
-            if p.tp_size != 1 or p.cp_size != 1:
+            if p.tp.size != 1 or p.cp.size != 1:
                 raise ValueError("async_round does not support TP or CP")
             r.devices = list(resolve_rollout_devices(r.devices, p.nprocs))
             if r.rl_update_epochs != 1:
@@ -460,10 +554,10 @@ class TrainConfig(BaseConfig):
             ):
                 raise ValueError("async_round validation is not supported yet")
         if capabilities.online:
-            if p.nprocs > 1 and p.dp_mode != "ddp":
+            if p.nprocs > 1 and p.dp.mode != "ddp":
                 raise ValueError(
                     f"multi-process online RL strategy {self.strategy!r} requires "
-                    f"dp_mode='ddp', got {p.dp_mode!r}: each rank "
+                    f"dp_mode='ddp', got {p.dp.mode!r}: each rank "
                     f"needs a replicated inference view that can run a different "
                     f"number of rollout forwards without distributed collectives"
                 )

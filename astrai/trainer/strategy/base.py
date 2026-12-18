@@ -26,7 +26,7 @@ class BaseStrategy(ABC):
     """Batch conversion, loss semantics, and algorithm-specific post-update work."""
 
     #: Declared loss reduction (see :class:`astrai.parallel.cp.LossReduction`).
-    #: Token-mean strategies compose with :class:`astrai.parallel.cp.CPStrategy`;
+    #: Token-mean strategies compose with :class:`astrai.parallel.cp.CPState`;
     #: sequence-level strategies do not shard and keep the SEQUENCE default.
     loss_reduction: ClassVar[LossReduction] = LossReduction.SEQUENCE
 

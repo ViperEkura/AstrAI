@@ -64,7 +64,7 @@ class _CEStrategy(BaseStrategy):
 
     @abstractmethod
     def shard_spec(self, batch: Dict[str, Tensor]) -> Tuple[List[Tensor], List[int]]:
-        """Buffers to shard along the sequence dimension for CPStrategy."""
+        """Buffers to shard along the sequence dimension for CPState."""
         raise NotImplementedError
 
     @abstractmethod

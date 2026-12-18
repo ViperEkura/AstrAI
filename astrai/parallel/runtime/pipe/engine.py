@@ -20,6 +20,7 @@ from astrai.parallel.runtime.gradients import (
 )
 from astrai.parallel.runtime.pipe.stage import DecoderStage
 from astrai.parallel.runtime.tp import to_local_tensor
+from astrai.torch_utils import unwrap_model
 
 if TYPE_CHECKING:
     from astrai.parallel.runtime.engine import BaseExecutor
@@ -107,9 +108,10 @@ def build_1f1b_schedule(
 
 def unwrap_stage(model: nn.Module) -> DecoderStage:
     """Return the underlying :class:`DecoderStage` inside DDP/compile wrappers."""
-    inner = getattr(model, "_orig_mod", model)
-    if hasattr(inner, "module") and isinstance(inner.module, DecoderStage):
-        return inner.module
+    inner = unwrap_model(model)
+    wrapped = getattr(inner, "module", None)
+    if isinstance(wrapped, DecoderStage):
+        return wrapped
     return inner  # type: ignore[return-value]
 
 

@@ -14,6 +14,7 @@ from astrai.extension.cross_entropy import linear_cross_entropy
 from astrai.model.components.linear import LinearCrossEntropyHead
 from astrai.model.masking import is_packed, make_cu_seqlens, make_doc_boundary_mask
 from astrai.parallel import LossReduction, TokenLoss
+from astrai.torch_utils import unwrap_model
 from astrai.trainer.strategy.base import BaseStrategy
 from astrai.trainer.strategy.factory import StrategyFactory
 from astrai.trainer.strategy.ops import (
@@ -21,12 +22,6 @@ from astrai.trainer.strategy.ops import (
     LossOutput,
     move_to_device,
 )
-
-
-def _unwrap_model(model):
-    while hasattr(model, "_orig_mod") or hasattr(model, "module"):
-        model = getattr(model, "_orig_mod", None) or model.module
-    return model
 
 
 class _CEStrategy(BaseStrategy):
@@ -136,7 +131,7 @@ class _CEStrategy(BaseStrategy):
                 chunk_size=self.loss_chunk_size,
             )
         else:
-            head = _unwrap_model(self.model)
+            head = unwrap_model(self.model, strip_ddp=True)
             if isinstance(weight, DTensor) and isinstance(
                 head.lm_head, LinearCrossEntropyHead
             ):
@@ -166,7 +161,8 @@ class _CEStrategy(BaseStrategy):
         )
 
     def _supports_varlen(self) -> bool:
-        inner = getattr(_unwrap_model(self.model), "model", _unwrap_model(self.model))
+        unwrapped = unwrap_model(self.model, strip_ddp=True)
+        inner = getattr(unwrapped, "model", unwrapped)
         layer_types = getattr(inner, "layer_types", None)
         return layer_types is not None and "gdn" not in layer_types
 

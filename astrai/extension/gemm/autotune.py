@@ -12,6 +12,7 @@ import torch
 
 from astrai import envs
 from astrai.extension.runtime import is_available
+from astrai.torch_utils import resolve_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +32,7 @@ _WIDTHS_OF = {
 
 def _dtype_of(name: str):
     """The torch dtype for a _WIDTHS_OF key spelling."""
-    return getattr(torch, name.removeprefix("torch."))
+    return resolve_dtype(name)
 
 
 # Runtime autotuner: humming's prepare-time dispatch, AOT form. The run

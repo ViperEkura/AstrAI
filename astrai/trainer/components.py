@@ -30,6 +30,7 @@ from astrai.parallel import (
     strip_compile_prefix,
 )
 from astrai.parallel.launcher import follow_parent
+from astrai.torch_utils import resolve_dtype
 from astrai.trainer.step_plan import ceil_div, global_epoch_steps
 from astrai.trainer.strategy import StrategyFactory
 
@@ -70,7 +71,7 @@ def build_model_component(
     if not isinstance(model, nn.Module):
         raise TypeError(f"Model target {spec.type!r} must return nn.Module")
     if compute_dtype is not None:
-        model = model.to(dtype=getattr(torch, compute_dtype))
+        model = model.to(dtype=resolve_dtype(compute_dtype))
     return model
 
 
@@ -96,8 +97,8 @@ def build_optimizer_component(
         )
         optimizer = target(first_arg, **params)
     policy = precision or PrecisionConfig()
-    master_dtype = getattr(torch, policy.master_dtype)
-    state_dtype = getattr(torch, policy.optimizer_state_dtype)
+    master_dtype = resolve_dtype(policy.master_dtype)
+    state_dtype = resolve_dtype(policy.optimizer_state_dtype)
     parameters = [p for group in optimizer.param_groups for p in group["params"]]
     if (
         not any(isinstance(p, DTensor) for p in parameters)

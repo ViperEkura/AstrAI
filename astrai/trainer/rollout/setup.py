@@ -91,8 +91,8 @@ def _configure_async_round(
         params,
         max_seq_len,
         context.consumed_samples,
-        rank=getattr(context, "rank", 0),
-        world_size=getattr(context, "dp_size", 1),
+        rank=context.rank,
+        world_size=context.dp_size,
     )
     coordinator = AsyncRoundCoordinator(
         config=resolved,
@@ -123,12 +123,12 @@ def configure_rollout(
         return
     if not context.strategy.supports_online():
         raise ValueError(f"Strategy '{cfg.strategy}' does not support online rollout")
-    if model_factory is None and getattr(cfg, "model", None) is not None:
+    if model_factory is None:
         model_factory = partial(
             build_model_component,
             cfg.model,
             cfg.precision.compute_dtype,
-            getattr(context, "model_config", {}),
+            context.model_config,
         )
     validate(context.executor)
 

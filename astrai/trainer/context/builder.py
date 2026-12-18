@@ -30,9 +30,10 @@ from astrai.parallel import (
     strip_compile_prefix,
     validate_parallel_plan,
 )
-from astrai.parallel.runtime.engine import build_step_schedule
+from astrai.parallel.runtime.engine import build_step_schedule, supports_main_grad
 from astrai.parallel.runtime.gradients import MainGradientAccumulator
 from astrai.tokenize import AutoTokenizer
+from astrai.torch_utils import resolve_dtype
 from astrai.trainer.callbacks.metric_util import GradSNRTracker
 from astrai.trainer.components import (
     build_dataloader,
@@ -303,15 +304,7 @@ class TrainContextBuilder:
             model = torch.compile(model, mode=cfg.compile_mode)
 
         optimizer = self._instantiate_optimizer(model)
-        if executor._grad_accumulator is not None and not getattr(
-            optimizer, "supports_main_grad", False
-        ):
-            executor._grad_accumulator.close()
-            executor._grad_accumulator = None
-            raise TypeError(
-                "Main-gradient accumulation requires an optimizer supporting main_grad; "
-                "use PrecisionOptimizer or grad_accum_dtype='model'"
-            )
+        executor.validate_optimizer(optimizer)
         scheduler = self._instantiate_scheduler(optimizer, context.dataset_len)
         context.model, context.optimizer, context.scheduler = (
             model,
@@ -537,9 +530,9 @@ class TrainContextBuilder:
             load_component_extra(checkpoint.extra, "value_model", critic, cfg)
         critic = critic.to(device)
         if cfg.precision.compute_dtype is not None:
-            critic = critic.to(dtype=getattr(torch, cfg.precision.compute_dtype))
+            critic = critic.to(dtype=resolve_dtype(cfg.precision.compute_dtype))
         if cfg.precision.gradient_dtype != "model":
-            gradient_dtype = getattr(torch, cfg.precision.gradient_dtype)
+            gradient_dtype = resolve_dtype(cfg.precision.gradient_dtype)
             if any(
                 p.requires_grad and p.dtype != gradient_dtype
                 for p in critic.parameters()
@@ -563,9 +556,9 @@ class TrainContextBuilder:
             self.runtime.critic_optimizer_fn or self._instantiate_optimizer
         )
         critic_optimizer = optimizer_factory(critic)
-        if any(hasattr(p, "main_grad") for p in critic.parameters()) and not getattr(
-            critic_optimizer, "supports_main_grad", False
-        ):
+        if any(
+            hasattr(p, "main_grad") for p in critic.parameters()
+        ) and not supports_main_grad(critic_optimizer):
             raise TypeError("Critic optimizer must support main_grad")
         if checkpoint is not None:
             load_component_extra(

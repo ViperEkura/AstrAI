@@ -12,13 +12,14 @@ from torch.distributed.device_mesh import init_device_mesh
 
 from astrai.config import ModelConfig
 from astrai.model.autoregressive_lm import AutoRegressiveLM
-from astrai.parallel import NoneExecutor
+from astrai.parallel import NoneExecutor, build_topology
 from astrai.parallel.runtime.engine import Pipeline1F1BSchedule
 from astrai.parallel.runtime.pipe import (
     DecoderStage,
     OpKind,
     PipelineUpdate,
     build_1f1b_schedule,
+    gather_pp_checkpoint,
 )
 from astrai.trainer.strategy import SFTStrategy
 from astrai.trainer.strategy.supervised import SEQStrategy
@@ -272,6 +273,104 @@ def test_pipeline_tied_embeddings_and_moe(tmp_path, tie_word_embeddings, moe):
             tie_word_embeddings,
             moe,
         ),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _worker_gather_pp_checkpoint(rank: int, rdzv: str, backend: str) -> None:
+    if backend == "nccl":
+        torch.cuda.set_device(rank)
+        device = torch.device("cuda", rank)
+        device_type = "cuda"
+    else:
+        device = torch.device("cpu")
+        device_type = "cpu"
+    dist.init_process_group(backend=backend, init_method=rdzv, world_size=2, rank=rank)
+    try:
+        topology = build_topology(pp_size=2, device_type=device_type)
+        orig_new_group = dist.new_group
+
+        def _forbid_new_group(*args, **kwargs):
+            raise AssertionError("gather_pp_checkpoint must reuse topology.pp_group")
+
+        dist.new_group = _forbid_new_group
+        try:
+            weights = {
+                f"layer.{rank}.weight": torch.full(
+                    (2, 2), float(rank + 1), dtype=torch.bfloat16, device=device
+                )
+            }
+            optimizer = SimpleNamespace(
+                state_dict=lambda: {
+                    "state": {
+                        0: {
+                            "step": torch.tensor(3.0, dtype=torch.float32),
+                            "exp_avg": torch.full(
+                                (2, 2),
+                                float(rank + 10),
+                                dtype=torch.float32,
+                                device=device,
+                            ),
+                        }
+                    }
+                }
+            )
+            merged, payload = gather_pp_checkpoint(
+                topology, weights, {}, optimizer=optimizer, pp_boundaries=[0, 1, 2]
+            )
+        finally:
+            dist.new_group = orig_new_group
+
+        if rank == 0:
+            assert merged is not None
+            assert set(merged.keys()) == {"layer.0.weight", "layer.1.weight"}
+            for idx in (0, 1):
+                t = merged[f"layer.{idx}.weight"]
+                assert t.device.type == "cpu"
+                assert torch.equal(
+                    t, torch.full((2, 2), float(idx + 1), dtype=torch.bfloat16)
+                )
+            stages = payload["optimizer"]["pipeline_stages"]
+            assert len(stages) == 2
+            assert payload["optimizer"]["boundaries"] == [0, 1, 2]
+            for idx in (0, 1):
+                assert stages[idx]["state"][0]["step"].device.type == "cpu"
+                assert stages[idx]["state"][0]["step"].item() == 3.0
+                avg = stages[idx]["state"][0]["exp_avg"]
+                assert avg.device.type == "cpu"
+                assert torch.equal(
+                    avg, torch.full((2, 2), float(idx + 10), dtype=torch.float32)
+                )
+        else:
+            assert merged is None
+    finally:
+        dist.destroy_process_group()
+
+
+def test_gather_pp_checkpoint_reuses_pp_group_gloo(tmp_path):
+    mp.spawn(
+        _worker_gather_pp_checkpoint,
+        args=((tmp_path / "rdzv_ckpt_gloo").as_uri(), "gloo"),
+        nprocs=2,
+        join=True,
+    )
+
+
+@pytest.mark.distributed
+@pytest.mark.cuda
+@pytest.mark.skipif(
+    not (
+        torch.cuda.is_available()
+        and dist.is_nccl_available()
+        and torch.cuda.device_count() >= 2
+    ),
+    reason="requires >= 2 CUDA GPUs with NCCL",
+)
+def test_gather_pp_checkpoint_reuses_pp_group_nccl(tmp_path):
+    mp.spawn(
+        _worker_gather_pp_checkpoint,
+        args=((tmp_path / "rdzv_ckpt_nccl").as_uri(), "nccl"),
         nprocs=2,
         join=True,
     )

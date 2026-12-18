@@ -219,23 +219,19 @@ class DecoderStage(nn.Module):
         return out
 
 
-_PP_WRITER_GROUPS: Dict[Tuple[int, ...], Any] = {}
-
-
-def _get_pp_writer_group(topology: ParallelTopology):
+def _pp_writer_group(topology: ParallelTopology):
     is_writer = (
         topology.dp_rank == 0 and topology.cp_rank == 0 and topology.tp_rank == 0
     )
-    if not is_writer or topology.pp_group is None:
+    if not is_writer:
         return None
-    ranks = tuple(dist.get_process_group_ranks(topology.pp_group))
-    group = _PP_WRITER_GROUPS.get(ranks)
-    if group is None:
-        group = dist.new_group(
-            list(ranks), backend="gloo", use_local_synchronization=True
-        )
-        _PP_WRITER_GROUPS[ranks] = group
-    return group
+    return topology.pp_group
+
+
+def _staging_device(group: dist.ProcessGroup) -> torch.device:
+    if dist.get_backend(group) == "nccl":
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
 
 
 def gather_pp_checkpoint(
@@ -247,15 +243,16 @@ def gather_pp_checkpoint(
     pp_boundaries: Optional[List[int]] = None,
 ) -> Tuple[Any, Dict[str, Any]]:
     """Gather per-stage weights and optimizer states onto pp_rank == 0."""
-    writers = _get_pp_writer_group(topology)
+    writers = _pp_writer_group(topology)
     if writers is None:
         return None, {}
+    staging_device = _staging_device(writers)
     merged: Dict[str, Any] = {}
     training: Dict[str, Any] = {}
     stages: List[Any] = []
     local = (weights, extras.get("training_model", {}), optimizer.state_dict())
     for source in range(topology.pp_size):
-        part = gather_tensor_tree(local, source, torch.device("cpu"), writers)
+        part = gather_tensor_tree(local, source, staging_device, writers)
         if topology.pp_rank == 0:
             merged.update(part[0])
             training.update(part[1])

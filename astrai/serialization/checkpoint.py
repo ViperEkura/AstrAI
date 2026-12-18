@@ -16,6 +16,8 @@ import safetensors.torch as st
 import torch
 import torch.distributed as dist
 
+from astrai.torch_utils import resolve_dtype
+
 logger = logging.getLogger(__name__)
 
 
@@ -260,7 +262,7 @@ def _load_weight_file(path: Union[str, Path], broadcast: bool = False) -> Dict:
     specs = specs_list[0]
 
     for key, shape, dtype_name in specs:
-        dtype = getattr(torch, dtype_name)
+        dtype = resolve_dtype(dtype_name)
         if rank != 0:
             tensor = torch.empty(shape, dtype=dtype, device="cpu")
         else:

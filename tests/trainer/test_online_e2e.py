@@ -292,6 +292,7 @@ def test_async_round_rejects_moe_before_starting_workers(online_env):
         strategy=SimpleNamespace(supports_online=lambda: True),
         executor=SimpleNamespace(model_for_inference=lambda _model: inference_model),
         model=model,
+        model_config={},
         checkpoint=None,
         optimizer_step=0,
     )

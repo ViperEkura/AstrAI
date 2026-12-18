@@ -10,6 +10,7 @@ import torch
 from astrai.config.inference_config import load_generation_config
 from astrai.parallel.launcher import die_with_parent
 from astrai.tokenize import AutoTokenizer
+from astrai.torch_utils import resolve_dtype
 from astrai.trainer.backend import ReplicaBackend
 from astrai.trainer.rollout.generator import RolloutGenerator
 from astrai.trainer.rollout.nccl_transport import NCCLWeightChannel
@@ -66,9 +67,7 @@ def run_rollout_worker(conn, spec: RolloutWorkerSpec):
     device = spec.device
     try:
         torch.cuda.set_device(device)
-        model = spec.model_fn().to(
-            device=device, dtype=getattr(torch, spec.model_dtype)
-        )
+        model = spec.model_fn().to(device=device, dtype=resolve_dtype(spec.model_dtype))
         model.requires_grad_(False)
         model.eval()
         channel = NCCLWeightChannel(

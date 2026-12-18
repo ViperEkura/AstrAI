@@ -4,7 +4,17 @@ import contextlib
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Protocol, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+    runtime_checkable,
+)
 
 import torch
 import torch.distributed as dist
@@ -24,10 +34,41 @@ from astrai.parallel.runtime.gradients import (
 )
 from astrai.parallel.runtime.pipe.engine import PipelineUpdate
 from astrai.parallel.runtime.pipe.stage import gather_pp_checkpoint
+from astrai.torch_utils import resolve_dtype, unwrap_model
 
 logger = logging.getLogger(__name__)
 
 _COMPILE_PREFIX = "_orig_mod."
+
+
+@runtime_checkable
+class MainGradOptimizer(Protocol):
+    """Optimizer that consumes ``param.main_grad`` buffers during ``step()``."""
+
+    supports_main_grad: bool
+
+
+@runtime_checkable
+class CheckpointContextOptimizer(Protocol):
+    """Optimizer requiring a context manager around checkpoint state export."""
+
+    def checkpoint_context(self) -> contextlib.AbstractContextManager[Any]: ...
+
+
+@runtime_checkable
+class MasterWeightOptimizer(Protocol):
+    """Optimizer exposing master weights keyed by parameter name."""
+
+    def master_state_dict(
+        self, named_parameters: Iterable[Tuple[str, nn.Parameter]]
+    ) -> Dict[str, torch.Tensor]: ...
+
+
+def supports_main_grad(optimizer: Any) -> bool:
+    """Return whether *optimizer* explicitly opts into ``main_grad`` accumulation."""
+    return isinstance(optimizer, MainGradOptimizer) and bool(
+        optimizer.supports_main_grad
+    )
 
 
 def strip_compile_prefix(
@@ -157,18 +198,20 @@ class BaseExecutor:
         scheduler = None
         if optimizer_fn is not None:
             optimizer = optimizer_fn(model)
-            if self._grad_accumulator is not None and not getattr(
-                optimizer, "supports_main_grad", False
-            ):
-                self._grad_accumulator.close()
-                self._grad_accumulator = None
-                raise TypeError(
-                    "Main-gradient accumulation requires an optimizer supporting main_grad; "
-                    "use PrecisionOptimizer or grad_accum_dtype='model'"
-                )
+            self.validate_optimizer(optimizer)
             if scheduler_fn is not None:
                 scheduler = scheduler_fn(optimizer)
         return model, optimizer, scheduler
+
+    def validate_optimizer(self, optimizer: Optimizer) -> None:
+        """Verify *optimizer* matches this executor's main-gradient accumulator."""
+        if self._grad_accumulator is not None and not supports_main_grad(optimizer):
+            self._grad_accumulator.close()
+            self._grad_accumulator = None
+            raise TypeError(
+                "Main-gradient accumulation requires an optimizer supporting main_grad; "
+                "use PrecisionOptimizer or grad_accum_dtype='model'"
+            )
 
     def configure_execution(
         self,
@@ -224,7 +267,7 @@ class BaseExecutor:
 
     def _uses_main_gradients(self, model: nn.Module) -> bool:
         return self.grad_accum_dtype != "model" and any(
-            p.requires_grad and p.dtype != getattr(torch, self.grad_accum_dtype)
+            p.requires_grad and p.dtype != resolve_dtype(self.grad_accum_dtype)
             for p in model.parameters()
         )
 
@@ -234,7 +277,7 @@ class BaseExecutor:
                 model,
                 lambda: self.sync_gradients,
                 bucket_cap_mb,
-                dtype=getattr(torch, self.grad_accum_dtype),
+                dtype=resolve_dtype(self.grad_accum_dtype),
             )
 
     def rollout_capabilities(self) -> RolloutCapabilities:
@@ -292,27 +335,25 @@ class BaseExecutor:
             dist.barrier(group=self.checkpoint_group)
         with contextlib.ExitStack() as stack:
             for component in dict.fromkeys((optimizer, *extra_optimizers)):
-                optimizer_context = getattr(component, "checkpoint_context", None)
-                if optimizer_context is not None:
-                    stack.enter_context(optimizer_context())
+                if isinstance(component, CheckpointContextOptimizer):
+                    stack.enter_context(component.checkpoint_context())
             # Compile wraps the parallel module; gather its original public keys.
-            model = getattr(model, "_orig_mod", model)
+            model = unwrap_model(model)
             state_dict = self._gather_state_dict(model)
             weight_extras = {}
             if state_dict is not None and export_dtype is not None:
                 masters = {}
-                master_state_dict = getattr(optimizer, "master_state_dict", None)
-                if master_state_dict is not None:
+                if isinstance(optimizer, MasterWeightOptimizer):
                     module = self.model_for_inference(model)
                     named_parameters = strip_compile_prefix(
                         dict(module.named_parameters(remove_duplicate=False))
                     )
-                    masters = master_state_dict(named_parameters.items())
+                    masters = optimizer.master_state_dict(named_parameters.items())
                 weight_extras["training_model"] = {
                     name: value.detach().to(device="cpu", copy=True)
                     for name, value in state_dict.items()
                 }
-                target = getattr(torch, export_dtype)
+                target = resolve_dtype(export_dtype)
                 exported = {}
                 for name, value in state_dict.items():
                     source = masters.get(name, value)

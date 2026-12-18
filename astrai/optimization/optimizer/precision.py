@@ -18,6 +18,7 @@ from astrai.optimization.optimizer.offload import (
 )
 from astrai.parallel.comm import gather_tensor_tree
 from astrai.parallel.runtime.gradients import parameter_gradient
+from astrai.torch_utils import resolve_dtype
 
 
 def _parameter_owners(optimizers, world_size, master_dtype, state_dtype):
@@ -582,7 +583,7 @@ class PrecisionOptimizer(Optimizer):
         if saved_dtype not in ("float32", "bfloat16"):
             raise ValueError("Checkpoint master precision is unsupported")
         if len(saved) != len(self._all_model_params) or any(
-            value.dtype != getattr(torch, saved_dtype) or value.shape != model.shape
+            value.dtype != resolve_dtype(saved_dtype) or value.shape != model.shape
             for value, model in zip(saved, self._all_model_params)
         ):
             raise ValueError("Checkpoint master weights do not match the model")

@@ -5,17 +5,11 @@ import torch
 from torch import nn
 
 from astrai.config.model_config import ModelConfig
-from astrai.inference.cache import BlockPool
-from astrai.inference.cache.workspace import InferenceWorkspace
-from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.request import Request
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.trainer.callbacks.metric_util import collect_moe_diagnostics
-from astrai.trainer.strategy import (
-    SEQStrategy,
-    SFTStrategy,
-)
-from tests.support.cache import bind_cache
+from astrai.trainer.strategy import SEQStrategy, SFTStrategy
+from tests.support.cache import bind_cache, make_cache_and_workspace
 from tests.support.models import TINY_CONFIG
 
 
@@ -60,23 +54,7 @@ def test_model_forward_contract_uses_dense_training_and_packed_inference():
     dense = model(torch.tensor([[1, 2, 3]]))
     assert dense["logits"].shape == (1, 3, config.backbone.vocab_size)
 
-    pool = BlockPool(
-        n_layers=config.backbone.num_hidden_layers,
-        n_kv_heads=config.backbone.attention.num_kv_heads,
-        head_dim=config.backbone.hidden_size // config.backbone.attention.num_heads,
-        max_batch_size=1,
-        max_seq_len=config.backbone.max_position_embeddings,
-        device="cpu",
-        dtype=torch.float32,
-    )
-    cache = CacheManager(pool)
-    workspace = InferenceWorkspace(
-        1,
-        config.backbone.attention.num_heads,
-        config.backbone.hidden_size // config.backbone.attention.num_heads,
-        torch.device("cpu"),
-        torch.float32,
-    )
+    pool, cache, workspace = make_cache_and_workspace(config, max_batch_size=1)
     req_t = Request("t", [1, 2, 3])
     assert cache.alloc([req_t])[0]
     packed = model(
@@ -102,23 +80,7 @@ def test_cached_prefill_key_mask_matches_dense_attention():
     ids = torch.tensor([[1, 2, 3, 4]])
     key_mask = torch.tensor([[True, False, True, True]])
 
-    pool = BlockPool(
-        n_layers=config.backbone.num_hidden_layers,
-        n_kv_heads=config.backbone.attention.num_kv_heads,
-        head_dim=config.backbone.hidden_size // config.backbone.attention.num_heads,
-        max_batch_size=1,
-        max_seq_len=config.backbone.max_position_embeddings,
-        device="cpu",
-        dtype=torch.float32,
-    )
-    cache = CacheManager(pool)
-    workspace = InferenceWorkspace(
-        1,
-        config.backbone.attention.num_heads,
-        config.backbone.hidden_size // config.backbone.attention.num_heads,
-        torch.device("cpu"),
-        torch.float32,
-    )
+    pool, cache, workspace = make_cache_and_workspace(config, max_batch_size=1)
     req_t = Request("t", [1, 2, 3, 4])
     assert cache.alloc([req_t])[0]
 
@@ -147,23 +109,7 @@ def test_forward_logits_positions_projects_only_requested_rows():
     prompts = [[1, 2, 3], [4, 5]]
     last_rows = torch.tensor([len(prompts[0]) - 1, len(prompts) - 1 + len(prompts[1])])
 
-    pool = BlockPool(
-        n_layers=config.backbone.num_hidden_layers,
-        n_kv_heads=config.backbone.attention.num_kv_heads,
-        head_dim=config.backbone.hidden_size // config.backbone.attention.num_heads,
-        max_batch_size=2,
-        max_seq_len=config.backbone.max_position_embeddings,
-        device="cpu",
-        dtype=torch.float32,
-    )
-    cache = CacheManager(pool)
-    workspace = InferenceWorkspace(
-        2,
-        config.backbone.attention.num_heads,
-        config.backbone.hidden_size // config.backbone.attention.num_heads,
-        torch.device("cpu"),
-        torch.float32,
-    )
+    pool, cache, workspace = make_cache_and_workspace(config, max_batch_size=2)
     for tid, ids in zip(("t1", "t2"), prompts):
         requests_by_id[tid] = Request(tid, ids)
         assert cache.alloc([requests_by_id[tid]])[0]
@@ -245,11 +191,7 @@ def test_seq_no_aux_loss_for_mlp_model(cpu_device):
     mlp_model = AutoRegressiveLM(mlp_config).to(cpu_device)
     mlp_model.train()
 
-    strategy = SEQStrategy(
-        mlp_model,
-        cpu_device,
-        moe_aux_loss_coef=0.01,
-    )
+    strategy = SEQStrategy(mlp_model, cpu_device, moe_aux_loss_coef=0.01)
     output = strategy.compute_loss_output(_make_batch(config))
     metrics = output["metrics"]
 

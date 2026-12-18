@@ -4,29 +4,11 @@ import torch
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.trainer.strategy import GRPOStrategy
 from tests.support.models import make_frozen, make_model
-from tests.support.rollout import FakeExecutor
-
-
-def _make_batch(
-    batch_size=2, group_size=4, prompt_len=8, response_len=12, device="cpu"
-):
-    """Construct a GRPO batch with deterministic shapes.
-
-    Returns dict with prompts [B, P], responses [B, G, R], masks [B, G, R],
-    rewards [B, G].
-    """
-    prompts = torch.randint(0, 200, (batch_size, prompt_len), device=device)
-    responses = torch.randint(
-        0, 200, (batch_size, group_size, response_len), device=device
-    )
-    masks = torch.ones(batch_size, group_size, response_len, device=device)
-    rewards = torch.randn(batch_size, group_size, device=device)
-    return {
-        "prompts": prompts,
-        "responses": responses,
-        "masks": masks,
-        "rewards": rewards,
-    }
+from tests.support.rollout import (
+    FakeExecutor,
+    assert_rejects_invalid_behavior_logprobs,
+)
+from tests.support.rollout import make_rollout_batch as _make_batch
 
 
 @pytest.fixture
@@ -95,16 +77,9 @@ def test_grpo_requires_behavior_source(grpo_strategy):
 @pytest.mark.parametrize("invalid", ["shape", "nonfinite"])
 def test_grpo_rejects_invalid_behavior_logprobs(grpo_strategy, invalid):
     strategy, device = grpo_strategy
-    batch = _make_batch(device=device)
-    if invalid == "shape":
-        batch["logprobs_old"] = torch.zeros(1, device=device)
-        match = "shape must match responses"
-    else:
-        batch["logprobs_old"] = torch.zeros_like(batch["responses"], dtype=torch.float)
-        batch["logprobs_old"][0, 0, 0] = float("nan")
-        match = "only finite values"
-    with pytest.raises(ValueError, match=match):
-        strategy.compute_loss(batch)
+    assert_rejects_invalid_behavior_logprobs(
+        strategy, _make_batch(device=device), device, invalid
+    )
 
 
 def test_grpo_dapo_clip_higher_changes_positive_advantage_bound(
@@ -124,13 +99,7 @@ def test_grpo_dapo_clip_higher_changes_positive_advantage_bound(
 
     def policy_loss(clip_eps_high):
         strategy.clip_eps_high = clip_eps_high
-        outputs = iter(
-            [
-                policy_logprobs,
-                zeros,
-                policy_logprobs,
-            ]
-        )
+        outputs = iter([policy_logprobs, zeros, policy_logprobs])
 
         def fake_rollout_logprobs(*_args, **_kwargs):
             return {
@@ -140,8 +109,7 @@ def test_grpo_dapo_clip_higher_changes_positive_advantage_bound(
             }
 
         monkeypatch.setattr(
-            "astrai.trainer.strategy.grpo.rollout_token_logprobs",
-            fake_rollout_logprobs,
+            "astrai.trainer.strategy.grpo.rollout_token_logprobs", fake_rollout_logprobs
         )
         metrics = strategy.compute_loss_output(batch)["metrics"]
         return metrics["policy_loss"], metrics
@@ -162,31 +130,46 @@ def test_grpo_dapo_clip_higher_changes_positive_advantage_bound(
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
-        ({"clip_eps_low": 1.0}, "clip_eps_low"),
-        ({"clip_eps_high": float("nan")}, "clip_eps_high"),
+        ({"clip_eps": 0.2, "clip_eps_low": 1.0}, "clip_eps_low"),
+        ({"clip_eps": 0.2, "clip_eps_high": float("nan")}, "clip_eps_high"),
         (
-            {"clip_eps_low": 0.3, "clip_eps_high": 0.2},
+            {"clip_eps": 0.2, "clip_eps_low": 0.3, "clip_eps_high": 0.2},
             "greater than or equal",
         ),
+        ({"loss_aggregation": "batch"}, "loss_aggregation"),
+        ({"overlong_buffer_len": 4}, "requires overlong_max_len"),
+        (
+            {"overlong_max_len": 8, "overlong_buffer_len": 9},
+            "no greater than overlong_max_len",
+        ),
+        (
+            {
+                "overlong_max_len": 8,
+                "overlong_buffer_len": 2,
+                "overlong_penalty_scale": -0.1,
+            },
+            "overlong_penalty_scale",
+        ),
+        ({"loss_aggregation": "dr_grpo"}, "loss_norm_tokens"),
+        ({"loss_aggregation": "dr_grpo", "loss_norm_tokens": 0}, "loss_norm_tokens"),
+        ({"policy_loss_type": "unknown"}, "policy_loss_type"),
+        ({"norm_adv_by_std": "yes"}, "norm_adv_by_std"),
     ],
 )
-def test_grpo_rejects_invalid_asymmetric_clip(grpo_strategy, kwargs, match):
+def test_grpo_rejects_invalid_options(grpo_strategy, kwargs, match):
     strategy, device = grpo_strategy
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises((TypeError, ValueError), match=match):
         GRPOStrategy(
             model=strategy.model,
             device=device,
             old_model=strategy.old_model,
             ref_model=strategy.ref_model,
-            clip_eps=0.2,
             executor=FakeExecutor(),
             **kwargs,
         )
 
 
-def test_grpo_token_and_sequence_aggregation_weight_lengths_differently(
-    grpo_strategy,
-):
+def test_grpo_token_and_sequence_aggregation_weight_lengths_differently(grpo_strategy):
     strategy, device = grpo_strategy
     losses = torch.tensor([[[1.0, 1.0, 0.0, 0.0], [3.0, 3.0, 3.0, 3.0]]], device=device)
     masks = torch.tensor([[[1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]]], device=device)
@@ -219,38 +202,6 @@ def test_grpo_dapo_soft_overlong_reward_shaping(grpo_strategy):
     torch.testing.assert_close(
         shaped, torch.tensor([[0.0, 0.0, -0.25, -0.5]], device=device)
     )
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "match"),
-    [
-        ({"loss_aggregation": "batch"}, "loss_aggregation"),
-        ({"overlong_buffer_len": 4}, "requires overlong_max_len"),
-        (
-            {"overlong_max_len": 8, "overlong_buffer_len": 9},
-            "no greater than overlong_max_len",
-        ),
-        (
-            {
-                "overlong_max_len": 8,
-                "overlong_buffer_len": 2,
-                "overlong_penalty_scale": -0.1,
-            },
-            "overlong_penalty_scale",
-        ),
-    ],
-)
-def test_grpo_rejects_invalid_dapo_objective_options(grpo_strategy, kwargs, match):
-    strategy, device = grpo_strategy
-    with pytest.raises((TypeError, ValueError), match=match):
-        GRPOStrategy(
-            model=strategy.model,
-            device=device,
-            old_model=strategy.old_model,
-            ref_model=strategy.ref_model,
-            executor=FakeExecutor(),
-            **kwargs,
-        )
 
 
 def test_grpo_prompt_tokens_masked(grpo_strategy):
@@ -352,25 +303,3 @@ def test_grpo_gspo_and_cispo_objectives(grpo_strategy):
             if p.grad is not None
         )
         assert grad_norm > 0.0
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "match"),
-    [
-        ({"loss_aggregation": "dr_grpo"}, "loss_norm_tokens"),
-        ({"loss_aggregation": "dr_grpo", "loss_norm_tokens": 0}, "loss_norm_tokens"),
-        ({"policy_loss_type": "unknown"}, "policy_loss_type"),
-        ({"norm_adv_by_std": "yes"}, "norm_adv_by_std"),
-    ],
-)
-def test_grpo_rejects_invalid_stability_options(grpo_strategy, kwargs, match):
-    strategy, device = grpo_strategy
-    with pytest.raises((TypeError, ValueError), match=match):
-        GRPOStrategy(
-            model=strategy.model,
-            device=device,
-            old_model=strategy.old_model,
-            ref_model=strategy.ref_model,
-            executor=FakeExecutor(),
-            **kwargs,
-        )

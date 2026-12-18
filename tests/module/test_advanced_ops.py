@@ -288,14 +288,13 @@ def test_mla_conversion_maps_the_low_rank_query_path():
     assert torch.equal(query[:, nope:], reference[:, nope:][:, perm])
 
 
-def _gdn_inputs(batch=1, seq=7, heads=2, key_dim=3, value_dim=2):
-    torch.manual_seed(23)
-    q = torch.randn(batch, seq, heads, key_dim)
-    k = torch.randn(batch, seq, heads, key_dim)
-    v = torch.randn(batch, seq, heads, value_dim)
-    g = -torch.rand(batch, seq, heads)
-    beta = torch.rand(batch, seq, heads)
-    return q, k, v, g, beta
+from functools import partial
+
+from tests.support.models import make_gdn_inputs
+
+_gdn_inputs = partial(
+    make_gdn_inputs, batch=1, seq=7, heads=2, key_dim=3, value_dim=2, seed=23
+)
 
 
 def test_chunked_rule_matches_the_per_token_definition():
@@ -600,10 +599,7 @@ def test_mrope_and_vision_rotary_survive_bfloat16():
 
 def test_dynamic_ntk_rope_reverts_after_long_sequence():
     rope = RotaryEmbedding(
-        dim=8,
-        max_len=16,
-        base=10000.0,
-        rope_scaling={"type": "dynamic", "factor": 2.0},
+        dim=8, max_len=16, base=10000.0, rope_scaling={"type": "dynamic", "factor": 2.0}
     )
     short = torch.empty(1, 8, 8)
     long = torch.empty(1, 32, 8)
@@ -637,11 +633,7 @@ def test_mla_cached_prefill_honors_attn_mask_with_past_tokens():
         qk_rope_head_dim=attn.qk_rope_head_dim,
     )
     storage = LatentStorage(
-        size=16,
-        spec=spec,
-        page_size=4,
-        device=torch.device("cpu"),
-        dtype=torch.float32,
+        size=16, spec=spec, page_size=4, device=torch.device("cpu"), dtype=torch.float32
     )
     page_table = torch.tensor([[0, 1]], dtype=torch.int32)
     cache_prefix = PrefillKVCache(

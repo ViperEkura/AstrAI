@@ -1,10 +1,9 @@
 import pytest
 import torch
 
-from astrai.inference.cache import (
-    BlockPool,
-)
+from astrai.inference.cache import BlockPool
 from astrai.inference.cache.workspace import InferenceWorkspace
+from astrai.inference.core.cache_manager import CacheManager
 
 
 def make_cache_workspace(pool: BlockPool) -> InferenceWorkspace:
@@ -122,3 +121,58 @@ def bind_cache(
             for r, end in zip(requests, lengths if seq_ends is None else seq_ends)
         ]
     return workspace.bind(manager.pool, entries)
+
+
+def make_pool_for_layout(
+    layout,
+    *,
+    max_batch_size: int = 4,
+    max_seq_len: int = 32,
+    device=None,
+    dtype=torch.float32,
+    page_size: int = 4,
+    n_tokens: int = 64,
+):
+    """Build a BlockPool from a CacheLayout returned by cache_layout_from_config."""
+    return BlockPool(
+        n_layers=layout.n_kv_layers,
+        n_kv_heads=layout.n_kv_heads,
+        head_dim=layout.head_dim,
+        max_batch_size=max_batch_size,
+        max_seq_len=max_seq_len,
+        device=torch.device("cpu") if device is None else device,
+        dtype=dtype,
+        page_size=page_size,
+        n_tokens=n_tokens,
+        kv_layer_indices=layout.kv_layer_indices,
+        latent_spec=layout.latent_spec,
+        latent_layer_indices=layout.latent_layer_indices,
+        recurrent_spec=layout.recurrent_spec,
+        recurrent_layer_indices=layout.recurrent_layer_indices,
+    )
+
+
+def make_cache_and_workspace(
+    config,
+    max_batch_size: int = 1,
+    *,
+    device=None,
+    dtype=torch.float32,
+):
+    """Build contiguous (pool, CacheManager, InferenceWorkspace) for a ModelConfig."""
+    dev = torch.device("cpu") if device is None else torch.device(device)
+    bb = config.backbone
+    head_dim = bb.hidden_size // bb.attention.num_heads
+    pool = BlockPool(
+        n_layers=bb.num_hidden_layers,
+        n_kv_heads=bb.attention.num_kv_heads,
+        head_dim=head_dim,
+        max_batch_size=max_batch_size,
+        max_seq_len=bb.max_position_embeddings,
+        device=dev,
+        dtype=dtype,
+    )
+    workspace = InferenceWorkspace(
+        max_batch_size, bb.attention.num_heads, head_dim, dev, dtype
+    )
+    return pool, CacheManager(pool), workspace

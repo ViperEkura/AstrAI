@@ -219,10 +219,7 @@ def test_tool_template_json_preserves_unicode_and_html(tmp_path):
     tools = [
         {"type": "function", "function": {"name": "天气", "description": "<a>&天气"}}
     ]
-    expected = (
-        '[{"type": "function", "function": {"name": "天气", '
-        '"description": "<a>&天气"}}]查天气'
-    )
+    expected = '[{"type": "function", "function": {"name": "天气", "description": "<a>&天气"}}]查天气'
     assert actual.apply_chat_template(messages, tokenize=False, tools=tools) == expected
 
 

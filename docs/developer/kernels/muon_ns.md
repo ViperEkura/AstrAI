@@ -62,7 +62,7 @@ with `MuonAdamW(..., use_ns_kernels=True)` or `muon_ns_kernels=True`.
 ## Verification & Benchmarks
 
 ```bash
-pytest -q tests/extension/test_muon_ns.py tests/extension/test_symmetric.py tests/extension/test_families.py
-python csrc/bench/benchmark_muon_ns.py --rows 1536 --cols 6912 --mode eager
-python csrc/bench/benchmark_muon_ns.py --model <model-directory> --scope step --dtype bf16
+pytest -q tests/kernels/test_muon_ns.py tests/extension/test_extension_contracts.py tests/extension/test_backend.py
+python csrc/benchmark/benchmark_muon_ns.py --rows 1536 --cols 6912 --mode eager
+python csrc/benchmark/benchmark_muon_ns.py --model <model-directory> --scope step --dtype bf16
 ```

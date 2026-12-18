@@ -22,22 +22,18 @@ _INSTRUCTION_SECTIONS = [
 
 def _make_chat_config():
     return make_pipeline_config(
-        _CHAT_SECTIONS,
-        mask={"system": "mask", "user": "mask", "assistant": "train"},
+        _CHAT_SECTIONS, mask={"system": "mask", "user": "mask", "assistant": "train"}
     )
 
 
 def _make_instruction_config():
     return make_pipeline_config(
-        _INSTRUCTION_SECTIONS,
-        mask={"prompt": "mask", "response": "train"},
+        _INSTRUCTION_SECTIONS, mask={"prompt": "mask", "response": "train"}
     )
 
 
 def test_chat_mask_only_assistant(chat_tokenizer, builder):
-    config = PipelineConfig(
-        input=InputConfig(sections=_CHAT_SECTIONS), mask={"assistant": "train"}
-    )
+    config = make_pipeline_config(_CHAT_SECTIONS, mask={"assistant": "train"})
     messages = [
         {"role": "user", "content": "What is 2+2?"},
         {"role": "assistant", "content": "4"},
@@ -92,8 +88,8 @@ def test_chat_batch_matches_single(chat_tokenizer, builder):
 def test_chat_uniform_masking(
     mask_rules, mask_default, expect_nonzero, chat_tokenizer, builder
 ):
-    config = PipelineConfig(
-        input=InputConfig(sections=_CHAT_SECTIONS),
+    config = make_pipeline_config(
+        _CHAT_SECTIONS,
         mask=mask_rules,
         mask_default=mask_default,
         preprocessing=ProcessingConfig(max_seq_len=2048),
@@ -119,8 +115,8 @@ def test_chat_empty_messages(chat_tokenizer, builder):
 
 
 def test_chat_truncation(chat_tokenizer, builder):
-    config = PipelineConfig(
-        input=InputConfig(sections=_CHAT_SECTIONS),
+    config = make_pipeline_config(
+        _CHAT_SECTIONS,
         mask={"assistant": "train"},
         mask_default="mask",
         preprocessing=ProcessingConfig(max_seq_len=10),
@@ -197,17 +193,15 @@ def test_text_empty(test_tokenizer, builder):
 
 
 def test_text_too_short(test_tokenizer, builder):
-    config = PipelineConfig(
-        input=InputConfig(sections=TEXT_SECTIONS),
-        preprocessing=ProcessingConfig(min_chars=100),
+    config = make_pipeline_config(
+        TEXT_SECTIONS, preprocessing=ProcessingConfig(min_chars=100)
     )
     assert builder.build({"text": "short"}, config, test_tokenizer) is None
 
 
 def test_text_truncation(test_tokenizer, builder):
-    config = PipelineConfig(
-        input=InputConfig(sections=TEXT_SECTIONS),
-        preprocessing=ProcessingConfig(max_seq_len=3, min_chars=1),
+    config = make_pipeline_config(
+        TEXT_SECTIONS, preprocessing=ProcessingConfig(max_seq_len=3, min_chars=1)
     )
     item = {"text": "This is a very long text that should be truncated"}
     result = builder.build(item, config, test_tokenizer)
@@ -306,16 +300,8 @@ def test_accumulate_record_pairs_multi_output_masks():
 
     bucket = {}
     rec0 = {"chosen": [1, 2, 3], "rejected": [4, 5, 6, 7, 8]}
-    rec1 = {
-        "chosen": [9, 10],
-        "chosen_mask": [0, 1],
-        "rejected": [11, 12, 13, 14],
-    }
-    rec2 = {
-        "chosen": [15, 16, 17, 18],
-        "rejected": [19, 20],
-        "rejected_mask": [0, 1],
-    }
+    rec1 = {"chosen": [9, 10], "chosen_mask": [0, 1], "rejected": [11, 12, 13, 14]}
+    rec2 = {"chosen": [15, 16, 17, 18], "rejected": [19, 20], "rejected_mask": [0, 1]}
     for rec in (rec0, rec1, rec2):
         accumulate_record(bucket, rec, primary_ids(rec))
 

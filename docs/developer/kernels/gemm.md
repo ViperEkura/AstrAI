@@ -119,9 +119,9 @@ The replay script keeps `geom_cta`, `geom_barrier`, `ncu_spill` and the
 not NCU timings. Only geom_cta and model_exact have C++ counterparts:
 
 ```bash
-python csrc/bench/model_capture.py results.json --staging cpasync
-python csrc/bench/model_capture.py results.json --rule geom_cta --check
-python csrc/bench/model_capture.py results.json --rule model_exact --check
+python csrc/benchmark/model_capture.py results.json --staging cpasync
+python csrc/benchmark/model_capture.py results.json --rule geom_cta --check
+python csrc/benchmark/model_capture.py results.json --rule model_exact --check
 ```
 
 ## Source layout
@@ -455,7 +455,7 @@ stays compiled); `set_staging(tma=False)` forces the fallback.
 (thinner operand pairs leave more smem headroom under the budget). A row
 names its ring depth directly and is smem-gated like any row; candidates
 are measured as one-row tables (`set_table`, see
-`csrc/bench/tune_plan_table.py sweep`).
+`csrc/benchmark/tune_plan_table.py sweep`).
 
 **MMA cells and dtype promotion.** The same mainloop serves every dtype
 pairing through one promotion rule (`gemm_mma_traits`): the mma runs on the
@@ -638,7 +638,7 @@ Unspecified configuration fields stay unchanged. Raw binding names such as
 **Autotuning.** `kernel.gemm.enable()` enables candidate timing on caller
 tensors and persists winning rows under
 `~/.astrai/cache/gemm_plans/<device-sig>.rows`; an override row suppresses
-tuning. Offline `csrc/bench/tune_plan_table.py run` uses interleaved sweeps,
+tuning. Offline `csrc/benchmark/tune_plan_table.py run` uses interleaved sweeps,
 a holdout gate (reject ≥2% per-shape regression), and row-band merging
 (`--min-gain` defaults to 1%). The sweep covers fused-linear NT layout;
 other layouts need separate validation. Generated K/batch conflicts at the

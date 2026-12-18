@@ -308,7 +308,7 @@ The families are named `attention`, `gdn`, `mla`, `rotary`, `swiglu`, `syrk` and
 `symm` (with sub-ops such as `gdn_chunk`/`gdn_step` and `mla_attention`/`mla_varlen`/`mla_kvcache`).
 Each `OpDispatcher` subclass auto-registers its `operation` and optional `family`
 name in `runtime/context.py` via `__init_subclass__`.
-`tests/extension/test_families.py` pins that.
+`tests/extension/test_backend.py` pins that.
 
 The Muon update is the one operator with no family of its own: `torch.optim` now
 ships Muon, so `ShardedMuon` subclasses `torch.optim.Muon` and runs torch's own
@@ -369,14 +369,14 @@ Test files:
 
 ### Behavior-preservation gate (SASS digest)
 
-> **Status (2026-09-26): the tool is in the tree** (`csrc/bench/sass_digest.py`,
+> **Status (2026-09-26): the tool is in the tree** (`csrc/benchmark/sass_digest.py`,
 > 283 lines, retrieved from `backup/csrc-stage-relayout` and extended with
 > `--normalize-anon`: nvcc re-hashes a TU's on-disk path into the
 > anonymous-namespace segment of its symbols, so a pure file move keeps every
 > SASS body identical while renaming six symbols — that mode strips the
 > segment and is the adjudication form for move-only refactors).
 
-A refactor that claims to change nothing must prove it: `csrc/bench/sass_digest.py`
+A refactor that claims to change nothing must prove it: `csrc/benchmark/sass_digest.py`
 hashes every kernel symbol's SASS (`cuobjdump -sass`) out of the compile-tree
 `.o` files, with REG usage riding along, and `--compare` exits nonzero on any
 added/removed/changed function. Device-side dead-code deletion and host-side
@@ -447,9 +447,9 @@ csrc/
 GEMM benchmark entry points:
 
 ```bash
-.venv/bin/python csrc/bench/benchmark_gemm.py dtypes --help
-.venv/bin/python csrc/bench/benchmark_gemm.py layouts --help
-.venv/bin/python csrc/bench/tune_plan_table.py diff --help
+.venv/bin/python csrc/benchmark/benchmark_gemm.py dtypes --help
+.venv/bin/python csrc/benchmark/benchmark_gemm.py layouts --help
+.venv/bin/python csrc/benchmark/tune_plan_table.py diff --help
 ```
 
 Three conventions the tree encodes. (1) **Stages, not families**: device
@@ -490,7 +490,7 @@ and selected via the generated `gemm_build.h` capability manifest.
 Check extension family registration and compile the host planners independently:
 
 ```bash
-.venv/bin/python -m pytest tests/extension/test_families.py -q
+.venv/bin/python -m pytest tests/extension/test_backend.py -q
 g++ -std=c++20 -I csrc/include -fsyntax-only \
     csrc/gemm/plan/planner.cpp csrc/gemm/plan/table.cpp
 ```

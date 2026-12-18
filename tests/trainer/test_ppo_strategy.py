@@ -2,35 +2,19 @@ import pytest
 import torch
 
 from astrai.model.value import ValueModel
-from astrai.trainer.strategy import (
-    PPOStrategy,
-    compute_gae,
-    rollout_token_logprobs,
-)
+from astrai.trainer.strategy import PPOStrategy, compute_gae, rollout_token_logprobs
 from astrai.trainer.strategy import ppo as strategy_module
 from tests.support.models import make_frozen, make_model, make_rollout_config
-from tests.support.rollout import FakeExecutor, make_rollout_result
+from tests.support.rollout import (
+    FakeExecutor,
+    assert_rejects_invalid_behavior_logprobs,
+    make_rollout_batch,
+    make_rollout_result,
+)
 
 
-def _make_batch(
-    batch_size=2, group_size=4, prompt_len=8, response_len=12, device="cpu"
-):
-    """Construct a PPO batch with deterministic shapes.
-
-    Returns dict with prompts [B, P], responses [B, G, R], masks [B, G, R],
-    rewards [B, G], logprobs_old [B, G, R].
-    """
-    return {
-        "prompts": torch.randint(0, 200, (batch_size, prompt_len), device=device),
-        "responses": torch.randint(
-            0, 200, (batch_size, group_size, response_len), device=device
-        ),
-        "masks": torch.ones(batch_size, group_size, response_len, device=device),
-        "rewards": torch.randn(batch_size, group_size, device=device),
-        "logprobs_old": torch.zeros(
-            batch_size, group_size, response_len, device=device
-        ),
-    }
+def _make_batch(*args, **kwargs):
+    return make_rollout_batch(*args, with_old_logprobs=True, **kwargs)
 
 
 def _make_value_model(policy_model, device):
@@ -235,16 +219,9 @@ def test_ppo_requires_behavior_logprobs(ppo_strategy):
 @pytest.mark.parametrize("invalid", ["shape", "nonfinite"])
 def test_ppo_rejects_invalid_behavior_logprobs(ppo_strategy, invalid):
     strategy, device = ppo_strategy
-    batch = _make_batch(device=device)
-    if invalid == "shape":
-        batch["logprobs_old"] = torch.zeros(1, device=device)
-        match = "shape must match responses"
-    else:
-        batch["logprobs_old"] = torch.zeros_like(batch["responses"], dtype=torch.float)
-        batch["logprobs_old"][0, 0, 0] = float("nan")
-        match = "only finite values"
-    with pytest.raises(ValueError, match=match):
-        strategy.compute_loss(batch)
+    assert_rejects_invalid_behavior_logprobs(
+        strategy, _make_batch(device=device), device, invalid
+    )
 
 
 def test_ppo_zero_advantage_and_zero_critic_gives_zero_loss(ppo_strategy):

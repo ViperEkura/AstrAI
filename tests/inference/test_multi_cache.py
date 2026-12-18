@@ -14,12 +14,12 @@ from astrai.config.model_config import (
     MLAConfig,
     ModelConfig,
 )
-from astrai.inference.cache.pool import BlockPool
 from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import Request
 from astrai.inference.types import SamplingParams
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.model.kv_cache import cache_layout_from_config
+from tests.support.cache import make_pool_for_layout
 
 
 def _mla_config(layers=("mla", "mla")) -> ModelConfig:
@@ -36,10 +36,7 @@ def _mla_config(layers=("mla", "mla")) -> ModelConfig:
             num_kv_heads=2,
             gqa=GQAConfig(head_dim=8),
             mla=MLAConfig(
-                kv_lora_rank=12,
-                qk_nope_head_dim=8,
-                qk_rope_head_dim=4,
-                v_head_dim=6,
+                kv_lora_rank=12, qk_nope_head_dim=8, qk_rope_head_dim=4, v_head_dim=6
             ),
             gdn=GDNConfig(
                 num_key_heads=2,
@@ -92,22 +89,7 @@ def test_cache_layout_compacts_kv_latent_and_recurrent_independently():
 def test_block_pool_allocates_zero_kv_bytes_for_pure_mla_and_enables_prefix_cache():
     cfg = _mla_config(("mla", "mla"))
     layout = cache_layout_from_config(cfg)
-    pool = BlockPool(
-        n_layers=layout.n_kv_layers,
-        n_kv_heads=layout.n_kv_heads,
-        head_dim=layout.head_dim,
-        max_batch_size=4,
-        max_seq_len=32,
-        device=torch.device("cpu"),
-        dtype=torch.float32,
-        page_size=4,
-        n_tokens=64,
-        kv_layer_indices=layout.kv_layer_indices,
-        latent_spec=layout.latent_spec,
-        latent_layer_indices=layout.latent_layer_indices,
-        recurrent_spec=layout.recurrent_spec,
-        recurrent_layer_indices=layout.recurrent_layer_indices,
-    )
+    pool = make_pool_for_layout(layout)
     assert pool._storage.k_buffer.numel() == 0
     assert pool.latent is not None
     assert pool.latent.buffer.shape == (2, 16, 4, 1, 16)
@@ -167,10 +149,7 @@ def test_three_way_hybrid_gqa_mla_gdn_matches_stateless_batched():
     cfg = _mla_config(("gqa", "mla", "gdn", "mla"))
     model = AutoRegressiveLM(cfg).eval()
 
-    prompts = [
-        [2, 8, 15, 23, 31],
-        [4, 12, 20, 28, 36, 44, 52],
-    ]
+    prompts = [[2, 8, 15, 23, 31], [4, 12, 20, 28, 36, 44, 52]]
     steps = 5
     expected = [_greedy_stateless(model, p, steps) for p in prompts]
 

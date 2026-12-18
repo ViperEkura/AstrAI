@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from concurrent.futures import Future
 from unittest.mock import MagicMock, patch
 
@@ -27,7 +28,8 @@ def event_engine(monkeypatch):
         engine._tracker([RequestFinished(rid, FINISH_CANCELLED)]) or True
     )
     _emit_on_submission(engine)
-    return engine
+    yield engine
+    assert not engine._tracker._requests
 
 
 def _emit_on_submission(engine, text="", reason=None, error=False):
@@ -65,8 +67,6 @@ def _collect_async(stream):
 
     return asyncio.run(asyncio.wait_for(collect(), timeout=2))
 
-
-import threading
 
 import pytest
 
@@ -129,7 +129,6 @@ def test_generate_events_core_terminal_flushes_tail_without_abort(event_engine, 
     assert not final.stopped
     assert sum(chunk.is_final for chunk in chunks) == 1
     event_engine._core.cancel_request.assert_not_called()
-    assert not event_engine._tracker._requests
 
 
 def test_generate_events_stop_after_core_terminal_needs_no_abort(event_engine):
@@ -139,7 +138,6 @@ def test_generate_events_stop_after_core_terminal_needs_no_abort(event_engine):
     assert "".join(chunk.text for chunk in chunks) == "ab"
     assert chunks[-1].prompt_tokens == 2
     event_engine._core.cancel_request.assert_not_called()
-    assert not event_engine._tracker._requests
 
 
 @pytest.mark.parametrize("method", ["generate_events"])
@@ -165,7 +163,6 @@ def test_async_consumer_exit_cancels_and_releases(event_engine, method, exit_kin
 
     asyncio.run(asyncio.wait_for(consume(), timeout=2))
     event_engine._core.cancel_request.assert_called_once()
-    assert not event_engine._tracker._requests
 
 
 @pytest.mark.parametrize("method", ["generate_events"])
@@ -179,7 +176,6 @@ def test_async_close_after_core_terminal_is_not_cancelled(event_engine, method):
 
     asyncio.run(asyncio.wait_for(consume(), timeout=2))
     event_engine._core.cancel_request.assert_not_called()
-    assert not event_engine._tracker._requests
 
 
 @pytest.mark.parametrize("method", ["generate_events"])
@@ -189,7 +185,6 @@ def test_unstarted_async_stream_does_not_submit_or_leak(event_engine, method):
     event_engine._core.add_request.assert_not_called()
     event_engine._core.add_requests.assert_not_called()
     event_engine._core.cancel_request.assert_not_called()
-    assert not event_engine._tracker._requests
 
 
 @pytest.mark.parametrize("method", ["generate_events"])
@@ -214,7 +209,6 @@ def test_async_submission_preserves_scalar_only_tokenizer(
     assert submitted["prompts_ids"] == [[10, 11]]
     assert len(submitted["request_ids"]) == 1
     assert submitted["temperature"] == 0.7 and submitted["top_k"] == 3
-    assert not event_engine._tracker._requests
 
 
 def test_unstarted_sync_stream_does_not_submit_or_leak(event_engine):
@@ -222,7 +216,6 @@ def test_unstarted_sync_stream_does_not_submit_or_leak(event_engine):
     stream.close()
     event_engine._core.add_requests.assert_not_called()
     event_engine._core.cancel_request.assert_not_called()
-    assert not event_engine._tracker._requests
 
 
 @pytest.mark.parametrize("core_finished", [False, True])
@@ -232,7 +225,6 @@ def test_sync_stream_close_cancels_only_unfinished_core(event_engine, core_finis
     assert next(stream) == "a"
     stream.close()
     assert event_engine._core.cancel_request.call_count == int(not core_finished)
-    assert not event_engine._tracker._requests
 
 
 @pytest.mark.parametrize("method", ["generate", "stream", "generate_events"])
@@ -267,7 +259,6 @@ def test_request_error_terminates_every_frontend_path(
         else:
             assert "".join(chunks) == "ab"
     event_engine._core.cancel_request.assert_not_called()
-    assert not event_engine._tracker._requests
 
 
 @pytest.mark.parametrize("max_tokens", [0, -1, None])
@@ -305,7 +296,6 @@ def test_zero_token_terminal_does_not_wait_for_token_delta(
         else:
             assert chunks == []
     event_engine._core.cancel_request.assert_not_called()
-    assert not event_engine._tracker._requests
 
 
 def test_non_streaming_still_bulk_decodes_once_without_helper_threads(
@@ -326,7 +316,6 @@ def test_non_streaming_still_bulk_decodes_once_without_helper_threads(
     assert event_engine.generate(["hi", "there"]) == ["abc", "abc"]
     assert event_engine.tokenizer.decode.call_count == 2
     event_engine._core.cancel_request.assert_not_called()
-    assert not event_engine._tracker._requests
 
 
 def test_blocking_timeout_cancels_only_unfinished_requests(event_engine, monkeypatch):
@@ -342,7 +331,6 @@ def test_blocking_timeout_cancels_only_unfinished_requests(event_engine, monkeyp
         event_engine.generate(["hi", "there"])
     request_ids = event_engine._core.add_requests.call_args.kwargs["request_ids"]
     event_engine._core.cancel_request.assert_called_once_with(request_ids[1])
-    assert not event_engine._tracker._requests
 
 
 def test_blocking_wait_exception_cancels_and_releases_batch(event_engine, monkeypatch):
@@ -352,7 +340,6 @@ def test_blocking_wait_exception_cancels_and_releases_batch(event_engine, monkey
     with pytest.raises(KeyboardInterrupt):
         event_engine.generate(["hi", "there"])
     assert event_engine._core.cancel_request.call_count == 2
-    assert not event_engine._tracker._requests
 
 
 @pytest.mark.parametrize("method", ["generate", "stream", "generate_events"])
@@ -367,7 +354,6 @@ def test_submission_failure_releases_frontend_state(event_engine, method):
         else:
             _collect_async(getattr(event_engine, method)("hi"))
     event_engine._core.cancel_request.assert_called_once()
-    assert not event_engine._tracker._requests
 
 
 def test_batch_submission_failure_releases_all_registered_consumers(event_engine):
@@ -383,7 +369,6 @@ def test_batch_submission_failure_releases_all_registered_consumers(event_engine
 
     request_ids = event_engine._core.add_requests.call_args.kwargs["request_ids"]
     event_engine._core.cancel_request.assert_called_once_with(request_ids[1])
-    assert not event_engine._tracker._requests
 
 
 def test_output_fold_exception_cancels_and_releases_stream(event_engine, monkeypatch):
@@ -395,7 +380,6 @@ def test_output_fold_exception_cancels_and_releases_stream(event_engine, monkeyp
     with pytest.raises(RuntimeError, match="fold failed"):
         _collect_async(event_engine.generate_events("hi"))
     event_engine._core.cancel_request.assert_called_once()
-    assert not event_engine._tracker._requests
 
 
 def test_async_backlog_is_bounded_for_full_context_without_token_loss(event_engine):
@@ -405,7 +389,6 @@ def test_async_backlog_is_bounded_for_full_context_without_token_loss(event_engi
     assert "".join(chunk.text for chunk in chunks) == "a" * 4500
     assert chunks[-1].completion_tokens == 4500
     event_engine._core.cancel_request.assert_not_called()
-    assert not event_engine._tracker._requests
 
 
 @pytest.mark.parametrize("method", ["generate_events"])
@@ -422,7 +405,6 @@ def test_cancellation_before_first_token_releases_request(event_engine, method):
 
     asyncio.run(asyncio.wait_for(consume(), timeout=2))
     event_engine._core.cancel_request.assert_called_once()
-    assert not event_engine._tracker._requests
 
 
 @pytest.mark.parametrize("method", ["generate", "stream", "generate_events"])
@@ -480,8 +462,7 @@ def test_stream_deltas_keep_tokens_with_delayed_or_empty_text(
     decoder = MagicMock()
     decoder.push.side_effect = ["", "ab", ""]
     monkeypatch.setattr(
-        "astrai.inference.engine.processor.StreamDecoder",
-        lambda tokenizer: decoder,
+        "astrai.inference.engine.processor.StreamDecoder", lambda tokenizer: decoder
     )
     _emit_on_submission(event_engine, "abc", FINISH_LENGTH, error=error)
     chunks = _collect_async(event_engine.generate_events("hi"))
@@ -489,17 +470,12 @@ def test_stream_deltas_keep_tokens_with_delayed_or_empty_text(
     assert [chunk.delta_token_ids for chunk in chunks] == [[97, 98], [99]]
     assert chunks[-1].completion_tokens == 3
     assert chunks[-1].finish_reason == ("aborted" if error else "length")
-    assert not event_engine._tracker._requests
 
 
 @pytest.mark.parametrize(
     ("kwargs", "error", "message"),
     [
-        (
-            {"param_path": "x", "model": object()},
-            ValueError,
-            "not both",
-        ),
+        ({"param_path": "x", "model": object()}, ValueError, "not both"),
         ({}, ValueError, "requires param_path"),
         ({"param_path": "/nonexistent-dir-xyz"}, FileNotFoundError, "not found"),
     ],
@@ -549,5 +525,4 @@ def test_async_cancel_before_admission_discards_the_unregistered_request(event_e
 
     asyncio.run(consume())
     assert admission.cancelled()
-    assert not event_engine._tracker._requests
     event_engine._core.cancel_request.assert_not_called()

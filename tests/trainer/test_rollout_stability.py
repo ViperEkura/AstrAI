@@ -20,30 +20,36 @@ from tests.support.models import make_rollout_config
 
 
 class _TagTokenizer:
-    def __init__(self):
-        self._added = {
-            "<|im_start|>": 100,
-            "<think>": 101,
-            "</think>": 102,
-        }
+    def __init__(self, *, record_calls: bool = False):
+        self._added = {"<|im_start|>": 100, "<think>": 101, "</think>": 102}
+        self._record_calls = record_calls
+        self.calls: List[Dict[str, Any]] = []
 
     def get_added_vocab(self) -> Dict[str, int]:
         return dict(self._added)
 
     def apply_chat_template(
-        self, messages, tokenize: bool = False, add_generation_prompt: bool = True
+        self,
+        messages,
+        tokenize: bool = False,
+        add_generation_prompt: bool = True,
+        tools=None,
+        enable_thinking=None,
     ):
-        text = "".join(m["content"] for m in messages)
-        rendered = f"<|im_start|>assistant\n<think>\n{text}"
-        if tokenize:
-            return self.encode(rendered)
-        return rendered
+        if self._record_calls:
+            self.calls.append({"tools": tools, "enable_thinking": enable_thinking})
+            suffix = "<think>\n" if enable_thinking is True else ""
+            rendered = f"{messages[-1]['content']}\n<|im_start|>assistant\n{suffix}"
+        else:
+            rendered = f"<|im_start|>assistant\n<think>\n{''.join(m['content'] for m in messages)}"
+        return self.encode(rendered) if tokenize else rendered
 
-    def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
-        ids = [100, 101]
-        for ch in text[:4]:
-            ids.append((ord(ch) % 50) + 1)
-        return ids
+    def encode(self, texts, add_special_tokens: bool = False):
+        if isinstance(texts, list):
+            return [
+                self.encode(t, add_special_tokens=add_special_tokens) for t in texts
+            ]
+        return [100, 101, *((ord(ch) % 50) + 1 for ch in texts[:4])]
 
     def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str:
         return "ok"
@@ -69,10 +75,7 @@ def test_rollout_generator_passes_closure_and_thinking_budget_caps():
     backend = _RecordingBackend()
     tok = _TagTokenizer()
     params = SamplingParams(
-        max_tokens=64,
-        group_size=2,
-        ensure_token_closure=True,
-        thinking_budget=32,
+        max_tokens=64, group_size=2, ensure_token_closure=True, thinking_budget=32
     )
     gen = RolloutGenerator(backend, tok, params)
     gen.generate({"messages": [[{"role": "user", "content": "hi"}]]})
@@ -140,30 +143,24 @@ class _ScriptedGenerator:
 
 
 class _ScriptedReward(BaseRewardModel):
-    def __init__(self):
+    def __init__(self, schedule: Dict[str, List[List[float]]]):
+        self._schedule = schedule
         self.seen: Dict[str, int] = {}
 
     def score(self, messages, ground_truths=None, **kwargs) -> Tensor:
         rows = []
         for group in messages:
             prompt = group[0][0]["content"]
-            attempt = self.seen.get(prompt, 0) + 1
-            self.seen[prompt] = attempt
-            if prompt == "p0":
-                # Already non-zero variance on attempt 1
-                rows.append([0.0, 1.0])
-            elif prompt == "p1":
-                # Zero variance on attempt 1, succeeds on attempt 2
-                rows.append([1.0, 1.0] if attempt == 1 else [0.0, 1.0])
-            else:
-                # Always zero variance -> stops at max_retries
-                rows.append([0.0, 0.0])
+            idx = self.seen.get(prompt, 0)
+            self.seen[prompt] = idx + 1
+            seq = self._schedule.get(prompt, [[0.0, 0.0]])
+            rows.append(seq[min(idx, len(seq) - 1)])
         return torch.tensor(rows, dtype=torch.float32)
 
 
 def test_rollout_runner_dynamic_sampling_resamples_zero_var_groups():
     gen = _ScriptedGenerator()
-    reward = _ScriptedReward()
+    reward = _ScriptedReward({"p0": [[0.0, 1.0]], "p1": [[1.0, 1.0], [0.0, 1.0]]})
     runner = RolloutRunner(
         generator=gen,
         reward_model=reward,
@@ -200,10 +197,7 @@ def test_rollout_config_stability_fields_and_val_overrides():
         dynamic_sampling_max_retries=4,
         dynamic_sampling_min_std=1e-5,
     )
-    assert cfg.val_overrides() == {
-        "thinking_budget": 1024,
-        "enable_thinking": False,
-    }
+    assert cfg.val_overrides() == {"thinking_budget": 1024, "enable_thinking": False}
     with pytest.raises(ValueError, match="thinking_budget"):
         RolloutConfig(thinking_budget=0)
     with pytest.raises(ValueError, match="dynamic_sampling_max_retries"):
@@ -215,40 +209,10 @@ def test_rollout_config_stability_fields_and_val_overrides():
 def test_rollout_generator_forwards_tools_and_enable_thinking():
     tool = {"type": "function", "function": {"name": "get_weather", "parameters": {}}}
 
-    class _RecordingTemplateTokenizer:
-        def __init__(self):
-            self.calls: List[Dict[str, Any]] = []
-
-        def get_added_vocab(self) -> Dict[str, int]:
-            return {"<|im_start|>": 100, "<think>": 101, "</think>": 102}
-
-        def apply_chat_template(
-            self,
-            messages,
-            tokenize: bool = False,
-            add_generation_prompt: bool = True,
-            tools=None,
-            enable_thinking=None,
-        ):
-            self.calls.append({"tools": tools, "enable_thinking": enable_thinking})
-            suffix = "<think>\n" if enable_thinking is True else ""
-            text = f"{messages[-1]['content']}\n<|im_start|>assistant\n{suffix}"
-            return self.encode(text) if tokenize else text
-
-        def encode(self, texts, add_special_tokens: bool = False):
-            if isinstance(texts, str):
-                return [1, 2, 3]
-            return [[1, 2, 3] for _ in texts]
-
-        def decode(self, ids: List[int], skip_special_tokens: bool = True) -> str:
-            return "ok"
-
-    tok = _RecordingTemplateTokenizer()
+    tok = _TagTokenizer(record_calls=True)
     backend = _RecordingBackend()
     gen = RolloutGenerator(
-        backend,
-        tok,
-        SamplingParams(max_tokens=32, group_size=2, enable_thinking=True),
+        backend, tok, SamplingParams(max_tokens=32, group_size=2, enable_thinking=True)
     )
     raw = gen.generate(
         {

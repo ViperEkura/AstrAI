@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from astrai.config import CheckpointConfig, ComponentSpec, TrainConfig
+from astrai.config import CheckpointConfig, ComponentSpec, LauncherConfig, TrainConfig
 from astrai.optimization.optimizer import OptimizerFactory
 from astrai.serialization import Checkpoint
 from astrai.serialization import checkpoint as checkpoint_module
@@ -15,11 +15,7 @@ from astrai.trainer.components import (
 )
 from astrai.trainer.context import TrainContextBuilder
 from tests.support.models import make_model
-from tests.support.trainer import (
-    _extract_group,
-    extract_parallel_groups,
-    make_resume_metadata,
-)
+from tests.support.trainer import make_resume_metadata
 
 
 def _config(**overrides):
@@ -40,20 +36,10 @@ def _config(**overrides):
         ),
         batch_per_device=2,
     )
+    values.setdefault("launcher", LauncherConfig(device_type="cpu"))
+    values.setdefault("checkpoint", CheckpointConfig(ckpt_dir="unused"))
     values.update(overrides)
-    launcher, parallel, act_ckpt = extract_parallel_groups(
-        values, default_device="cpu", default_dp_mode="none"
-    )
-    checkpoint = _extract_group(
-        values, CheckpointConfig, defaults={"ckpt_dir": "unused"}
-    )
-    return TrainConfig(
-        launcher=launcher,
-        parallel=parallel,
-        activation_checkpointing=act_ckpt,
-        checkpoint=checkpoint,
-        **values,
-    )
+    return TrainConfig(**values)
 
 
 def _save_checkpoint(path, *, with_optimizer=True):
@@ -119,7 +105,11 @@ def test_builder_loads_selected_state_dicts(tmp_path, monkeypatch, flags, resume
 
     monkeypatch.setattr(checkpoint_module, "load_torch", record_load)
     monkeypatch.setattr(checkpoint_module, "load_model_weights", record_weights)
-    kwargs = {} if flags is None else {"load_state_dict": flags}
+    kwargs = (
+        {}
+        if flags is None
+        else {"checkpoint": CheckpointConfig(ckpt_dir="unused", load_state_dict=flags)}
+    )
     config = _config(**kwargs)
     options = config.checkpoint.state_dict_load_options(resume)
     context = TrainContextBuilder(config).with_param_path(str(tmp_path), resume).build()
@@ -184,7 +174,12 @@ def test_changing_optimizer_requires_explicit_reset(tmp_path, monkeypatch):
         ).build()
     context = (
         TrainContextBuilder(
-            _config(optimizer=optimizer, load_state_dict={"optimizer": False})
+            _config(
+                optimizer=optimizer,
+                checkpoint=CheckpointConfig(
+                    ckpt_dir="unused", load_state_dict={"optimizer": False}
+                ),
+            )
         )
         .with_param_path(str(tmp_path))
         .build()
@@ -195,7 +190,11 @@ def test_changing_optimizer_requires_explicit_reset(tmp_path, monkeypatch):
 
 def test_unknown_state_dict_component_is_rejected():
     with pytest.raises(ValueError, match="Unknown load_state_dict components"):
-        _config(load_state_dict={"optimzer": True})
+        _config(
+            checkpoint=CheckpointConfig(
+                ckpt_dir="unused", load_state_dict={"optimzer": True}
+            )
+        )
 
 
 def test_muon_adamw_reuses_both_histories_with_new_stage_lr():

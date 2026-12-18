@@ -7,7 +7,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from astrai.config import ComponentSpec
+from astrai.config import (
+    CheckpointConfig,
+    ComponentSpec,
+    DPConfig,
+    ParallelConfig,
+    RolloutConfig,
+)
 from astrai.data import GlobalBatchSampler, RDSampler
 from astrai.parallel import ParallelTopology
 from astrai.serialization import Checkpoint
@@ -29,10 +35,7 @@ class _TokenDataset(torch.utils.data.Dataset):
 
     def __getitem__(self, index):
         tokens = (torch.arange(self.max_length) + index) % self.vocab_size
-        return {
-            "input_ids": tokens,
-            "target_ids": (tokens + 1) % self.vocab_size,
-        }
+        return {"input_ids": tokens, "target_ids": (tokens + 1) % self.vocab_size}
 
 
 def take_contract(config, checkpoint):
@@ -48,17 +51,15 @@ def take_contract(config, checkpoint):
     return state
 
 
-def make_resume_config(path, **overrides):
+def make_resume_config(path, *, scheduler=None, **overrides):
     values = dict(
         device="cpu",
-        dp_mode="none",
         batch_per_device=2,
         grad_accum_steps=2,
         ckpt_interval=1,
         random_seed=47,
     )
     values.update(overrides)
-    scheduler = values.pop("scheduler", None)
     config = create_train_config(_TokenDataset(length=16), str(path), **values)
     return replace(config, scheduler=scheduler) if scheduler is not None else config
 
@@ -180,7 +181,14 @@ def test_partial_update_cannot_publish_checkpoint(tmp_path, monkeypatch, failure
 
 
 def test_start_samples_uses_global_committed_boundary(tmp_path):
-    context = TrainContextBuilder(make_resume_config(tmp_path, start_samples=4)).build()
+    context = TrainContextBuilder(
+        make_resume_config(
+            tmp_path,
+            checkpoint=CheckpointConfig(
+                ckpt_dir=str(tmp_path), ckpt_interval=1, start_samples=4
+            ),
+        )
+    ).build()
     try:
         assert context.epoch_sample_offset == context.consumed_samples == 4
         assert isinstance(context.dataloader.batch_sampler, GlobalBatchSampler)
@@ -188,7 +196,14 @@ def test_start_samples_uses_global_committed_boundary(tmp_path):
     finally:
         context.run_shutdown()
     with pytest.raises(ValueError, match="committed window boundary"):
-        TrainContextBuilder(make_resume_config(tmp_path, start_samples=3)).build()
+        TrainContextBuilder(
+            make_resume_config(
+                tmp_path,
+                checkpoint=CheckpointConfig(
+                    ckpt_dir=str(tmp_path), ckpt_interval=1, start_samples=3
+                ),
+            )
+        ).build()
 
 
 def test_async_contract_records_padded_extent_and_locks_layout(tmp_path):
@@ -197,12 +212,10 @@ def test_async_contract_records_padded_extent_and_locks_layout(tmp_path):
         str(tmp_path),
         device="cuda",
         strategy="online_grpo",
-        dp_size=2,
-        dp_mode="ddp",
+        parallel=ParallelConfig(dp=DPConfig(mode="ddp", size=2)),
         batch_per_device=2,
         grad_accum_steps=1,
-        rollout_mode="async_round",
-        rollout_devices=["cuda:2", "cuda:3"],
+        rollout=RolloutConfig(mode="async_round", devices=["cuda:2", "cuda:3"]),
     )
     metadata = make_resume_metadata(config, 5, offset=6, step=2)
     checkpoint = Checkpoint(epoch=0, consumed_samples=6, meta=metadata)

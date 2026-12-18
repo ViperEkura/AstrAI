@@ -76,11 +76,7 @@ def _pp2_fsdp2_worker():
         grad_accum_steps=2, mesh=topology.mesh["dp"], reshard_after_forward=True
     )
     stage_model, boundaries = parallelize_model(
-        lambda: make_seeded_gqa_model(device),
-        train_cfg,
-        topology,
-        executor,
-        device,
+        lambda: make_seeded_gqa_model(device), train_cfg, topology, executor, device
     )
     assert boundaries == [0, 1, 2]
     assert isinstance(stage_model, FSDPModule)

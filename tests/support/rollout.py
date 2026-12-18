@@ -1,3 +1,4 @@
+import pytest
 import torch
 from torch.utils.data import Dataset
 
@@ -129,3 +130,43 @@ class ConstantRewardModel(BaseRewardModel):
         B = len(messages)
         G = len(messages[0]) if B else 0
         return torch.full((B, G), float(self.value))
+
+
+def assert_rejects_invalid_behavior_logprobs(
+    strategy, batch, device, invalid: str, index=(0, 0, 0)
+) -> None:
+    """Assert that malformed shape or non-finite ``logprobs_old`` raises ValueError."""
+    if invalid == "shape":
+        batch["logprobs_old"] = torch.zeros(1, device=device)
+        match = "shape must match responses"
+    else:
+        batch["logprobs_old"] = torch.zeros_like(batch["responses"], dtype=torch.float)
+        batch["logprobs_old"][index] = float("nan")
+        match = "only finite values"
+    with pytest.raises(ValueError, match=match):
+        strategy.compute_loss(batch)
+
+
+def make_rollout_batch(
+    batch_size: int = 2,
+    group_size: int = 4,
+    prompt_len: int = 8,
+    response_len: int = 12,
+    device: str = "cpu",
+    *,
+    with_old_logprobs: bool = False,
+):
+    """Construct a synthetic RL rollout batch with prompts, responses, masks, and rewards."""
+    batch = {
+        "prompts": torch.randint(0, 200, (batch_size, prompt_len), device=device),
+        "responses": torch.randint(
+            0, 200, (batch_size, group_size, response_len), device=device
+        ),
+        "masks": torch.ones(batch_size, group_size, response_len, device=device),
+        "rewards": torch.randn(batch_size, group_size, device=device),
+    }
+    if with_old_logprobs:
+        batch["logprobs_old"] = torch.zeros(
+            batch_size, group_size, response_len, device=device
+        )
+    return batch

@@ -10,10 +10,7 @@ import torch
 from click.testing import CliRunner
 
 from astrai.config import ComponentSpec, merge_yaml_into_kwargs
-from astrai.config.cli import (
-    OptSpec,
-    apply_specs,
-)
+from astrai.config.cli import OptSpec, apply_specs
 from astrai.data import DatasetFactory
 from astrai.serialization import save_bin
 from astrai.trainer.components import build_dataset_component
@@ -38,14 +35,23 @@ def training_configs(monkeypatch):
     return configs
 
 
+def _write_seq_train_yaml(tmp_path):
+    make_rollout_config(max_position_embeddings=8).to_file(tmp_path / "config.json")
+    data_dir = tmp_path / "packed"
+    save_bin(str(data_dir), {"sequence": [torch.arange(33)]})
+    yaml = tmp_path / "train.yaml"
+    yaml.write_text(
+        f"training:\n  train_type: seq\n  param_path: {tmp_path}\n"
+        f"  data_root_path: {data_dir}\n  window_size: 8\n  stride: 8\n"
+        "  dp_mode: none\n  batch_per_device: 1\n  grad_accum_steps: 1\n"
+    )
+    return yaml, data_dir
+
+
 def test_merge_yaml_overrides_defaults_but_not_explicit_cli(tmp_path):
     config_path = tmp_path / "train.yaml"
     config_path.write_text(
-        "training:\n"
-        "  optimizer: nora_nadamw\n"
-        "  max_lr: 2e-4\n"
-        "  nora_lr: 0.004\n"
-        "  batch_per_device: 8\n",
+        "training:\n  optimizer: nora_nadamw\n  max_lr: 2e-4\n  nora_lr: 0.004\n  batch_per_device: 8\n",
         encoding="utf-8",
     )
     click_values = {
@@ -153,15 +159,7 @@ def test_cli_previews_external_callback_without_importing_it(tmp_path):
 def test_seq_cli_defers_dataset_construction(
     training_configs, tmp_path, monkeypatch, optimizer, flags, expected
 ):
-    make_rollout_config(max_position_embeddings=8).to_file(tmp_path / "config.json")
-    data_dir = tmp_path / "packed"
-    save_bin(str(data_dir), {"sequence": [torch.arange(33)]})
-    yaml = tmp_path / "train.yaml"
-    yaml.write_text(
-        f"training:\n  train_type: seq\n  param_path: {tmp_path}\n"
-        f"  data_root_path: {data_dir}\n  window_size: 8\n  stride: 8\n"
-        "  dp_mode: none\n  batch_per_device: 1\n  grad_accum_steps: 1\n"
-    )
+    yaml, data_dir = _write_seq_train_yaml(tmp_path)
     captured = training_configs
 
     def reject_parent_load(**kwargs):
@@ -220,15 +218,7 @@ def test_cli_accepts_declarative_components(training_configs, tmp_path, monkeypa
 
 
 def test_seq_config_factory_survives_spawn(training_configs, tmp_path, monkeypatch):
-    make_rollout_config(max_position_embeddings=8).to_file(tmp_path / "config.json")
-    data_dir = tmp_path / "packed"
-    save_bin(str(data_dir), {"sequence": [torch.arange(33)]})
-    yaml = tmp_path / "train.yaml"
-    yaml.write_text(
-        f"training:\n  train_type: seq\n  param_path: {tmp_path}\n"
-        f"  data_root_path: {data_dir}\n  window_size: 8\n  stride: 8\n"
-        "  dp_mode: none\n  batch_per_device: 1\n  grad_accum_steps: 1\n"
-    )
+    yaml, _ = _write_seq_train_yaml(tmp_path)
     captured = training_configs
     result = CliRunner().invoke(train_module.train_command, ["--config", str(yaml)])
     assert result.exit_code == 0, (result.output, result.exception)
@@ -290,8 +280,7 @@ def test_dry_run_and_execution_share_config_validation(tmp_path, monkeypatch, dr
     make_rollout_config().to_file(tmp_path / "config.json")
     path = tmp_path / "train.yaml"
     path.write_text(
-        f"training:\n  train_type: seq\n  param_path: {tmp_path}\n"
-        f"  data_root_path: {tmp_path}\n  grad_accum_steps: 0\n"
+        f"training:\n  train_type: seq\n  param_path: {tmp_path}\n  data_root_path: {tmp_path}\n  grad_accum_steps: 0\n"
     )
 
     def reject_start(*args, **kwargs):

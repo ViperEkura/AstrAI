@@ -12,7 +12,9 @@ import torch
 from astrai.config import (
     CheckpointConfig,
     ComponentSpec,
-    DataLoaderConfig,
+    DPConfig,
+    LauncherConfig,
+    ParallelConfig,
     RolloutConfig,
     TrainConfig,
 )
@@ -32,11 +34,7 @@ from tests.support.rollout import (
     instruction_collate_fn,
 )
 from tests.support.tokenizers import CHAT_TEMPLATE
-from tests.support.trainer import (
-    _extract_group,
-    extract_parallel_groups,
-    make_online_value_model,
-)
+from tests.support.trainer import make_online_value_model
 
 
 @pytest.fixture
@@ -48,7 +46,17 @@ def online_env(base_test_env):
     return env
 
 
-def _online_config(env, *, dataset_length=4, **overrides):
+def _rollout(**kwargs) -> RolloutConfig:
+    base = dict(temperature=1.0, top_k=0, top_p=1.0, max_tokens=4)
+    base.update(kwargs)
+    return RolloutConfig(**base)
+
+
+def _ddp(size: int) -> ParallelConfig:
+    return ParallelConfig(dp=DPConfig(mode="ddp", size=size))
+
+
+def _online_config(env, *, dataset_length=4, ckpt_interval=100, **overrides):
     defaults = dict(
         strategy="online_grpo",
         model=ComponentSpec(
@@ -68,40 +76,21 @@ def _online_config(env, *, dataset_length=4, **overrides):
             type="cosine",
             params={"warmup_steps": 1, "lr_decay_steps": 4, "min_rate": 0.05},
         ),
-        ckpt_dir=os.path.join(env["test_dir"], "ckpt"),
+        launcher=LauncherConfig(device_type=env["device"]),
+        parallel=ParallelConfig(),
+        checkpoint=CheckpointConfig(
+            ckpt_dir=os.path.join(env["test_dir"], "ckpt"),
+            ckpt_interval=ckpt_interval,
+        ),
+        rollout=_rollout(),
         n_epoch=1,
         batch_per_device=2,
-        ckpt_interval=100,
         grad_accum_steps=1,
         random_seed=42,
-        device_type=env["device"],
-        dp_mode="none",
         strategy_kwargs={"clip_eps": 0.2, "kl_coef": 0.01, "group_size": 2},
-        rollout_temperature=1.0,
-        rollout_top_k=0,
-        rollout_top_p=1.0,
-        rollout_max_tokens=4,
     )
     defaults.update(overrides)
-    launcher, parallel, act_ckpt = extract_parallel_groups(defaults)
-    dataloader = defaults.pop("dataloader", None) or _extract_group(
-        defaults, DataLoaderConfig
-    )
-    checkpoint = defaults.pop("checkpoint", None) or _extract_group(
-        defaults, CheckpointConfig
-    )
-    rollout = defaults.pop("rollout", None) or _extract_group(
-        defaults, RolloutConfig, prefix="rollout_"
-    )
-    return TrainConfig(
-        launcher=launcher,
-        parallel=parallel,
-        activation_checkpointing=act_ckpt,
-        dataloader=dataloader,
-        checkpoint=checkpoint,
-        rollout=rollout,
-        **defaults,
-    )
+    return TrainConfig(**defaults)
 
 
 _ONLINE_STRATEGIES = [
@@ -145,7 +134,9 @@ def test_online_rollout_end_to_end(online_env, strategy, strategy_kwargs, with_c
             make_online_value_model, model_config
         )
         runtime_kwargs["critic_optimizer_fn"] = make_online_optimizer
-    train_config = _online_config(online_env, rollout_temperature=0.8, **config_kwargs)
+    train_config = _online_config(
+        online_env, rollout=_rollout(temperature=0.8), **config_kwargs
+    )
 
     trainer = Trainer(train_config, **runtime_kwargs)
     trainer.train(param_path=test_dir)
@@ -211,17 +202,17 @@ def test_configured_rollout_metrics_reduce_and_resume(online_env, tmp_path):
         batch_per_device=1,
         grad_accum_steps=2,
         epoch_tail_policy="flush",
-        dp_mode="ddp",
-        dp_size=2,
-        backend="gloo",
-        device_type="cpu",
-        start_method="spawn",
-        master_port=str(find_free_port()),
-        rl_update_epochs=2,
+        parallel=_ddp(2),
+        launcher=LauncherConfig(
+            backend="gloo",
+            device_type="cpu",
+            start_method="spawn",
+            master_port=str(find_free_port()),
+        ),
+        rollout=_rollout(rl_update_epochs=2),
         callbacks=[
             ComponentSpec(
-                type=f"{__name__}:ExperimentMetrics",
-                params={"log_path": str(log_path)},
+                type=f"{__name__}:ExperimentMetrics", params={"log_path": str(log_path)}
             )
         ],
     )
@@ -245,16 +236,18 @@ def test_configured_rollout_metrics_reduce_and_resume(online_env, tmp_path):
 
 def test_rollout_val_overrides_drop_unset_fields(online_env):
     """Only explicitly set validation fields enter the replace() dict."""
-    config = _online_config(online_env, rollout_val_temperature=0.0)
+    config = _online_config(online_env, rollout=_rollout(val_temperature=0.0))
     assert config.rollout.val_overrides() == {"temperature": 0.0}
 
     config = _online_config(
         online_env,
-        rollout_val_temperature=0.0,
-        rollout_val_top_p=0.95,
-        rollout_val_top_k=0,
-        rollout_val_max_tokens=256,
-        rollout_val_group_size=1,
+        rollout=_rollout(
+            val_temperature=0.0,
+            val_top_p=0.95,
+            val_top_k=0,
+            val_max_tokens=256,
+            val_group_size=1,
+        ),
     )
     assert config.rollout.val_overrides() == {
         "temperature": 0.0,
@@ -267,19 +260,20 @@ def test_rollout_val_overrides_drop_unset_fields(online_env):
     # Unset fields stay legal (inherit) while out-of-range values are
     # rejected at config time; temperature=0 (greedy) is val-only legal.
     with pytest.raises(ValueError, match="val_top_p"):
-        _online_config(online_env, rollout_val_top_p=0.0)
+        _online_config(online_env, rollout=_rollout(val_top_p=0.0))
     with pytest.raises(ValueError, match="val_group_size"):
-        _online_config(online_env, rollout_val_group_size=0)
+        _online_config(online_env, rollout=_rollout(val_group_size=0))
 
 
 def test_async_round_rejects_moe_before_starting_workers(online_env):
     config = _online_config(
         online_env,
-        rollout_mode="async_round",
-        rollout_devices=["cuda:1", "cuda:2", "cuda:3", "cuda:4"],
-        rollout_max_policy_lag=1,
-        device_type="cuda",
-        dp_mode="none",
+        launcher=LauncherConfig(device_type="cuda"),
+        rollout=_rollout(
+            mode="async_round",
+            devices=["cuda:1", "cuda:2", "cuda:3", "cuda:4"],
+            max_policy_lag=1,
+        ),
         grad_accum_steps=1,
     )
     model = torch.nn.Linear(2, 2)
@@ -325,9 +319,8 @@ def test_ddp_online_grpo_end_to_end(online_env):
         online_env,
         dataset_length=40,
         batch_per_device=1,
-        device_type="cuda",
-        dp_size=_DDP_TEST_WORLD_SIZE,
-        dp_mode="ddp",
+        launcher=LauncherConfig(device_type="cuda"),
+        parallel=_ddp(_DDP_TEST_WORLD_SIZE),
     )
 
     Trainer(train_config, reward_model_fn=LengthRewardModel).train(param_path=test_dir)
@@ -344,19 +337,19 @@ def test_async_round_ddp_two_learners_two_workers(online_env):
     log_path = Path(test_dir) / "experiment.jsonl"
     config = _online_config(
         online_env,
-        device_type="cuda",
-        dp_size=2,
-        dp_mode="ddp",
-        rollout_mode="async_round",
-        rollout_devices=["cuda:2", "cuda:3"],
+        launcher=LauncherConfig(device_type="cuda"),
+        parallel=_ddp(2),
+        rollout=_rollout(
+            mode="async_round",
+            devices=["cuda:2", "cuda:3"],
+            temperature=0.7,
+            top_p=0.9,
+        ),
         random_seed=3407,
-        rollout_temperature=0.7,
-        rollout_top_p=0.9,
         ckpt_interval=5000,
         callbacks=[
             ComponentSpec(
-                type=f"{__name__}:ExperimentMetrics",
-                params={"log_path": str(log_path)},
+                type=f"{__name__}:ExperimentMetrics", params={"log_path": str(log_path)}
             )
         ],
     )
@@ -396,13 +389,15 @@ def test_async_round_online_grpo_five_gpus(online_env, monkeypatch):
         online_env,
         dataset_length=10,
         batch_per_device=4,
-        device_type="cuda",
-        rollout_mode="async_round",
-        rollout_devices=["cuda:1", "cuda:2", "cuda:3", "cuda:4"],
-        rollout_max_policy_lag=1,
+        launcher=LauncherConfig(device_type="cuda"),
+        rollout=_rollout(
+            mode="async_round",
+            devices=["cuda:1", "cuda:2", "cuda:3", "cuda:4"],
+            max_policy_lag=1,
+            temperature=0.7,
+            top_p=0.9,
+        ),
         random_seed=3407,
-        rollout_temperature=0.7,
-        rollout_top_p=0.9,
         ckpt_interval=5000,
     )
     Trainer(config, reward_model_fn=LengthRewardModel).train(param_path=test_dir)
@@ -443,13 +438,15 @@ def test_async_round_version_commit_failure_checkpoint_resumes_once(
         online_env,
         dataset_length=8,
         batch_per_device=4,
-        device_type="cuda",
-        rollout_mode="async_round",
-        rollout_devices=["cuda:1", "cuda:2", "cuda:3", "cuda:4"],
-        rollout_max_policy_lag=1,
+        launcher=LauncherConfig(device_type="cuda"),
+        rollout=_rollout(
+            mode="async_round",
+            devices=["cuda:1", "cuda:2", "cuda:3", "cuda:4"],
+            max_policy_lag=1,
+            temperature=0.7,
+            top_p=0.9,
+        ),
         random_seed=3407,
-        rollout_temperature=0.7,
-        rollout_top_p=0.9,
         ckpt_interval=5000,
     )
     original_publication = NCCLWeightChannel.mark_committed
@@ -492,8 +489,7 @@ def make_graph_rollout_model(config):
 def test_async_seeds_match_after_worker_repartition_and_resume(online_env):
     base = online_env["transformer_config"]
     config = replace(
-        base,
-        backbone=replace(base.backbone, hidden_size=128, intermediate_size=256),
+        base, backbone=replace(base.backbone, hidden_size=128, intermediate_size=256)
     )
     model_fn = partial(make_graph_rollout_model, config)
     source = model_fn().to("cuda:0").eval()
@@ -552,7 +548,9 @@ def test_online_replay_publishes_each_update_and_reference(online_env):
     """Replay publishes each update; the cursor advances once per data window."""
     test_dir = online_env["test_dir"]
 
-    config = _online_config(online_env, rl_update_epochs=2, rl_minibatch_prompts=1)
+    config = _online_config(
+        online_env, rollout=_rollout(rl_update_epochs=2, rl_minibatch_prompts=1)
+    )
     Trainer(config, reward_model_fn=LengthRewardModel).train(param_path=test_dir)
 
     checkpoint_dir = os.path.join(test_dir, "ckpt", "epoch_0_step_8")
@@ -577,8 +575,7 @@ def test_online_accumulation_commits_complete_rollout_windows(online_env):
         online_env,
         batch_per_device=1,
         grad_accum_steps=2,
-        rl_update_epochs=2,
-        rl_minibatch_prompts=1,
+        rollout=_rollout(rl_update_epochs=2, rl_minibatch_prompts=1),
     )
     Trainer(config, reward_model_fn=LengthRewardModel).train(param_path=test_dir)
     checkpoint = Checkpoint.load(os.path.join(test_dir, "ckpt", "epoch_0_step_8"))
@@ -607,15 +604,13 @@ def test_online_ddp_accumulation_keeps_policy_versions_aligned(online_env):
 
     config = _online_config(
         online_env,
-        device_type="cuda",
-        dp_size=2,
-        dp_mode="ddp",
-        backend="nccl",
-        master_port=find_free_port(),
+        launcher=LauncherConfig(
+            device_type="cuda", backend="nccl", master_port=find_free_port()
+        ),
+        parallel=_ddp(2),
         batch_per_device=1,
         grad_accum_steps=2,
-        rl_update_epochs=2,
-        rl_minibatch_prompts=2,
+        rollout=_rollout(rl_update_epochs=2, rl_minibatch_prompts=2),
     )
     Trainer(config, reward_model_fn=LengthRewardModel).train(param_path=test_dir)
     checkpoint = Checkpoint.load(os.path.join(test_dir, "ckpt", "epoch_0_step_4"))
@@ -631,12 +626,11 @@ def test_online_rollout_window_resumes_after_dp_resize(online_env):
     test_dir = online_env["test_dir"]
     old = _online_config(
         online_env,
-        device_type="cuda",
+        launcher=LauncherConfig(device_type="cuda"),
         dataset_length=8,
         batch_per_device=2,
         grad_accum_steps=2,
-        rl_update_epochs=2,
-        rl_minibatch_prompts=2,
+        rollout=_rollout(rl_update_epochs=2, rl_minibatch_prompts=2),
     )
     Trainer(old, callbacks=[_StopAtFour()], reward_model_fn=LengthRewardModel).train(
         param_path=test_dir
@@ -648,16 +642,14 @@ def test_online_rollout_window_resumes_after_dp_resize(online_env):
 
     new = _online_config(
         online_env,
-        device_type="cuda",
+        launcher=LauncherConfig(
+            device_type="cuda", backend="nccl", master_port=find_free_port()
+        ),
+        parallel=_ddp(2),
         dataset_length=8,
-        dp_size=2,
-        dp_mode="ddp",
-        backend="nccl",
-        master_port=find_free_port(),
         batch_per_device=1,
         grad_accum_steps=2,
-        rl_update_epochs=2,
-        rl_minibatch_prompts=2,
+        rollout=_rollout(rl_update_epochs=2, rl_minibatch_prompts=2),
     )
     Trainer(new, reward_model_fn=LengthRewardModel).train(param_path=first, resume=True)
     final = Checkpoint.load(os.path.join(test_dir, "ckpt", "epoch_0_step_8"))
@@ -673,16 +665,15 @@ def test_online_ddp_flushes_tail_with_empty_rank(online_env):
     test_dir = online_env["test_dir"]
     config = _online_config(
         online_env,
-        device_type="cuda",
+        launcher=LauncherConfig(
+            device_type="cuda", backend="nccl", master_port=find_free_port()
+        ),
+        parallel=_ddp(2),
         dataset_length=5,
-        dp_size=2,
-        dp_mode="ddp",
-        backend="nccl",
-        master_port=find_free_port(),
         batch_per_device=1,
         grad_accum_steps=2,
         epoch_tail_policy="flush",
-        rl_minibatch_prompts=2,
+        rollout=_rollout(rl_minibatch_prompts=2),
     )
     Trainer(config, reward_model_fn=LengthRewardModel).train(param_path=test_dir)
     checkpoint = Checkpoint.load(os.path.join(test_dir, "ckpt", "epoch_0_step_3"))

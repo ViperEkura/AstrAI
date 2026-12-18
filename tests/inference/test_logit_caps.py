@@ -1,4 +1,5 @@
 from collections import OrderedDict
+from types import SimpleNamespace
 
 """Tests for unified LogitCap / BlockCap decoding-time constraints."""
 
@@ -26,8 +27,7 @@ TOOL_END = 13
 
 
 def _make_exec_req(
-    caps: tuple[LogitCap, ...] = (),
-    output_ids: tuple[int, ...] = (),
+    caps: tuple[LogitCap, ...] = (), output_ids: tuple[int, ...] = ()
 ) -> ExecutionRequest:
     return ExecutionRequest(
         identity=RequestIdentity("req-1", "tok-1"),
@@ -174,8 +174,7 @@ def test_chained_thinking_and_tool_call_caps():
 
     # After </think> and inside <tool_call>: <think>, </think>, <tool_call>, EOS masked.
     m1 = apply_logit_caps(
-        logits,
-        [_make_exec_req(caps=caps, output_ids=(5, THINK_END, 6, TOOL_START, 7))],
+        logits, [_make_exec_req(caps=caps, output_ids=(5, THINK_END, 6, TOOL_START, 7))]
     )
     assert m1[0, THINK_START] == -float("inf")
     assert m1[0, THINK_END] == -float("inf")
@@ -238,34 +237,24 @@ def test_block_cap_with_eos_preserves_explicit_and_fills_empty():
 
 
 def test_discover_tag_pairs_and_build_closure_caps():
-    class FakeTokenizer:
-        def get_added_vocab(self):
-            return {
-                "<|im_start|>": 100,
-                "<|im_end|>": 101,
-                "<think>": 110,
-                "</think>": 111,
-                "<tool_call>": 112,
-                "</tool_call>": 113,
-                "<search>": 114,
-                "</search>": 115,
-                "<orphan>": 116,
-            }
-
-    pairs = discover_tag_pairs(FakeTokenizer())
-    assert pairs == {
-        "think": (110, 111),
-        "tool_call": (112, 113),
-        "search": (114, 115),
+    vocab = {
+        "<|im_start|>": 100,
+        "<|im_end|>": 101,
+        "<think>": 110,
+        "</think>": 111,
+        "<tool_call>": 112,
+        "</tool_call>": 113,
+        "<search>": 114,
+        "</search>": 115,
+        "<orphan>": 116,
     }
+    pairs = discover_tag_pairs(SimpleNamespace(get_added_vocab=lambda: vocab))
+    assert pairs == {"think": (110, 111), "tool_call": (112, 113), "search": (114, 115)}
 
     # Earlier user turn contains an unclosed <tool_call>, but assistant turn only opens <think>.
     prompt_ids = [100, 1, 112, 2, 101, 100, 3, 110]
     caps = build_closure_caps(
-        pairs,
-        prompt_ids,
-        im_start_id=100,
-        budgets={"think": 64, "search": 32},
+        pairs, prompt_ids, im_start_id=100, budgets={"think": 64, "search": 32}
     )
     by_close = {c.close_id: c for c in caps}
     assert by_close[111] == BlockCap(
@@ -296,16 +285,8 @@ def test_block_cap_batch_state_and_apply_logit_caps_match_scalar():
         max_blocks=None,
         eos_token_ids=(EOS,),
     )
-    histories = [
-        [],
-        [5, THINK_END],
-        [],
-    ]
-    cap_lists = [
-        (think_cap, tool_cap),
-        (think_cap, tool_cap),
-        (),
-    ]
+    histories = [[], [5, THINK_END], []]
+    cap_lists = [(think_cap, tool_cap), (think_cap, tool_cap), ()]
     step_tokens = [
         [5, TOOL_START, 7],
         [6, 8, 9],
@@ -445,10 +426,7 @@ def test_apply_logit_caps_in_place_and_mixed_custom_cap():
     cap = BlockCap(
         open_id=THINK_START, close_id=THINK_END, starts_open=True, eos_token_ids=(EOS,)
     )
-    reqs = [
-        _make_exec_req(caps=(cap,)),
-        _make_exec_req(caps=(cap, MaskZero())),
-    ]
+    reqs = [_make_exec_req(caps=(cap,)), _make_exec_req(caps=(cap, MaskZero()))]
     logits = torch.ones(2, VOCAB)
     ref = logits.clone()
     out_copy = apply_logit_caps(logits, reqs)

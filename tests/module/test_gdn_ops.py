@@ -10,15 +10,9 @@ for gradients, where the UT transform's inverse amplifies rounding.
 import pytest
 import torch
 
-from astrai.extension.gated_deltanet import (
-    gdn_chunk as chunk_gated_delta_rule,
-)
-from astrai.extension.gated_deltanet import (
-    gdn_step as recurrent_gated_delta_rule_step,
-)
-from astrai.extension.gated_deltanet import (
-    recurrent_gated_delta_rule,
-)
+from astrai.extension.gated_deltanet import gdn_chunk as chunk_gated_delta_rule
+from astrai.extension.gated_deltanet import gdn_step as recurrent_gated_delta_rule_step
+from astrai.extension.gated_deltanet import recurrent_gated_delta_rule
 from astrai.model.components.attention import GDN
 
 BATCH, VALUE_HEADS, KEY_DIM, VALUE_DIM = 2, 4, 8, 8

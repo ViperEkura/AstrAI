@@ -7,10 +7,10 @@ from torch.utils.data import Dataset
 
 import astrai.trainer.context.builder as builder_module
 from astrai.config import (
-    CheckpointConfig,
     ComponentSpec,
-    DataLoaderConfig,
-    RolloutConfig,
+    DPConfig,
+    LauncherConfig,
+    ParallelConfig,
     TrainConfig,
 )
 from astrai.factory import BaseFactory
@@ -18,9 +18,8 @@ from astrai.trainer import Trainer
 from astrai.trainer import components as dataset_component
 from astrai.trainer.components import build_scheduler_component
 from astrai.trainer.context import TrainContext, TrainContextBuilder
-from tests.support.checkpoint import load_checkpoint_meta
 from tests.support.rollout import RandomTokenDataset
-from tests.support.trainer import _extract_group, extract_parallel_groups
+from tests.support.trainer import load_checkpoint_meta
 
 
 class NoCopyDataset(Dataset):
@@ -56,26 +55,9 @@ def _config(**overrides):
             params={"step_size": 1, "gamma": 1.0},
         ),
     )
+    values.setdefault("launcher", LauncherConfig(device_type="cpu"))
     values.update(overrides)
-    launcher, parallel, act_ckpt = extract_parallel_groups(values, default_device="cpu")
-    dataloader = values.pop("dataloader", None) or _extract_group(
-        values, DataLoaderConfig
-    )
-    checkpoint = values.pop("checkpoint", None) or _extract_group(
-        values, CheckpointConfig
-    )
-    rollout = values.pop("rollout", None) or _extract_group(
-        values, RolloutConfig, prefix="rollout_"
-    )
-    return TrainConfig(
-        launcher=launcher,
-        parallel=parallel,
-        activation_checkpointing=act_ckpt,
-        dataloader=dataloader,
-        checkpoint=checkpoint,
-        rollout=rollout,
-        **values,
-    )
+    return TrainConfig(**values)
 
 
 def test_checkpoint_snapshot_is_pure_config_without_runtime_objects():
@@ -127,7 +109,7 @@ def test_component_specs_resolve_without_trainer_branches():
 
 def test_scheduler_counts_only_unpadded_global_windows():
     config = _config(
-        dp_size=2,
+        parallel=ParallelConfig(dp=DPConfig(size=2)),
         batch_per_device=2,
         grad_accum_steps=2,
         epoch_tail_policy="drop",
@@ -168,9 +150,7 @@ def test_builder_creates_and_splits_context_dataset(monkeypatch):
 
 def test_builder_resolves_custom_dataset():
     config = _config(
-        dataset=ComponentSpec(
-            type="tests.trainer.test_trainer:custom_dataset_factory",
-        )
+        dataset=ComponentSpec(type="tests.trainer.test_trainer:custom_dataset_factory")
     )
     context = TrainContext(config=config)
     TrainContextBuilder(config)._create_datasets(context)

@@ -12,9 +12,9 @@ sharded paths alike.
 import pytest
 import torch
 from torch import nn
-from torch.optim._muon import _adjust_lr, _zeropower_via_newtonschulz
 
 from astrai.optimization.optimizer.muon.sharded_update import ShardedMuon
+from tests.support.precision import reference_muon_step
 
 SHAPES = [(3, 7), (9, 4), (4, 9)]
 OPTIONS = dict(
@@ -26,29 +26,6 @@ OPTIONS = dict(
     eps=1e-7,
     adjust_lr_fn="match_rms_adamw",
 )
-
-
-def _reference_muon_step(params, state, *, nesterov, **options):
-    """Exact Muon step that preserves raw EMA momentum even for BF16 non-Nesterov."""
-    lr = options["lr"]
-    weight_decay = options["weight_decay"]
-    momentum = options["momentum"]
-    ns_coefficients = options["ns_coefficients"]
-    ns_steps = options["ns_steps"]
-    eps = options["eps"]
-    adjust_lr_fn = options["adjust_lr_fn"]
-    with torch.no_grad():
-        for param in params:
-            grad = param.grad
-            buf = state.setdefault(param, {}).setdefault(
-                "momentum_buffer", torch.zeros_like(grad)
-            )
-            buf.lerp_(grad, 1 - momentum)
-            update = grad.lerp(buf, momentum) if nesterov else buf.clone()
-            ortho = _zeropower_via_newtonschulz(update, ns_coefficients, ns_steps, eps)
-            adjusted_lr = _adjust_lr(lr, adjust_lr_fn, param.shape)
-            param.mul_(1 - lr * weight_decay)
-            param.add_(ortho, alpha=-adjusted_lr)
 
 
 def test_muon_base_is_torchs_own_class():
@@ -92,7 +69,7 @@ def test_step_matches_reference_muon_and_preserves_momentum(dtype, nesterov, buf
             torch_opt.step()
             expected_state = torch_opt.state
         else:
-            _reference_muon_step(wanted, ref_state, **options)
+            reference_muon_step(wanted, ref_state, **options)
             expected_state = ref_state
         subject.step()
         for full, one in zip(wanted, got):

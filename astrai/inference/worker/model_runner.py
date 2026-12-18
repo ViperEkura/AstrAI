@@ -538,7 +538,6 @@ class GPUModelRunner:
                 cap_state=cap_state,
                 host_cache=self._cap_host_cache,
                 max_cache_entries=self._cap_host_cache_limit,
-                in_place=True,
             )
         result = sample(
             logits,

@@ -34,8 +34,6 @@ from astrai.trainer.callbacks.checkpoint import CheckpointCallback
 from astrai.trainer.context import TrainContextBuilder
 from tests.support.models import make_tiny_config
 from tests.support.trainer import (
-    _extract_group,
-    extract_parallel_groups,
     make_resume_metadata,
 )
 
@@ -94,9 +92,18 @@ def _write_mapping(model_dir, mapping=TEST_MAPPING):
     (model_dir / "hf_mapping.json").write_text(json.dumps(mapping))
 
 
-def _load_training_policy(path, cfg, monkeypatch, *, resume=False, **overrides):
+@pytest.fixture(autouse=True)
+def _cpu_local_device(monkeypatch):
     monkeypatch.setenv("LOCAL_DEVICE", "cpu")
-    options = dict(
+
+
+def _load_training_policy(
+    path, cfg, *, resume=False, load_state_dict=None, **overrides
+):
+    ckpt_kwargs = {"ckpt_dir": str(path / "checkpoints")}
+    if load_state_dict is not None:
+        ckpt_kwargs["load_state_dict"] = load_state_dict
+    config = TrainConfig(
         model=ComponentSpec(type="autoregressive_lm", params={"config": cfg.to_dict()}),
         strategy="seq",
         dataset=ComponentSpec(
@@ -112,32 +119,13 @@ def _load_training_policy(path, cfg, monkeypatch, *, resume=False, **overrides):
             type="torch.optim.lr_scheduler:StepLR",
             params={"step_size": 1, "gamma": 1.0},
         ),
+        launcher=LauncherConfig(device_type="cpu"),
+        dataloader=DataLoaderConfig(num_workers=0, pin_memory=False),
+        checkpoint=CheckpointConfig(**ckpt_kwargs),
         batch_per_device=1,
+        **overrides,
     )
-    options.update(overrides)
-    launcher, parallel, act_ckpt = extract_parallel_groups(
-        options, default_device="cpu", default_dp_mode="none"
-    )
-    dataloader = _extract_group(
-        options, DataLoaderConfig, defaults={"num_workers": 0, "pin_memory": False}
-    )
-    checkpoint = _extract_group(
-        options, CheckpointConfig, defaults={"ckpt_dir": str(path / "checkpoints")}
-    )
-    return (
-        TrainContextBuilder(
-            TrainConfig(
-                launcher=launcher,
-                parallel=parallel,
-                activation_checkpointing=act_ckpt,
-                dataloader=dataloader,
-                checkpoint=checkpoint,
-                **options,
-            )
-        )
-        .with_param_path(str(path), resume=resume)
-        .build()
-    )
+    return TrainContextBuilder(config).with_param_path(str(path), resume=resume).build()
 
 
 MOE_RAW = {
@@ -320,8 +308,19 @@ def test_load_mapping_rejects_unsupported_version(tmp_path):
         adapt_config(LLAMA_RAW, str(tmp_path))
 
 
-def test_convert_hf_weights_dense_roundtrip():
-    _assert_hf_roundtrip(make_tiny_config())
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({}, id="dense"),
+        pytest.param(
+            {**MOE_KWARGS, "mlp_only_layers": [0], "decoder_sparse_step": 1},
+            id="moe-with-dense-layers",
+        ),
+        pytest.param({"use_qk_norm": True}, id="gemma-qk-norm"),
+    ],
+)
+def test_convert_hf_weights_roundtrip(overrides):
+    _assert_hf_roundtrip(make_tiny_config(**overrides))
 
 
 def test_convert_hf_weights_moe_roundtrip():
@@ -401,12 +400,6 @@ def test_convert_hf_weights_interleaves_mla_rope_rows():
     )
 
 
-def test_convert_hf_weights_moe_with_dense_layers_roundtrip():
-    _assert_hf_roundtrip(
-        make_tiny_config(**MOE_KWARGS, mlp_only_layers=[0], decoder_sparse_step=1)
-    )
-
-
 def test_convert_hf_weights_qwen2_moe_singular_shared_expert_roundtrip():
     cfg = make_tiny_config(**MOE_KWARGS)
     model = AutoRegressiveLM(cfg)
@@ -418,12 +411,15 @@ def test_convert_hf_weights_qwen2_moe_singular_shared_expert_roundtrip():
     torch.testing.assert_close(converted, model.state_dict(), rtol=0, atol=0)
 
 
-def test_convert_hf_weights_gemma_qk_norm_roundtrip():
-    _assert_hf_roundtrip(make_tiny_config(use_qk_norm=True))
-
-
-def test_from_pretrained_hf_directory(tmp_path):
-    _assert_hf_directory_load(tmp_path, make_tiny_config(), LLAMA_RAW)
+@pytest.mark.parametrize(
+    ("overrides", "raw"),
+    [
+        pytest.param({}, LLAMA_RAW, id="dense"),
+        pytest.param(MOE_KWARGS, MOE_RAW, id="moe"),
+    ],
+)
+def test_from_pretrained_hf_directory(tmp_path, overrides, raw):
+    _assert_hf_directory_load(tmp_path, make_tiny_config(**overrides), raw)
 
 
 def test_from_pretrained_astrai_directory(tmp_path):
@@ -442,50 +438,45 @@ def test_from_pretrained_hf_config_with_astrai_weights(tmp_path):
     cfg = make_tiny_config()
     model = AutoRegressiveLM(cfg)
     save_model(
-        config=LLAMA_RAW,
-        state_dict=model.state_dict(),
-        save_directory=str(tmp_path),
+        config=LLAMA_RAW, state_dict=model.state_dict(), save_directory=str(tmp_path)
     )
     _write_mapping(tmp_path)
     loaded = AutoModel.from_pretrained(tmp_path, weights_format="astrai")
     torch.testing.assert_close(loaded.state_dict(), model.state_dict(), rtol=0, atol=0)
 
 
-def test_from_pretrained_weights_format_hf_on_astrai_dir(tmp_path):
+@pytest.mark.parametrize(
+    ("as_hf", "empty", "fmt", "kwargs", "exc", "match"),
+    [
+        (
+            False,
+            False,
+            "hf",
+            {"disable_random_init": False},
+            FileNotFoundError,
+            "hf_mapping.json",
+        ),
+        (True, False, "astrai", {}, FileNotFoundError, "hf_mapping.json"),
+        (False, True, "llama", {}, ValueError, None),
+    ],
+)
+def test_from_pretrained_invalid_weights_format(
+    tmp_path, as_hf, empty, fmt, kwargs, exc, match
+):
     cfg = make_tiny_config()
     model = AutoRegressiveLM(cfg)
+    sd = (
+        {}
+        if empty
+        else (_hf_keyed_state_dict(model, cfg) if as_hf else model.state_dict())
+    )
     save_model(
-        config=cfg.to_dict(),
-        state_dict=model.state_dict(),
+        config=LLAMA_RAW if as_hf else cfg.to_dict(),
+        state_dict=sd,
         save_directory=str(tmp_path),
     )
-    with pytest.raises(FileNotFoundError, match="hf_mapping.json"):
-        AutoModel.from_pretrained(
-            tmp_path, disable_random_init=False, weights_format="hf"
-        )
-
-
-def test_from_pretrained_weights_format_astrai_rejects_hf(tmp_path):
-    cfg = make_tiny_config()
-    model = AutoRegressiveLM(cfg)
-    save_model(
-        config=LLAMA_RAW,
-        state_dict=_hf_keyed_state_dict(model, cfg),
-        save_directory=str(tmp_path),
-    )
-    with pytest.raises(FileNotFoundError, match="hf_mapping.json"):
-        AutoModel.from_pretrained(tmp_path, weights_format="astrai")
-
-
-def test_from_pretrained_invalid_weights_format(tmp_path):
-    cfg = make_tiny_config()
-    save_model(
-        config=cfg.to_dict(),
-        state_dict={},
-        save_directory=str(tmp_path),
-    )
-    with pytest.raises(ValueError):
-        AutoModel.from_pretrained(tmp_path, weights_format="llama")
+    with pytest.raises(exc, match=match):
+        AutoModel.from_pretrained(tmp_path, weights_format=fmt, **kwargs)
 
 
 def test_from_pretrained_hf_directory_sharded(tmp_path):
@@ -639,10 +630,6 @@ def test_hf_import_qk_norm_matches_norm_before_rope_reference():
     torch.testing.assert_close(out, ref, rtol=1e-4, atol=1e-4)
 
 
-def test_from_pretrained_hf_directory_with_moe(tmp_path):
-    _assert_hf_directory_load(tmp_path, make_tiny_config(**MOE_KWARGS), MOE_RAW)
-
-
 def test_hybrid_weight_layout_converts_fused_gates_and_gdn_parameters():
     cfg = ModelConfig.from_dict(
         {
@@ -685,10 +672,7 @@ def test_hybrid_weight_layout_converts_fused_gates_and_gdn_parameters():
         "mtp.layers.0.dummy.weight": torch.ones(1),
     }
     mapping = {
-        "weights": {
-            "norm_weight_offset": 1,
-            "skip_prefixes": ["model.visual.", "mtp."],
-        }
+        "weights": {"norm_weight_offset": 1, "skip_prefixes": ["model.visual.", "mtp."]}
     }
     converted = convert_hf_weights(source, cfg, mapping)
     paired = fused_q_gate.reshape(2, 2, 8, 16)
@@ -698,8 +682,7 @@ def test_hybrid_weight_layout_converts_fused_gates_and_gdn_parameters():
         converted["model.layers.1.attention.q_proj.weight"], expected_q
     )
     torch.testing.assert_close(
-        converted["model.layers.1.attention.gate.weight"],
-        paired[:, 1].reshape(16, 16),
+        converted["model.layers.1.attention.gate.weight"], paired[:, 1].reshape(16, 16)
     )
     torch.testing.assert_close(
         converted["model.layers.1.attention.q_norm.weight"],
@@ -720,7 +703,7 @@ def test_hybrid_weight_layout_converts_fused_gates_and_gdn_parameters():
     assert len(converted) == 10
 
 
-def test_from_pretrained_gated_zero_centered_hf_directory(tmp_path, monkeypatch):
+def test_from_pretrained_gated_zero_centered_hf_directory(tmp_path):
     cfg = make_tiny_config(use_gated_attention=True, use_qk_norm=True)
     reference = AutoRegressiveLM(cfg).eval()
     hf_state = to_hf_keys(reference.state_dict(), head_dim=4)
@@ -755,7 +738,7 @@ def test_from_pretrained_gated_zero_centered_hf_directory(tmp_path, monkeypatch)
     }
     _write_mapping(tmp_path, mapping)
     loaded = AutoModel.from_pretrained(tmp_path, strict=True).eval()
-    context = _load_training_policy(tmp_path, cfg, monkeypatch)
+    context = _load_training_policy(tmp_path, cfg)
     trained = context.model.eval()
     torch.testing.assert_close(
         trained.state_dict(), loaded.state_dict(), rtol=0, atol=0
@@ -781,7 +764,7 @@ def test_from_pretrained_gated_zero_centered_hf_directory(tmp_path, monkeypatch)
     saved_path = tmp_path / "saved" / "epoch_0_step_0"
     saved = Checkpoint.load(str(saved_path))
     assert saved.meta["pretrained"] == metadata
-    resumed = _load_training_policy(saved_path, cfg, monkeypatch, resume=True)
+    resumed = _load_training_policy(saved_path, cfg, resume=True)
     assert resumed.pretrained_metadata["mapping_sha256"] == metadata["mapping_sha256"]
     torch.testing.assert_close(
         resumed.model.state_dict(), trained.state_dict(), rtol=0, atol=0
@@ -789,7 +772,7 @@ def test_from_pretrained_gated_zero_centered_hf_directory(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("tied", [False, True])
-def test_training_hf_tied_weight_ownership(tmp_path, monkeypatch, tied):
+def test_training_hf_tied_weight_ownership(tmp_path, tied):
     cfg = make_tiny_config(tie_word_embeddings=tied)
     reference = AutoRegressiveLM(cfg).eval()
     save_model(
@@ -799,7 +782,7 @@ def test_training_hf_tied_weight_ownership(tmp_path, monkeypatch, tied):
     )
     _write_mapping(tmp_path)
     loaded = AutoModel.from_pretrained(tmp_path).eval()
-    context = _load_training_policy(tmp_path, cfg, monkeypatch)
+    context = _load_training_policy(tmp_path, cfg)
     torch.testing.assert_close(
         context.model.state_dict(), loaded.state_dict(), rtol=0, atol=0
     )
@@ -831,20 +814,18 @@ def test_missing_policy_weights_fail_before_optimizer(
         lambda self, model: optimizer_fn(model),
     )
     with pytest.raises(RuntimeError, match=missing_key):
-        _load_training_policy(tmp_path, cfg, monkeypatch)
+        _load_training_policy(tmp_path, cfg)
     assert not optimizer_calls
     with pytest.raises(RuntimeError, match=missing_key):
         AutoModel.from_pretrained(tmp_path)
 
 
-def test_partial_loading_uses_generic_strict_and_never_relaxes_training(
-    tmp_path, monkeypatch
-):
+def test_partial_loading_uses_generic_strict_and_never_relaxes_training(tmp_path):
     cfg = make_tiny_config()
     state = dict(AutoRegressiveLM(cfg).state_dict())
     complete_path = tmp_path / "complete"
     save_model(cfg.to_dict(), state, str(complete_path))
-    context = _load_training_policy(complete_path, cfg, monkeypatch)
+    context = _load_training_policy(complete_path, cfg)
     del state["lm_head.weight"]
     save_model(cfg.to_dict(), state, str(tmp_path))
     loaded = AutoModel.from_pretrained(tmp_path, strict=False)
@@ -861,20 +842,17 @@ def test_partial_loading_uses_generic_strict_and_never_relaxes_training(
             _load_training_policy(
                 path,
                 cfg,
-                monkeypatch,
                 resume=resume,
                 load_state_dict={"optimizer": False, "scheduler": False},
             )
 
 
-def test_new_lora_adapters_are_allowed_but_backbone_and_resume_are_complete(
-    tmp_path, monkeypatch
-):
+def test_new_lora_adapters_are_allowed_but_backbone_and_resume_are_complete(tmp_path):
     cfg = make_tiny_config()
     reference = AutoRegressiveLM(cfg)
     save_model(cfg.to_dict(), reference.state_dict(), str(tmp_path))
     lora = LoRAConfig(r=2, alpha=4, target_modules=("q_proj",))
-    context = _load_training_policy(tmp_path, cfg, monkeypatch, lora=lora)
+    context = _load_training_policy(tmp_path, cfg, lora=lora)
     torch.testing.assert_close(
         {k: context.model.state_dict()[k] for k in reference.state_dict()},
         reference.state_dict(),
@@ -892,7 +870,6 @@ def test_new_lora_adapters_are_allowed_but_backbone_and_resume_are_complete(
         _load_training_policy(
             resume_path,
             cfg,
-            monkeypatch,
             lora=lora,
             resume=True,
             load_state_dict={"optimizer": False, "scheduler": False},
@@ -901,10 +878,10 @@ def test_new_lora_adapters_are_allowed_but_backbone_and_resume_are_complete(
     del state["model.layers.0.attention.q_proj.weight"]
     save_model(cfg.to_dict(), state, str(tmp_path))
     with pytest.raises(RuntimeError, match="q_proj.weight"):
-        _load_training_policy(tmp_path, cfg, monkeypatch, lora=lora)
+        _load_training_policy(tmp_path, cfg, lora=lora)
 
 
-def test_unsupported_packed_experts_fail_loading(tmp_path, monkeypatch):
+def test_unsupported_packed_experts_fail_loading(tmp_path):
     cfg = make_tiny_config(**MOE_KWARGS)
     source = _hf_keyed_state_dict(AutoRegressiveLM(cfg), cfg)
     for key in tuple(source):
@@ -915,10 +892,10 @@ def test_unsupported_packed_experts_fail_loading(tmp_path, monkeypatch):
     save_model(MOE_RAW, source, str(tmp_path))
     _write_mapping(tmp_path, {**TEST_MAPPING, "constants": {"ffn_type": "moe"}})
     with pytest.raises(RuntimeError, match="routed_experts"):
-        _load_training_policy(tmp_path, cfg, monkeypatch)
+        _load_training_policy(tmp_path, cfg)
 
 
-def test_unmapped_hf_weights_require_an_explicit_exclusion(tmp_path, monkeypatch):
+def test_unmapped_hf_weights_require_an_explicit_exclusion(tmp_path):
     cfg = make_tiny_config()
     source = _hf_keyed_state_dict(AutoRegressiveLM(cfg), cfg)
     source["model.visual.dummy.weight"] = torch.ones(1)
@@ -926,29 +903,29 @@ def test_unmapped_hf_weights_require_an_explicit_exclusion(tmp_path, monkeypatch
     _write_mapping(tmp_path)
     for load in (
         lambda: AutoModel.from_pretrained(tmp_path),
-        lambda: _load_training_policy(tmp_path, cfg, monkeypatch),
+        lambda: _load_training_policy(tmp_path, cfg),
     ):
         with pytest.raises(ValueError, match="model.visual.dummy.weight"):
             load()
 
 
-def test_hf_pretrained_training_requires_weight_files(tmp_path, monkeypatch):
+def test_hf_pretrained_training_requires_weight_files(tmp_path):
     cfg = make_tiny_config()
     (tmp_path / "config.json").write_text(json.dumps(LLAMA_RAW))
     _write_mapping(tmp_path)
     with pytest.raises(FileNotFoundError, match="No pretrained policy weights"):
-        _load_training_policy(tmp_path, cfg, monkeypatch)
+        _load_training_policy(tmp_path, cfg)
 
 
-def test_native_factory_initialization_without_weights(tmp_path, monkeypatch):
+def test_native_factory_initialization_without_weights(tmp_path):
     cfg = make_tiny_config()
     (tmp_path / "config.json").write_text(json.dumps(cfg.to_dict()))
-    context = _load_training_policy(tmp_path, cfg, monkeypatch)
+    context = _load_training_policy(tmp_path, cfg)
     assert context.model is not None
     assert context.optimizer is not None
     assert not context.pretrained_metadata
     with pytest.raises(FileNotFoundError, match="No pretrained policy weights"):
-        _load_training_policy(tmp_path, cfg, monkeypatch, resume=True)
+        _load_training_policy(tmp_path, cfg, resume=True)
 
 
 @pytest.mark.parametrize(
@@ -968,10 +945,7 @@ def test_load_mapping_rejects_invalid_weight_options(tmp_path, weights):
 
 
 @pytest.mark.parametrize("tied", [False, True])
-def test_qwen3_explicit_head_and_qk_norm_match_hf_masked_logits(
-    tmp_path, tied, monkeypatch
-):
-    monkeypatch.setenv("LOCAL_DEVICE", "cpu")
+def test_qwen3_explicit_head_and_qk_norm_match_hf_masked_logits(tmp_path, tied):
     hf = pytest.importorskip("transformers", minversion="4.51.3")
 
     torch.manual_seed(615)

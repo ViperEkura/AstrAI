@@ -77,9 +77,7 @@ def test_nadamw_one_step_matches_reference_formula():
 
 
 @pytest.mark.parametrize("tie_word_embeddings", [False, True])
-def test_parameter_partition_is_complete_disjoint_and_role_based(
-    tie_word_embeddings,
-):
+def test_parameter_partition_is_complete_disjoint_and_role_based(tie_word_embeddings):
     model = AutoRegressiveLM(make_tiny_config(tie_word_embeddings=tie_word_embeddings))
     inject_lora(model, r=2, alpha=4, target_modules={"q_proj"})
 

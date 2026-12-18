@@ -4,19 +4,16 @@ import pytest
 import torch
 
 from astrai.extension import op_backend
-from astrai.extension.newton_schulz import (
-    is_available,
-    newton_schulz,
-    normalize,
-    syrk_out,
-)
+from astrai.extension.newton_schulz import newton_schulz, normalize, syrk_out
+from tests.support.capabilities import requires_kernel
+from tests.support.kernels import relative_l2
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_available(),
-    reason="Muon NS CUDA kernels are unavailable",
-)
+pytestmark = requires_kernel("newton_schulz")
+
 
 COEFFICIENTS = (3.4445, -4.775, 2.0315)
+
+
 PRODUCTION_SHAPES = [(256, 1536), (1536, 1536), (1536, 6912), (6912, 1536)]
 
 
@@ -61,7 +58,7 @@ def test_newton_schulz_production_shapes_have_bounded_error(shape, dtype):
     assert torch.isfinite(actual).all()
     assert actual.is_contiguous()
     assert difference.max().item() <= (0.005 if shape[0] == 256 else 0.002)
-    assert (difference.norm() / expected.float().norm()).item() <= 0.01
+    assert relative_l2(actual, expected) <= 0.01
 
 
 @pytest.mark.cuda
@@ -113,8 +110,7 @@ def test_tall_matrix_preserves_normalized_input_for_each_step_count(steps):
     actual = newton_schulz(gradient, COEFFICIENTS, steps, backend="auto")
     assert actual.is_contiguous()
     assert torch.equal(gradient, normalized)
-    relative = (actual.float() - expected.float()).norm() / expected.float().norm()
-    assert relative.item() <= 0.01
+    assert relative_l2(actual, expected) <= 0.01
 
 
 @pytest.mark.cuda
@@ -157,8 +153,7 @@ def test_fused_small_m_graph_replay_and_accuracy(shape):
     gradient = torch.randn(shape, device="cuda", dtype=torch.float32)
     expected = newton_schulz(gradient.clone(), COEFFICIENTS, 5, 1e-7)
     actual = newton_schulz(gradient.clone(), COEFFICIENTS, 5, 1e-7, backend="auto")
-    relative = (actual.float() - expected.float()).norm() / expected.float().norm()
-    assert relative.item() <= 0.01
+    assert relative_l2(actual, expected) <= 0.01
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -186,12 +181,3 @@ def test_op_backend_and_deterministic_fallback():
         assert torch.equal(det, expected)
     finally:
         torch.use_deterministic_algorithms(saved)
-
-
-def test_auto_backend_uses_torch_path_for_cpu_tensors():
-    torch.manual_seed(151)
-    source = torch.randn((32, 64), device="cpu", dtype=torch.bfloat16)
-    actual = newton_schulz(source.clone(), COEFFICIENTS, 3, backend="auto")
-    expected = newton_schulz(source.clone(), COEFFICIENTS, 3, backend="torch")
-    assert actual.device.type == "cpu"
-    assert torch.equal(actual, expected)

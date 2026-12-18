@@ -4,13 +4,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from astrai.extension.runtime import ExplicitSelectionError, is_available, op_backend
+from astrai.extension.runtime import ExplicitSelectionError, op_backend
 from astrai.extension.swiglu import fused_swiglu, swiglu, swiglu_dispatcher
+from tests.support.capabilities import requires_kernel
 
-pytestmark = [
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
-    pytest.mark.skipif(not is_available("swiglu"), reason="SwiGLU kernel not built"),
-]
+pytestmark = requires_kernel("swiglu")
 
 
 @pytest.mark.cuda

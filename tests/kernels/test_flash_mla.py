@@ -14,7 +14,6 @@ from astrai.extension import (
 )
 from astrai.extension.attention import mla as mla_backend
 from astrai.extension.attention import mla_kvcache_dispatcher, mla_varlen_dispatcher
-from astrai.extension.runtime import is_available
 from astrai.model.components.attention import MLA
 from astrai.model.components.rope import RotaryEmbedding
 from astrai.model.kv_cache import (
@@ -23,25 +22,17 @@ from astrai.model.kv_cache import (
     LatentStorage,
     PrefillKVCache,
 )
+from tests.support.capabilities import requires_kernel
 
-skip_no_cuda_attn = pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_available("attention"),
-    reason="CUDA + attention extension required",
-)
+skip_no_cuda_attn = requires_kernel("attention")
 
 
 def _tolerances(dtype):
-    return {
-        torch.bfloat16: (2.5e-2, 2.5e-2),
-        torch.float16: (5e-3, 5e-3),
-    }[dtype]
+    return {torch.bfloat16: (2.5e-2, 2.5e-2), torch.float16: (5e-3, 5e-3)}[dtype]
 
 
 def _grad_tolerances(dtype):
-    return {
-        torch.bfloat16: (4e-2, 4e-2),
-        torch.float16: (1e-2, 1e-2),
-    }[dtype]
+    return {torch.bfloat16: (4e-2, 4e-2), torch.float16: (1e-2, 1e-2)}[dtype]
 
 
 # ---------------------------------------------------------------------------
@@ -279,12 +270,7 @@ def test_flash_mla_with_kvcache_matches_reference(
         )
         with op_backend(mla="torch"):
             out_r, lse_r = flash_mla_with_kvcache(
-                q,
-                cache,
-                block_table,
-                cache_seqlens,
-                v_dim,
-                causal=causal,
+                q, cache, block_table, cache_seqlens, v_dim, causal=causal
             )
 
     assert out_c.shape == (batch, s_q, heads, v_dim)
@@ -778,9 +764,7 @@ def test_packed_skewed_varlen_backward_workspace_bounded():
     seqlens = [512] + [16] * 31
     total = sum(seqlens)
     cu = torch.tensor(
-        [0, *torch.tensor(seqlens).cumsum(0).tolist()],
-        device="cuda",
-        dtype=torch.int32,
+        [0, *torch.tensor(seqlens).cumsum(0).tolist()], device="cuda", dtype=torch.int32
     )
     heads, d_qk, d_vo = 16, 192, 128
     q = (

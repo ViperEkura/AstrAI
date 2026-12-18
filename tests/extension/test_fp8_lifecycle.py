@@ -1,6 +1,7 @@
 """FP8 Module-owned state lifecycle tests: checkpointing, recompute, recipe, eviction."""
 
 import gc
+import threading
 
 import pytest
 import torch
@@ -8,14 +9,12 @@ import torch
 from astrai.extension.float8.autocast import (
     FP8Recipe,
     fp8_autocast,
+    fp8_linear_enabled,
     fp8_load_state_dict,
     fp8_reset,
     fp8_state_dict,
 )
-from astrai.extension.float8.state import (
-    _TENSOR_STATES,
-    state_for_weight,
-)
+from astrai.extension.float8.state import _TENSOR_STATES, state_for_weight
 from astrai.extension.runtime import is_available
 from astrai.model.components.linear import Linear
 
@@ -315,3 +314,17 @@ def test_fp8_linear_no_grad_skips_transpose_and_ring_advance(monkeypatch):
     assert not out.requires_grad
     assert not advanced
     assert seen_tdtypes == [None, None]
+
+
+def test_autocast_state_is_thread_local():
+    """torch parity: the active config is thread-local — another thread does
+    not see an open region (CPU-only check of the flag, no kernels)."""
+    seen = {}
+    with fp8_autocast(enabled=True):
+        assert fp8_linear_enabled()
+        t = threading.Thread(target=lambda: seen.update(enabled=fp8_linear_enabled()))
+        t.start()
+        t.join(timeout=5)
+        assert not t.is_alive()
+    assert seen["enabled"] is False
+    assert not fp8_linear_enabled()

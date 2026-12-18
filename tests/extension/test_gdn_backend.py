@@ -7,7 +7,6 @@ kernel path runs — everything except the launch itself.
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 from astrai.extension import gdn_chunk, op_backend
 from astrai.extension.gated_deltanet import chunk as backend
@@ -23,30 +22,8 @@ from astrai.extension.gated_deltanet import (
 )
 from astrai.extension.gated_deltanet.chunk import _to_heads_fp32
 from astrai.extension.runtime import ExplicitSelectionError
-
-
-def _inputs(batch=2, seq=70, heads=2, key_dim=4, value_dim=3):
-    torch.manual_seed(29)
-    q = torch.randn(batch, seq, heads, key_dim)
-    k = torch.randn(batch, seq, heads, key_dim)
-    v = torch.randn(batch, seq, heads, value_dim)
-    g = -torch.rand(batch, seq, heads)
-    beta = torch.rand(batch, seq, heads)
-    return q, k, v, g, beta
-
-
-def _chunk_local_cumsum(g, chunk_size):
-    """The gate scan the preparation kernel performs, on the ``[B, H, T]`` layout.
-
-    Kept here rather than imported: this is the definition the kernel is checked
-    against, and a shared helper would let a bug in it hide on both sides.
-    """
-    total = g.shape[-1]
-    padded = -(-total // chunk_size) * chunk_size
-    if padded != total:
-        g = F.pad(g, (0, padded - total))
-    shaped = g.reshape(*g.shape[:-1], padded // chunk_size, chunk_size)
-    return shaped.cumsum(dim=-1).reshape(*g.shape[:-1], padded)
+from tests.support.models import chunk_local_cumsum_ref as _chunk_local_cumsum
+from tests.support.models import make_gdn_inputs as _inputs
 
 
 def test_prepared_body_matches_the_reference_operator():
@@ -92,10 +69,7 @@ def test_the_body_applies_the_query_scale_exactly_once():
     # Attention is linear in the query, so pre-scaling by sqrt(K) cancels the
     # body's own 1/sqrt(K) and the output grows by exactly that factor.
     torch.testing.assert_close(
-        run(k.shape[-1] ** 0.5),
-        run(1.0) * k.shape[-1] ** 0.5,
-        rtol=1e-5,
-        atol=1e-5,
+        run(k.shape[-1] ** 0.5), run(1.0) * k.shape[-1] ** 0.5, rtol=1e-5, atol=1e-5
     )
 
 

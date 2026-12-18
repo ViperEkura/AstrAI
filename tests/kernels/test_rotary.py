@@ -4,14 +4,10 @@ import pytest
 import torch
 
 from astrai.extension.rotary import apply_rotary_emb, rotary_dispatcher, rotary_emb
-from astrai.extension.runtime import is_available, op_backend
+from astrai.extension.runtime import op_backend
+from tests.support.capabilities import requires_kernel
 
-pytestmark = [
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
-    pytest.mark.skipif(
-        not is_available("rotary_emb"), reason="RoPE CUDA kernel not built"
-    ),
-]
+pytestmark = requires_kernel("rotary_emb")
 
 
 def _make_freqs(leading_shape, head_dim):
@@ -20,10 +16,7 @@ def _make_freqs(leading_shape, head_dim):
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize(
-    "shape",
-    [(0, 4, 64), (17, 6, 64), (2, 33, 8, 128)],
-)
+@pytest.mark.parametrize("shape", [(0, 4, 64), (17, 6, 64), (2, 33, 8, 128)])
 def test_rotary_forward_and_backward_match_torch_reference(shape):
     torch.manual_seed(41)
     x = torch.randn(shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)

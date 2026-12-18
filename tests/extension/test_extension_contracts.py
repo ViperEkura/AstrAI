@@ -1,10 +1,108 @@
-"""Symmetric rank-k (SYRK) contracts, layout handling, and fallback behavior."""
+"""CPU contract and dispatch tests for cross_entropy, newton_schulz, gdn_step, gemm, and syrk."""
 
 import pytest
 import torch
 
 from astrai.extension import ExplicitSelectionError, op_backend, set_op
-from astrai.extension.newton_schulz import is_available, syrk_out
+from astrai.extension.cross_entropy import linear_cross_entropy, linear_logprobs
+from astrai.extension.gated_deltanet import gdn_step, gdn_step_dispatcher
+from astrai.extension.gated_deltanet import step as backend
+from astrai.extension.gemm.autotune import GemmAutotuner
+from astrai.extension.newton_schulz import is_available, newton_schulz, syrk_out
+
+
+def test_cpu_rejected():
+    with pytest.raises(ValueError, match="CUDA"):
+        linear_cross_entropy(
+            torch.ones(2, 3), torch.ones(4, 3), torch.zeros(2, dtype=torch.long)
+        )
+
+
+def test_linear_logprobs_validation():
+    with pytest.raises(ValueError, match="CUDA"):
+        linear_logprobs(
+            torch.ones(2, 3), torch.ones(4, 3), torch.zeros(2, dtype=torch.long)
+        )
+    for bad_temp in (0.0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="temperature"):
+            linear_logprobs(
+                torch.ones(2, 3),
+                torch.ones(4, 3),
+                torch.zeros(2, dtype=torch.long),
+                temperature=bad_temp,
+            )
+
+
+_NS_COEFFICIENTS = (3.4445, -4.775, 2.0315)
+
+
+def test_auto_backend_uses_torch_path_for_cpu_tensors():
+    torch.manual_seed(151)
+    source = torch.randn((32, 64), device="cpu", dtype=torch.bfloat16)
+    actual = newton_schulz(source.clone(), _NS_COEFFICIENTS, 3, backend="auto")
+    expected = newton_schulz(source.clone(), _NS_COEFFICIENTS, 3, backend="torch")
+    assert actual.device.type == "cpu"
+    assert torch.equal(actual, expected)
+
+
+def _gdn_step_inputs(shape, dtype=torch.float32, device="cuda", seed=0):
+    batch, heads, key_dim, value_dim = shape
+    torch.manual_seed(seed)
+    q = torch.randn(batch, heads, key_dim, device=device, dtype=dtype)
+    k = torch.randn(batch, heads, key_dim, device=device, dtype=dtype)
+    v = torch.randn(batch, heads, value_dim, device=device, dtype=dtype)
+    g = -torch.rand(batch, heads, device=device)
+    beta = torch.rand(batch, heads, device=device)
+    state = torch.randn(batch, heads, key_dim, value_dim, device=device)
+    return q, k, v, g, beta, state
+
+
+def test_cpu_selects_the_reference():
+    q, k, v, g, beta, state = _gdn_step_inputs((1, 2, 8, 8), device="cpu")
+    selected = gdn_step_dispatcher.select(q, k, v, g, beta, state)
+    assert selected is backend._torch_step
+
+
+def test_cuda_cannot_be_forced_on_the_cpu_path():
+    q, k, v, g, beta, state = _gdn_step_inputs((1, 2, 8, 8), device="cpu")
+    with pytest.raises(ExplicitSelectionError), op_backend(gdn="cuda"):
+        gdn_step(q, k, v, g, beta, state)
+
+
+def test_the_state_must_be_float32():
+    q, k, v, g, beta, state = _gdn_step_inputs(
+        (1, 2, 8, 8), dtype=torch.bfloat16, device="cpu"
+    )
+    with pytest.raises(ValueError, match="float32"):
+        gdn_step(q, k, v, g, beta, state.bfloat16())
+
+
+def test_the_step_takes_single_tokens():
+    q, k, v, g, beta, state = _gdn_step_inputs((1, 2, 8, 8), device="cpu")
+    with pytest.raises(ValueError, match=r"\[B, H, D\]"):
+        gdn_step(q[:, :, None], k[:, :, None], v[:, :, None], g, beta, state)
+
+
+def test_candidates_unpacks_twelve_field_tile_vocabulary():
+    """Regression for #162: tile_vocabulary() yields 12-field Tile tuples."""
+    tuner = GemmAutotuner(max_shapes=4, trigger=1)
+    tuner._facts = {"smem_max": 100_000}
+    tuner._perf_of = {("torch.bfloat16", "torch.bfloat16"): 0}
+    # 12 fields matching gemm/plan.py::Tile:
+    # (crosswise, ba, bb, cta, k_stages, k_tile, bm, bn, wm, wn, threads, smem)
+    tuner._vocab = [
+        (0, 2, 2, 1, 3, 64, 128, 128, 2, 2, 128, 65_536),  # matches
+        (1, 2, 2, 2, 3, 64, 128, 128, 2, 2, 128, 65_536),  # wrong crosswise
+        (0, 1, 1, 3, 4, 128, 128, 128, 2, 2, 128, 65_536),  # wrong widths
+        (0, 2, 2, 4, 4, 64, 128, 256, 2, 2, 128, 200_000),  # exceeds smem_max
+    ]
+    key = (128, 256, 512, 1, 0, "torch.bfloat16", "torch.bfloat16")
+    candidates = tuner._candidates(key)
+    assert len(candidates) == 1
+    row = candidates[0]
+    assert (row.cta, row.k_stages, row.k_tile) == (1, 3, 64)
+    assert (row.m_min, row.m_max, row.n_min, row.n_max) == (127, 128, 255, 256)
+
 
 CUDA_AVAILABLE = torch.cuda.is_available() and is_available()
 

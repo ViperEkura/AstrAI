@@ -95,10 +95,7 @@ def test_an_unknown_choice_names_what_is_available():
         op_backend(mla="unknown"),
     ):
         mla_attention(q, k, v)
-    with (
-        pytest.raises(ExplicitSelectionError),
-        op_backend(mla_attention="cuda"),
-    ):
+    with pytest.raises(ExplicitSelectionError), op_backend(mla_attention="cuda"):
         mla_attention(q, k, v)
 
 

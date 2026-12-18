@@ -1,27 +1,14 @@
-"""The native linear CE wrapper rejects CPU inputs."""
+"""CUDA fused linear cross-entropy and logprobs numerical verification."""
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from astrai.extension.cross_entropy import (
-    is_available,
-    linear_cross_entropy,
-    linear_logprobs,
-)
+from astrai.extension.cross_entropy import linear_cross_entropy, linear_logprobs
+from tests.support.capabilities import requires_kernel
+from tests.support.kernels import relative_l2
 
-
-def test_cpu_rejected():
-    with pytest.raises(ValueError, match="CUDA"):
-        linear_cross_entropy(
-            torch.ones(2, 3), torch.ones(4, 3), torch.zeros(2, dtype=torch.long)
-        )
-
-
-skip_no_ce = pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_available(),
-    reason="CE CUDA kernel not built",
-)
+skip_no_ce = requires_kernel("cross_entropy")
 
 
 @pytest.mark.cuda
@@ -45,10 +32,9 @@ def test_linear_gradients(chunk, smoothing, dtype):
     torch.testing.assert_close(loss, ref, rtol=3e-5, atol=1e-3)
     for actual, repeated, expected in zip(grads, again, refs):
         torch.testing.assert_close(actual, repeated, rtol=0, atol=0)
-        relative_l2 = (
-            actual.float() - expected.float()
-        ).norm() / expected.float().norm()
-        assert relative_l2 < (0.008 if dtype == torch.bfloat16 else 1e-5)
+        assert relative_l2(actual, expected) < (
+            0.008 if dtype == torch.bfloat16 else 1e-5
+        )
         torch.testing.assert_close(
             actual, expected, rtol=0.03, atol=3e-4 if dtype == torch.bfloat16 else 1e-7
         )
@@ -98,8 +84,7 @@ def test_multiple_vocabulary_tiles(dtype):
         torch.autograd.grad(actual / 36, (x, w)),
         torch.autograd.grad(expected / 36, (x, w)),
     ):
-        relative_l2 = (a.float() - b.float()).norm() / b.float().norm()
-        assert relative_l2 < (0.008 if dtype == torch.bfloat16 else 1e-5)
+        assert relative_l2(a, b) < (0.008 if dtype == torch.bfloat16 else 1e-5)
 
 
 @pytest.mark.cuda
@@ -131,8 +116,9 @@ def test_precomputed_gradients_preserve_retain_graph_and_scaling(
             if scale == 0.0:
                 assert torch.count_nonzero(grad) == 0
             else:
-                relative_l2 = (grad.float() - ref.float()).norm() / ref.float().norm()
-                assert relative_l2 < (0.008 if dtype == torch.bfloat16 else 1e-5)
+                assert relative_l2(grad, ref) < (
+                    0.008 if dtype == torch.bfloat16 else 1e-5
+                )
         if scale == 1e-5:
             if repeated is not None:
                 for grad, previous in zip(actual, repeated):
@@ -157,7 +143,7 @@ def test_precomputed_large_vocabulary_head():
         torch.autograd.grad(loss / 257, (x, w)),
         torch.autograd.grad(reference / 257, (x, w)),
     ):
-        error = (grad.float() - ref.float()).norm() / ref.float().norm()
+        error = relative_l2(grad, ref)
         assert error < 0.008
 
 
@@ -205,9 +191,7 @@ def test_large_head_skips_ignored_rows(dtype, mask):
             if mask == "all" or scale == 0:
                 assert torch.count_nonzero(grad) == 0
             else:
-                error = (
-                    grad.float() - reference.float()
-                ).norm() / reference.float().norm()
+                error = relative_l2(grad, reference)
                 assert error < (0.008 if dtype == torch.bfloat16 else 1e-5)
         assert torch.count_nonzero(actual[0][y == -7]) == 0
     with torch.no_grad():
@@ -255,7 +239,7 @@ def test_large_masked_head_cuda_graph(mask):
             if mask == "all":
                 assert torch.count_nonzero(actual) == 0
             else:
-                error = (actual.float() - ref.float()).norm() / ref.float().norm()
+                error = relative_l2(actual, ref)
                 assert error < 0.008
         y.fill_(-100)
         graph.replay()
@@ -283,11 +267,7 @@ def test_compacted_irregular_head_with_frozen_inputs(dtype, input_grad, weight_g
     )
     logits = F.linear(x, w).detach().float().requires_grad_()
     reference = F.cross_entropy(
-        logits,
-        y,
-        ignore_index=-23,
-        label_smoothing=1.0,
-        reduction="sum",
+        logits, y, ignore_index=-23, label_smoothing=1.0, reduction="sum"
     )
     torch.testing.assert_close(loss, reference, rtol=3e-5, atol=1e-3)
     # A FP32 projection oracle avoids underflow before FP16 gradient GEMMs.
@@ -303,7 +283,7 @@ def test_compacted_irregular_head_with_frozen_inputs(dtype, input_grad, weight_g
         for grad, raw_reference in zip(actual, expected):
             ref = (raw_reference * scale).to(dtype)
             assert torch.isfinite(grad).all()
-            error = (grad.float() - ref.float()).norm() / ref.float().norm()
+            error = relative_l2(grad, ref)
             if dtype == torch.float16:
                 # Two subnormal steps (2**-24 each): below the smallest normal
                 # the fp16 spacing is flat, so an fp32 reduction ordered
@@ -335,7 +315,7 @@ def test_compacted_projection_large_irregular_shape(dtype):
         torch.autograd.grad(actual / 4097, (x, w)),
         torch.autograd.grad(reference / 4097, (x, w)),
     ):
-        error = (grad.float() - ref.float()).norm() / ref.float().norm()
+        error = relative_l2(grad, ref)
         assert error < (0.008 if dtype == torch.bfloat16 else 1e-5)
 
 
@@ -358,21 +338,6 @@ def test_no_grad_skips_gradient_allocation():
     # Saved FP32 dw_raw alone would be 32000 * 1024 * 4 = 128 MiB.
     assert not loss.requires_grad and loss.grad_fn is None
     assert peak_delta < 64 * 1024 * 1024
-
-
-def test_linear_logprobs_validation():
-    with pytest.raises(ValueError, match="CUDA"):
-        linear_logprobs(
-            torch.ones(2, 3), torch.ones(4, 3), torch.zeros(2, dtype=torch.long)
-        )
-    for bad_temp in (0.0, -1.0, float("nan"), float("inf"), True):
-        with pytest.raises(ValueError, match="temperature"):
-            linear_logprobs(
-                torch.ones(2, 3),
-                torch.ones(4, 3),
-                torch.zeros(2, dtype=torch.long),
-                temperature=bad_temp,
-            )
 
 
 @pytest.mark.cuda
@@ -408,13 +373,13 @@ def test_linear_logprobs_gradients(chunk, temperature, dtype):
         for grad, raw_ref in zip(grads, refs):
             ref = raw_ref.to(dtype)
             assert torch.isfinite(grad).all()
-            relative_l2 = (grad.float() - ref.float()).norm() / ref.float().norm()
+            err = relative_l2(grad, ref)
             tol = (
                 1e-5
                 if dtype == torch.float32
                 else (0.003 if dtype == torch.float16 else 0.008)
             )
-            assert relative_l2 < tol
+            assert err < tol
 
 
 @pytest.mark.cuda

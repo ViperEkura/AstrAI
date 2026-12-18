@@ -1,9 +1,7 @@
 import pytest
 import torch
 
-from astrai.inference.cache import (
-    BlockPool,
-)
+from astrai.inference.cache import BlockPool
 from astrai.inference.cache.workspace import InferenceWorkspace
 
 

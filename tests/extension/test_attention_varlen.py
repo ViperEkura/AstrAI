@@ -84,10 +84,7 @@ def test_varlen_backward_matches_dense_cuda():
     for a, b in ((0, 17), (17, 45), (45, 64)):
         parts.append(
             attention(
-                q_ref[None, a:b],
-                k_ref[None, a:b],
-                v_ref[None, a:b],
-                is_causal=True,
+                q_ref[None, a:b], k_ref[None, a:b], v_ref[None, a:b], is_causal=True
             )[0]
         )
     ref = torch.cat(parts, dim=0)

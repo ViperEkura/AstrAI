@@ -442,50 +442,45 @@ def test_from_pretrained_hf_config_with_astrai_weights(tmp_path):
     cfg = make_tiny_config()
     model = AutoRegressiveLM(cfg)
     save_model(
-        config=LLAMA_RAW,
-        state_dict=model.state_dict(),
-        save_directory=str(tmp_path),
+        config=LLAMA_RAW, state_dict=model.state_dict(), save_directory=str(tmp_path)
     )
     _write_mapping(tmp_path)
     loaded = AutoModel.from_pretrained(tmp_path, weights_format="astrai")
     torch.testing.assert_close(loaded.state_dict(), model.state_dict(), rtol=0, atol=0)
 
 
-def test_from_pretrained_weights_format_hf_on_astrai_dir(tmp_path):
+@pytest.mark.parametrize(
+    ("as_hf", "empty", "fmt", "kwargs", "exc", "match"),
+    [
+        (
+            False,
+            False,
+            "hf",
+            {"disable_random_init": False},
+            FileNotFoundError,
+            "hf_mapping.json",
+        ),
+        (True, False, "astrai", {}, FileNotFoundError, "hf_mapping.json"),
+        (False, True, "llama", {}, ValueError, None),
+    ],
+)
+def test_from_pretrained_invalid_weights_format(
+    tmp_path, as_hf, empty, fmt, kwargs, exc, match
+):
     cfg = make_tiny_config()
     model = AutoRegressiveLM(cfg)
+    sd = (
+        {}
+        if empty
+        else (_hf_keyed_state_dict(model, cfg) if as_hf else model.state_dict())
+    )
     save_model(
-        config=cfg.to_dict(),
-        state_dict=model.state_dict(),
+        config=LLAMA_RAW if as_hf else cfg.to_dict(),
+        state_dict=sd,
         save_directory=str(tmp_path),
     )
-    with pytest.raises(FileNotFoundError, match="hf_mapping.json"):
-        AutoModel.from_pretrained(
-            tmp_path, disable_random_init=False, weights_format="hf"
-        )
-
-
-def test_from_pretrained_weights_format_astrai_rejects_hf(tmp_path):
-    cfg = make_tiny_config()
-    model = AutoRegressiveLM(cfg)
-    save_model(
-        config=LLAMA_RAW,
-        state_dict=_hf_keyed_state_dict(model, cfg),
-        save_directory=str(tmp_path),
-    )
-    with pytest.raises(FileNotFoundError, match="hf_mapping.json"):
-        AutoModel.from_pretrained(tmp_path, weights_format="astrai")
-
-
-def test_from_pretrained_invalid_weights_format(tmp_path):
-    cfg = make_tiny_config()
-    save_model(
-        config=cfg.to_dict(),
-        state_dict={},
-        save_directory=str(tmp_path),
-    )
-    with pytest.raises(ValueError):
-        AutoModel.from_pretrained(tmp_path, weights_format="llama")
+    with pytest.raises(exc, match=match):
+        AutoModel.from_pretrained(tmp_path, weights_format=fmt, **kwargs)
 
 
 def test_from_pretrained_hf_directory_sharded(tmp_path):
@@ -685,10 +680,7 @@ def test_hybrid_weight_layout_converts_fused_gates_and_gdn_parameters():
         "mtp.layers.0.dummy.weight": torch.ones(1),
     }
     mapping = {
-        "weights": {
-            "norm_weight_offset": 1,
-            "skip_prefixes": ["model.visual.", "mtp."],
-        }
+        "weights": {"norm_weight_offset": 1, "skip_prefixes": ["model.visual.", "mtp."]}
     }
     converted = convert_hf_weights(source, cfg, mapping)
     paired = fused_q_gate.reshape(2, 2, 8, 16)
@@ -698,8 +690,7 @@ def test_hybrid_weight_layout_converts_fused_gates_and_gdn_parameters():
         converted["model.layers.1.attention.q_proj.weight"], expected_q
     )
     torch.testing.assert_close(
-        converted["model.layers.1.attention.gate.weight"],
-        paired[:, 1].reshape(16, 16),
+        converted["model.layers.1.attention.gate.weight"], paired[:, 1].reshape(16, 16)
     )
     torch.testing.assert_close(
         converted["model.layers.1.attention.q_norm.weight"],

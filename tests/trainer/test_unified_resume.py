@@ -29,10 +29,7 @@ class _TokenDataset(torch.utils.data.Dataset):
 
     def __getitem__(self, index):
         tokens = (torch.arange(self.max_length) + index) % self.vocab_size
-        return {
-            "input_ids": tokens,
-            "target_ids": (tokens + 1) % self.vocab_size,
-        }
+        return {"input_ids": tokens, "target_ids": (tokens + 1) % self.vocab_size}
 
 
 def take_contract(config, checkpoint):

@@ -1,3 +1,5 @@
+import json
+import os
 from dataclasses import fields as dc_fields
 
 import torch
@@ -154,3 +156,12 @@ def make_resume_metadata(config, dataset_len, offset=0, step=0):
         optimizer_steps_completed=step,
     )
     return CheckpointCallback._meta(context)
+
+
+def load_checkpoint_meta(ckpt_dir):
+    """Load the first checkpoint metadata found under the given directory."""
+    for root, _dirs, files in os.walk(ckpt_dir):
+        if "meta.json" in files:
+            with open(os.path.join(root, "meta.json")) as file:
+                return json.load(file)
+    raise AssertionError(f"No checkpoint meta.json found in {ckpt_dir}")

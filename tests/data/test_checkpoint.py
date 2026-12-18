@@ -48,15 +48,9 @@ def test_checkpoint_with_extra():
     optimizer = AdamW(model.parameters(), lr=1e-3)
     optimizer.step()
 
-    extra = {
-        "optimizer": optimizer.state_dict(),
-        "scheduler": {"last_epoch": 5},
-    }
+    extra = {"optimizer": optimizer.state_dict(), "scheduler": {"last_epoch": 5}}
     checkpoint = Checkpoint(
-        state_dict=model.state_dict(),
-        epoch=1,
-        consumed_samples=40,
-        extra=extra,
+        state_dict=model.state_dict(), epoch=1, consumed_samples=40, extra=extra
     )
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -96,11 +90,7 @@ def test_checkpoint_is_atomically_published_with_manifest(tmp_path, monkeypatch)
     assert manifest["optimizer_step"] == 9
     assert manifest["policy_version"] == 3
     assert manifest["tensors"] == ["weight"]
-    assert set(manifest["files"]) == {
-        "config.json",
-        "meta.json",
-        "model.safetensors",
-    }
+    assert set(manifest["files"]) == {"config.json", "meta.json", "model.safetensors"}
     # v2 publishes without hashing: the rename is the completeness guarantee.
     assert manifest["files"]["model.safetensors"]["size"] > 0
     assert "sha256" not in manifest["files"]["model.safetensors"]
@@ -207,11 +197,7 @@ def simple_training():
             optimizer.zero_grad()
         scheduler.step()
 
-    checkpoint = Checkpoint(
-        state_dict=model.state_dict(),
-        epoch=2,
-        consumed_samples=40,
-    )
+    checkpoint = Checkpoint(state_dict=model.state_dict(), epoch=2, consumed_samples=40)
 
     rank = get_rank()
 

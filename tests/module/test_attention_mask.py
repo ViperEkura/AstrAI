@@ -12,11 +12,7 @@ from tests.support.models import TINY_CONFIG
 def _decoder_config(attn_type: str) -> ModelConfig:
     extra = {}
     if attn_type == "mla":
-        extra = {
-            "kv_lora_rank": 4,
-            "qk_nope_head_dim": 2,
-            "qk_rope_head_dim": 2,
-        }
+        extra = {"kv_lora_rank": 4, "qk_nope_head_dim": 2, "qk_rope_head_dim": 2}
     return ModelConfig(**TINY_CONFIG, attn_type=attn_type, **extra)
 
 
@@ -80,10 +76,7 @@ def test_explicit_attention_masks_keep_their_existing_layout(shape):
 
 
 def test_hybrid_decoder_uses_layer_specific_padding_masks(cpu_device):
-    config = ModelConfig(
-        **TINY_CONFIG,
-        layer_types=["gqa", "gdn"],
-    )
+    config = ModelConfig(**TINY_CONFIG, layer_types=["gqa", "gdn"])
     model = AutoRegressiveLM(config).to(cpu_device).eval()
     ids = torch.tensor([[1, 2, 3, 4]], device=cpu_device)
     mask = torch.tensor([[True, True, True, False]], device=cpu_device)
@@ -93,10 +86,7 @@ def test_hybrid_decoder_uses_layer_specific_padding_masks(cpu_device):
 
 
 def test_hybrid_decoder_rejects_additive_mask_for_gdn(cpu_device):
-    config = ModelConfig(
-        **TINY_CONFIG,
-        layer_types=["gqa", "gdn"],
-    )
+    config = ModelConfig(**TINY_CONFIG, layer_types=["gqa", "gdn"])
     model = AutoRegressiveLM(config).to(cpu_device)
     ids = torch.tensor([[1, 2, 3, 4]], device=cpu_device)
     mask = torch.tensor([[0.0, 0.0, 0.0, float("-inf")]], device=cpu_device)

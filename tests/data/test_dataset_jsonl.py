@@ -112,11 +112,7 @@ def test_dpo_jsonl_lazy_no_tokenizer():
             f.write(json.dumps({"input": "a", "chosen": "b", "rejected": "c"}) + "\n")
 
         with pytest.raises(FileNotFoundError, match="dataset_config.json"):
-            DatasetFactory.load(
-                train_type="dpo",
-                load_path=str(path),
-                window_size=0,
-            )
+            DatasetFactory.load(train_type="dpo", load_path=str(path), window_size=0)
 
 
 @pytest.mark.parametrize("configuration", ["default", "explicit", "colocated"])

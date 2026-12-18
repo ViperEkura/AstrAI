@@ -98,7 +98,10 @@ def _distributed_check(
             )
             with executor.checkpoint_context(
                 snapshot_model, optimizer=optimizer, export_dtype="float32"
-            ) as (exported, extra):
+            ) as (
+                exported,
+                extra,
+            ):
                 if rank == 0:
                     masters = optimizer.master_state_dict(
                         model.module.named_parameters()
@@ -516,7 +519,10 @@ def _owner_state_check(rank, rendezvous, directory, backend, cpu_offload):
             for export_dtype in (None, "float16", "float32"):
                 with executor.checkpoint_context(
                     model, optimizer=actual, export_dtype=export_dtype
-                ) as (exported, extra):
+                ) as (
+                    exported,
+                    extra,
+                ):
                     if rank != 0:
                         assert exported is None and extra == {}
                         continue

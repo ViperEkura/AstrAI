@@ -73,10 +73,7 @@ def test_gated_deltanet_rejects_invalid_configuration():
         ModelConfig(**TINY_CONFIG, attn_type="gdn", gdn_key_head_dim=0)
 
     config = ModelConfig(
-        **TINY_CONFIG,
-        attn_type="gdn",
-        gdn_num_key_heads=2,
-        gdn_num_value_heads=3,
+        **TINY_CONFIG, attn_type="gdn", gdn_num_key_heads=2, gdn_num_value_heads=3
     )
     with pytest.raises(ValueError, match="must be divisible"):
         AutoRegressiveLM(config)
@@ -133,11 +130,7 @@ def test_moe_router_selects_experts_from_fp32_probabilities():
             return {"hidden_states": x, "aux_loss": None, "router_stats": None}
 
     moe = DeepSeekMoE(
-        dim=2,
-        dim_ffn=4,
-        n_routed_experts=8,
-        n_shared_experts=0,
-        n_activated_experts=2,
+        dim=2, dim_ffn=4, n_routed_experts=8, n_shared_experts=0, n_activated_experts=2
     )
     logits = (torch.arange(8, dtype=torch.float32) * 0.001).to(torch.bfloat16)
     moe.router = FixedRouter(logits)

@@ -139,16 +139,11 @@ def test_stateful_chunked_prefill_and_decode_matches_dense_forward(cfg_fn):
         ref_b = model(torch.tensor([tokens_b]))["logits"][0]
 
         assert mgr.alloc([req_a, req_b], [4, 6]) == [True, True]
-        entries = [
-            req_a.execution("prefill", 0, 4),
-            req_b.execution("prefill", 0, 6),
-        ]
+        entries = [req_a.execution("prefill", 0, 4), req_b.execution("prefill", 0, 6)]
         packed_ids = torch.tensor(tokens_a[:4] + tokens_b, dtype=torch.long)
         packed_pos = torch.tensor(list(range(4)) + list(range(6)), dtype=torch.long)
         logits_1 = model(
-            packed_ids,
-            position_ids=packed_pos,
-            kv_cache=ws.bind(pool, entries),
+            packed_ids, position_ids=packed_pos, kv_cache=ws.bind(pool, entries)
         )["logits"]
         torch.testing.assert_close(logits_1[:4], ref_a[:4], rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(logits_1[4:], ref_b, rtol=1e-4, atol=1e-4)
@@ -163,10 +158,7 @@ def test_stateful_chunked_prefill_and_decode_matches_dense_forward(cfg_fn):
         torch.testing.assert_close(logits_2, ref_a[4:7], rtol=1e-4, atol=1e-4)
 
         assert mgr.alloc([req_a, req_b], [8, 7]) == [True, True]
-        dec_entries = [
-            req_a.execution("decode", 7, 1),
-            req_b.execution("decode", 6, 1),
-        ]
+        dec_entries = [req_a.execution("decode", 7, 1), req_b.execution("decode", 6, 1)]
         dec_logits = model(
             torch.tensor([tokens_a[7], 15], dtype=torch.long),
             position_ids=torch.tensor([7, 6], dtype=torch.long),

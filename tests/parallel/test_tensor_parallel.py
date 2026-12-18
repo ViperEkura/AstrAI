@@ -38,9 +38,7 @@ def _reference(model, input_ids, target_ids):
     logits = model(input_ids=input_ids)["logits"]
     loss = (
         torch.nn.functional.cross_entropy(
-            logits.flatten(0, 1),
-            target_ids.flatten(),
-            reduction="sum",
+            logits.flatten(0, 1), target_ids.flatten(), reduction="sum"
         )
         / target_ids.numel()
     )

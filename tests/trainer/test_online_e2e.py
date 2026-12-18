@@ -220,8 +220,7 @@ def test_configured_rollout_metrics_reduce_and_resume(online_env, tmp_path):
         rl_update_epochs=2,
         callbacks=[
             ComponentSpec(
-                type=f"{__name__}:ExperimentMetrics",
-                params={"log_path": str(log_path)},
+                type=f"{__name__}:ExperimentMetrics", params={"log_path": str(log_path)}
             )
         ],
     )
@@ -355,8 +354,7 @@ def test_async_round_ddp_two_learners_two_workers(online_env):
         ckpt_interval=5000,
         callbacks=[
             ComponentSpec(
-                type=f"{__name__}:ExperimentMetrics",
-                params={"log_path": str(log_path)},
+                type=f"{__name__}:ExperimentMetrics", params={"log_path": str(log_path)}
             )
         ],
     )
@@ -492,8 +490,7 @@ def make_graph_rollout_model(config):
 def test_async_seeds_match_after_worker_repartition_and_resume(online_env):
     base = online_env["transformer_config"]
     config = replace(
-        base,
-        backbone=replace(base.backbone, hidden_size=128, intermediate_size=256),
+        base, backbone=replace(base.backbone, hidden_size=128, intermediate_size=256)
     )
     model_fn = partial(make_graph_rollout_model, config)
     source = model_fn().to("cuda:0").eval()

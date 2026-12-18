@@ -24,9 +24,7 @@ def test_sample_return_logprobs_matches_manual_computation():
     logits = torch.randn(2, 30)
     tokens, logprobs = sample(logits, temperature=0.7, top_p=0.95, return_logprobs=True)
     expected = torch.gather(
-        torch.log_softmax(logits.float() / 0.7, dim=-1),
-        -1,
-        tokens.unsqueeze(-1),
+        torch.log_softmax(logits.float() / 0.7, dim=-1), -1, tokens.unsqueeze(-1)
     ).squeeze(-1)
     assert torch.allclose(logprobs, expected, atol=1e-5)
 

@@ -61,8 +61,7 @@ def test_mano_rejects_non_2d_parameters():
 
 
 @pytest.mark.parametrize(
-    "matrix,scalar",
-    [("mano", "nadamw"), ("nora", "adamw"), ("muon", "nadamw")],
+    "matrix,scalar", [("mano", "nadamw"), ("nora", "adamw"), ("muon", "nadamw")]
 )
 def test_composite_optimizer_from_model_pairs_any_matrix_and_scalar(matrix, scalar):
     from copy import deepcopy

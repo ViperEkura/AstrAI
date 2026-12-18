@@ -33,13 +33,10 @@ def build_test_tokenizer(
         add_prefix_space=add_prefix_space
     )
     trainer = trainers.BpeTrainer(
-        vocab_size=vocab_size,
-        min_frequency=1,
-        special_tokens=list(special_tokens),
+        vocab_size=vocab_size, min_frequency=1, special_tokens=list(special_tokens)
     )
     tokenizer.train_from_iterator(
-        train_data if train_data is not None else [chr(i) for i in range(256)],
-        trainer,
+        train_data if train_data is not None else [chr(i) for i in range(256)], trainer
     )
     auto_tokenizer = AutoTokenizer()
     auto_tokenizer._tokenizer = tokenizer

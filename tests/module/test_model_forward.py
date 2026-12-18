@@ -11,10 +11,7 @@ from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.request import Request
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.trainer.callbacks.metric_util import collect_moe_diagnostics
-from astrai.trainer.strategy import (
-    SEQStrategy,
-    SFTStrategy,
-)
+from astrai.trainer.strategy import SEQStrategy, SFTStrategy
 from tests.support.cache import bind_cache
 from tests.support.models import TINY_CONFIG
 
@@ -245,11 +242,7 @@ def test_seq_no_aux_loss_for_mlp_model(cpu_device):
     mlp_model = AutoRegressiveLM(mlp_config).to(cpu_device)
     mlp_model.train()
 
-    strategy = SEQStrategy(
-        mlp_model,
-        cpu_device,
-        moe_aux_loss_coef=0.01,
-    )
+    strategy = SEQStrategy(mlp_model, cpu_device, moe_aux_loss_coef=0.01)
     output = strategy.compute_loss_output(_make_batch(config))
     metrics = output["metrics"]
 

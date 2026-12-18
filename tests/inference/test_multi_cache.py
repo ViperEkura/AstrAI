@@ -36,10 +36,7 @@ def _mla_config(layers=("mla", "mla")) -> ModelConfig:
             num_kv_heads=2,
             gqa=GQAConfig(head_dim=8),
             mla=MLAConfig(
-                kv_lora_rank=12,
-                qk_nope_head_dim=8,
-                qk_rope_head_dim=4,
-                v_head_dim=6,
+                kv_lora_rank=12, qk_nope_head_dim=8, qk_rope_head_dim=4, v_head_dim=6
             ),
             gdn=GDNConfig(
                 num_key_heads=2,
@@ -167,10 +164,7 @@ def test_three_way_hybrid_gqa_mla_gdn_matches_stateless_batched():
     cfg = _mla_config(("gqa", "mla", "gdn", "mla"))
     model = AutoRegressiveLM(cfg).eval()
 
-    prompts = [
-        [2, 8, 15, 23, 31],
-        [4, 12, 20, 28, 36, 44, 52],
-    ]
+    prompts = [[2, 8, 15, 23, 31], [4, 12, 20, 28, 36, 44, 52]]
     steps = 5
     expected = [_greedy_stateless(model, p, steps) for p in prompts]
 

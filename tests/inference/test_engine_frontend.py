@@ -480,8 +480,7 @@ def test_stream_deltas_keep_tokens_with_delayed_or_empty_text(
     decoder = MagicMock()
     decoder.push.side_effect = ["", "ab", ""]
     monkeypatch.setattr(
-        "astrai.inference.engine.processor.StreamDecoder",
-        lambda tokenizer: decoder,
+        "astrai.inference.engine.processor.StreamDecoder", lambda tokenizer: decoder
     )
     _emit_on_submission(event_engine, "abc", FINISH_LENGTH, error=error)
     chunks = _collect_async(event_engine.generate_events("hi"))
@@ -495,11 +494,7 @@ def test_stream_deltas_keep_tokens_with_delayed_or_empty_text(
 @pytest.mark.parametrize(
     ("kwargs", "error", "message"),
     [
-        (
-            {"param_path": "x", "model": object()},
-            ValueError,
-            "not both",
-        ),
+        ({"param_path": "x", "model": object()}, ValueError, "not both"),
         ({}, ValueError, "requires param_path"),
         ({"param_path": "/nonexistent-dir-xyz"}, FileNotFoundError, "not found"),
     ],

@@ -18,9 +18,12 @@ from astrai.trainer import Trainer
 from astrai.trainer import components as dataset_component
 from astrai.trainer.components import build_scheduler_component
 from astrai.trainer.context import TrainContext, TrainContextBuilder
-from tests.support.checkpoint import load_checkpoint_meta
 from tests.support.rollout import RandomTokenDataset
-from tests.support.trainer import _extract_group, extract_parallel_groups
+from tests.support.trainer import (
+    _extract_group,
+    extract_parallel_groups,
+    load_checkpoint_meta,
+)
 
 
 class NoCopyDataset(Dataset):
@@ -127,10 +130,7 @@ def test_component_specs_resolve_without_trainer_branches():
 
 def test_scheduler_counts_only_unpadded_global_windows():
     config = _config(
-        dp_size=2,
-        batch_per_device=2,
-        grad_accum_steps=2,
-        epoch_tail_policy="drop",
+        dp_size=2, batch_per_device=2, grad_accum_steps=2, epoch_tail_policy="drop"
     )
     optimizer = torch.optim.SGD(torch.nn.Linear(1, 1).parameters(), lr=0.1)
     spec = ComponentSpec(
@@ -168,9 +168,7 @@ def test_builder_creates_and_splits_context_dataset(monkeypatch):
 
 def test_builder_resolves_custom_dataset():
     config = _config(
-        dataset=ComponentSpec(
-            type="tests.trainer.test_trainer:custom_dataset_factory",
-        )
+        dataset=ComponentSpec(type="tests.trainer.test_trainer:custom_dataset_factory")
     )
     context = TrainContext(config=config)
     TrainContextBuilder(config)._create_datasets(context)

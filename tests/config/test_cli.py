@@ -10,10 +10,7 @@ import torch
 from click.testing import CliRunner
 
 from astrai.config import ComponentSpec, merge_yaml_into_kwargs
-from astrai.config.cli import (
-    OptSpec,
-    apply_specs,
-)
+from astrai.config.cli import OptSpec, apply_specs
 from astrai.data import DatasetFactory
 from astrai.serialization import save_bin
 from astrai.trainer.components import build_dataset_component
@@ -41,11 +38,7 @@ def training_configs(monkeypatch):
 def test_merge_yaml_overrides_defaults_but_not_explicit_cli(tmp_path):
     config_path = tmp_path / "train.yaml"
     config_path.write_text(
-        "training:\n"
-        "  optimizer: nora_nadamw\n"
-        "  max_lr: 2e-4\n"
-        "  nora_lr: 0.004\n"
-        "  batch_per_device: 8\n",
+        "training:\n  optimizer: nora_nadamw\n  max_lr: 2e-4\n  nora_lr: 0.004\n  batch_per_device: 8\n",
         encoding="utf-8",
     )
     click_values = {
@@ -290,8 +283,7 @@ def test_dry_run_and_execution_share_config_validation(tmp_path, monkeypatch, dr
     make_rollout_config().to_file(tmp_path / "config.json")
     path = tmp_path / "train.yaml"
     path.write_text(
-        f"training:\n  train_type: seq\n  param_path: {tmp_path}\n"
-        f"  data_root_path: {tmp_path}\n  grad_accum_steps: 0\n"
+        f"training:\n  train_type: seq\n  param_path: {tmp_path}\n  data_root_path: {tmp_path}\n  grad_accum_steps: 0\n"
     )
 
     def reject_start(*args, **kwargs):

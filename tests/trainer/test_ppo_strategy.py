@@ -2,14 +2,14 @@ import pytest
 import torch
 
 from astrai.model.value import ValueModel
-from astrai.trainer.strategy import (
-    PPOStrategy,
-    compute_gae,
-    rollout_token_logprobs,
-)
+from astrai.trainer.strategy import PPOStrategy, compute_gae, rollout_token_logprobs
 from astrai.trainer.strategy import ppo as strategy_module
 from tests.support.models import make_frozen, make_model, make_rollout_config
-from tests.support.rollout import FakeExecutor, make_rollout_result
+from tests.support.rollout import (
+    FakeExecutor,
+    assert_rejects_invalid_behavior_logprobs,
+    make_rollout_result,
+)
 
 
 def _make_batch(
@@ -235,16 +235,9 @@ def test_ppo_requires_behavior_logprobs(ppo_strategy):
 @pytest.mark.parametrize("invalid", ["shape", "nonfinite"])
 def test_ppo_rejects_invalid_behavior_logprobs(ppo_strategy, invalid):
     strategy, device = ppo_strategy
-    batch = _make_batch(device=device)
-    if invalid == "shape":
-        batch["logprobs_old"] = torch.zeros(1, device=device)
-        match = "shape must match responses"
-    else:
-        batch["logprobs_old"] = torch.zeros_like(batch["responses"], dtype=torch.float)
-        batch["logprobs_old"][0, 0, 0] = float("nan")
-        match = "only finite values"
-    with pytest.raises(ValueError, match=match):
-        strategy.compute_loss(batch)
+    assert_rejects_invalid_behavior_logprobs(
+        strategy, _make_batch(device=device), device, invalid
+    )
 
 
 def test_ppo_zero_advantage_and_zero_critic_gives_zero_loss(ppo_strategy):

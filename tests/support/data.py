@@ -25,9 +25,7 @@ def make_dpo_chat_config():
         for name in ("chosen", "rejected")
     }
     return make_pipeline_config(
-        None,
-        mask={"user": "mask", "assistant": "train"},
-        sources=sources,
+        None, mask={"user": "mask", "assistant": "train"}, sources=sources
     )
 
 
@@ -47,7 +45,33 @@ def make_grpo_config(*, template=True):
         "rewards": {"sections": [{"field": "rewards", "action": "value"}]},
     }
     return make_pipeline_config(
-        None,
-        mask={"user": "mask", "assistant": "train"},
-        sources=sources,
+        None, mask={"user": "mask", "assistant": "train"}, sources=sources
+    )
+
+
+def make_text_packed_config(
+    *,
+    max_seq_len: int = 8,
+    overflow: str = "drop",
+    packing: str = "bfd",
+    record_keys=("sequence", "loss_mask", "seq_lengths"),
+    min_chars: int = 0,
+):
+    """Build a packed plain-text PipelineConfig for seq/sft packing tests."""
+    return PipelineConfig.from_dict(
+        {
+            "input": {
+                "sections": [
+                    {"field": "text", "action": "train", "add_special_tokens": False}
+                ]
+            },
+            "preprocessing": {
+                "max_seq_len": max_seq_len,
+                "max_packed_len": max_seq_len,
+                "min_chars": min_chars,
+                "overflow": overflow,
+                "packing": packing,
+            },
+            "output": {"record_keys": list(record_keys)},
+        }
     )

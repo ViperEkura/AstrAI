@@ -22,15 +22,13 @@ _INSTRUCTION_SECTIONS = [
 
 def _make_chat_config():
     return make_pipeline_config(
-        _CHAT_SECTIONS,
-        mask={"system": "mask", "user": "mask", "assistant": "train"},
+        _CHAT_SECTIONS, mask={"system": "mask", "user": "mask", "assistant": "train"}
     )
 
 
 def _make_instruction_config():
     return make_pipeline_config(
-        _INSTRUCTION_SECTIONS,
-        mask={"prompt": "mask", "response": "train"},
+        _INSTRUCTION_SECTIONS, mask={"prompt": "mask", "response": "train"}
     )
 
 
@@ -306,16 +304,8 @@ def test_accumulate_record_pairs_multi_output_masks():
 
     bucket = {}
     rec0 = {"chosen": [1, 2, 3], "rejected": [4, 5, 6, 7, 8]}
-    rec1 = {
-        "chosen": [9, 10],
-        "chosen_mask": [0, 1],
-        "rejected": [11, 12, 13, 14],
-    }
-    rec2 = {
-        "chosen": [15, 16, 17, 18],
-        "rejected": [19, 20],
-        "rejected_mask": [0, 1],
-    }
+    rec1 = {"chosen": [9, 10], "chosen_mask": [0, 1], "rejected": [11, 12, 13, 14]}
+    rec2 = {"chosen": [15, 16, 17, 18], "rejected": [19, 20], "rejected_mask": [0, 1]}
     for rec in (rec0, rec1, rec2):
         accumulate_record(bucket, rec, primary_ids(rec))
 

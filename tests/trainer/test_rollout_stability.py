@@ -21,11 +21,7 @@ from tests.support.models import make_rollout_config
 
 class _TagTokenizer:
     def __init__(self):
-        self._added = {
-            "<|im_start|>": 100,
-            "<think>": 101,
-            "</think>": 102,
-        }
+        self._added = {"<|im_start|>": 100, "<think>": 101, "</think>": 102}
 
     def get_added_vocab(self) -> Dict[str, int]:
         return dict(self._added)
@@ -69,10 +65,7 @@ def test_rollout_generator_passes_closure_and_thinking_budget_caps():
     backend = _RecordingBackend()
     tok = _TagTokenizer()
     params = SamplingParams(
-        max_tokens=64,
-        group_size=2,
-        ensure_token_closure=True,
-        thinking_budget=32,
+        max_tokens=64, group_size=2, ensure_token_closure=True, thinking_budget=32
     )
     gen = RolloutGenerator(backend, tok, params)
     gen.generate({"messages": [[{"role": "user", "content": "hi"}]]})
@@ -200,10 +193,7 @@ def test_rollout_config_stability_fields_and_val_overrides():
         dynamic_sampling_max_retries=4,
         dynamic_sampling_min_std=1e-5,
     )
-    assert cfg.val_overrides() == {
-        "thinking_budget": 1024,
-        "enable_thinking": False,
-    }
+    assert cfg.val_overrides() == {"thinking_budget": 1024, "enable_thinking": False}
     with pytest.raises(ValueError, match="thinking_budget"):
         RolloutConfig(thinking_budget=0)
     with pytest.raises(ValueError, match="dynamic_sampling_max_retries"):
@@ -246,9 +236,7 @@ def test_rollout_generator_forwards_tools_and_enable_thinking():
     tok = _RecordingTemplateTokenizer()
     backend = _RecordingBackend()
     gen = RolloutGenerator(
-        backend,
-        tok,
-        SamplingParams(max_tokens=32, group_size=2, enable_thinking=True),
+        backend, tok, SamplingParams(max_tokens=32, group_size=2, enable_thinking=True)
     )
     raw = gen.generate(
         {

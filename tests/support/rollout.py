@@ -1,3 +1,4 @@
+import pytest
 import torch
 from torch.utils.data import Dataset
 
@@ -129,3 +130,18 @@ class ConstantRewardModel(BaseRewardModel):
         B = len(messages)
         G = len(messages[0]) if B else 0
         return torch.full((B, G), float(self.value))
+
+
+def assert_rejects_invalid_behavior_logprobs(
+    strategy, batch, device, invalid: str, index=(0, 0, 0)
+) -> None:
+    """Assert that malformed shape or non-finite ``logprobs_old`` raises ValueError."""
+    if invalid == "shape":
+        batch["logprobs_old"] = torch.zeros(1, device=device)
+        match = "shape must match responses"
+    else:
+        batch["logprobs_old"] = torch.zeros_like(batch["responses"], dtype=torch.float)
+        batch["logprobs_old"][index] = float("nan")
+        match = "only finite values"
+    with pytest.raises(ValueError, match=match):
+        strategy.compute_loss(batch)

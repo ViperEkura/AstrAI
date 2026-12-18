@@ -11,8 +11,19 @@ from astrai.inference.core.loop import EngineLoop
 from astrai.inference.types import OutputEventSink
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from tests.support.models import make_rollout_config
-from tests.support.scheduler import make_real_scheduler
 from tests.support.tokenizers import FakeTokenizer
+
+
+def make_real_scheduler(device):
+    """Build a scheduler backed by a tiny real model for run_batch tests."""
+    cfg = make_rollout_config(max_position_embeddings=64)
+    model = AutoRegressiveLM(cfg).to(device=device, dtype=torch.bfloat16).eval()
+    tokenizer = FakeTokenizer()
+    model.generation_config = {"eos_token_id": tokenizer.eos_token_id}
+    scheduler = EngineLoop(
+        model=model, tokenizer=tokenizer, max_batch_size=8, max_seq_len=64
+    )
+    return scheduler, tokenizer, model
 
 
 def _run_threads(*workers, timeout=10.0):
@@ -158,9 +169,7 @@ def test_cancel_during_kv_allocation_releases_metrics_and_kv(cpu_device):
 
     try:
         with patch.object(
-            scheduler.scheduler.kv_manager,
-            "alloc",
-            side_effect=blocking_alloc,
+            scheduler.scheduler.kv_manager, "alloc", side_effect=blocking_alloc
         ):
             scheduler.start()
             request_id = scheduler.add_request("allocation-race", max_tokens=32)
@@ -204,19 +213,11 @@ def test_run_batch_queues_beyond_active_capacity(cpu_device):
     seeds = [100 + index for index in range(5)]
     try:
         batch = scheduler.run_batch(
-            prompts,
-            max_tokens=3,
-            top_k=0,
-            seeds=seeds,
-            return_logprobs=True,
+            prompts, max_tokens=3, top_k=0, seeds=seeds, return_logprobs=True
         )
         single = [
             scheduler.run_batch(
-                [prompt],
-                max_tokens=3,
-                top_k=0,
-                seeds=[seed],
-                return_logprobs=True,
+                [prompt], max_tokens=3, top_k=0, seeds=[seed], return_logprobs=True
             )[0]
             for prompt, seed in zip(prompts, seeds)
         ]
@@ -239,10 +240,7 @@ def test_run_batch_execution_failure_releases_queued_kv(cpu_device):
             side_effect=RuntimeError("injected execution failure"),
         ):
             with pytest.raises(RuntimeError, match="injected execution failure"):
-                scheduler.run_batch(
-                    [[10, 20], [11, 21], [12, 22]],
-                    max_tokens=2,
-                )
+                scheduler.run_batch([[10, 20], [11, 21], [12, 22]], max_tokens=2)
         assert scheduler.get_stats()["waiting"] == 0
         assert scheduler.get_stats()["kv_cache_tasks"] == 0
         assert scheduler.scheduler.metrics._timings == {}
@@ -264,9 +262,7 @@ def test_run_batch_tokens_match_full_sequence_forward(cpu_device):
             ).tril()
             with torch.inference_mode():
                 logits = model(
-                    input_ids,
-                    input_mask=input_mask,
-                    position_ids=position_ids,
+                    input_ids, input_mask=input_mask, position_ids=position_ids
                 )["logits"][:, -1, :]
             token = logits.argmax(dim=-1).item()
             expected.append(token)
@@ -298,11 +294,7 @@ def test_run_batch_return_logprobs_aligned(cpu_device):
 
 def test_ragged_prefill_matches_sequential_greedy_tokens_and_logprobs(cpu_device):
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
-    prompts = [
-        [10, 20, 30],
-        [5, 6, 7, 8],
-        [40, 41, 42, 43, 44],
-    ]
+    prompts = [[10, 20, 30], [5, 6, 7, 8], [40, 41, 42, 43, 44]]
     try:
         ragged = scheduler.run_batch(
             prompts, max_tokens=1, temperature=0, return_logprobs=True

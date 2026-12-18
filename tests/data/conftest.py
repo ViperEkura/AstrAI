@@ -85,9 +85,7 @@ def tokenizer_dir(temp_dir, test_tokenizer):
     d = os.path.join(temp_dir, "tok")
     os.makedirs(d, exist_ok=True)
     _write_tokenizer_dir(
-        d,
-        test_tokenizer,
-        {"pad_token": "<|_pad_|>", "unk_token": "<|_unk_|>"},
+        d, test_tokenizer, {"pad_token": "<|_pad_|>", "unk_token": "<|_unk_|>"}
     )
     return d
 

@@ -19,14 +19,6 @@ from astrai.trainer.strategy.ops import (
 )
 
 
-class StageForwardComplete(Exception):
-    """Internal control-flow signal short-circuiting Strategy loss on non-last stages."""
-
-    def __init__(self, output: Dict[str, Any]):
-        super().__init__()
-        self.output = output
-
-
 class DecoderStage(nn.Module):
     """Own one contiguous layer slice while retaining AutoRegressiveLM's API and parameter names."""
 
@@ -63,12 +55,12 @@ class DecoderStage(nn.Module):
         self.total_moe_layers = sum(
             1
             for layer_id in range(len(layers))
-            if DecoderBlock._resolve_ffn_type(lm.config, layer_id) == "moe"
+            if DecoderBlock._resolve_ffn_type(lm.config.backbone, layer_id) == "moe"
         )
         self.local_moe_layers = sum(
             1
             for layer_id in range(begin, end)
-            if DecoderBlock._resolve_ffn_type(lm.config, layer_id) == "moe"
+            if DecoderBlock._resolve_ffn_type(lm.config.backbone, layer_id) == "moe"
         )
         self.moe_aux_scale = (
             self.local_moe_layers / self.total_moe_layers
@@ -100,8 +92,8 @@ class DecoderStage(nn.Module):
         else:
             self.model.norm = nn.Identity()
 
+        self.boundaries = list(boundaries)
         self._active_inputs_embeds: Optional[Tensor] = None
-        self._stop_after_stage: bool = False
 
     @property
     def tied_embedding_param(self) -> Optional[nn.Parameter]:
@@ -126,18 +118,14 @@ class DecoderStage(nn.Module):
         self,
         *,
         inputs_embeds: Optional[Tensor] = None,
-        stop_after_stage: bool = False,
     ):
-        """Scope incoming pipeline activation and early-exit signal to one forward call."""
+        """Scope incoming pipeline activation to one forward call."""
         prev_embeds = self._active_inputs_embeds
-        prev_stop = self._stop_after_stage
         self._active_inputs_embeds = inputs_embeds
-        self._stop_after_stage = stop_after_stage
         try:
             yield
         finally:
             self._active_inputs_embeds = prev_embeds
-            self._stop_after_stage = prev_stop
 
     def _supports_varlen(self) -> bool:
         layer_types = getattr(self.model, "layer_types", None)
@@ -204,9 +192,6 @@ class DecoderStage(nn.Module):
             cu_seqlens=cu_seqlens,
             inputs_embeds=effective_embeds,
         )
-        if self._stop_after_stage:
-            raise StageForwardComplete(stage_out)
-
         if not self.is_last:
             return stage_out
 

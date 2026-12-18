@@ -12,14 +12,16 @@ from torch.distributed.device_mesh import init_device_mesh
 
 from astrai.config import ModelConfig
 from astrai.model.autoregressive_lm import AutoRegressiveLM
+from astrai.parallel.executor.base import NoneExecutor
 from astrai.parallel.pipeline import (
     DecoderStage,
     OpKind,
-    PipelineExecutor,
     PipelineUpdate,
     build_1f1b_schedule,
 )
+from astrai.parallel.schedule import Pipeline1F1BSchedule
 from astrai.trainer.strategy import SFTStrategy
+from astrai.trainer.strategy.supervised import SEQStrategy
 
 
 @pytest.mark.parametrize("num_stages", [2, 3, 4])
@@ -90,23 +92,22 @@ def _worker_dynamic_and_sft(rank, rdzv):
         reference = AutoRegressiveLM(_make_model_config())
         stage = DecoderStage(deepcopy(reference), [0, 2, 3], rank)
 
-        executor = PipelineExecutor(
-            SimpleNamespace(
-                batch_per_device=1,
-                grad_accum_steps=2,
-                precision=SimpleNamespace(gradient_dtype="float32"),
-                parallel=SimpleNamespace(pp_size=2),
-                strategy_kwargs={"loss_backend": "torch"},
-            ),
+        executor = NoneExecutor(grad_accum_steps=2)
+        schedule = Pipeline1F1BSchedule(
+            executor,
             SimpleNamespace(
                 dp_rank=0,
                 dp_size=1,
                 dp_group=mesh["dp"].get_group(),
                 pp_rank=rank,
+                cp_rank=0,
+                tp_rank=0,
+                pp_group=mesh["pp"].get_group(),
                 mesh=mesh,
             ),
+            batch_per_device=1,
+            grad_accum_steps=2,
         )
-        executor._grad_accumulator = None
         # Attach MainGradientAccumulator via PipelineUpdate
         sft_strategy = SFTStrategy(stage, "cpu", loss_backend="torch")
         ref_strategy = SFTStrategy(reference, "cpu", loss_backend="torch")
@@ -157,20 +158,18 @@ def _worker_dynamic_and_sft(rank, rdzv):
         ref_loss = ref_loss_sum / total_tokens
 
         # PipelineExecutor runs dynamic lengths without padding, delegating loss to SFTStrategy
-        pp_loss = executor.backward_window(
-            stage, [(mb0, 1), (mb1, 1)], window_samples=2, strategy=sft_strategy
-        )
+        pp_loss, _ = schedule.step(stage, sft_strategy, [(mb0, 1), (mb1, 1)])
         assert pp_loss == pytest.approx(ref_loss, rel=1e-5, abs=1e-5)
 
         full = dict(reference.named_parameters())
         for name, param in stage.named_parameters():
             torch.testing.assert_close(
-                param.main_grad, full[name].grad, atol=1e-5, rtol=1e-4
+                param.grad, full[name].grad, atol=1e-5, rtol=1e-4
             )
 
         # Validation with SFTStrategy delegation also matches
         with torch.no_grad():
-            val_pp = executor.validation_loss(stage, mb1, strategy=sft_strategy)
+            val_pp = schedule.eval_step(stage, sft_strategy, mb1)
             val_ref = ref_strategy.compute_loss_output(mb1)["loss"]
         torch.testing.assert_close(val_pp, val_ref, atol=1e-5, rtol=1e-4)
     finally:
@@ -233,7 +232,13 @@ def _worker_tied_and_moe(rank, rdzv, tie_word_embeddings, moe):
             ref_total_val = ref_total_val + mb_loss.detach()
         ref_total = ref_total_val
 
-        measured = update.backward(inputs, labels)
+        measured = update.backward(
+            inputs,
+            labels,
+            strategy=SEQStrategy(
+                stage, "cpu", loss_backend="torch", moe_aux_loss_coef=aux_coef
+            ),
+        )
         torch.testing.assert_close(measured, ref_total, atol=1e-5, rtol=1e-4)
 
         full = dict(reference.named_parameters())

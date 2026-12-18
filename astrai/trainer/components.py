@@ -148,12 +148,12 @@ def build_scheduler_component(
     online = StrategyFactory.capabilities(cfg.strategy).online
 
     if cfg.rollout.mode == "async_round":
-        samples_per_replica = ceil_div(dataset_len, cfg.parallel.dp_size)
+        samples_per_replica = ceil_div(dataset_len, cfg.parallel.dp.size)
         batches_per_replica = ceil_div(samples_per_replica, cfg.batch_per_device)
         steps_per_epoch = ceil_div(batches_per_replica, cfg.grad_accum_steps)
     else:
         global_batch = (
-            cfg.parallel.dp_size * cfg.batch_per_device * cfg.grad_accum_steps
+            cfg.parallel.dp.size * cfg.batch_per_device * cfg.grad_accum_steps
         )
         steps_per_epoch = global_epoch_steps(
             dataset_len,

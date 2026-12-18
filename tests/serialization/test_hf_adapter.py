@@ -10,6 +10,8 @@ from astrai.config import (
     CheckpointConfig,
     ComponentSpec,
     DataLoaderConfig,
+    DPConfig,
+    LauncherConfig,
     ParallelConfig,
     TrainConfig,
 )
@@ -31,7 +33,11 @@ from astrai.serialization.hf_adapter import _half_to_interleaved
 from astrai.trainer.callbacks.checkpoint import CheckpointCallback
 from astrai.trainer.context import TrainContextBuilder
 from tests.support.models import make_tiny_config
-from tests.support.trainer import _extract_group, make_resume_metadata
+from tests.support.trainer import (
+    _extract_group,
+    extract_parallel_groups,
+    make_resume_metadata,
+)
 
 LLAMA_RAW = {
     "architectures": ["LlamaForCausalLM"],
@@ -109,8 +115,8 @@ def _load_training_policy(path, cfg, monkeypatch, *, resume=False, **overrides):
         batch_per_device=1,
     )
     options.update(overrides)
-    parallel = _extract_group(
-        options, ParallelConfig, defaults={"device_type": "cpu", "dp_mode": "none"}
+    launcher, parallel, act_ckpt = extract_parallel_groups(
+        options, default_device="cpu", default_dp_mode="none"
     )
     dataloader = _extract_group(
         options, DataLoaderConfig, defaults={"num_workers": 0, "pin_memory": False}
@@ -121,7 +127,9 @@ def _load_training_policy(path, cfg, monkeypatch, *, resume=False, **overrides):
     return (
         TrainContextBuilder(
             TrainConfig(
+                launcher=launcher,
                 parallel=parallel,
+                activation_checkpointing=act_ckpt,
                 dataloader=dataloader,
                 checkpoint=checkpoint,
                 **options,
@@ -1037,7 +1045,8 @@ def test_qwen3_explicit_head_and_qk_norm_match_hf_masked_logits(
             params={"step_size": 1, "gamma": 1.0},
         ),
         strategy="seq",
-        parallel=ParallelConfig(device_type="cpu", dp_mode="none"),
+        launcher=LauncherConfig(device_type="cpu"),
+        parallel=ParallelConfig(dp=DPConfig(mode="none")),
         dataloader=DataLoaderConfig(num_workers=0, pin_memory=False),
         checkpoint=CheckpointConfig(ckpt_dir=str(tmp_path / "unused-checkpoints")),
         batch_per_device=1,

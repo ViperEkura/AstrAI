@@ -309,7 +309,9 @@ def test_fixed_attention_rollout_and_checkpointed_replay(cuda_graph):
         with torch.no_grad():
             expected = rollout_token_logprobs(*args)["logprobs"]
         full = rollout_token_logprobs(*args)["logprobs"]
-        checkpointing = GradientCheckpointingCallback([type(model.model.layers[0])])
+        checkpointing = GradientCheckpointingCallback(
+            modules=[type(model.model.layers[0])]
+        )
         context = TrainContext(model=model)
         checkpointing.on_train_begin(context)
         chunked = rollout_token_logprobs(*args, grad_chunked=True)["logprobs"]

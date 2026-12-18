@@ -1,16 +1,37 @@
-"""1F1B pipeline execution engine transparent to any single-forward Strategy."""
+"""1F1B pipeline execution engine decoupled from Strategy and Executor."""
 
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
+import torch.nn as nn
 from torch import Tensor
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.tensor import DTensor
 
-from astrai.parallel.executor.gradients import MainGradientAccumulator
+from astrai.parallel.executor.base import BaseExecutor
+from astrai.parallel.executor.gradients import (
+    MainGradientAccumulator,
+    parameter_gradient,
+)
+from astrai.parallel.pipeline.instructions import (
+    OpKind,
+    ScheduleOp,
+    build_1f1b_schedule,
+)
 from astrai.parallel.pipeline.p2p import P2PCommunicator
-from astrai.parallel.pipeline.schedule import OpKind, ScheduleOp, build_1f1b_schedule
-from astrai.parallel.pipeline.stage import DecoderStage, StageForwardComplete
-from astrai.trainer.strategy.supervised import SEQStrategy
+from astrai.parallel.pipeline.stage import DecoderStage
+from astrai.parallel.schedule import reduce_microbatch_output
+from astrai.parallel.tp import to_local_tensor
+
+
+def unwrap_stage(model: nn.Module) -> DecoderStage:
+    """Return the underlying :class:`DecoderStage` inside DDP/compile wrappers."""
+    inner = getattr(model, "_orig_mod", model)
+    if hasattr(inner, "module") and isinstance(inner.module, DecoderStage):
+        return inner.module
+    return inner  # type: ignore[return-value]
 
 
 def _batch_prefix_shape(batch: Dict[str, Any]) -> Tuple[int, ...]:
@@ -27,44 +48,34 @@ def _slice_batch(batch: Dict[str, Any], count: int) -> Dict[str, Any]:
     }
 
 
-def _evaluate_strategy_output(
-    strategy: Any, batch: Dict[str, Any], real_count: int
-) -> Dict[str, Any]:
-    outputs = list(strategy.loss_outputs(batch))
-    if not outputs:
-        raise RuntimeError("pipeline strategy update produced no loss")
-    count = float(outputs[0].get("normalizer", real_count))
-    if any(float(o.get("normalizer", real_count)) != count for o in outputs):
-        raise RuntimeError("losses in one microbatch must share a normalizer")
-    metrics: Dict[str, float] = {}
-    for output in outputs:
-        for name, value in output["metrics"].items():
-            metrics[name] = metrics.get(name, 0.0) + float(value)
-    return {
-        "loss": sum(output["loss"] for output in outputs),
-        "metrics": metrics,
-        "normalizer": count,
-    }
+def _set_fsdp_grad_sync(model: nn.Module, enabled: bool) -> None:
+    for mod in model.modules():
+        if isinstance(mod, FSDPModule):
+            mod.set_requires_gradient_sync(enabled, recurse=False)
+
+
+def _is_fsdp_wrapped(model: nn.Module) -> bool:
+    return any(isinstance(mod, FSDPModule) for mod in model.modules())
 
 
 class PipelineUpdate:
-    """Execute an instruction-driven 1F1B step using an unmodified Strategy."""
+    """Execute an instruction-driven 1F1B step using an explicit Strategy and Executor."""
 
     def __init__(
         self,
-        module: DecoderStage,
+        module: nn.Module,
         mesh,
         batch_size: int = 1,
         seq_len: Optional[int] = None,
         microbatches: int = 1,
         *,
+        executor: Optional[BaseExecutor] = None,
         gradients: Optional[MainGradientAccumulator] = None,
-        loss_backend: str = "torch",
-        loss_chunk_size: int = 512,
-        label_smoothing: float = 0.0,
         moe_aux_loss_coef: float = 0.01,
     ):
-        self.module = module
+        self.model = module
+        self.stage = unwrap_stage(module)
+        self.executor = executor
         self.dp = mesh["dp"].get_group()
         self.pp = mesh["pp"].get_group()
         self.index = dist.get_rank(self.pp)
@@ -75,33 +86,25 @@ class PipelineUpdate:
         self.seq_len = seq_len
         self.microbatches = microbatches
         self.local_batch = batch_size * microbatches
-        self.hidden_size = module.model.config.hidden_size
+        self.hidden_size = self.stage.model.config.hidden_size
         self.device = next(module.parameters()).device
-        self._default_strategy_kwargs = {
-            "loss_backend": loss_backend,
-            "loss_chunk_size": loss_chunk_size,
-            "label_smoothing": label_smoothing,
-            "moe_aux_loss_coef": moe_aux_loss_coef,
-        }
-        self._default_strategy: Optional[Any] = None
+        self.moe_aux_loss_coef = moe_aux_loss_coef
         self.p2p = P2PCommunicator(self.pp, self.index, self.num_stages, self.device)
-        self.gradients = (
-            MainGradientAccumulator(module, synchronize=lambda: False)
-            if gradients is None
-            else gradients
-        )
-
-    def _get_default_strategy(self):
-        if self._default_strategy is None:
-            self._default_strategy = SEQStrategy(
-                self.module, str(self.device), **self._default_strategy_kwargs
+        self._is_fsdp = _is_fsdp_wrapped(module)
+        if gradients is not None:
+            self.gradients: Optional[MainGradientAccumulator] = gradients
+        elif executor is not None:
+            self.gradients = executor._grad_accumulator
+        else:
+            # Standalone unit-test mode (no external executor supplied).
+            self.gradients = MainGradientAccumulator(
+                self.stage, synchronize=lambda: False
             )
-        return self._default_strategy
 
     def _activation_dtype(self) -> torch.dtype:
         if torch.is_autocast_enabled(self.device.type):
             return torch.get_autocast_dtype(self.device.type)
-        return next(self.module.parameters()).dtype
+        return next(self.model.parameters()).dtype
 
     def _activation_shape(self, batch: Dict[str, Any]) -> Tuple[int, ...]:
         return (*_batch_prefix_shape(batch), self.hidden_size)
@@ -112,8 +115,6 @@ class PipelineUpdate:
         real = [(_slice_batch(b, c), c) for b, c in chunks if c > 0]
         if real:
             return real
-        # Zero-sample flush tail on this DP rank: reuse first chunk's schema with
-        # count=0 so gradients stay zero while every DP peer stays synchronized.
         return [(_slice_batch(chunks[0][0], 1), 0)]
 
     def forward_backward(
@@ -124,16 +125,20 @@ class PipelineUpdate:
         on_microbatch_begin: Optional[Callable[[], None]] = None,
         on_microbatch_end: Optional[Callable[[], None]] = None,
     ) -> Tuple[float, Dict[str, float]]:
-        """Run 1F1B directly against *strategy* and return global (loss, metrics)."""
+        """Run 1F1B against *strategy* and return global ``(loss, metrics)``."""
         if not chunks:
             raise ValueError("forward_backward requires at least one chunk")
+        if strategy is None:
+            raise ValueError(
+                "PipelineUpdate.forward_backward requires an explicit strategy"
+            )
 
         microbatches = self._prepare_chunks(chunks)
         num_mb = len(microbatches)
         act_dtype = self._activation_dtype()
         schedule = build_1f1b_schedule(num_mb, self.index, self.num_stages)
-        needs_moe_counts = self.module.total_moe_layers > 0
-        aux_coef = float(getattr(strategy, "moe_aux_loss_coef", 0.01))
+        needs_moe_counts = self.stage.total_moe_layers > 0
+        aux_coef = float(getattr(strategy, "moe_aux_loss_coef", self.moe_aux_loss_coef))
 
         in_activations: Dict[int, Tensor] = {}
         out_activations: Dict[int, Tensor] = {}
@@ -147,6 +152,7 @@ class PipelineUpdate:
         local_loss = 0.0
         local_metrics: Dict[str, float] = {}
         non_last_aux_sum = 0.0
+        bwd_completed = 0
 
         if on_microbatch_begin is not None:
             on_microbatch_begin()
@@ -161,24 +167,24 @@ class PipelineUpdate:
             mb_batch, real_count = microbatches[op.mb]
             injected = None if self.first else in_activations[op.mb]
             if self.last:
-                with self.module.pipeline_context(
-                    inputs_embeds=injected, stop_after_stage=False
-                ):
-                    output = _evaluate_strategy_output(strategy, mb_batch, real_count)
+                with self.stage.pipeline_context(inputs_embeds=injected):
+                    output = reduce_microbatch_output(strategy, mb_batch, real_count)
                 stage_outputs[op.mb] = output
                 mb_counts[op.mb] = float(output["normalizer"]) if real_count else 0.0
                 return
-            try:
-                with self.module.pipeline_context(
-                    inputs_embeds=injected, stop_after_stage=True
-                ):
-                    _evaluate_strategy_output(strategy, mb_batch, real_count)
-            except StageForwardComplete as done:
-                stage_out = done.output
+            # Invoke self.model (not self.stage directly) so FSDP2/DDP forward
+            # hooks fire on every stage; DecoderStage.forward returns stage_out
+            # when not is_last without raising exceptions.
+            fwd_kwargs: Dict[str, Any] = {}
+            if self.first:
+                fwd_kwargs["input_ids"] = mb_batch["input_ids"].to(self.device)
             else:
-                raise RuntimeError(
-                    "Strategy did not invoke pipeline stage during forward"
-                )
+                fwd_kwargs["inputs_embeds"] = injected
+            if "input_mask" in mb_batch and mb_batch["input_mask"] is not None:
+                fwd_kwargs["input_mask"] = mb_batch["input_mask"].to(self.device)
+            if "position_ids" in mb_batch and mb_batch["position_ids"] is not None:
+                fwd_kwargs["position_ids"] = mb_batch["position_ids"].to(self.device)
+            stage_out = self.model(**fwd_kwargs)
             out_activations[op.mb] = stage_out["hidden_states"]
             aux_losses[op.mb] = stage_out.get("aux_loss")
 
@@ -201,8 +207,13 @@ class PipelineUpdate:
                 mb_counts[op.mb] = self.p2p.recv_backward_scalar()
 
         def _backward(op: ScheduleOp) -> None:
-            nonlocal local_count, local_loss, non_last_aux_sum
+            nonlocal local_count, local_loss, non_last_aux_sum, bwd_completed
             mb_idx = op.mb
+            is_last_bwd = bwd_completed == num_mb - 1
+            if self._is_fsdp:
+                _set_fsdp_grad_sync(self.model, is_last_bwd)
+            if self.gradients is not None:
+                self.gradients.begin_backward()
             if self.last:
                 output = stage_outputs.pop(mb_idx)
                 count = mb_counts[mb_idx]
@@ -218,13 +229,13 @@ class PipelineUpdate:
                 aux_term: Optional[Tensor] = None
                 if (
                     stage_aux is not None
-                    and self.module.moe_aux_scale > 0.0
+                    and self.stage.moe_aux_scale > 0.0
                     and aux_coef > 0.0
                 ):
                     count = mb_counts.get(mb_idx, 0.0)
                     if count > 0.0:
                         aux_term = stage_aux * (
-                            count * self.module.moe_aux_scale * aux_coef
+                            count * self.stage.moe_aux_scale * aux_coef
                         )
                         non_last_aux_sum += float(aux_term.detach().item())
                 if aux_term is None:
@@ -234,6 +245,9 @@ class PipelineUpdate:
                         [hidden, aux_term],
                         [grad_out, torch.ones_like(aux_term)],
                     )
+            if self.gradients is not None:
+                self.gradients.finish_backward()
+            bwd_completed += 1
 
             inp = in_activations.pop(mb_idx, None)
             if not self.first:
@@ -269,33 +283,55 @@ class PipelineUpdate:
             OpKind.SEND_BWD_RECV_FWD: _send_bwd_recv_fwd,
             OpKind.SEND_GRAD: _send_grad,
         }
-        for op in schedule:
-            handlers[op.kind](op)
 
-        if self.module.local_moe_layers > 0:
-            for param in self.gradients.parameters:
-                if param.main_grad is None:
-                    view = self.gradients.views[param]
-                    view.zero_()
-                    param.main_grad = view
-        elif any(p.main_grad is None for p in self.gradients.parameters):
-            raise RuntimeError("a pipeline parameter did not receive a gradient")
+        # For DDP/GradientDataParallel, hold no_sync() across the interleaved
+        # 1F1B loop (because DDP captures sync flags at forward time) and do a
+        # single explicit DP reduction afterwards. For FSDP2, _backward flips
+        # requires_gradient_sync on the final backward op.
+        loop_ctx = (
+            self.executor.accumulate_explicit(self.model, sync=False)
+            if (self.executor is not None and not self._is_fsdp)
+            else nullcontext()
+        )
+        try:
+            with loop_ctx:
+                for op in schedule:
+                    handlers[op.kind](op)
+        finally:
+            if self._is_fsdp:
+                _set_fsdp_grad_sync(self.model, True)
 
-        tied = self.module.tied_embedding_param
-        if tied is not None:
-            self.p2p.sum_tied_gradient(tied.main_grad)
+        if self.gradients is not None:
+            if self.stage.local_moe_layers > 0:
+                for param in self.gradients.parameters:
+                    if param.main_grad is None:
+                        view = self.gradients.views[param]
+                        view.zero_()
+                        param.main_grad = view
+            elif any(p.main_grad is None for p in self.gradients.parameters):
+                raise RuntimeError("a pipeline parameter did not receive a gradient")
 
         dp_size = dist.get_world_size(self.dp)
-        buffers = [bucket.buffer for bucket in self.gradients.buckets]
-        if dp_size > 1:
+        if self.executor is not None:
+            dp_factor = self.executor.sync_gradients_now(self.model, dp_group=self.dp)
+        elif self.gradients is not None and dp_size > 1:
+            buffers = [bucket.buffer for bucket in self.gradients.buckets]
             works = [
                 dist.all_reduce(buffer, group=self.dp, async_op=True)
                 for buffer in buffers
             ]
             for work in works:
                 work.wait()
+            dp_factor = 1.0
+        else:
+            dp_factor = 1.0
 
-        # Reduce global token denominator and metrics on last stage, broadcast to all PP stages.
+        tied = self.stage.tied_embedding_param
+        if tied is not None:
+            tied_grad = parameter_gradient(tied)
+            if tied_grad is not None:
+                self.p2p.sum_tied_gradient(to_local_tensor(tied_grad))
+
         if self.last:
             metric_names = list(local_metrics.keys())
             totals = torch.tensor(
@@ -324,8 +360,11 @@ class PipelineUpdate:
         denominator = float(summary[0].item())
         loss_val = float(summary[1].item())
 
-        # Scale accumulated summed gradients once by 1 / global_denominator.
-        torch._foreach_mul_(buffers, 1.0 / denominator)
+        scale = dp_factor / denominator
+        if self.executor is not None:
+            self.executor.scale_gradients(self.model, scale)
+        elif self.gradients is not None:
+            torch._foreach_mul_([b.buffer for b in self.gradients.buckets], scale)
 
         if needs_moe_counts:
             non_last_aux = torch.tensor(
@@ -348,6 +387,50 @@ class PipelineUpdate:
 
         return loss_val, metrics
 
+    def eval_step(self, strategy: Any, batch: Dict[str, Any]) -> Tensor:
+        """Evaluate one validation batch across PP stages and return scalar loss."""
+        if strategy is None:
+            raise ValueError("PipelineUpdate.eval_step requires an explicit strategy")
+        act_dtype = self._activation_dtype()
+        aux_coef = float(getattr(strategy, "moe_aux_loss_coef", self.moe_aux_loss_coef))
+        injected: Optional[Tensor] = None
+        if not self.first:
+            injected = self.p2p.recv_forward(self._activation_shape(batch), act_dtype)
+
+        local_aux = 0.0
+        if self.last:
+            with self.stage.pipeline_context(inputs_embeds=injected):
+                loss = strategy(batch)["loss"]
+        else:
+            fwd_kwargs: Dict[str, Any] = {}
+            if self.first:
+                fwd_kwargs["input_ids"] = batch["input_ids"].to(self.device)
+            else:
+                fwd_kwargs["inputs_embeds"] = injected
+            if "input_mask" in batch and batch["input_mask"] is not None:
+                fwd_kwargs["input_mask"] = batch["input_mask"].to(self.device)
+            if "position_ids" in batch and batch["position_ids"] is not None:
+                fwd_kwargs["position_ids"] = batch["position_ids"].to(self.device)
+            stage_out = self.model(**fwd_kwargs)
+            self.p2p.send_forward(stage_out["hidden_states"])
+            stage_aux = stage_out.get("aux_loss")
+            if (
+                stage_aux is not None
+                and self.stage.moe_aux_scale > 0.0
+                and aux_coef > 0.0
+            ):
+                local_aux = float(stage_aux.detach().item()) * (
+                    self.stage.moe_aux_scale * aux_coef
+                )
+            loss = torch.empty((), device=self.device)
+
+        loss = self.p2p.broadcast_from_last(loss)
+        if self.stage.total_moe_layers > 0:
+            extra_aux = torch.tensor(local_aux, dtype=loss.dtype, device=self.device)
+            dist.all_reduce(extra_aux, group=self.pp)
+            loss = loss + extra_aux
+        return loss
+
     def backward(
         self,
         inputs: Tensor,
@@ -355,7 +438,7 @@ class PipelineUpdate:
         position_ids: Optional[Tensor] = None,
         *,
         loss_mask: Optional[Tensor] = None,
-        strategy: Optional[Any] = None,
+        strategy: Any = None,
     ) -> Tensor:
         """Convenience wrapper splitting stacked tensors into microbatches."""
         if inputs.shape[0] != self.local_batch or targets.shape != inputs.shape:
@@ -363,11 +446,6 @@ class PipelineUpdate:
                 f"pipeline sequence batches must have batch {self.local_batch} "
                 f"and matching targets shape"
             )
-        if position_ids is not None and position_ids.shape != inputs.shape:
-            raise ValueError(f"pipeline position_ids must have shape {inputs.shape}")
-        if loss_mask is not None and loss_mask.shape != inputs.shape:
-            raise ValueError(f"pipeline loss_mask must have shape {inputs.shape}")
-
         in_chunks = inputs.chunk(self.microbatches, dim=0)
         tgt_chunks = targets.chunk(self.microbatches, dim=0)
         pos_chunks = (
@@ -388,23 +466,45 @@ class PipelineUpdate:
             if mask is not None:
                 mb["loss_mask"] = mask
             chunks.append((mb, x.shape[0]))
-        eff_strategy = self._get_default_strategy() if strategy is None else strategy
-        loss_val, _ = self.forward_backward(eff_strategy, chunks)
+        loss_val, _ = self.forward_backward(strategy, chunks)
         return torch.tensor(loss_val, dtype=torch.float32, device=self.device)
 
     def clip_grad_norm(self, max_norm: float) -> Tensor:
-        buffers = [b.buffer for b in self.gradients.buckets]
-        squared = (
-            torch.stack(torch._foreach_norm(buffers, dtype=torch.float32))
-            .square()
-            .sum()
-        )
-        tied = self.module.tied_embedding_param
-        if tied is not None and self.last:
+        """Clip gradients using the global norm summed across all PP stages."""
+        if self.gradients is not None:
+            buffers = [b.buffer for b in self.gradients.buckets]
             squared = (
-                squared - tied.main_grad.norm(dtype=torch.float32).square()
-            ).clamp(min=0.0)
+                torch.stack(torch._foreach_norm(buffers, dtype=torch.float32))
+                .square()
+                .sum()
+            )
+            tied = self.stage.tied_embedding_param
+            if tied is not None and self.last:
+                squared = (
+                    squared - tied.main_grad.norm(dtype=torch.float32).square()
+                ).clamp(min=0.0)
+            dist.all_reduce(squared, group=self.pp)
+            norm = squared.sqrt()
+            torch._foreach_mul_(buffers, (max_norm / (norm + 1e-6)).clamp(max=1))
+            return norm
+
+        grads = [p.grad for p in self.model.parameters() if p.grad is not None]
+        if grads:
+            total_norm = torch.nn.utils.get_total_norm(grads)
+            if isinstance(total_norm, DTensor):
+                total_norm = total_norm.full_tensor()
+            squared = total_norm.float().square()
+        else:
+            squared = torch.zeros((), dtype=torch.float32, device=self.device)
+        tied = self.stage.tied_embedding_param
+        if tied is not None and self.last and tied.grad is not None:
+            tg = (
+                tied.grad.full_tensor() if isinstance(tied.grad, DTensor) else tied.grad
+            )
+            squared = (squared - tg.float().norm().square()).clamp(min=0.0)
         dist.all_reduce(squared, group=self.pp)
         norm = squared.sqrt()
-        torch._foreach_mul_(buffers, (max_norm / (norm + 1e-6)).clamp(max=1))
+        coef = (max_norm / (norm + 1e-6)).clamp(max=1.0)
+        for g in grads:
+            g.mul_(coef)
         return norm

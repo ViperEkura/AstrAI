@@ -16,7 +16,7 @@ it by ``cp_size`` — data-parallel gradient reducers (DDP / FSDP) average over
 groups that contain all cp peers, so without the factor the averaged
 gradient would be ``1/cp`` of the single-device value.
 
-Strategy composition: :class:`CPStrategy` decorates any strategy that
+Strategy composition: :meth:`CPState.evaluate_token_mean` runs any strategy that
 implements the token-mean two-phase protocol (:class:`TokenMeanStrategy`)
 — the strategy runs its normal forward/reduction code on whatever
 sequence it is handed, and the decorator owns the shard entry and the
@@ -80,7 +80,7 @@ class TokenLoss:
 
 
 class TokenMeanStrategy(Protocol):
-    """The strategy contract :class:`CPStrategy` composes with.
+    """The strategy contract :meth:`CPState.evaluate_token_mean` composes with.
 
     Mirrors the token-mean phase methods of ``_CEStrategy`` (astrai.trainer.strategy.supervised)
     so this layer stays trainer-import free.  The forward/output types are
@@ -214,54 +214,21 @@ class CPState:
         scaled = loss_sum * (self.size / count)
         return mean, scaled, stats[1]
 
-
-class CPStrategy:
-    """Run a token-mean strategy under context parallelism (decorator).
-
-    The wrapped strategy implements the two-phase protocol and stays
-    CP-oblivious: its forward and reduction run unchanged on full
-    sequences and on this rank's shard alike.  This wrapper owns the CP
-    specifics — entering the shard between batch preparation and the
-    forward, keeping the reduction inside it, and rescaling the local
-    token loss to the global mean.  Everything else (model, optimizer
-    hooks) proxies to the wrapped strategy, so trainer
-    code is unaware of the wrapping.
-    """
-
-    def __init__(self, inner: TokenMeanStrategy, cp: CPState):
-        if getattr(inner, "loss_reduction", None) is not LossReduction.TOKEN_MEAN:
+    def evaluate_token_mean(
+        self, strategy: TokenMeanStrategy, batch: Dict[str, Tensor]
+    ) -> Dict[str, Any]:
+        """Run a token-mean strategy under CP sharding and rescale to global mean."""
+        if getattr(strategy, "loss_reduction", None) is not LossReduction.TOKEN_MEAN:
             raise ValueError(
-                f"{type(inner).__name__} does not declare a token-mean "
+                f"{type(strategy).__name__} does not declare a token-mean "
                 f"loss reduction; context parallelism cannot shard it"
             )
-        self.inner = inner
-        self.cp = cp
-
-    def __getattr__(self, name: str) -> Any:
-        inner = self.__dict__.get("inner")
-        if inner is None:  # pre-__init__ or unpickled access
-            raise AttributeError(name)
-        return getattr(inner, name)
-
-    def __call__(self, batch: Dict[str, Tensor]) -> Any:
-        # CP training is offline-only: sequence-reducing online strategies
-        # are refused at construction, so there is no rollout dispatch here.
-        return self.compute_loss_output(batch)
-
-    def loss_outputs(self, batch: Dict[str, Tensor], microbatch_prompts=None):
-        # Resolve through this wrapper so the inner loss cannot bypass CP.
-        yield self.compute_loss_output(batch)
-
-    def compute_loss(self, batch: Dict[str, Tensor]) -> Tensor:
-        return self.compute_loss_output(batch)["loss"]
-
-    def compute_loss_output(self, batch: Dict[str, Tensor]) -> Any:
-        batch = self.inner.prepare_batch(batch)
-        buffers, seq_dims = self.inner.shard_spec(batch)
-        with self.cp.shard(buffers, seq_dims):
-            forward = self.inner.forward_tokens(batch)
-            tokens = self.inner.reduce_loss(forward, batch)
-        mean, scaled, count = self.cp.mean_loss(tokens.loss_sum, tokens.token_count)
-        output = self.inner.token_loss_output(scaled, mean, forward)
+        batch = strategy.prepare_batch(batch)
+        buffers, seq_dims = strategy.shard_spec(batch)
+        with self.shard(buffers, seq_dims):
+            forward = strategy.forward_tokens(batch)
+            tokens = strategy.reduce_loss(forward, batch)
+        mean, scaled, count = self.mean_loss(tokens.loss_sum, tokens.token_count)
+        output = strategy.token_loss_output(scaled, mean, forward)
         output["normalizer"] = float(count.item())
         return output

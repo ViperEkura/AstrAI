@@ -10,7 +10,6 @@ from astrai.config import (
     CheckpointConfig,
     ComponentSpec,
     DataLoaderConfig,
-    ParallelConfig,
     RolloutConfig,
     TrainConfig,
 )
@@ -21,7 +20,7 @@ from astrai.trainer.components import build_scheduler_component
 from astrai.trainer.context import TrainContext, TrainContextBuilder
 from tests.support.checkpoint import load_checkpoint_meta
 from tests.support.rollout import RandomTokenDataset
-from tests.support.trainer import _extract_group
+from tests.support.trainer import _extract_group, extract_parallel_groups
 
 
 class NoCopyDataset(Dataset):
@@ -58,9 +57,7 @@ def _config(**overrides):
         ),
     )
     values.update(overrides)
-    parallel = values.pop("parallel", None) or _extract_group(
-        values, ParallelConfig, defaults={"device_type": "cpu"}
-    )
+    launcher, parallel, act_ckpt = extract_parallel_groups(values, default_device="cpu")
     dataloader = values.pop("dataloader", None) or _extract_group(
         values, DataLoaderConfig
     )
@@ -71,7 +68,9 @@ def _config(**overrides):
         values, RolloutConfig, prefix="rollout_"
     )
     return TrainConfig(
+        launcher=launcher,
         parallel=parallel,
+        activation_checkpointing=act_ckpt,
         dataloader=dataloader,
         checkpoint=checkpoint,
         rollout=rollout,

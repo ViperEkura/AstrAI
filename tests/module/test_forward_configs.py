@@ -198,7 +198,7 @@ def test_moe_routing_replays_across_forward_recompute_and_reload(tmp_path):
 
     moe.zero_grad(set_to_none=True)
     checkpointing = GradientCheckpointingCallback(modules=[DeepSeekMoE])
-    checkpointing._enable(moe)
+    checkpointing.enable(moe)
     recompute_start = len(routes)
     recompute_input = hidden_states.clone().requires_grad_(True)
     recompute_output = moe(recompute_input)["hidden_states"]

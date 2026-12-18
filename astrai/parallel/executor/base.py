@@ -130,6 +130,9 @@ class BaseExecutor:
             raise ValueError("grad_accum_dtype must be float32, bfloat16 or model")
         self.grad_accum_dtype = grad_accum_dtype
         self._grad_accumulator = None
+        self.topology: Optional[Any] = None
+        self.boundaries: Optional[list[int]] = None
+        self._schedule: Optional[Any] = None
 
     def prepare(
         self,
@@ -162,9 +165,57 @@ class BaseExecutor:
                 scheduler = scheduler_fn(optimizer)
         return model, optimizer, scheduler
 
+    def configure_execution(
+        self,
+        *,
+        topology: Optional[Any] = None,
+        schedule: Optional[Any] = None,
+        boundaries: Optional[list[int]] = None,
+    ) -> None:
+        """Attach internal topology/schedule/boundaries (invisible to callers)."""
+        if topology is not None:
+            self.topology = topology
+        if schedule is not None:
+            self._schedule = schedule
+        if boundaries is not None:
+            self.boundaries = boundaries
+
+    def wrap_model(self, model: nn.Module) -> nn.Module:
+        """Wrap *model* with this executor's data-parallel / gradient-accum layer."""
+        return self._prepare_model(model)
+
     def _prepare_model(self, model: nn.Module) -> nn.Module:
         self._prepare_gradients(model)
         return model
+
+    def sync_gradients_now(self, model: nn.Module, dp_group=None) -> float:
+        """Synchronize accumulated gradients after a no-sync schedule (e.g. 1F1B).
+
+        Returns the multiplier needed to convert synced gradients back to a
+        global SUM before dividing by the global token denominator:
+        ``1.0`` when summed directly, ``dp_size`` when the backend already
+        averaged by ``1 / dp_size`` (e.g. FSDP2 reduce-scatter).
+        """
+        if dp_group is None or not dist.is_initialized():
+            return 1.0
+        dp_size = dist.get_world_size(dp_group)
+        if dp_size <= 1:
+            return 1.0
+        if self._grad_accumulator is not None:
+            buffers = [b.buffer for b in self._grad_accumulator.buckets]
+            works = [
+                dist.all_reduce(buf, group=dp_group, async_op=True) for buf in buffers
+            ]
+            for work in works:
+                work.wait()
+            return 1.0
+        works = []
+        for param in model.parameters():
+            if param.grad is not None:
+                works.append(dist.all_reduce(param.grad, group=dp_group, async_op=True))
+        for work in works:
+            work.wait()
+        return 1.0
 
     def _uses_main_gradients(self, model: nn.Module) -> bool:
         return self.grad_accum_dtype != "model" and any(
@@ -229,10 +280,9 @@ class BaseExecutor:
         return not self.use_distributed or dist.get_rank(self.checkpoint_group) == 0
 
     @contextmanager
-    def checkpoint_context(
+    def _local_checkpoint_context(
         self, model: nn.Module, *, optimizer, export_dtype, extra_optimizers=()
     ):
-        """Gather export weights and original training weights at one step boundary."""
         if self.use_distributed:
             dist.barrier(group=self.checkpoint_group)
         with contextlib.ExitStack() as stack:
@@ -271,6 +321,36 @@ class BaseExecutor:
         if self.use_distributed:
             dist.barrier(group=self.checkpoint_group)
 
+    @contextmanager
+    def checkpoint_context(
+        self, model: nn.Module, *, optimizer, export_dtype, extra_optimizers=()
+    ):
+        """Gather export weights and original training weights at one step boundary."""
+        if self.topology is not None and self.topology.pp_size > 1:
+            from astrai.parallel.pipeline.checkpoint import gather_pp_checkpoint
+
+            with self._local_checkpoint_context(
+                model,
+                optimizer=optimizer,
+                export_dtype=export_dtype,
+                extra_optimizers=extra_optimizers,
+            ) as (weights, extras):
+                yield gather_pp_checkpoint(
+                    self.topology,
+                    weights,
+                    extras,
+                    optimizer=optimizer,
+                    pp_boundaries=self.boundaries,
+                )
+            return
+        with self._local_checkpoint_context(
+            model,
+            optimizer=optimizer,
+            export_dtype=export_dtype,
+            extra_optimizers=extra_optimizers,
+        ) as result:
+            yield result
+
     def _gather_state_dict(self, model: nn.Module):
         state_dict = self.model_state_dict(model)
         if not self.writes_checkpoints:
@@ -300,30 +380,13 @@ class BaseExecutor:
         if gradients:
             torch._foreach_mul_(gradients, factor)
 
-    def clip_grad_norm(self, model: nn.Module, max_norm: float) -> float:
+    def clip_local_grad_norm(self, model: nn.Module, max_norm: float) -> float:
         return float(clip_model_gradients(model, max_norm))
 
-    @staticmethod
-    def _reduce_microbatch_output(
-        strategy: Any, batch: Dict[str, Any], real_count: int
-    ) -> Dict[str, Any]:
-        outputs = list(strategy.loss_outputs(batch))
-        if not outputs:
-            raise RuntimeError("strategy update produced no loss")
-        count = float(outputs[0].get("normalizer", real_count))
-        if any(
-            float(output.get("normalizer", real_count)) != count for output in outputs
-        ):
-            raise RuntimeError("losses in one microbatch must share a normalizer")
-        metrics: Dict[str, float] = {}
-        for output in outputs:
-            for name, value in output["metrics"].items():
-                metrics[name] = metrics.get(name, 0.0) + float(value)
-        return {
-            "loss": sum(output["loss"] for output in outputs),
-            "metrics": metrics,
-            "normalizer": count,
-        }
+    def clip_grad_norm(self, model: nn.Module, max_norm: float) -> float:
+        if self._schedule is not None:
+            return self._schedule.clip_grad_norm(model, max_norm)
+        return self.clip_local_grad_norm(model, max_norm)
 
     def forward_backward_step(
         self,
@@ -337,62 +400,25 @@ class BaseExecutor:
         on_microbatch_end: Optional[Callable[[], None]] = None,
     ) -> Tuple[float, Dict[str, float]]:
         """Run forward/backward across microbatches and normalize gradients."""
-        local_count = 0.0
-        local_loss = 0.0
-        local_metrics: Dict[str, float] = {}
-        for index, (batch, real_count) in enumerate(chunks):
-            with self.accumulate_explicit(model, sync=index + 1 == len(chunks)):
-                if on_microbatch_begin is not None:
-                    on_microbatch_begin()
-                output = self._reduce_microbatch_output(strategy, batch, real_count)
-                count = (
-                    float(output.get("normalizer", real_count)) if real_count else 0.0
-                )
-                self.backward(output["loss"] * count)
-                local_count += count
-                reported_loss = float(output["loss"].detach().item())
-                if cp_size > 1:
-                    reported_loss = output["metrics"]["task_loss"]
-                local_loss += reported_loss * count
-                for name, value in output["metrics"].items():
-                    local_metrics[name] = local_metrics.get(name, 0.0) + value * count
-                if on_microbatch_end is not None:
-                    on_microbatch_end()
+        schedule = self._schedule
+        if schedule is None:
+            from astrai.parallel.schedule import GradAccumSchedule
 
-        device = next(model.parameters()).device
-        totals = torch.tensor(
-            [local_count, local_loss, *local_metrics.values()],
-            dtype=torch.float64,
-            device=device,
+            schedule = GradAccumSchedule(self, topology=topology or self.topology)
+        return schedule.step(
+            model,
+            strategy,
+            chunks,
+            on_microbatch_begin=on_microbatch_begin,
+            on_microbatch_end=on_microbatch_end,
         )
-        dp_size = 1
-        if topology is not None:
-            topology.reduce_sum(totals)
-            dp_size = topology.dp_size
-        denominator = float(totals[0].item())
-        if denominator <= 0:
-            raise RuntimeError("global update contains no valid training targets")
-        self.scale_gradients(model, dp_size / denominator)
-        critic = getattr(strategy, "critic", None)
-        if critic is not None:
-            for parameter in critic.parameters():
-                gradient = parameter_gradient(parameter)
-                if gradient is not None:
-                    if topology is not None:
-                        topology.reduce_sum(gradient)
-                    gradient.mul_(1.0 / denominator)
-        loss = float(totals[1].item()) / denominator
-        metrics = {
-            name: float(totals[index + 2].item()) / denominator
-            for index, name in enumerate(local_metrics)
-        }
-        metrics["loss"] = loss
-        return loss, metrics
 
     def eval_step(
         self, model: nn.Module, strategy: Any, batch: Dict[str, Any]
     ) -> torch.Tensor:
         """Evaluate one validation batch and return its scalar loss tensor."""
+        if self._schedule is not None:
+            return self._schedule.eval_step(model, strategy, batch)
         return strategy(batch)["loss"]
 
 
@@ -402,4 +428,17 @@ class ExecutorFactory(BaseFactory[BaseExecutor]):
 
 @ExecutorFactory.register("none")
 class NoneExecutor(BaseExecutor):
-    pass
+    def __init__(
+        self,
+        grad_accum_steps: int = 1,
+        grad_accum_dtype: str = "float32",
+        checkpoint_group=None,
+    ):
+        super().__init__(
+            grad_accum_steps=grad_accum_steps, grad_accum_dtype=grad_accum_dtype
+        )
+        self._checkpoint_group = checkpoint_group
+
+    @property
+    def checkpoint_group(self):
+        return self._checkpoint_group

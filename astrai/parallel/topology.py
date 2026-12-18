@@ -1,8 +1,8 @@
 """Trainer rank layout and per-dimension communication groups.
 
-The mesh is (dp, cp, tp), with an additional innermost pp dimension for
-pipeline training. Each pipeline consists of contiguous ranks. Peers at
-the same stage in different replicas share a data-parallel group.
+The mesh is (dp, pp, cp, tp), ordered from slowest/outermost to
+fastest/innermost so bandwidth-intensive TP stays on contiguous intra-node
+NVLink ranks, followed by CP, PP, and DP.
 """
 
 import logging
@@ -61,28 +61,31 @@ class ParallelTopology:
         self.device_type = device_type
 
         self.global_rank = dist.get_rank() if dist.is_initialized() else 0
-        self.tp_rank = (self.global_rank // pp_size) % tp_size
-        self.cp_rank = (self.global_rank // (pp_size * tp_size)) % cp_size
-        self.pp_rank = self.global_rank % pp_size
-        self.dp_rank = self.global_rank // (cp_size * tp_size * pp_size)
+        self.tp_rank = self.global_rank % tp_size
+        self.cp_rank = (self.global_rank // tp_size) % cp_size
+        self.pp_rank = (self.global_rank // (cp_size * tp_size)) % pp_size
+        self.dp_rank = self.global_rank // (pp_size * cp_size * tp_size)
 
         self.mesh: Optional[DeviceMesh] = None
         self.dp_group = None
+        self.pp_group = None
         self.cp_group = None
         self.tp_group = None
 
         # Only materialize a mesh when a parallel dimension is active — the
         # trivial path creates no groups and stays byte-identical to legacy.
-        if world_size > 1 and (cp_size > 1 or tp_size > 1 or pp_size > 1):
-            key = (world_size, self.dp_size, cp_size, tp_size, pp_size, device_type)
+        if (
+            world_size > 1
+            and dist.is_initialized()
+            and (cp_size > 1 or tp_size > 1 or pp_size > 1)
+        ):
+            key = (world_size, self.dp_size, pp_size, cp_size, tp_size, device_type)
             mesh = _MESH_CACHE.get(key)
             if mesh is None:
                 mesh = init_device_mesh(
                     device_type,
-                    (self.dp_size, cp_size, tp_size)
-                    + ((pp_size,) if pp_size > 1 else ()),
-                    mesh_dim_names=("dp", "cp", "tp")
-                    + (("pp",) if pp_size > 1 else ()),
+                    (self.dp_size, pp_size, cp_size, tp_size),
+                    mesh_dim_names=("dp", "pp", "cp", "tp"),
                 )
                 _MESH_CACHE[key] = mesh
             self.mesh = mesh
@@ -91,23 +94,24 @@ class ParallelTopology:
             # reduce on their own dimension unconditionally, with no
             # world-group fallback that could leak across dimensions (data
             # sharding with dp_size == 1 must never mix cp peers).
-            self.dp_group = mesh.get_group(0)
-            self.cp_group = mesh.get_group(1)
-            self.tp_group = mesh.get_group(2)
+            self.dp_group = mesh.get_group("dp")
+            self.pp_group = mesh.get_group("pp")
+            self.cp_group = mesh.get_group("cp")
+            self.tp_group = mesh.get_group("tp")
 
             logger.info(
-                "parallel topology: world=%d dp=%d cp=%d tp=%d pp=%d "
-                "(rank %d -> dp=%d cp=%d tp=%d pp=%d)",
+                "parallel topology: world=%d dp=%d pp=%d cp=%d tp=%d "
+                "(rank %d -> dp=%d pp=%d cp=%d tp=%d)",
                 world_size,
                 self.dp_size,
+                pp_size,
                 cp_size,
                 tp_size,
-                pp_size,
                 self.global_rank,
                 self.dp_rank,
+                self.pp_rank,
                 self.cp_rank,
                 self.tp_rank,
-                self.pp_rank,
             )
 
     @property
@@ -117,6 +121,11 @@ class ParallelTopology:
         is inactive (no mesh) — :class:`astrai.parallel.cp.CPState` gates
         on this."""
         return self.mesh["cp"] if self.mesh is not None else None
+
+    @property
+    def tp_mesh(self) -> Optional[DeviceMesh]:
+        """1-D ``DeviceMesh`` over the tp dimension, or ``None`` when no mesh exists."""
+        return self.mesh["tp"] if self.mesh is not None else None
 
     @property
     def is_trivial(self) -> bool:

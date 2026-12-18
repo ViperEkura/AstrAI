@@ -13,7 +13,6 @@ from astrai.config import (
     CheckpointConfig,
     ComponentSpec,
     DataLoaderConfig,
-    ParallelConfig,
     RolloutConfig,
     TrainConfig,
 )
@@ -35,6 +34,7 @@ from tests.support.rollout import (
 from tests.support.tokenizers import CHAT_TEMPLATE
 from tests.support.trainer import (
     _extract_group,
+    extract_parallel_groups,
     make_online_value_model,
 )
 
@@ -83,9 +83,7 @@ def _online_config(env, *, dataset_length=4, **overrides):
         rollout_max_tokens=4,
     )
     defaults.update(overrides)
-    parallel = defaults.pop("parallel", None) or _extract_group(
-        defaults, ParallelConfig
-    )
+    launcher, parallel, act_ckpt = extract_parallel_groups(defaults)
     dataloader = defaults.pop("dataloader", None) or _extract_group(
         defaults, DataLoaderConfig
     )
@@ -96,7 +94,9 @@ def _online_config(env, *, dataset_length=4, **overrides):
         defaults, RolloutConfig, prefix="rollout_"
     )
     return TrainConfig(
+        launcher=launcher,
         parallel=parallel,
+        activation_checkpointing=act_ckpt,
         dataloader=dataloader,
         checkpoint=checkpoint,
         rollout=rollout,
@@ -284,7 +284,9 @@ def test_async_round_rejects_moe_before_starting_workers(online_env):
     )
     model = torch.nn.Linear(2, 2)
     inference_model = SimpleNamespace(
-        config=SimpleNamespace(ffn_type="moe", max_position_embeddings=8)
+        config=SimpleNamespace(
+            backbone=SimpleNamespace(ffn_type="moe", max_position_embeddings=8)
+        )
     )
     context = SimpleNamespace(
         strategy=SimpleNamespace(supports_online=lambda: True),
@@ -487,8 +489,10 @@ def make_graph_rollout_model(config):
 @pytest.mark.cuda
 @pytest.mark.skipif(torch.cuda.device_count() < 5, reason="five CUDA devices required")
 def test_async_seeds_match_after_worker_repartition_and_resume(online_env):
+    base = online_env["transformer_config"]
     config = replace(
-        online_env["transformer_config"], hidden_size=128, intermediate_size=256
+        base,
+        backbone=replace(base.backbone, hidden_size=128, intermediate_size=256),
     )
     model_fn = partial(make_graph_rollout_model, config)
     source = model_fn().to("cuda:0").eval()

@@ -10,7 +10,7 @@ from torch.optim import Optimizer
 from astrai.parallel.runtime.gradients import clip_model_gradients
 from astrai.trainer.rollout import RolloutResult
 from astrai.trainer.strategy.base import BaseStrategy
-from astrai.trainer.strategy.factory import StrategyCapabilities, StrategyFactory
+from astrai.trainer.strategy.factory import StrategyFactory
 from astrai.trainer.strategy.ops import (
     LossOutput,
     _truncation_metric,
@@ -25,10 +25,7 @@ from astrai.trainer.strategy.ops import (
 )
 
 
-@StrategyFactory.register(
-    "online_ppo",
-    capabilities=StrategyCapabilities(online=True, reference_model=True, critic=True),
-)
+@StrategyFactory.register("online_ppo")
 class PPOStrategy(BaseStrategy):
     """Proximal Policy Optimization with token-level GAE and a learned critic."""
 

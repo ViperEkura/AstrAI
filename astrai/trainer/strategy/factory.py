@@ -1,15 +1,15 @@
 """Registry and capability declarations for training strategies."""
 
 import inspect
-from typing import Callable, Optional, Set, Type
+from typing import Callable, Dict, Optional, Set, Type
 
-from astrai.config.train_config import _STRATEGY_CAPABILITIES, StrategyCapabilities
+from astrai.config.types import STRATEGY_CAPABILITIES, StrategyCapabilities
 from astrai.factory import BaseFactory
 from astrai.trainer.strategy.base import BaseStrategy
 
 
 class StrategyFactory(BaseFactory[BaseStrategy]):
-    _capabilities = _STRATEGY_CAPABILITIES
+    _capabilities: Dict[str, StrategyCapabilities] = dict(STRATEGY_CAPABILITIES)
 
     @classmethod
     def register(
@@ -18,8 +18,20 @@ class StrategyFactory(BaseFactory[BaseStrategy]):
         register_component = super().register(name)
 
         def decorator(component_cls: Type[BaseStrategy]) -> Type[BaseStrategy]:
+            if name in STRATEGY_CAPABILITIES:
+                if (
+                    capabilities is not None
+                    and capabilities != STRATEGY_CAPABILITIES[name]
+                ):
+                    raise ValueError(
+                        f"Strategy {name!r} capabilities conflict with "
+                        "astrai.config.STRATEGY_CAPABILITIES"
+                    )
+                resolved = STRATEGY_CAPABILITIES[name]
+            else:
+                resolved = capabilities or StrategyCapabilities()
             component_cls = register_component(component_cls)
-            cls._capabilities[name] = capabilities or StrategyCapabilities()
+            cls._capabilities[name] = resolved
             return component_cls
 
         return decorator

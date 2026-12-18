@@ -11,7 +11,7 @@ from torch import Tensor
 from astrai.parallel import broadcast_state_dict
 from astrai.trainer.rollout import RolloutResult, slice_batch
 from astrai.trainer.strategy.base import BaseStrategy
-from astrai.trainer.strategy.factory import StrategyCapabilities, StrategyFactory
+from astrai.trainer.strategy.factory import StrategyFactory
 from astrai.trainer.strategy.ops import (
     LossOutput,
     _truncation_metric,
@@ -64,12 +64,7 @@ def _validate_overlong_window(
     return max_len, buffer_len
 
 
-@StrategyFactory.register(
-    "grpo",
-    capabilities=StrategyCapabilities(
-        reference_model=True, old_model=True, initialize_old_model=True
-    ),
-)
+@StrategyFactory.register("grpo")
 class GRPOStrategy(BaseStrategy):
     """Group Relative Policy Optimization strategy with token-level PPO clipping."""
 
@@ -303,13 +298,4 @@ class GRPOStrategy(BaseStrategy):
 
 
 # Online GRPO uses the same objective with a rollout runner.
-StrategyFactory.register(
-    "online_grpo",
-    capabilities=StrategyCapabilities(
-        online=True,
-        reference_model=True,
-        old_model=True,
-        async_round=True,
-        min_group_size=2,
-    ),
-)(GRPOStrategy)
+StrategyFactory.register("online_grpo")(GRPOStrategy)

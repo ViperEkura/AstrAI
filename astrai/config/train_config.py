@@ -14,14 +14,11 @@ from pydantic.dataclasses import dataclass
 from astrai.config.base import BaseConfig
 from astrai.config.rollout import resolve_rollout_devices
 from astrai.config.types import (
+    STRATEGY_CAPABILITIES,
     ComponentSpec,
     LoRAConfig,
     PrecisionConfig,
-    StrategyCapabilities,
 )
-
-# StrategyFactory populates this when its implementations are imported.
-_STRATEGY_CAPABILITIES: Dict[str, StrategyCapabilities] = {}
 
 DP_MODES = frozenset({"none", "ddp", "fsdp"})
 BACKENDS = frozenset({"nccl", "gloo"})
@@ -409,9 +406,9 @@ class TrainConfig(BaseConfig):
 
     @field_validator("strategy")
     def _validate_strategy(cls, v: str) -> str:
-        if v not in _STRATEGY_CAPABILITIES:
+        if v not in STRATEGY_CAPABILITIES:
             raise ValueError(
-                f"strategy must be one of {sorted(_STRATEGY_CAPABILITIES)}, got {v!r}"
+                f"strategy must be one of {sorted(STRATEGY_CAPABILITIES)}, got {v!r}"
             )
         return v
 
@@ -515,7 +512,7 @@ class TrainConfig(BaseConfig):
             raise ValueError(
                 "Set precision.gradient_dtype instead of executor_kwargs.grad_accum_dtype"
             )
-        capabilities = _STRATEGY_CAPABILITIES[self.strategy]
+        capabilities = STRATEGY_CAPABILITIES[self.strategy]
         if self.strategy_kwargs.get("group_size", 4) < capabilities.min_group_size:
             raise ValueError(
                 f"{self.strategy} group_size must be >= {capabilities.min_group_size}"

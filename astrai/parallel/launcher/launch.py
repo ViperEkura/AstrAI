@@ -12,6 +12,7 @@ from typing import Callable, Dict, Optional
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from astrai.logging import setup_logging
 from astrai.parallel.comm.dist import find_free_port, setup_parallel
 from astrai.signal_handler import (
     clear_stop_signal,
@@ -69,6 +70,7 @@ def _run_single_rank(
     process_group_timeout: Optional[float] = None,
     child: bool = False,
 ):
+    setup_logging()
     install_early_signal_handlers()
     if child:
         os.environ["ASTRAI_RANK_CHILD"] = "1"

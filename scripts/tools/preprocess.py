@@ -4,6 +4,7 @@ import click
 
 from astrai.config.preprocess_config import PipelineConfig
 from astrai.data.preprocess.pipeline import Pipeline
+from astrai.logging import setup_logging
 
 
 @click.command(
@@ -47,4 +48,5 @@ def preprocess_command(inputs, output_dir, pipeline_config, tokenizer_path, batc
 
 
 if __name__ == "__main__":
+    setup_logging()
     preprocess_command()

@@ -17,7 +17,7 @@ try:
 except ImportError:
     pass
 
-from astrai import build_engine
+from astrai.inference import build_engine
 from astrai.inference.server.thinking_parser import (
     ThinkingStreamParser,
     prompt_starts_in_thinking,

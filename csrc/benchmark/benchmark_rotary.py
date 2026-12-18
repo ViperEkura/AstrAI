@@ -9,7 +9,10 @@ row exercises a distinct cos/sin gather.
 
 from __future__ import annotations
 
+import argparse
 import json
+import statistics
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,9 +22,14 @@ import click
 import torch
 import torch.nn.functional as F
 
-from astrai.extension import is_available
-from astrai.extension.rotary import rotary_emb
-from astrai.performance import measure_operations, summarize
+from astrai.extension.rotary import apply_rotary_emb, rotary_emb
+from astrai.extension.runtime import is_available, op_backend
+from astrai.performance import (
+    capture_cuda_graph,
+    measure_operations,
+    peak_memory_mb,
+    summarize,
+)
 
 
 @dataclass(frozen=True)
@@ -149,8 +157,7 @@ def benchmark_case(
     "--case",
     "case_values",
     multiple=True,
-    help="Filter defaults by bare name, or add/override with "
-    "NAME:LAYOUT:BATCH:SEQ:HEADS:HEAD_DIM.",
+    help="Filter defaults by bare name, or add/override with NAME:LAYOUT:BATCH:SEQ:HEADS:HEAD_DIM.",
 )
 @click.option("--warmup", type=click.IntRange(min=1), default=10, show_default=True)
 @click.option(
@@ -220,5 +227,74 @@ def benchmark_command(
         output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
+def operation(choice, x, freqs, grad):
+    def run():
+        with op_backend(rotary=choice):
+            output = apply_rotary_emb(x, freqs)
+        return torch.autograd.grad(output, x, grad)[0]
+
+    return run
+
+
+def _training_main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shape", default="4x2048x16x128")
+    parser.add_argument("--warmup", type=int, default=20)
+    parser.add_argument("--iterations", type=int, default=100)
+    parser.add_argument("--trials", type=int, default=5)
+    args = parser.parse_args(argv)
+    try:
+        shape = tuple(map(int, args.shape.split("x")))
+    except ValueError:
+        parser.error("shape must have four positive dimensions separated by x")
+    if len(shape) != 4 or min(shape) < 1 or shape[-1] % 4:
+        parser.error(
+            "shape must be BxSxHxD with positive dimensions and D divisible by 4"
+        )
+    if min(args.warmup, args.iterations, args.trials) < 1:
+        parser.error("warmup, iterations, and trials must be positive")
+    if not torch.cuda.is_available() or not is_available("rotary_emb"):
+        parser.error("a CUDA GPU and the built RoPE extension are required")
+
+    x = torch.randn(shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    angles = torch.randn((*shape[:2], shape[-1] // 2), device="cuda")
+    freqs = torch.stack((angles.cos(), angles.sin()), dim=-1)
+    grad = torch.randn_like(x)
+    runs = {choice: operation(choice, x, freqs, grad) for choice in ("torch", "cuda")}
+    memory = {choice: peak_memory_mb(run, collect=True) for choice, run in runs.items()}
+    report = {
+        "gpu": torch.cuda.get_device_name(),
+        "shape": shape,
+        "dtype": "bfloat16",
+        "torch_peak_mib": round(memory["torch"], 2),
+        "cuda_peak_mib": round(memory["cuda"], 2),
+        "memory_reduction": round(1 - memory["cuda"] / memory["torch"], 3),
+    }
+    for execution in ("eager", "graph"):
+        operations = (
+            runs
+            if execution == "eager"
+            else {name: capture_cuda_graph(run) for name, run in runs.items()}
+        )
+        samples = measure_operations(
+            operations,
+            warmup=args.warmup,
+            iterations=args.iterations,
+            trials=args.trials,
+        )
+        medians = {
+            name: statistics.median(values) * 1000 for name, values in samples.items()
+        }
+        report[execution] = {
+            "torch_us": round(medians["torch"], 2),
+            "cuda_us": round(medians["cuda"], 2),
+            "speedup": round(medians["torch"] / medians["cuda"], 2),
+        }
+    print(json.dumps(report))
+
+
 if __name__ == "__main__":
-    benchmark_command()
+    if len(sys.argv) > 1 and sys.argv[1] == "--training":
+        _training_main(sys.argv[2:])
+    else:
+        benchmark_command()

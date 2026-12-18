@@ -9,8 +9,8 @@ decision diversity, builtin-row coverage, where along m the pick flips,
 whether k moves the pick at all — and emits a CSV when the per-cell
 decisions are wanted (e.g. diffing two planner modes or two tables).
 
-    python csrc/bench/dispatch_grid.py -m 256:4096:256
-    python csrc/bench/dispatch_grid.py -m 256:4096:256 -n 256:4096:512 --combos w16a16 \
+    python csrc/benchmark/dispatch_grid.py -m 256:4096:256
+    python csrc/benchmark/dispatch_grid.py -m 256:4096:256 -n 256:4096:512 --combos w16a16 \
         --planner model --csv /tmp/logic_model.csv
 
 The measurement side stays what it always was: the product-grid sweep
@@ -145,8 +145,7 @@ def main(
             )
             print(f"      {flips}")
         print(
-            f"    (m,n) cells whose pick varies with k: "
-            f"{k_varies}/{len(m_grid) * len(n_grid)}"
+            f"    (m,n) cells whose pick varies with k: {k_varies}/{len(m_grid) * len(n_grid)}"
         )
         if rows_out is not None:
             for m in m_grid:

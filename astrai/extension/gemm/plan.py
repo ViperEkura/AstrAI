@@ -54,7 +54,7 @@ Rows = Union[str, Path]
 # The plan surface: one value (``plan.config``), one writer
 # (``plan.configure``), one scope (``plan.override``) — over the same bindings
 # the legacy ``set_*`` / ``state`` / ``probe`` / ``facts`` functions call.
-# Those keep returning the raw wire dict/list (the csrc/bench tools parse
+# Those keep returning the raw wire dict/list (the csrc/benchmark tools parse
 # those keys); the records here are for new code and stay answerable to the
 # old idioms — attribute access, ``d["key"]``, ``row[3]`` and 12-tuple
 # unpacking all work — so a call site migrates one line at a time.

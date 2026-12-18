@@ -8,7 +8,7 @@ clocks. Round 1 warms; ncu profiles round 2 via --launch-skip.
     CUDA_VISIBLE_DEVICES=0 ncu --clock-control base --cache-control all \
         --kernel-name regex:quantize_strided_kernel --launch-skip 3 --launch-count 3 \
         --metrics gpu__time_duration.sum,launch__registers_per_thread \
-        .venv/bin/python csrc/bench/benchmark_quantize_kernel.py --mode all
+        .venv/bin/python csrc/benchmark/benchmark_quantize_kernel.py --mode all
 
 Single-mode A/B: --mode rm|t|dual (one launch per round, --launch-skip 1).
 Wall-clock timings here are sanity only — L2 residency makes hot loops lie.

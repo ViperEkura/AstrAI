@@ -138,14 +138,7 @@ def dequantize(t: torch.Tensor, scale: Optional[torch.Tensor]) -> torch.Tensor:
 
 
 def benchmark_gemm(
-    name: str,
-    n: int,
-    k: int,
-    m: int,
-    *,
-    warmup: int,
-    iterations: int,
-    trials: int,
+    name: str, n: int, k: int, m: int, *, warmup: int, iterations: int, trials: int
 ) -> Dict[str, object]:
     x = (torch.randn(m, k, device="cuda") * 0.05).to(torch.bfloat16)
     w = (torch.randn(n, k, device="cuda") * 0.05).to(torch.bfloat16)
@@ -350,8 +343,7 @@ def report(shape, order, samples, flops):
         med = statistics.median(samples[key])
         lo, hi = min(samples[key]), max(samples[key])
         print(
-            f"{shape:14s} {key[1]:6s} {key[2]:4s} {med:9.4f} "
-            f"{flops / (med * 1e-3) / 1e12:9.1f}   [{lo:.4f}..{hi:.4f}]"
+            f"{shape:14s} {key[1]:6s} {key[2]:4s} {med:9.4f} {flops / (med * 1e-3) / 1e12:9.1f}   [{lo:.4f}..{hi:.4f}]"
         )
 
 
@@ -382,8 +374,7 @@ def layout_command(m, shapes, warmup, iterations, trials, planner_ab):
     """Compare GEMM operand layouts or isolate the planner effect."""
     keep = {s.strip() for s in shapes.split(",") if s.strip()}
     print(
-        f"device={torch.cuda.get_device_name(0)} m={m} warmup={warmup} "
-        f"iters={iterations} trials={trials}"
+        f"device={torch.cuda.get_device_name(0)} m={m} warmup={warmup} iters={iterations} trials={trials}"
     )
 
     if planner_ab:

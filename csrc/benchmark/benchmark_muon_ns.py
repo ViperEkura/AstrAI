@@ -59,10 +59,7 @@ def step_functions(gradients):
     for name, options in {
         "torch": {},
         "reuse": {"reuse_ns_buffers": True},
-        "kernels": {
-            "use_ns_kernels": True,
-            "ns_batch_size": gradients.size(0),
-        },
+        "kernels": {"use_ns_kernels": True, "ns_batch_size": gradients.size(0)},
     }.items():
         model = nn.Module()
         parameters = []
@@ -118,12 +115,7 @@ def measure_group(shape, batch_size, repetitions, mode, scope, dtype):
             ),
             "reuse": partial(newton_schulz, gradient.clone(), COEFFICIENTS, 5, 1e-7),
             "kernels": partial(
-                newton_schulz,
-                gradient.clone(),
-                COEFFICIENTS,
-                5,
-                1e-7,
-                backend="auto",
+                newton_schulz, gradient.clone(), COEFFICIENTS, 5, 1e-7, backend="auto"
             ),
         }
     outputs = {key: function() for key, function in functions.items()}

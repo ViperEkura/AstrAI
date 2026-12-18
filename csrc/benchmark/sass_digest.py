@@ -5,9 +5,9 @@ under a build directory, keyed by mangled symbol name. Keys are symbol names,
 not object paths, precisely so the digest survives a file move: that is the
 one refactor class this tool exists to adjudicate.
 
-    .venv/bin/python csrc/bench/sass_digest.py build/relayout-before \
+    .venv/bin/python csrc/benchmark/sass_digest.py build/relayout-before \
         --output /tmp/before.json
-    .venv/bin/python csrc/bench/sass_digest.py build/relayout-after \
+    .venv/bin/python csrc/benchmark/sass_digest.py build/relayout-after \
         --compare /tmp/before.json          # exits nonzero on any difference
 
 --compare reports added / removed / changed functions; for changed ones it
@@ -256,8 +256,7 @@ def compare(before: Dict, after: Dict, normalize: bool = False) -> int:
     failures = len(added) + len(removed) + len(changed) + len(recopied)
     if failures:
         print(
-            f"MISMATCH: {len(added)} added, {len(removed)} removed, "
-            f"{len(changed)} changed, {len(recopied)} re-copied"
+            f"MISMATCH: {len(added)} added, {len(removed)} removed, {len(changed)} changed, {len(recopied)} re-copied"
         )
         return 1
     print("MATCH: every symbol's SASS is identical")

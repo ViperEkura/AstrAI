@@ -82,9 +82,7 @@ def sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs) -> torch.T
     return out.transpose(1, 2)
 
 
-def prefer_cudnn_sdpa(
-    call: Callable[[], torch.Tensor],
-) -> Callable[[], torch.Tensor]:
+def prefer_cudnn_sdpa(call: Callable[[], torch.Tensor]) -> Callable[[], torch.Tensor]:
     """Return a closure running the masked SDPA ``call`` on cuDNN attention
     when the backend accepts the bool mask, else torch's default (the
     default masked path falls back to the much slower math backend)."""
@@ -226,12 +224,7 @@ def benchmark_decode(
         batch, 1, config.hq, config.head_dim, device="cuda", dtype=torch.bfloat16
     )
     k = torch.randn(
-        batch,
-        context,
-        config.hkv,
-        config.head_dim,
-        device="cuda",
-        dtype=torch.bfloat16,
+        batch, context, config.hkv, config.head_dim, device="cuda", dtype=torch.bfloat16
     )
     v = torch.randn_like(k)
     # GQA expansion is data preparation, not attention compute — build it
@@ -435,12 +428,7 @@ def benchmark_paged_prefill(
     keep = position[None, None, :] < lengths[:, None, None]
     attn_mask = (causal & keep).unsqueeze(1)
     q_padded = torch.zeros(
-        batch,
-        max_len,
-        config.hq,
-        config.head_dim,
-        device="cuda",
-        dtype=inputs.q.dtype,
+        batch, max_len, config.hq, config.head_dim, device="cuda", dtype=inputs.q.dtype
     )
     for i, length in enumerate(q_lens):
         q_padded[i, :length] = inputs.q[int(qo_indptr[i]) : int(qo_indptr[i + 1])]

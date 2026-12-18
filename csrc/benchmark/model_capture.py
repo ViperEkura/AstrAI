@@ -5,9 +5,9 @@ Retained candidates: geom_cta (smallest observed worst regression), ncu_spill
 and model_exact (the existing C++ model baseline). These rankings are from
 36 RTX 5090 ABBA points, not a cross-device performance guarantee.
 
-    python csrc/bench/model_capture.py results.json --staging cpasync
-    python csrc/bench/model_capture.py results.json --rule geom_cta
-    python csrc/bench/model_capture.py results.json --rule model_exact --check
+    python csrc/benchmark/model_capture.py results.json --staging cpasync
+    python csrc/benchmark/model_capture.py results.json --rule geom_cta
+    python csrc/benchmark/model_capture.py results.json --rule model_exact --check
 
 Selection uses geometry and compiled CUDA metadata, never saved timings.
 Timings only evaluate the selected recipe. Replay considers measured recipes;

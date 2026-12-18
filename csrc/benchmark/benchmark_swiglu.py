@@ -1,7 +1,7 @@
 """Benchmark dispatched Torch and fused CUDA SwiGLU on one GPU.
 
 Example:
-CUDA_VISIBLE_DEVICES=4 .venv/bin/python csrc/bench/benchmark_swiglu.py \
+CUDA_VISIBLE_DEVICES=4 .venv/bin/python csrc/benchmark/benchmark_swiglu.py \
     --shapes 128x4096 2048x6912 --dtype bfloat16
 """
 
@@ -13,7 +13,7 @@ import torch
 
 from astrai.extension.runtime import is_available, op_backend
 from astrai.extension.swiglu import swiglu
-from astrai.performance import measure_operations
+from astrai.performance import capture_cuda_graph, measure_operations
 
 
 def operation(choice, up, gate, grad):
@@ -26,24 +26,6 @@ def operation(choice, up, gate, grad):
         return grad_up
 
     return run
-
-
-def graph_operation(run):
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            run()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        run()
-
-    def replay():
-        graph.replay()
-        return graph
-
-    return replay
 
 
 def main():
@@ -83,7 +65,7 @@ def main():
                 operations = (
                     runs
                     if execution == "eager"
-                    else {name: graph_operation(run) for name, run in runs.items()}
+                    else {name: capture_cuda_graph(run) for name, run in runs.items()}
                 )
                 samples = measure_operations(
                     operations,

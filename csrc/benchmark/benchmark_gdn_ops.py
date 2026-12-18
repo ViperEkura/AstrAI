@@ -30,15 +30,11 @@ import click
 import torch
 import torch.nn.functional as F
 
-from astrai.extension.gated_deltanet import (
-    gdn_chunk as chunk_gated_delta_rule,
-)
-from astrai.extension.gated_deltanet import (
-    recurrent_gated_delta_rule,
-)
+from astrai.extension.gated_deltanet import gdn_chunk as chunk_gated_delta_rule
+from astrai.extension.gated_deltanet import recurrent_gated_delta_rule
 from astrai.model.components.attention import GDN, GQA
 from astrai.model.components.rope import RotaryEmbedding
-from astrai.performance import measure_operations, summarize
+from astrai.performance import measure_operations, peak_memory_mb, summarize
 
 
 @dataclass(frozen=True)
@@ -105,17 +101,6 @@ def build_layers(geom: GdnGeom, device: str, dtype: torch.dtype):
     return gqa, gdn
 
 
-def peak_memory_mb(operation: Callable[[], torch.Tensor]) -> float:
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    baseline = torch.cuda.memory_allocated()
-    operation()
-    torch.cuda.synchronize()
-    peak = torch.cuda.max_memory_allocated() - baseline
-    torch.cuda.empty_cache()
-    return peak / 2**20
-
-
 def benchmark_train(
     geom: GdnGeom,
     seq_len: int,
@@ -152,10 +137,7 @@ def benchmark_train(
     # candidate runs next and inflate its reading (measured: attention 0.44 ms
     # clean vs 1.29 ms when interleaved with the recurrent op), so it is timed on
     # its own and never mixed into the A-B-B-A group.
-    forward = {
-        "attn(gqa)": attn_op,
-        "gated_deltanet_chunked": chunked_op,
-    }
+    forward = {"attn(gqa)": attn_op, "gated_deltanet_chunked": chunked_op}
     samples = measure_operations(
         forward, warmup=warmup, iterations=iterations, trials=trials
     )
@@ -179,9 +161,9 @@ def benchmark_train(
             "dtype": str(dtype),
         },
         "peak_mb": {
-            "attn(gqa)": peak_memory_mb(attn_op),
-            "gated_deltanet_chunked": peak_memory_mb(chunked_op),
-            "gated_deltanet_recurrent": peak_memory_mb(recurrent_op),
+            "attn(gqa)": peak_memory_mb(attn_op, empty_cache=True),
+            "gated_deltanet_chunked": peak_memory_mb(chunked_op, empty_cache=True),
+            "gated_deltanet_recurrent": peak_memory_mb(recurrent_op, empty_cache=True),
         },
     }
     result["speedup"] = {

@@ -238,10 +238,11 @@ A boolean right-padding mask is passed as `[batch, seq]`. The model prepares
 one mask per attention type: a causal query/key mask for GQA or MLA, and the
 original two-dimensional padding mask for GDN. The same mask is reused by
 layers of that type. Packed batches use a four-dimensional document-boundary
-mask for softmax attention. GDN cannot use that mask: its recurrent and
-convolution states would need a reset at every document boundary. Until
-boundary resets are implemented, train any model containing GDN on unpacked
-sequences; the model rejects packed document masks before entering the blocks.
+mask for softmax attention. GDN resets its recurrent and convolution states at
+document boundaries, but it takes those boundaries as `cu_seqlens` rather than
+that mask; the model still rejects a four-dimensional document mask on GDN. Pass
+`cu_seqlens` to the GDN forward/prefill calls to train or prefill packed
+documents.
 
 The GDN head counts and dimensions default to `attention.num_heads` and
 `hidden_size / attention.num_heads` when omitted. Key heads are repeated across
@@ -265,9 +266,18 @@ normalization.
 
 ## GDN operators (training and inference)
 
-`astrai/extension/backend/gdn/` holds the three interfaces over the one
-rule. Training uses the chunked operator; the other two exist to check it and to
-run inference:
+`astrai/extension/gated_deltanet/` exposes one Python entry over the one rule::
+
+    gdn(query, key, value, g, beta, *,
+        initial_state=None, output_final_state=False,
+        chunk_size=64, cu_seqlens=None)
+
+Rank-4 dense tensors use the chunked operator, rank-4 with `cu_seqlens` selects
+the packed-document path, and rank-3 `[B, H, D]` tensors are a single decode
+step (which requires `initial_state` and always returns its next state). The
+legacy `gdn_chunk`, `gdn_step` and `gdn_chunk_varlen` wrappers remain available
+for callers that need their stage-level signatures. Training uses the chunked
+operator; the other two exist to check it and to run inference:
 
 | Operator | Sequential steps | Used by |
 | --- | --- | --- |
@@ -275,13 +285,12 @@ run inference:
 | `recurrent_gated_delta_rule` | `O(T)`, one step per token | agreement reference |
 | `recurrent_gated_delta_rule_step` | single token | `GDN.decode_step` |
 
-The chunked operator and the decode step are both extension operators
-(`astrai/extension/gated_deltanet/`, family `gdn`): `chunk_gated_delta_rule` only
-forwards to `gdn_chunk`, and `recurrent_gated_delta_rule_step` only forwards to
-`gdn_step`, so either call is served by the CUDA kernels or by the float32
-reference depending on the selection and the tensors. The full-sequence
-recurrent entry stays in the model layer, because it is the definition both are
-checked against rather than an implementation to choose between.
+Both the chunked path and the decode step are served by the same extension
+family (`astrai/extension/gated_deltanet/`, family `gdn`), so either form is
+served by the CUDA kernels or by the float32 reference depending on the
+selection and the tensors. The full-sequence recurrent entry stays in the model
+layer, because it is the definition both are checked against rather than an
+implementation to choose between.
 
 Chunk size defaults to 64 (the kernel convention) and any positive value must
 give the same result; the operator is checked against the per-token path at 16,
@@ -293,7 +302,9 @@ Interface contract:
 
 - `chunk`/`recurrent` take `[B, T, H, D]` q/k/v and `[B, T, H]` gates, and
   return `[B, T, H, V]`. `_step` takes a single token as `[B, H, D]` / `[B, H]`.
-- The state is `[B, H, K, V]` float32 in all three, starting at zeros. Its shape
+- The state is `[B, H, K, V]` float32 in all three, starting at zeros (or an
+  explicit `initial_state`). Packed calls use one state per document,
+  `[B, docs, H, K, V]`, and accept an initial state of the same shape. Its shape
   does not depend on the number of steps, so decode memory is constant in the
   history length.
 - All math is float32 internally; outputs are cast back to the input dtype.
@@ -305,9 +316,13 @@ Interface contract:
 recurrent matrix) and are validated to reproduce the training forward token for
 token. Cached inference routes through slot-indexed `RecurrentStateStorage`
 attached to `PrefillKVCache` / `DecodeKVCache` (`GDN._forward_cached`).
-Packed documents are supported through `cu_seqlens`, which gathers the segments
-into a padded batch and runs one chunked pass, so a segment's state never sees
-the token before it.
+Packed documents are supported through `cu_seqlens`. The fused CUDA path builds
+per-document chunk metadata on device and indexes the packed token axis directly;
+a segment's state never sees the token before it. Token intermediates stay
+packed, there is no `documents x longest` padding, and the model's packed
+convolution runs as one halo-buffered depthwise pass rather than a per-document
+Python loop. Unsupported dtypes or head/chunk sizes fall back to the Torch
+padded implementation.
 
 Numerical agreement: the chunked and per-token paths agree to ~1e-6 absolute in
 float32 on these shapes, and their input gradients agree to ~1e-4.
@@ -321,37 +336,76 @@ a paged state pool or ReplaySSM-style decode bandwidth reduction.
 
 ## Gated DeltaNet CUDA kernels
 
-`csrc/gated_deltanet/` holds the kernels that had to be CUDA. The module
-is `gated_deltanet` and exposes `gated_deltanet_fwd` and `gated_deltanet_bwd`; the
-Python wrappers live in `astrai/extension/gated_deltanet/chunk.py` and `step.py`.
+`csrc/gated_deltanet/` holds the GDN kernels (pure CUDA, built into module
+`gated_deltanet`). The Torch-side operator surface is exactly two registered
+operators, `gated_deltanet_fwd` and `gated_deltanet_bwd`; the public Python
+entries stay `gdn_chunk` and `gdn_step`. `gated_deltanet_fwd` carries a mode:
+preparation (`mode=0`), fused chunk forward with its C++ autograd Function
+(`mode=1`), and the single-token step (`mode=2`). Decode is not a separate
+operator.
 
-The operator dispatch lives in `astrai/extension/gated_deltanet/chunk.py`:
-`gdn_chunk` dispatches to `_torch_chunked` or
-`_cuda_chunked` under the usual `gdn` family, and both run the shared
-`chunk_from_prepared` body. The kernel path therefore changes only how the
-inputs arrive (prepared and head-major instead of raw), never the arithmetic —
-which is also why its body can be tested by replaying the preparation in torch.
+The bf16 CUDA chunk path (`_cuda_chunked` under the `gdn` family) runs the whole
+chunked training operator — normalisation, gate scan, WY transform, chunk
+recurrence, output and every backward stage — inside the compiled module. It
+requires the layer's projection layout (`[B, T, H, D]` with the token axis
+contiguous), head dim 128, fp32 gates and a 64-token chunk. Sequences whose
+length is not a multiple of 64 are padded with inert rows (`beta = 0`, `g = 0`)
+and the output is sliced back; the padding neither decays nor writes into the
+state, so the float32 final state stays exact (forward and backward both work).
+Anything outside those conditions falls back to the float32 Torch body (and
+forward-only chunk widths 128/256 keep using the preparation kernel plus that
+shared body).
 
+The same operator has a packed mode selected by the optional `cu_seqlens` tensor
+on `gated_deltanet_fwd`. A small metadata kernel turns the device-side offsets
+into per-document chunk prefixes and per-chunk token starts/valid row counts;
+no host synchronization over offsets is needed. Packed token intermediates stay
+`[B, H, T, D]` (only chunk-indexed workspaces use the upper-bound chunk count),
+partial chunks zero-fill their shared tiles, the recurrence grid includes the
+document axis, and the backward stages follow the same chunk view. Packed
+initial/final states are `[B, docs, H, K, V]`. The C++ autograd Function saves
+`cu_seqlens`; the legacy `gated_deltanet_bwd` surface is unchanged. The model's
+packed convolution scatters each document's halo/carry window and concatenated
+tokens into one buffer, applies one depthwise convolution, and gathers the token
+outputs/windows on device, so it adds no Torch operator and no per-document
+Python loop.
+
+The kernels mirror FLA's chunked gated delta rule algorithm
+(see `gated_deltanet_chunk_fwd.cu` / `gated_deltanet_chunk_bwd.cu`):
+
+| Stage | Kernel | Math |
+| --- | --- | --- |
+| prep | `gated_deltanet_fwd` | transpose to head-major, L2-normalise q/k, chunk-local gate cumsum |
+| transform | `wy_fwd_kernel`, `wu_fwd_kernel` | `A = beta*K@K^T` (ungated + gated), `(I+A)^-1`, `w = Aw@(beta K)`, `u = Au@(beta V)` |
+| recurrence | `fwd_h_kernel` | `v_new = u - (w e^G) @ h`, `h' = e^{G_last} h + (k e^{G_last-G})^T v_new` |
+| output | `fwd_o_kernel` | `o = scale * ((q e^G) @ h + A_fwd @ v_new)` |
+| backward | `bwd_dv_local`, `bwd_dhu`, `bwd_dqkwg`, `wy_bwd`, `bwd_prep`, `bwd_gates` | reverse pass in the same decomposition |
+
+All matrix tiles use the `mma.sync.m16n8k16` bf16 atom with fp32 accumulation
+(`gdn_mma.cuh`); the per-chunk triangular inverse is solved column-wise in fp32
+shared memory before the inverse is stored in bf16, matching the reference's
+bf16 inverse rounding. The recurrence is sequential per `(b, h)` with the value
+columns tiled at 16/32/64 (chosen from `batch * heads` to keep about 64 blocks in
+flight) so the state stays in fp32 tiles while the sequential part still fills the
+GPU. Backward recomputes the prepared tensors and the forward `h`/`v_new`
+workspace (FLA's recompute strategy) from the saved raw inputs plus `Aw`/`Au`, so
+it does not retain per-chunk state history from the forward pass. A single C++
+autograd Function wraps the fused chunk forward under `gated_deltanet_fwd`; the
+public Python surface stays at `gdn_chunk` / `gdn_step`. Single-token decode is
+composed in the model from `gdn_step` (which reaches the step mode of the same
+forward operator) and the model's projection/convolution/gate/norm layers. `initial_state` gradients are produced by the reverse
+recurrence and `final_state` is returned as float32 in every case.
 
 ### `gated_deltanet_fwd`: preparation
 
-The chunked kernels want head-major tensors (`[B, H, T, D]`, head dim
-contiguous) with L2-normalized query/key rows and the gate pre-scanned into a
-chunk-local cumsum. What the layer's projections plus the local convolution hand
-over is `[B, H, D, T]` — head and head-dim outer, *token inner* — so going from
-one to the other is a real transpose, not a relabeling. Done with torch, that
-work (transposes, dtype casts, the two L2 norms and the cumsum) cost more than
-every GDN kernel combined: 53% of the operator's wall clock at T=2048 and 59% at
-T=8192, because each piece was its own launch over the whole tensor.
-
+The preparation kernel inserts the layout work and gate scan as the first stage
+of the fused chunk call (and is also exposed for the legacy Torch body). The
+layer hands over the projection layout `[B, T, H, D]` — head-dim outer, *token
+inner* — so transposing to head-major is a real transpose, not a relabelling.
 The kernel reads the source tile with the token axis coalesced, stages it in
-shared memory and reads it back transposed so the store's head-dim axis is
-coalesced too; the L2 norm reduces down each token column in the same pass. The
-gate scan is a second launch (a chunk-wide Hillis-Steele scan, one block per
-`(b, h, chunk)`). Measured against the torch steps it replaces: **8.9x at T=2048,
-9.7x at T=8192**, landing within bf16 rounding of them.
-
-Two traps this kernel produced, both worth keeping:
+shared memory, normalises q/k down each token column, and writes head-major;
+the gate scan is a second launch (a chunk-wide Hillis-Steele scan, one block per
+`(b, h, chunk)`). Two traps this kernel produced, both worth keeping:
 
 - **The batch stride is not `H * D * T`.** q/k/v are slices of one concatenated
   convolution buffer (channels = q + k + v), so their batch stride spans all
@@ -363,64 +417,33 @@ Two traps this kernel produced, both worth keeping:
   showed up as a 2% relative error in the gate rather than as garbage, because the
   stale values were usually close.
 
-It requires head dim 128, fp32 gates, the projection layout and a sequence length
-that is a multiple of the chunk; anything else is rejected rather than guessed at.
+### Single-token decode (`gated_deltanet_fwd` mode 2)
 
-### `gated_deltanet_step`: the decode step
+There is no separate layer-level decode operator. `gated_deltanet_step` is
+reached through `gated_deltanet_fwd`'s step mode (and the Python `gdn_step`
+entry); it folds the L2 norms, `1/sqrt(K)` scale and the fp32 delta-rule update
+into one launch, with state read once and written once. The model layers
+(projections, causal convolution, gate computation, gated norm and output
+projection) run in the model around that operator, so decode is a composition
+rather than a second fused operator. It is forward-only and fp32-state.
 
-One token per call, so this is the operator a generator hits once per emitted
-token. Done with torch it is four passes — two L2 norms, the decayed state, the
-prediction, the write-back and the read-out — and the update materializes two
-`[B, H, K, V]` temporaries that exist only to be read once. The kernel does one
-launch, reads the state once and writes the new one once.
+The decode benchmark is roughly 0.62 ms for the composed model path (the
+single-token step mode itself is only a few microseconds; projections, conv,
+gates and norms dominate the layer's decode wall clock).
 
-The state columns are independent: the decay, the prediction and the write all
-act on one column, so a tile of columns is a whole problem. One block owns 32
-columns, one lane each, so a row of the state is one coalesced transaction, and
-the rows are staged a block at a time to keep the shared footprint at a few KB.
-The two L2 norms reduce across the warp once per block, not once per column.
+### `gated_deltanet_step`: single-token step kernel
 
-Measured on an RTX 5060 Ti against `recurrent_gated_delta_rule_step`, which is
-the same arithmetic in torch:
+The step kernel is the internal kernel behind `gated_deltanet_fwd` mode 2. For
+callers that already hold normalised q/k/v tokens and a recurrent state it is a
+single launch: one tile of value columns per block, state read once and written
+once. It is forward-only and fp32-state; the Python entry remains `gdn_step`.
 
-| shape `[B, H, K, V]` | torch | kernel | ratio |
-| --- | --- | --- | --- |
-| `[1, 16, 128, 128]` bf16 | 288 us | 16.4 us | 17.6x |
-| `[1, 32, 128, 128]` bf16 | 323 us | 12.7 us | 25.5x |
-| `[8, 16, 128, 128]` bf16 | 314 us | 25.5 us | 12.3x |
-| `[64, 16, 128, 128]` bf16 | 1618 us | 430 us | 3.8x |
+### `gated_deltanet_bwd`: legacy output-stage backward
 
-At decode batch sizes the win is launch count: twelve torch launches become one,
-and the wall clock is dispatch-bound rather than bandwidth-bound. At a batch of
-64 the kernel is bandwidth-bound and the win is the removed temporaries — the
-state itself is 64 MB there, and torch moves several multiples of it.
-
-It is forward-only and returns plain tensors, so the dispatcher keeps the torch
-reference for anything that needs a gradient. Key dim is capped at 128 and
-`q`/`k`/`v` must be contiguous; `state` is fp32 and is never written in place,
-because a decode loop feeds the returned state straight back in.
-
-### `gated_deltanet_bwd`: the output stage's backward
-
-One of the four stages of the reverse pass, and the first written (FLA's
-`chunk_bwd_o`). Given the output gradient it produces `dq`, `dk`, `dv_new`, the
-per-chunk state gradient and the gate gradient. `dh` and `dv_new` are written by
-more than one stage of a full reverse pass, so both are float32 accumulators this
-kernel adds into with atomics; every other output belongs to exactly one block.
-
-All five gradients are checked against autograd of the same stage in torch, with
-a *dense* state: a symmetric one hides an axis mix-up in the `d_qe` product, and
-that is exactly the bug this test caught. Runtime is 12.9x faster than torch
-autograd at T=2048 and 35.9x at T=8192, at 5.8 TFLOP/s — about 19% of this part's
-float32 peak, because the kernel is plain FMA with a 96.5 KB shared-memory
-footprint that permits one block per SM. Tensor cores and a smaller tile are the
-obvious next step.
-
-The other three stages — the inter-chunk state recurrence, the `w`/`u` sandwich
-with the UT solve's backward, and the chunk-local cumsum — are not written yet,
-and the reference `chunk_gated_delta_rule` remains the only complete trainable
-path. Autograd through the reference is the ground truth for checking a complete
-backward kernel; a separate backward wrapper is unnecessary.
+The original reference output-stage kernel (`gated_deltanet_bwd`) is kept for
+callers/tests that exercise the Torch-body decomposition directly; the fused
+chunk operator's reverse pass lives in `gated_deltanet_chunk_bwd.cu` and is
+checked against autograd of the full Torch reference.
 
 ## Multi-head Latent Attention (MLA)
 

@@ -191,7 +191,7 @@ namespace astrai {
 namespace gdn {
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-gated_deltanet_fwd(torch::Tensor q,
+gated_deltanet_fwd_prep(torch::Tensor q,
                    torch::Tensor k,
                    torch::Tensor v,
                    torch::Tensor g,

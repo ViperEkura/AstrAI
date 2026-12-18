@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from astrai.extension.gated_deltanet import gdn_chunk, gdn_chunk_varlen, gdn_step
+from astrai.extension.gated_deltanet import gdn
 from astrai.model.components.attention.common import AttnFactory
 from astrai.model.components.conv import Conv1d
 from astrai.model.components.initialization import should_initialize
@@ -181,25 +181,102 @@ class GDN(nn.Module):
         convolved = F.silu(self.conv(context.transpose(1, 2))).transpose(1, 2)
         return self._split_qkv(convolved, x.shape[0], x.shape[1])
 
-    def _convolve_packed(self, mixed: Tensor, offsets) -> Tensor:
-        """Convolve packed documents one at a time, then restore the packing.
+    @staticmethod
+    def _cu_tensor(cu_seqlens, device: torch.device) -> Tensor:
+        if isinstance(cu_seqlens, Tensor):
+            if cu_seqlens.device == device and cu_seqlens.dtype in (
+                torch.int32,
+                torch.int64,
+            ):
+                return cu_seqlens
+            return cu_seqlens.to(device=device, dtype=torch.long)
+        return torch.tensor(cu_seqlens, dtype=torch.long, device=device)
 
-        A single pass over the packed axis would let each document's first
-        ``conv_kernel_size - 1`` tokens see the previous document's tail, which
-        is the one place a document boundary is not already handled by the
-        recurrence. Each segment is prefixed with zeros instead, exactly as a
-        document starting at position zero would be.
+    def _packed_conv_and_windows(
+        self,
+        mixed: Tensor,
+        cu_seqlens: Tensor,
+        previous: Optional[Tensor] = None,
+        need_windows: bool = False,
+    ):
+        """Boundary-safe causal convolution over concatenated documents.
+
+        Each document is prefixed by ``conv_width`` rows (zeros, or its carried
+        window) and the documents are concatenated in one buffer. A single
+        depthwise convolution over that buffer therefore sees only one
+        document's tokens in every output window; no per-document Python loop
+        and no host sync over ``cu_seqlens`` is required.
         """
-        pieces = [
-            F.silu(
-                self.conv(self._conv_input(mixed[:, start:end], None).transpose(1, 2))
-            ).transpose(1, 2)
-            for start, end in zip(offsets, offsets[1:])
-            if end > start
-        ]
-        if not pieces:
-            return mixed[:, :0]
-        return torch.cat(pieces, dim=1)
+        batch, tokens, channels = mixed.shape
+        width = self.conv_width
+        cu = self._cu_tensor(cu_seqlens, mixed.device)
+        docs = cu.numel() - 1
+        if docs < 1:
+            raise ValueError("cu_seqlens must carry at least one document")
+        if width == 0:
+            convolved = F.silu(self.conv(mixed.transpose(1, 2))).transpose(1, 2)
+            windows = (
+                mixed.new_zeros(batch, docs, 0, channels) if need_windows else None
+            )
+            return convolved, windows
+
+        cu64 = cu.to(torch.long)
+        token_pos = torch.arange(tokens, device=mixed.device, dtype=torch.long)
+        doc_id = torch.searchsorted(cu64, token_pos, right=True) - 1
+        total = tokens + docs * width
+        cat = mixed.new_zeros(batch, channels, total)
+        token_slot = token_pos + doc_id * width + width
+        cat = cat.scatter(
+            2,
+            token_slot.view(1, 1, tokens).expand(batch, channels, tokens),
+            mixed.permute(0, 2, 1),
+        )
+        halo_start = cu64[:-1] + torch.arange(docs, device=mixed.device) * width
+        halo_pos = halo_start[:, None] + torch.arange(width, device=mixed.device)
+        if previous is not None:
+            if previous.shape != (batch, docs, width, channels):
+                raise ValueError(
+                    "packed convolution context must be [B, documents, width, channels]"
+                )
+            cat = cat.scatter(
+                2,
+                halo_pos.reshape(1, 1, docs * width).expand(
+                    batch, channels, docs * width
+                ),
+                previous.permute(0, 3, 1, 2).reshape(batch, channels, docs * width),
+            )
+        convolved = F.silu(self.conv(cat))
+        out_slot = token_pos + doc_id * width
+        convolved = convolved.gather(
+            2,
+            out_slot.view(1, 1, tokens).expand(batch, channels, tokens),
+        ).transpose(1, 2)
+        windows = None
+        if need_windows:
+            # The next window is the trailing width rows of each (halo + tokens)
+            # segment: rows [cu[d+1] + d * width, +width).
+            window_start = cu64[1:] + torch.arange(docs, device=mixed.device) * width
+            window_pos = window_start[:, None] + torch.arange(
+                width, device=mixed.device
+            )
+            windows = (
+                cat.gather(
+                    2,
+                    window_pos.reshape(1, 1, docs * width).expand(
+                        batch, channels, docs * width
+                    ),
+                )
+                .reshape(batch, channels, docs, width)
+                .permute(0, 2, 3, 1)
+                .contiguous()
+            )
+        return convolved, windows
+
+    def _convolve_packed(self, mixed: Tensor, cu_seqlens) -> Tensor:
+        convolved, _ = self._packed_conv_and_windows(
+            mixed, cu_seqlens, previous=None, need_windows=False
+        )
+        return convolved
 
     def _gates(self, x: Tensor):
         """Log-space decay ``g`` and write gate ``beta``, per value head, fp32."""
@@ -258,26 +335,26 @@ class GDN(nn.Module):
                 "Gated DeltaNet expects training inputs with shape [batch, seq, hidden]"
             )
         if cu_seqlens is not None:
-            # Packed documents reset the recurrence at their boundaries, which
-            # the dense state carry cannot express; the operator gathers the
-            # segments into a padded batch instead. The convolution resets with
-            # them, so no window reaches across a boundary.
+            # Packed documents reset the recurrence and convolution at their
+            # boundaries; the operator indexes the packed token axis directly
+            # instead of letting one state carry traverse document boundaries.
             if attn_mask is not None:
                 raise ValueError("cu_seqlens cannot be combined with a padding mask")
-            offsets = cu_seqlens.tolist()
+            cu = self._cu_tensor(cu_seqlens, x.device)
             mixed = self._mix_qkv(x)
-            q, k, v = self._split_qkv(
-                self._convolve_packed(mixed, offsets), x.shape[0], x.shape[1]
+            convolved, _ = self._packed_conv_and_windows(
+                mixed, cu, previous=None, need_windows=False
             )
+            q, k, v = self._split_qkv(convolved, x.shape[0], x.shape[1])
             log_decay, beta = self._gates(x)
-            core, _ = gdn_chunk_varlen(q, k, v, log_decay, beta, offsets)
+            core, _ = gdn(q, k, v, log_decay, beta, cu_seqlens=cu)
             return self._finalize(core, self.z_proj(x))
         valid = self._padding_mask(x, attn_mask)
         q, k, v = self._project_qkv(x)
         log_decay, beta = self._gates(x)
         # Right padding has no later valid tokens, so updates on padded rows
         # cannot affect valid outputs. Zero padded outputs for the caller.
-        core, _ = gdn_chunk(q, k, v, log_decay, beta)
+        core, _ = gdn(q, k, v, log_decay, beta)
         if valid is not None:
             core = core * valid[:, :, None, None].to(core.dtype)
         return self._finalize(core, self.z_proj(x))
@@ -312,24 +389,24 @@ class GDN(nn.Module):
         """Chunked evaluation of a prompt. Returns ``(output, GDNState)``.
 
         Padding is rejected rather than ignored: pad rows would be folded into
-        the returned state. Packed documents pass ``cu_seqlens`` instead, which
-        makes every segment start from a zero state and returns one state row
-        per document (flattened ``document x batch`` order, so document ``d`` of
-        batch row ``b`` is at ``b * documents + d``).
+        the returned state. Packed documents pass ``cu_seqlens`` instead and
+        return one state row per document (flattened ``batch x document`` order,
+        so document ``d`` of batch row ``b`` is at ``b * documents + d``). An
+        optional flattened state carries per-document conv/recurrent state.
         """
         if x.ndim != 3:
             raise ValueError("Gated DeltaNet prefill expects [batch, seq, hidden]")
+        if cu_seqlens is None and x.shape[1] == 1:
+            # A single-token prefill is a decode step; chunking it would pad
+            # 63 inert rows.
+            return self.decode_step(x, state)
         if cu_seqlens is not None:
-            if state is not None:
-                raise ValueError(
-                    "packed prefill starts every document from a zero state"
-                )
-            return self._prefill_packed(x, cu_seqlens)
+            return self._prefill_packed(x, cu_seqlens, state)
         previous_conv = None if state is None else state.conv
         mixed = self._mix_qkv(x)
         q, k, v = self._project_qkv(x, previous_conv, mixed)
         log_decay, beta = self._gates(x)
-        core, recurrent = gdn_chunk(
+        core, recurrent = gdn(
             q,
             k,
             v,
@@ -343,31 +420,44 @@ class GDN(nn.Module):
             recurrent=recurrent,
         )
 
-    def _prefill_packed(self, x: Tensor, cu_seqlens):
+    def _prefill_packed(self, x: Tensor, cu_seqlens, state: Optional[GDNState] = None):
         """Packed prompt: independent recurrences, one state row per document."""
-        offsets = [int(offset) for offset in cu_seqlens]
-        if len(offsets) < 2:
+        cu = self._cu_tensor(cu_seqlens, x.device)
+        docs = cu.numel() - 1
+        if docs < 1:
             raise ValueError("cu_seqlens must carry at least one segment")
+        batch = x.shape[0]
+        previous = None
+        initial_state = None
+        if state is not None:
+            if (
+                state.conv.shape[0] != batch * docs
+                or state.recurrent.shape[0] != batch * docs
+            ):
+                raise ValueError(
+                    "packed prefill state must carry one row per batch and document"
+                )
+            previous = state.conv.reshape(
+                batch, docs, self.conv_width, self.conv_channels
+            )
+            initial_state = state.recurrent.reshape(
+                batch, docs, self.n_value_heads, self.key_dim, self.value_dim
+            )
         mixed = self._mix_qkv(x)
-        q, k, v = self._split_qkv(
-            self._convolve_packed(mixed, offsets), x.shape[0], x.shape[1]
+        convolved, windows = self._packed_conv_and_windows(
+            mixed, cu, previous=previous, need_windows=True
         )
+        q, k, v = self._split_qkv(convolved, batch, x.shape[1])
         log_decay, beta = self._gates(x)
-        core, recurrent = gdn_chunk_varlen(
+        core, recurrent = gdn(
             q,
             k,
             v,
             log_decay,
             beta,
-            offsets,
+            initial_state=initial_state,
+            cu_seqlens=cu,
             output_final_state=True,
-        )
-        windows = torch.stack(
-            [
-                self._next_conv_window(mixed[:, start:end], None)
-                for start, end in zip(offsets, offsets[1:])
-            ],
-            dim=1,
         )
         return self._finalize(core, self.z_proj(x)), GDNState(
             # [B, documents, ...] flattened in the same order as the states.
@@ -392,8 +482,13 @@ class GDN(nn.Module):
         convolved = F.silu(self.conv(window.transpose(1, 2))).transpose(1, 2)
         q, k, v = self._split_qkv(convolved, x.shape[0], 1)
         log_decay, beta = self._gates(x)
-        core, recurrent = gdn_step(
-            q[:, 0], k[:, 0], v[:, 0], log_decay[:, 0], beta[:, 0], state.recurrent
+        core, recurrent = gdn(
+            q[:, 0],
+            k[:, 0],
+            v[:, 0],
+            log_decay[:, 0],
+            beta[:, 0],
+            initial_state=state.recurrent,
         )
         return (
             self._finalize(core.unsqueeze(1), self.z_proj(x)),
@@ -466,55 +561,34 @@ class GDN(nn.Module):
         """Packed variable-length prefill preserving per-request recurrent carry."""
         squeezed = x.ndim == 2
         tokens_2d = x if squeezed else x.flatten(0, 1)
-        offsets = cu_seqlens_q.tolist()
-        mixed_all = self._mix_qkv(tokens_2d)
-        log_decay_all, beta_all = self._gates(tokens_2d)
-        z_all = self.z_proj(tokens_2d)
-
-        cores = []
-        next_convs = []
-        next_recs = []
-        for idx, (start, end) in enumerate(zip(offsets, offsets[1:])):
-            seg_prev_conv = prev_conv[idx : idx + 1]
-            seg_prev_rec = prev_rec[idx : idx + 1]
-            seg_len = end - start
-            if seg_len == 0:
-                next_convs.append(seg_prev_conv)
-                next_recs.append(seg_prev_rec)
-                continue
-            seg_mixed = mixed_all[start:end].unsqueeze(0)
-            context = self._conv_input(seg_mixed, seg_prev_conv)
-            convolved = F.silu(self.conv(context.transpose(1, 2))).transpose(1, 2)
-            q, k, v = self._split_qkv(convolved, 1, seg_len)
-            g_seg = log_decay_all[start:end].unsqueeze(0)
-            beta_seg = beta_all[start:end].unsqueeze(0)
-            if seg_len == 1:
-                core_1, next_rec = gdn_step(
-                    q[:, 0], k[:, 0], v[:, 0], g_seg[:, 0], beta_seg[:, 0], seg_prev_rec
-                )
-                cores.append(core_1)
-            else:
-                core_seg, next_rec = gdn_chunk(
-                    q,
-                    k,
-                    v,
-                    g_seg,
-                    beta_seg,
-                    initial_state=seg_prev_rec,
-                    output_final_state=True,
-                )
-                cores.append(core_seg.squeeze(0))
-            next_convs.append(self._next_conv_window(seg_mixed, seg_prev_conv))
-            next_recs.append(next_rec)
-
-        conv_pool.index_copy_(0, slots, torch.cat(next_convs, dim=0))
-        rec_pool.index_copy_(0, slots, torch.cat(next_recs, dim=0))
-        if not cores:
-            out = tokens_2d.new_empty(0, self.dim)
-        else:
-            core = torch.cat(cores, dim=0).unsqueeze(0)
-            out = self._finalize(core, z_all.unsqueeze(0)).squeeze(0)
-        return out if squeezed else out.view_as(x)
+        batch = 1
+        mixed = self._mix_qkv(tokens_2d).unsqueeze(0)
+        cu = self._cu_tensor(cu_seqlens_q, mixed.device)
+        docs = cu.numel() - 1
+        if prev_conv.shape[0] != docs or prev_rec.shape[0] != docs:
+            raise ValueError("packed prefill cache slots must match cu_seqlens")
+        convolved, windows = self._packed_conv_and_windows(
+            mixed,
+            cu,
+            previous=prev_conv.unsqueeze(0),
+            need_windows=True,
+        )
+        q, k, v = self._split_qkv(convolved, batch, tokens_2d.shape[0])
+        log_decay, beta = self._gates(tokens_2d)
+        core, recurrent = gdn(
+            q,
+            k,
+            v,
+            log_decay.unsqueeze(0),
+            beta.unsqueeze(0),
+            initial_state=prev_rec.unsqueeze(0),
+            cu_seqlens=cu,
+            output_final_state=True,
+        )
+        conv_pool.index_copy_(0, slots, windows.squeeze(0))
+        rec_pool.index_copy_(0, slots, recurrent.squeeze(0))
+        out = self._finalize(core, self.z_proj(tokens_2d).unsqueeze(0))
+        return out.squeeze(0) if squeezed else out.view_as(x)
 
 
 __all__ = ["GDN", "GDNState"]

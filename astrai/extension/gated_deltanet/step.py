@@ -16,7 +16,7 @@ from astrai.extension.runtime import (
     require_op,
 )
 
-_cuda_step_kernel = require_op("gated_deltanet", "gated_deltanet_step")
+_gdn_fwd_op = require_op("gated_deltanet", "gated_deltanet_fwd")
 
 #: Key widths the fused decode step supports; the kernel stages one column tile.
 _MAX_STEP_KEY_DIM = 128
@@ -76,7 +76,20 @@ def _cuda_step(
     update into a single launch, so no intermediate ``[B, H, K, V]`` tensor is
     ever materialized.
     """
-    return _cuda_step_kernel(query, key, value, g, beta, state, query.shape[-1] ** -0.5)
+    out, next_state, _, _, _ = _gdn_fwd_op(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        1e-6,
+        64,
+        state,
+        False,
+        query.shape[-1] ** -0.5,
+        2,
+    )
+    return out, next_state
 
 
 def _step_cuda_capable(

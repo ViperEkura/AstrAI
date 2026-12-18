@@ -38,7 +38,6 @@ _REQUIRED_OPS: Dict[str, Tuple[str, ...]] = {
     "cross_entropy": ("linear_cross_entropy", "linear_logprobs"),
     "gated_deltanet": (
         "gated_deltanet_fwd",
-        "gated_deltanet_step",
         "gated_deltanet_bwd",
     ),
     "quantize": ("quantize", "quantize_scaled", "quantize_mxfp8"),

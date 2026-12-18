@@ -92,6 +92,10 @@ if(_build_gated_deltanet)
         gated_deltanet/gated_deltanet_fwd.cu
         gated_deltanet/gated_deltanet_step.cu
         gated_deltanet/gated_deltanet_bwd.cu
+        gated_deltanet/gated_deltanet_chunk_fwd.cu
+        gated_deltanet/gated_deltanet_chunk_bwd.cu
+        gated_deltanet/gated_deltanet_packed.cu
+        gated_deltanet/gated_deltanet_chunk.cpp
         gated_deltanet/bindings.cpp)
 endif()
 

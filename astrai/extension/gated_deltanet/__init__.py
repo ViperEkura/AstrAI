@@ -8,6 +8,7 @@ from astrai.extension.gated_deltanet.chunk import (
     gdn_fwd,
     l2norm,
 )
+from astrai.extension.gated_deltanet.rule import gdn
 from astrai.extension.gated_deltanet.step import (
     delta_rule_step,
     gdn_step,
@@ -22,6 +23,7 @@ __all__ = [
     "DEFAULT_CHUNK_SIZE",
     "chunk_from_prepared",
     "delta_rule_step",
+    "gdn",
     "gdn_chunk",
     "gdn_chunk_varlen",
     "gdn_dispatcher",

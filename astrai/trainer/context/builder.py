@@ -22,15 +22,16 @@ from astrai.parallel import (
     LossReduction,
     ParallelTopology,
     broadcast_state_dict,
-    build_step_schedule,
     build_topology,
     get_current_device,
     get_rank,
     get_world_size,
+    parallelize_model,
     strip_compile_prefix,
+    validate_parallel_plan,
 )
-from astrai.parallel.executor.gradients import MainGradientAccumulator
-from astrai.parallel.parallelizer import parallelize_model, validate_parallel_plan
+from astrai.parallel.runtime.engine import build_step_schedule
+from astrai.parallel.runtime.gradients import MainGradientAccumulator
 from astrai.tokenize import AutoTokenizer
 from astrai.trainer.callbacks.metric_util import GradSNRTracker
 from astrai.trainer.components import (

@@ -18,12 +18,13 @@ from astrai.data import DatasetFactory, seq_collate_fn
 from astrai.data.preprocess.core import prepare_sequences
 from astrai.data.preprocess.pipeline import Pipeline
 from astrai.model import AutoRegressiveLM
-from astrai.parallel.executor.base import NoneExecutor
-from astrai.parallel.pipeline import DecoderStage, PipelineUpdate
-from astrai.parallel.schedule import Pipeline1F1BSchedule
-from astrai.parallel.setup import find_free_port
+from astrai.model.masking import make_cu_seqlens, make_doc_boundary_mask
+from astrai.parallel import NoneExecutor
+from astrai.parallel.comm import find_free_port
+from astrai.parallel.runtime.engine import Pipeline1F1BSchedule
+from astrai.parallel.runtime.pipe import DecoderStage, PipelineUpdate
 from astrai.serialization import save_bin
-from astrai.trainer.strategy import SEQStrategy, make_cu_seqlens, make_doc_boundary_mask
+from astrai.trainer.strategy import SEQStrategy
 from tests.support.models import make_tiny_config
 
 

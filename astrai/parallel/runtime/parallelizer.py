@@ -18,10 +18,11 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 )
 
 from astrai.config.train_config import ActivationCheckpointingConfig, TrainConfig
-from astrai.parallel.executor.base import BaseExecutor
-from astrai.parallel.pipeline.stage import DecoderStage
-from astrai.parallel.topology import ParallelTopology
-from astrai.parallel.tp import apply_tensor_parallel
+from astrai.model.components.decoder_block import DecoderBlock
+from astrai.parallel.comm.topology import ParallelTopology
+from astrai.parallel.runtime.engine import BaseExecutor
+from astrai.parallel.runtime.pipe.stage import DecoderStage
+from astrai.parallel.runtime.tp import apply_tensor_parallel
 
 
 def resolve_module_type(target: str) -> Type[nn.Module]:
@@ -81,7 +82,6 @@ def apply_activation_checkpointing(
     # mode == "full": per_stage_layers in PP already wrapped leading blocks inside DecoderStage.
     if is_pipeline and config.per_stage_layers:
         return module
-    from astrai.model.components.decoder_block import DecoderBlock
 
     counter = 0
 

@@ -13,8 +13,9 @@ from astrai.data.preprocess.core import accumulate_record, to_per_record_tensors
 from astrai.data.preprocess.packing import pack_sequences, plan_bfd
 from astrai.data.preprocess.pipeline import Pipeline
 from astrai.model import AutoRegressiveLM
+from astrai.model.masking import make_cu_seqlens, make_doc_boundary_mask
 from astrai.serialization import save_bin
-from astrai.trainer.strategy import SFTStrategy, make_cu_seqlens, make_doc_boundary_mask
+from astrai.trainer.strategy import SFTStrategy
 from tests.support.models import make_tiny_config
 
 

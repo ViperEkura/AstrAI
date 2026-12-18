@@ -655,40 +655,6 @@ def _validate_behavior_logprobs(behavior_logprobs: Tensor, responses: Tensor) ->
         raise ValueError("logprobs_old must contain only finite values")
 
 
-def _is_packed(position_ids: Tensor) -> bool:
-    """Whether rows pack multiple documents (positions reset mid-row)."""
-    return bool((position_ids[:, 1:] <= position_ids[:, :-1]).any())
-
-
-def make_doc_boundary_mask(position_ids: Tensor) -> Tensor:
-    S = position_ids.size(1)
-    device = position_ids.device
-    boundaries = position_ids[:, 1:] <= position_ids[:, :-1]
-    doc_ids = torch.cat(
-        [
-            torch.zeros(position_ids.size(0), 1, dtype=torch.long, device=device),
-            boundaries.long().cumsum(dim=1),
-        ],
-        dim=1,
-    )
-    same_doc = doc_ids.unsqueeze(-1) == doc_ids.unsqueeze(-2)
-    causal = torch.tril(torch.ones(S, S, dtype=torch.bool, device=device))
-    return (same_doc & causal).unsqueeze(1)
-
-
-def make_cu_seqlens(position_ids: Tensor) -> Tensor:
-    """Build int32 cumulative document offsets across a [B, S] packed batch."""
-    B, S = position_ids.shape
-    device = position_ids.device
-    starts = torch.zeros((B, S), dtype=torch.bool, device=device)
-    starts[:, 0] = True
-    if S > 1:
-        starts[:, 1:] = position_ids[:, 1:] <= position_ids[:, :-1]
-    doc_starts = torch.nonzero(starts.reshape(-1), as_tuple=False).squeeze(-1)
-    end = torch.tensor([B * S], dtype=doc_starts.dtype, device=device)
-    return torch.cat([doc_starts, end]).to(torch.int32).contiguous()
-
-
 def rollout_result_to_batch(result, **extra) -> Dict[str, Tensor]:
     """Assemble the common rollout batch mapping shared by GRPO and PPO."""
     batch: Dict[str, Tensor] = {

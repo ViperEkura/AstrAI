@@ -34,8 +34,8 @@ entire round without targets.
 `compute_loss_output()` returns loss and metrics; `compute_loss()` returns the
 scalar loss. `__call__()` only computes the supplied batch's loss.
 `prepare_batch()` handles device placement and objective inputs. The token-mean
-forward/reduce path supports context parallelism: CPStrategy explicitly implements
-`loss_outputs()` through its own shard path.
+forward/reduce path supports context parallelism: `CPState.evaluate_token_mean`
+drives sharding and global mean reduction directly inside `BaseExecutor`'s schedule.
 
 After actor update and version publication, Trainer calls `after_update()`.
 PPO updates and clears critic gradients outside the actor version lock; offline

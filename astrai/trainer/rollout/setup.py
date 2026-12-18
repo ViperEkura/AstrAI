@@ -9,7 +9,7 @@ import torch
 from astrai.config.inference_config import load_generation_config
 from astrai.config.rollout import resolve_rollout_devices
 from astrai.config.train_config import TrainConfig
-from astrai.parallel.executor import BaseExecutor
+from astrai.parallel import BaseExecutor
 from astrai.trainer.backend import ColocatedBackend
 from astrai.trainer.components import build_model_component
 from astrai.trainer.rollout import (

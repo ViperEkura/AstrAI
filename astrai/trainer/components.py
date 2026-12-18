@@ -23,13 +23,13 @@ from astrai.model.automodel import ModelFactory
 from astrai.optimization.optimizer import OptimizerFactory
 from astrai.optimization.optimizer.precision import PrecisionOptimizer
 from astrai.optimization.scheduler import SchedulerFactory
-from astrai.parallel.executor import (
+from astrai.parallel import (
     BaseExecutor,
+    ParallelTopology,
     broadcast_state_dict,
     strip_compile_prefix,
 )
-from astrai.parallel.setup import follow_parent
-from astrai.parallel.topology import ParallelTopology
+from astrai.parallel.launcher import follow_parent
 from astrai.trainer.step_plan import ceil_div, global_epoch_steps
 from astrai.trainer.strategy import StrategyFactory
 

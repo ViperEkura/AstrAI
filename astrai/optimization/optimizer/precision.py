@@ -8,7 +8,6 @@ import torch.distributed as dist
 from torch import nn
 from torch.distributed.tensor import DTensor
 from torch.optim import SGD, AdamW, Optimizer
-from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from astrai.optimization.optimizer.composite import CompositeOptimizer
 from astrai.optimization.optimizer.muon.sharded_update import ShardedMuon
@@ -17,7 +16,8 @@ from astrai.optimization.optimizer.offload import (
     cast_state,
     restore_state_precision,
 )
-from astrai.parallel.executor.gradients import parameter_gradient
+from astrai.parallel.comm import gather_tensor_tree
+from astrai.parallel.runtime.gradients import parameter_gradient
 
 
 def _parameter_owners(optimizers, world_size, master_dtype, state_dtype):
@@ -80,48 +80,6 @@ def _merge_parameter_tensor(destination, key, value, parameter, ranges):
     if key not in destination:
         destination[key] = value.new_empty(parameter.shape)
     destination[key].view(-1)[start:end].copy_(value.view(-1))
-
-
-def _gather_tensor_tree(value, source, device, group):
-    """Collect CPU snapshots on rank zero without a full GPU staging buffer."""
-    rank = dist.get_rank(group)
-    source_rank = dist.get_global_rank(group, source)
-    writer_rank = dist.get_global_rank(group, 0)
-    if rank == source:
-        leaves, spec = tree_flatten(value)
-        descriptions = [
-            (True, tuple(leaf.shape), leaf.dtype)
-            if isinstance(leaf, torch.Tensor)
-            else (False, leaf)
-            for leaf in leaves
-        ]
-        metadata = [spec, descriptions]
-    else:
-        leaves = None
-        metadata = [None, None]
-    dist.broadcast_object_list(metadata, src=source_rank, group=group)
-    spec, descriptions = metadata
-    result = []
-    for index, description in enumerate(descriptions):
-        if not description[0]:
-            if rank == 0:
-                result.append(description[1])
-            continue
-        if source == 0:
-            if rank == 0:
-                result.append(leaves[index].detach().to(device="cpu", copy=True))
-        elif rank == source:
-            dist.send(
-                leaves[index].detach().to(device=device).contiguous(),
-                dst=writer_rank,
-                group=group,
-            )
-        elif rank == 0:
-            received = torch.empty(description[1], dtype=description[2], device=device)
-            dist.recv(received, src=source_rank, group=group)
-            result.append(received.to(device="cpu", copy=True))
-            del received
-    return tree_unflatten(result, spec) if rank == 0 else None
 
 
 def _merge_optimizer_state(destination, source, model_groups, ranges):
@@ -552,7 +510,7 @@ class PrecisionOptimizer(Optimizer):
         groups = self._model_groups if composite else self._model_groups[0]
         world_size = dist.get_world_size(self.process_group)
         for source in range(world_size):
-            part = _gather_tensor_tree(
+            part = gather_tensor_tree(
                 local, source, self._all_model_params[0].device, self.process_group
             )
             if dist.get_rank(self.process_group) != 0:

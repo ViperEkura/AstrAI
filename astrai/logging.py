@@ -1,13 +1,22 @@
 import logging
+import os
+import sys
 
 from astrai import envs
-from astrai.parallel.setup import get_rank, get_world_size
+
+
+def _rank_info() -> tuple[int, int]:
+    dist = sys.modules.get("torch.distributed")
+    if dist is not None and dist.is_available() and dist.is_initialized():
+        return dist.get_rank(), dist.get_world_size()
+    return int(os.environ.get("RANK", "0")), int(os.environ.get("WORLD_SIZE", "1"))
 
 
 class _DistributedContextFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
-        record.rank = str(get_rank())
-        record.world_size = str(get_world_size())
+        rank, world_size = _rank_info()
+        record.rank = str(rank)
+        record.world_size = str(world_size)
         return True
 
 

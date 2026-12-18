@@ -17,14 +17,14 @@ from astrai.config import (
     ParallelConfig,
     PPConfig,
 )
-from astrai.parallel.executor.fsdp import FSDPExecutor
-from astrai.parallel.parallelizer import (
-    apply_activation_checkpointing,
+from astrai.parallel import (
+    FSDPExecutor,
+    ParallelTopology,
     parallelize_model,
+    spawn_parallel_fn,
 )
-from astrai.parallel.schedule import Pipeline1F1BSchedule
-from astrai.parallel.setup import spawn_parallel_fn
-from astrai.parallel.topology import ParallelTopology
+from astrai.parallel.runtime.engine import Pipeline1F1BSchedule
+from astrai.parallel.runtime.parallelizer import apply_activation_checkpointing
 from astrai.trainer.strategy.supervised import SEQStrategy
 from tests.support.capabilities import requires_nccl
 from tests.support.models import make_seeded_gqa_model

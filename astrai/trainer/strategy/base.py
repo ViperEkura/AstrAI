@@ -16,7 +16,7 @@ import torch.nn as nn
 from torch import Tensor
 
 from astrai.model.components.mlp import RouterStats
-from astrai.parallel.cp import LossReduction
+from astrai.parallel import LossReduction
 from astrai.trainer.callbacks.metric_util import collect_moe_diagnostics
 from astrai.trainer.rollout import RolloutResult
 from astrai.trainer.strategy.ops import LossOutput
@@ -25,8 +25,8 @@ from astrai.trainer.strategy.ops import LossOutput
 class BaseStrategy(ABC):
     """Batch conversion, loss semantics, and algorithm-specific post-update work."""
 
-    #: Declared loss reduction (see :class:`astrai.parallel.cp.LossReduction`).
-    #: Token-mean strategies compose with :class:`astrai.parallel.cp.CPState`;
+    #: Declared loss reduction (see :class:`astrai.parallel.runtime.cp.LossReduction`).
+    #: Token-mean strategies compose with :class:`astrai.parallel.runtime.cp.CPState`;
     #: sequence-level strategies do not shard and keep the SEQUENCE default.
     loss_reduction: ClassVar[LossReduction] = LossReduction.SEQUENCE
 

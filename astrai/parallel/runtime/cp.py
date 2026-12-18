@@ -36,7 +36,7 @@ from torch.distributed.tensor.experimental import context_parallel
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from astrai.extension.runtime import snapshot_op_selection
-from astrai.parallel.topology import ParallelTopology
+from astrai.parallel.comm.topology import ParallelTopology
 
 try:  # private torch module — torch may move or rename it between versions
     from torch.distributed.tensor.experimental._context_parallel._attention import (
@@ -232,3 +232,24 @@ class CPState:
         output = strategy.token_loss_output(scaled, mean, forward)
         output["normalizer"] = float(count.item())
         return output
+
+
+def reduce_microbatch_output(
+    strategy: Any, batch: Dict[str, Any], real_count: int
+) -> Dict[str, Any]:
+    """Collect and sum ``strategy.loss_outputs(batch)`` for one microbatch."""
+    outputs = list(strategy.loss_outputs(batch))
+    if not outputs:
+        raise RuntimeError("strategy update produced no loss")
+    count = float(outputs[0].get("normalizer", real_count))
+    if any(float(output.get("normalizer", real_count)) != count for output in outputs):
+        raise RuntimeError("losses in one microbatch must share a normalizer")
+    metrics: Dict[str, float] = {}
+    for output in outputs:
+        for name, value in output["metrics"].items():
+            metrics[name] = metrics.get(name, 0.0) + float(value)
+    return {
+        "loss": sum(output["loss"] for output in outputs),
+        "metrics": metrics,
+        "normalizer": count,
+    }

@@ -16,9 +16,14 @@ import safetensors.torch as st
 import torch
 import torch.distributed as dist
 
-from astrai.parallel.setup import get_rank
-
 logger = logging.getLogger(__name__)
+
+
+def _get_rank() -> int:
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_rank()
+    return int(os.environ.get("RANK", "0"))
+
 
 _META_FILE = "meta.json"
 _CONFIG_FILE = "config.json"
@@ -38,7 +43,7 @@ def _broadcast_load(loader: Callable[[], Dict], broadcast: bool) -> Dict:
     """Load on rank 0 and broadcast the object to all ranks."""
     if not broadcast or not dist.is_initialized():
         return loader()
-    rank = get_rank()
+    rank = _get_rank()
     if rank == 0:
         data = loader()
     else:
@@ -70,7 +75,7 @@ def load_torch(path: Union[str, Path], broadcast: bool = False) -> Any:
         return torch.load(str(path), map_location="cpu", weights_only=False)
 
     path = Path(path)
-    rank = get_rank()
+    rank = _get_rank()
 
     if rank == 0:
         with open(path, "rb") as f:
@@ -239,7 +244,7 @@ def _load_weight_file(path: Union[str, Path], broadcast: bool = False) -> Dict:
     if not broadcast or not dist.is_initialized():
         return load_safetensors(path)
 
-    rank = get_rank()
+    rank = _get_rank()
     if rank == 0:
         state_dict = load_safetensors(path)
         specs = [

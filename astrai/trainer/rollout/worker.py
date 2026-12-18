@@ -8,7 +8,7 @@ from typing import List, Optional, Tuple
 import torch
 
 from astrai.config.inference_config import load_generation_config
-from astrai.parallel.setup import die_with_parent
+from astrai.parallel.launcher import die_with_parent
 from astrai.tokenize import AutoTokenizer
 from astrai.trainer.backend import ReplicaBackend
 from astrai.trainer.rollout.generator import RolloutGenerator

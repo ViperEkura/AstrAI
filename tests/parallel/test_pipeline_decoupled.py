@@ -12,14 +12,14 @@ from torch.distributed.device_mesh import init_device_mesh
 
 from astrai.config import ModelConfig
 from astrai.model.autoregressive_lm import AutoRegressiveLM
-from astrai.parallel.executor.base import NoneExecutor
-from astrai.parallel.pipeline import (
+from astrai.parallel import NoneExecutor
+from astrai.parallel.runtime.engine import Pipeline1F1BSchedule
+from astrai.parallel.runtime.pipe import (
     DecoderStage,
     OpKind,
     PipelineUpdate,
     build_1f1b_schedule,
 )
-from astrai.parallel.schedule import Pipeline1F1BSchedule
 from astrai.trainer.strategy import SFTStrategy
 from astrai.trainer.strategy.supervised import SEQStrategy
 

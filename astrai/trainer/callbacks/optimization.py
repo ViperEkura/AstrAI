@@ -36,7 +36,7 @@ class GradientClippingCallback(TrainCallback):
         )
 
 
-from astrai.parallel.parallelizer import resolve_module_type
+from astrai.parallel.runtime.parallelizer import resolve_module_type
 
 
 class GradientCheckpointingCallback(TrainCallback):

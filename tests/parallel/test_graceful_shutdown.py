@@ -14,12 +14,8 @@ import torch
 
 import astrai.signal_handler as sh
 from astrai.logging import setup_logging
-from astrai.parallel.setup import (
-    agree_stop,
-    find_free_port,
-    get_rank,
-    spawn_parallel_fn,
-)
+from astrai.parallel import get_rank, spawn_parallel_fn
+from astrai.parallel.comm import agree_stop, find_free_port
 from astrai.trainer.context import TrainContext
 
 

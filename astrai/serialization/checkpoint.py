@@ -41,22 +41,29 @@ def save_safetensors(state_dict: Dict, path: Union[str, Path]):
     st.save_file(state_dict, str(path))
 
 
-def _broadcast_load(loader: Callable[[], Dict], broadcast: bool) -> Dict:
+_TORCH_BROADCAST_CHUNK_BYTES = 64 * 1024 * 1024
+
+
+def _broadcast_device() -> torch.device:
+    """Return the tensor device required by the active default process group."""
+    if dist.get_backend() == "nccl":
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
+def _broadcast_load(loader: Callable[[], Any], broadcast: bool) -> Any:
     """Load on rank 0 and broadcast the object to all ranks."""
     if not broadcast or not dist.is_initialized():
         return loader()
     rank = _get_rank()
-    if rank == 0:
-        data = loader()
-    else:
-        data = {}
+    data = loader() if rank == 0 else None
     tmp = [data]
     dist.broadcast_object_list(tmp, src=0)
     return tmp[0]
 
 
 def load_safetensors(path: Union[str, Path], broadcast: bool = False) -> Dict:
-    return _broadcast_load(lambda: st.load_file(str(path)), broadcast)
+    return _load_weight_file(path, broadcast=broadcast)
 
 
 def save_json(data: Dict, path: Union[str, Path]):
@@ -78,24 +85,42 @@ def load_torch(path: Union[str, Path], broadcast: bool = False) -> Any:
 
     path = Path(path)
     rank = _get_rank()
+    dev = _broadcast_device()
 
     if rank == 0:
-        with open(path, "rb") as f:
-            raw = f.read()
-        data_tensor = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
-        num_bytes = torch.tensor([len(raw)], dtype=torch.long)
+        raw = path.read_bytes()
+        num_bytes = torch.tensor([len(raw)], dtype=torch.long, device=dev)
     else:
-        num_bytes = torch.tensor([0], dtype=torch.long)
+        raw = b""
+        num_bytes = torch.tensor([0], dtype=torch.long, device=dev)
 
     dist.broadcast(num_bytes, src=0)
+    total = int(num_bytes.item())
 
-    if rank != 0:
-        data_tensor = torch.empty(num_bytes.item(), dtype=torch.uint8)
+    if total > 0:
+        if rank == 0:
+            host_buf = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+        else:
+            host_buf = torch.empty(total, dtype=torch.uint8)
 
-    dist.broadcast(data_tensor, src=0)
+        for offset in range(0, total, _TORCH_BROADCAST_CHUNK_BYTES):
+            end = min(offset + _TORCH_BROADCAST_CHUNK_BYTES, total)
+            if dev.type == "cpu":
+                dist.broadcast(host_buf[offset:end], src=0)
+            else:
+                chunk = (
+                    host_buf[offset:end].to(dev)
+                    if rank == 0
+                    else torch.empty(end - offset, dtype=torch.uint8, device=dev)
+                )
+                dist.broadcast(chunk, src=0)
+                if rank != 0:
+                    host_buf[offset:end].copy_(chunk.cpu())
+        payload = host_buf.numpy().tobytes()
+    else:
+        payload = b""
 
-    buf = io.BytesIO(data_tensor.numpy().tobytes())
-    return torch.load(buf, map_location="cpu", weights_only=False)
+    return torch.load(io.BytesIO(payload), map_location="cpu", weights_only=False)
 
 
 # A staging directory older than this was abandoned by a killed save.
@@ -226,11 +251,20 @@ def load_model_weights(
     """Read model.safetensors or its indexed shards without modifying a model."""
     save_path = Path(save_directory)
     weights_file = save_path / _WEIGHTS_FILE
-    if weights_file.exists():
+    index_path = save_path / "model.safetensors.index.json"
+
+    mode = _broadcast_load(
+        lambda: (
+            "single"
+            if weights_file.exists()
+            else ("sharded" if index_path.exists() else "missing")
+        ),
+        broadcast,
+    )
+    if mode == "single":
         return _load_weight_file(weights_file, broadcast=broadcast)
 
-    index_path = save_path / "model.safetensors.index.json"
-    if index_path.exists():
+    if mode == "sharded":
         index = load_json(index_path, broadcast=broadcast)
         weight_map = index.get("weight_map", {})
         state_dict = {}
@@ -244,11 +278,12 @@ def load_model_weights(
 def _load_weight_file(path: Union[str, Path], broadcast: bool = False) -> Dict:
     path = Path(path)
     if not broadcast or not dist.is_initialized():
-        return load_safetensors(path)
+        return st.load_file(str(path))
 
     rank = _get_rank()
+    dev = _broadcast_device()
     if rank == 0:
-        state_dict = load_safetensors(path)
+        state_dict = st.load_file(str(path))
         specs = [
             (k, list(state_dict[k].shape), str(state_dict[k].dtype).split(".")[-1])
             for k in sorted(state_dict)
@@ -264,12 +299,12 @@ def _load_weight_file(path: Union[str, Path], broadcast: bool = False) -> Dict:
     for key, shape, dtype_name in specs:
         dtype = resolve_dtype(dtype_name)
         if rank != 0:
-            tensor = torch.empty(shape, dtype=dtype, device="cpu")
+            tensor = torch.empty(shape, dtype=dtype, device=dev)
         else:
-            tensor = state_dict[key].contiguous().cpu()
+            tensor = state_dict[key].contiguous().to(dev)
         dist.broadcast(tensor, src=0)
         if rank != 0:
-            state_dict[key] = tensor
+            state_dict[key] = tensor.cpu()
     return state_dict
 
 
@@ -377,7 +412,10 @@ class Checkpoint:
         """Load selected extras; None loads all and an empty list loads none."""
         save_path = Path(save_dir)
 
-        if (save_path / _MANIFEST_FILE).exists():
+        has_manifest = _broadcast_load(
+            lambda: (save_path / _MANIFEST_FILE).exists(), broadcast
+        )
+        if has_manifest:
             _validate_manifest(
                 save_path,
                 verify_checksums=verify_checksums,
@@ -390,10 +428,18 @@ class Checkpoint:
             load_model_weights(save_path, broadcast=broadcast) if load_weights else {}
         )
 
-        extra = {}
-        for f in sorted(save_path.iterdir()):
-            if f.suffix == ".pt" and (extra_keys is None or f.stem in extra_keys):
-                extra[f.stem] = load_torch(f, broadcast=broadcast)
+        extra_names = _broadcast_load(
+            lambda: [
+                f.name
+                for f in sorted(save_path.iterdir())
+                if f.suffix == ".pt" and (extra_keys is None or f.stem in extra_keys)
+            ],
+            broadcast,
+        )
+        extra = {
+            Path(name).stem: load_torch(save_path / name, broadcast=broadcast)
+            for name in extra_names
+        }
 
         return cls(
             state_dict=state_dict,
@@ -416,8 +462,18 @@ class Checkpoint:
         save_path = Path(save_dir)
         meta_path = save_path / _META_FILE
         weights_path = save_path / _WEIGHTS_FILE
+        index_path = save_path / "model.safetensors.index.json"
+        config_path = save_path / _CONFIG_FILE
 
-        if meta_path.exists():
+        def _probe():
+            if meta_path.exists():
+                return ("checkpoint", False)
+            if weights_path.exists() or index_path.exists():
+                return ("weights", config_path.exists())
+            return ("none", False)
+
+        kind, has_config = _broadcast_load(_probe, broadcast)
+        if kind == "checkpoint":
             return cls.load(
                 save_dir,
                 broadcast=broadcast,
@@ -426,18 +482,13 @@ class Checkpoint:
                 load_weights=load_weights,
             )
 
-        weights_path = save_path / _WEIGHTS_FILE
-        index_path = save_path / "model.safetensors.index.json"
-        if weights_path.exists() or index_path.exists():
+        if kind == "weights":
             state_dict = (
                 load_model_weights(save_dir, broadcast=broadcast)
                 if load_weights
                 else {}
             )
-            config = {}
-            config_path = save_path / _CONFIG_FILE
-            if config_path.exists():
-                config = load_json(config_path, broadcast)
+            config = load_json(config_path, broadcast) if has_config else {}
             return cls(state_dict=state_dict, config=config)
 
         return None

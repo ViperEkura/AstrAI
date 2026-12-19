@@ -38,6 +38,7 @@ from astrai.evaluation import (
 )
 from astrai.evaluation.generate import SAMPLING_PRESETS, generate_requests
 from astrai.evaluation.prepare import prepare_requests
+from astrai.evaluation.report import summarize_code
 from astrai.evaluation.score import summarize_generation_stats
 from astrai.model import AutoRegressiveLM
 from tests.support.models import TINY_CONFIG
@@ -838,3 +839,11 @@ def test_packed_sequence_logits_ppl_and_ifd_match_single_seq(
         )
         assert ll_scores[idx] == pytest.approx(expected_ll, abs=2e-5)
     assert ll_scores[-1] == -math.inf
+
+
+def test_summarize_code_counts_zero_pass_when_pass_at_10_is_none():
+    scored = score_results([("p0", 1, 0), ("p1", 1, 1), ("p2", 3, 0)], (1, 10))
+    assert scored["p0"]["pass@10"] is None
+    result = summarize_code("mbpp", scored, {})
+    assert result.metrics["zero_pass"].value == 2
+    assert result.metrics["strong_pass"].value == 1

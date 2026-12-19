@@ -185,6 +185,41 @@ def causal_sequence_logits(
     return logits, key_pad.squeeze(1).squeeze(1)
 
 
+def packed_sequence_logits(
+    model: torch.nn.Module,
+    rows: Sequence[Sequence[int]],
+    device: str,
+) -> Tuple[Optional[torch.Tensor], List[Tuple[int, int]]]:
+    """Run packed varlen causal forward via ``cu_seqlens`` (zero padding, no 4D mask).
+
+    Returns ``(flat_logits, spans)`` where ``flat_logits`` has shape
+    ``[total_tokens, vocab]`` (or ``None`` when all rows are empty) and
+    ``spans[i] = (start, end)`` slices row ``i`` inside ``flat_logits``.
+    """
+    flat_ids: List[int] = []
+    flat_pos: List[int] = []
+    cu: List[int] = [0]
+    spans: List[Tuple[int, int]] = []
+    for row in rows:
+        start = len(flat_ids)
+        n = len(row)
+        if n > 0:
+            flat_ids.extend(row)
+            flat_pos.extend(range(n))
+            cu.append(start + n)
+        spans.append((start, start + n))
+
+    if not flat_ids:
+        return None, spans
+
+    ids = torch.tensor([flat_ids], dtype=torch.long, device=device)
+    pos = torch.tensor([flat_pos], dtype=torch.long, device=device)
+    cu_seqlens = torch.tensor(cu, dtype=torch.int32, device=device)
+    with torch.inference_mode():
+        logits = model(ids, position_ids=pos, cu_seqlens=cu_seqlens)["logits"]
+    return logits.squeeze(0), spans
+
+
 def loglikelihood_batched(
     model: Union[torch.nn.Module, "InferenceEngine"],
     requests: List[Tuple[List[int], List[int]]],

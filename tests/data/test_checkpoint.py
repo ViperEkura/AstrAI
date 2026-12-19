@@ -12,7 +12,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from astrai.parallel import get_rank, spawn_parallel_fn
 from astrai.serialization import Checkpoint
 from astrai.serialization import checkpoint as checkpoint_module
-from tests.support.capabilities import requires_nccl
+from tests.support.capabilities import requires_nccl, run_distributed
 
 
 def test_single_process():
@@ -260,3 +260,73 @@ def test_republish_keeps_files_the_save_does_not_produce(tmp_path):
 
     assert json.loads((target / "tokenizer.json").read_text()) == {"version": 1}
     assert (target / "notes.json").read_text().strip() == '{"loss": 1.0}'
+
+
+def _broadcast_load_worker(rank: int, ckpt_dir: str, missing_dir: str):
+    checkpoint_module._TORCH_BROADCAST_CHUNK_BYTES = 16
+    target = ckpt_dir if rank == 0 else missing_dir
+    loaded = Checkpoint.load(target, broadcast=True, verify_checksums=True)
+    assert loaded.epoch == 2
+    assert loaded.consumed_samples == 42
+    assert loaded.config == {"vocab_size": 32}
+    assert loaded.extra["optimizer"] == {"step": 42, "lr": 1e-4}
+    assert loaded.state_dict["weight"].shape == (2, 4)
+    assert loaded.state_dict["weight"].device.type == "cpu"
+
+    loaded_any = Checkpoint.load_any(target, broadcast=True)
+    assert loaded_any is not None
+    assert loaded_any.epoch == 2
+    dist.barrier()
+
+
+def test_checkpoint_broadcast_load_only_reads_disk_on_rank0(tmp_path):
+    ckpt_dir = tmp_path / "ckpt"
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 2)
+    Checkpoint(
+        state_dict=model.state_dict(),
+        epoch=2,
+        consumed_samples=42,
+        config={"vocab_size": 32},
+        extra={"optimizer": {"step": 42, "lr": 1e-4}},
+    ).save(str(ckpt_dir))
+
+    missing_dir = tmp_path / "nonexistent_on_worker"
+    run_distributed(
+        _broadcast_load_worker,
+        tmp_path,
+        nprocs=2,
+        backend="gloo",
+        args=(str(ckpt_dir), str(missing_dir)),
+    )
+
+
+def test_checkpoint_broadcast_device_selects_cuda_for_nccl(tmp_path, monkeypatch):
+    ckpt_dir = tmp_path / "ckpt"
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 2)
+    Checkpoint(
+        state_dict=model.state_dict(),
+        epoch=1,
+        consumed_samples=5,
+        extra={"state": {"v": [1, 2, 3]}},
+    ).save(str(ckpt_dir))
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_backend", lambda: "nccl")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    assert checkpoint_module._broadcast_device() == torch.device("cuda", 3)
+
+    monkeypatch.setattr(dist, "get_backend", lambda: "gloo")
+    assert checkpoint_module._broadcast_device() == torch.device("cpu")
+
+    seen_devices = []
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(checkpoint_module, "_TORCH_BROADCAST_CHUNK_BYTES", 16)
+    monkeypatch.setattr(dist, "broadcast_object_list", lambda obj, src=0: None)
+    monkeypatch.setattr(
+        dist, "broadcast", lambda tensor, src=0: seen_devices.append(tensor.device)
+    )
+    loaded = Checkpoint.load(str(ckpt_dir), broadcast=True)
+    assert loaded.extra["state"] == {"v": [1, 2, 3]}
+    assert len(seen_devices) >= 4

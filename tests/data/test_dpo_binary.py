@@ -1,7 +1,5 @@
 import copy
-import glob
 import json
-from pathlib import Path
 
 import pytest
 import torch
@@ -75,13 +73,6 @@ def test_dpo_pipeline_binary_roundtrip(
             for record in shard_records:
                 offsets.append(offsets[-1] + len(record[key]))
             assert meta[key].get("offsets") == offsets
-    if shard_limit == 1:
-        expected = [
-            expected[int(Path(path).parent.name.removeprefix("shard_"))]
-            for path in glob.glob(
-                str(tmp_path / "out" / "**" / "meta.json"), recursive=True
-            )
-        ]
     dataset = DatasetFactory.load("dpo", str(tmp_path / "out"))
     assert len(dataset) == len(expected)
     for index, record in enumerate(expected):
@@ -139,16 +130,7 @@ def _write_record_shards(root, shard_sizes):
         }
         save_bin(str(root / f"shard_{index:04d}"), group, record_keys=list(group))
         begin += count
-    groups = []
-    begin = 0
-    for count in shard_sizes:
-        groups.append(records[begin : begin + count])
-        begin += count
-    return [
-        record
-        for path in glob.glob(str(root / "**" / "meta.json"), recursive=True)
-        for record in groups[int(Path(path).parent.name.removeprefix("shard_"))]
-    ]
+    return records
 
 
 @pytest.mark.parametrize("shard_sizes", [(5,), (2, 2, 1)])
@@ -402,7 +384,7 @@ def test_record_getitem_does_not_hide_stream_fields(tmp_path):
         _ = store[0]
 
 
-def test_bin_load_preserves_discovery_order(tmp_path, monkeypatch):
+def test_bin_load_sorts_discovered_shards(tmp_path, monkeypatch):
     paths = []
     for index in range(3):
         path = tmp_path / f"shard_{index:04d}"
@@ -418,7 +400,7 @@ def test_bin_load_preserves_discovery_order(tmp_path, monkeypatch):
     )
     store = MmapStore(window_size=3)
     store.load(str(tmp_path))
-    expected = torch.cat([torch.arange(4) + index * 10 for index in (2, 0, 1)])
+    expected = torch.cat([torch.arange(4) + index * 10 for index in (0, 1, 2)])
     torch.testing.assert_close(store.fetch(0, 12, "sequence"), expected)
     assert len(store) == 3
     for index in range(3):

@@ -8,6 +8,10 @@ from pathlib import Path
 import pytest
 
 from astrai.config import STRATEGY_CAPABILITIES, StrategyCapabilities
+from astrai.config.inference_config import (
+    InferenceConfig,
+    resolve_generation_parameters,
+)
 from astrai.trainer.strategy import BaseStrategy, StrategyFactory
 
 FORBIDDEN_PREFIXES = (
@@ -62,3 +66,15 @@ def test_strategy_factory_rejects_conflicting_builtin_capabilities():
         StrategyFactory.register("dpo", capabilities=StrategyCapabilities(online=True))(
             _Dummy
         )
+
+
+def test_inference_config_dataclass_and_non_negative_max_tokens():
+    cfg = InferenceConfig(max_splits=64, max_num_batched_tokens=2048)
+    assert cfg.max_splits == 64
+    assert cfg.max_num_batched_tokens == 2048
+    assert cfg.default_rep_window == 64
+
+    resolved = resolve_generation_parameters(
+        {"max_new_tokens": 32}, {}, prompt_length=200, max_seq_len=128
+    )
+    assert resolved["max_tokens"] == 0

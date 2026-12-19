@@ -3,6 +3,8 @@
 import importlib.util
 import json
 import math
+import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 from typing import List
@@ -720,7 +722,9 @@ def test_generate_requests_continuous_batching_lpt_and_canonical_order(tmp_path:
         ),
     ],
 )
-def test_packed_sequence_logits_ppl_and_ifd_match_single_seq(name, overrides):
+def test_packed_sequence_logits_ppl_and_ifd_match_single_seq(
+    name, overrides, monkeypatch
+):
     torch.manual_seed(7)
     model = AutoRegressiveLM(ModelConfig(**TINY_CONFIG, **overrides)).eval()
     ppl_mod = _load_script("evaluate_ppl.py")
@@ -777,3 +781,60 @@ def test_packed_sequence_logits_ppl_and_ifd_match_single_seq(name, overrides):
         )
         assert got_ifd[idx]["L_cond"] == pytest.approx(cond.mean().item(), abs=2e-5)
         assert got_ifd[idx]["L_uncond"] == pytest.approx(uncond.mean().item(), abs=2e-5)
+
+    # Sparse row_slices projection matches slicing full logits, and handles empty slices.
+    slices = [(1, 4), (0, 0), (1, 2), (2, 5), (0, 0)]
+    sparse, sparse_spans = packed_sequence_logits(model, rows, "cpu", row_slices=slices)
+    assert sparse is not None
+    for (fs, _fe), (lo, hi), (ss, se) in zip(spans, slices, sparse_spans):
+        torch.testing.assert_close(
+            sparse[ss:se], packed[fs + lo : fs + hi], rtol=1e-5, atol=1e-5
+        )
+    assert packed_sequence_logits(
+        model, rows, "cpu", row_slices=[(0, 0)] * len(rows)
+    ) == (None, [(0, 0)] * len(rows))
+    with pytest.raises(ValueError, match="row_slices"):
+        packed_sequence_logits(model, rows, "cpu", row_slices=[(0, 1)])
+
+    # MMLU single-token choice_logprobs_batched and raw loglikelihood_batched use varlen.
+    if "datasets" not in sys.modules:
+        monkeypatch.setitem(
+            sys.modules, "datasets", types.SimpleNamespace(load_dataset=None)
+        )
+    mmlu_mod = _load_script("evaluate_mmlu.py")
+
+    class _LetterTok:
+        def encode(self, text, add_special_tokens=False):
+            return [{"A": 3, "B": 4, "C": 5, "D": 6}[text]]
+
+    non_empty = [r for r in rows if r]
+    mmlu_scores = mmlu_mod.choice_logprobs_batched(
+        model, _LetterTok(), non_empty, "cpu", max_model_len=64
+    )
+    assert (
+        mmlu_mod.choice_logprobs_batched(
+            model, _LetterTok(), [], "cpu", max_model_len=64
+        )
+        == []
+    )
+    for r, got_dict in zip(non_empty, mmlu_scores):
+        with torch.inference_mode():
+            single = model(torch.tensor([r], dtype=torch.long))["logits"][0, -1]
+        lps = torch.log_softmax(single.float(), dim=-1)
+        for letter, tid in (("A", 3), ("B", 4), ("C", 5), ("D", 6)):
+            assert got_dict[letter] == pytest.approx(lps[tid].item(), abs=1e-5)
+
+    ll_scores = loglikelihood_batched(model, pairs + [([1, 2], [])], "cpu", 64)
+    for idx, (c, r) in enumerate(pairs):
+        with torch.inference_mode():
+            lc = model(torch.tensor([c + r], dtype=torch.long))["logits"][0]
+        expected_ll = (
+            torch.nn.functional.log_softmax(
+                lc[len(c) - 1 : len(c) + len(r) - 1].float(), dim=-1
+            )
+            .gather(1, torch.tensor(r).unsqueeze(-1))
+            .sum()
+            .item()
+        )
+        assert ll_scores[idx] == pytest.approx(expected_ll, abs=2e-5)
+    assert ll_scores[-1] == -math.inf

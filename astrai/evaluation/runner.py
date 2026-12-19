@@ -59,6 +59,8 @@ def run_generative_eval(
 
     if score_only is not None:
         records = load_jsonl(score_only)
+        if all("index" in r and "sample_index" in r for r in records):
+            records.sort(key=lambda r: (r["index"], r["sample_index"]))
         base_metadata: Dict[str, Any] = {"source": str(score_only)}
     else:
         items = list(load_items())

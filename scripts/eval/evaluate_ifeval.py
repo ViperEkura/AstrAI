@@ -66,7 +66,6 @@ def build_parser() -> argparse.ArgumentParser:
         __doc__,
         default_max_tokens=1536,
         default_max_seq_len=2048,
-        default_batch_size=8,
     )
     parser.add_argument(
         "--verifier_path",

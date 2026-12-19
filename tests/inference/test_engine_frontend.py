@@ -4,7 +4,9 @@ from concurrent.futures import Future
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
+from astrai.inference.core.loop import EngineLoop
 from astrai.inference.engine.engine import InferenceEngine
 from astrai.inference.types import (
     FINISH_CANCELLED,
@@ -12,6 +14,8 @@ from astrai.inference.types import (
     RequestFinished,
     TokenDelta,
 )
+from astrai.model.autoregressive_lm import AutoRegressiveLM
+from tests.support.models import make_rollout_config
 from tests.support.tokenizers import FakeTokenizer
 
 
@@ -70,7 +74,6 @@ def _collect_async(stream):
 
 import pytest
 
-from astrai.inference.core.loop import EngineLoop
 from astrai.inference.engine.engine import build_engine
 from astrai.inference.types import FINISH_LENGTH, FINISH_STOP_TOKEN
 from tests.support.models import make_model
@@ -526,3 +529,112 @@ def test_async_cancel_before_admission_discards_the_unregistered_request(event_e
     asyncio.run(consume())
     assert admission.cancelled()
     event_engine._core.cancel_request.assert_not_called()
+
+
+def test_generate_completed_refills_window_and_yields_out_of_order(event_engine):
+    submitted_batches = []
+    admitted = {}
+
+    def add_requests(**kwargs):
+        rids = list(kwargs["request_ids"])
+        submitted_batches.append(rids)
+        for rid, ids in zip(rids, kwargs["prompts_ids"]):
+            admitted[rid] = ids
+        return rids
+
+    event_engine._core.add_requests.side_effect = add_requests
+
+    def finish(rid, text):
+        events = [TokenDelta(rid, ord(ch), i + 1) for i, ch in enumerate(text)]
+        events.append(RequestFinished(rid, "stop", len(admitted[rid]), len(text)))
+        event_engine._tracker(events)
+
+    stream = event_engine.generate_completed(
+        ["p0", "p1", "p2", "p3"], max_in_flight=2, idle_timeout=2.0
+    )
+
+    def driver():
+        while len(submitted_batches) < 1:
+            threading.Event().wait(0.005)
+        r0, r1 = submitted_batches[0]
+        # Finish r1 before r0 to prove out-of-order completion and immediate refill.
+        finish(r1, "B")
+        while len(submitted_batches) < 2:
+            threading.Event().wait(0.005)
+        r2 = submitted_batches[1][0]
+        finish(r2, "C")
+        while len(submitted_batches) < 3:
+            threading.Event().wait(0.005)
+        r3 = submitted_batches[2][0]
+        finish(r0, "A")
+        finish(r3, "D")
+
+    t = threading.Thread(target=driver)
+    t.start()
+    results = list(stream)
+    t.join(timeout=5)
+    assert not t.is_alive()
+    assert [len(b) for b in submitted_batches] == [2, 1, 1]
+    assert results[0] == (1, "B")
+    assert dict(results) == {0: "A", 1: "B", 2: "C", 3: "D"}
+
+
+def test_generate_completed_early_close_cancels_remaining(event_engine):
+    admitted = []
+
+    def add_requests(**kwargs):
+        admitted.extend(kwargs["request_ids"])
+        if len(admitted) == 2:
+            r0 = admitted[0]
+            event_engine._tracker(
+                [TokenDelta(r0, ord("X"), 1), RequestFinished(r0, "stop", 1, 1)]
+            )
+        return kwargs["request_ids"]
+
+    event_engine._core.add_requests.side_effect = add_requests
+    stream = event_engine.generate_completed(["a", "b", "c"], max_in_flight=2)
+    assert next(stream) == (0, "X")
+    stream.close()
+    # Both r1 (still running) and r2 (refilled before yield) must be cancelled on close.
+    assert event_engine._core.cancel_request.call_count == 2
+
+
+def test_generate_completed_idle_timeout_and_zero_max_tokens(event_engine):
+    assert list(event_engine.generate_completed(["a", "b"], max_tokens=0)) == [
+        (0, ""),
+        (1, ""),
+    ]
+    event_engine._core.add_requests.assert_not_called()
+
+    event_engine._core.add_requests.side_effect = lambda **kw: kw["request_ids"]
+    with pytest.raises(TimeoutError, match="stalled"):
+        list(event_engine.generate_completed(["a"], max_in_flight=1, idle_timeout=0.02))
+    event_engine._core.cancel_request.assert_called_once()
+
+
+def test_generate_completed_real_cpu_engine_matches_generate():
+    torch.manual_seed(0)
+    cfg = make_rollout_config(max_position_embeddings=32)
+    model = AutoRegressiveLM(cfg).eval()
+    tokenizer = FakeTokenizer()
+    core = EngineLoop(
+        model=model,
+        tokenizer=tokenizer,
+        max_batch_size=2,
+        max_seq_len=32,
+        device="cpu",
+        dtype=torch.float32,
+        enable_cuda_graph=False,
+    )
+    engine = InferenceEngine(model, tokenizer, core=core)
+    prompts = ["hi", "hello world", "a", "testing continuous", "xy"]
+    try:
+        expected = engine.generate(prompts, max_tokens=4, temperature=0.0)
+        got = dict(
+            engine.generate_completed(
+                prompts, max_tokens=4, max_in_flight=3, temperature=0.0
+            )
+        )
+    finally:
+        engine.shutdown()
+    assert [got[i] for i in range(len(prompts))] == expected

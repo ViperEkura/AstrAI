@@ -137,6 +137,32 @@ def resolve_generation_config(
     )
 
 
+def _build_record(
+    req: PreparedRequest,
+    resp: str,
+    *,
+    strip_thinking: bool,
+    extra_fields: Optional[Callable[[PreparedRequest, str], Dict[str, Any]]],
+) -> Dict[str, Any]:
+    think, answer, closed = (
+        split_thinking(resp, prefilled_think=req.prefilled_think)
+        if strip_thinking
+        else ("", resp, True)
+    )
+    row: Dict[str, Any] = {
+        "index": req.index,
+        "sample_index": req.sample_index,
+        "response": resp,
+        "think": think,
+        "answer": answer,
+        "think_closed": closed,
+        "prefilled_think": req.prefilled_think,
+    }
+    if extra_fields is not None:
+        row.update(extra_fields(req, answer))
+    return row
+
+
 def generate_requests(
     engine: Any,
     requests: Sequence[PreparedRequest],
@@ -148,33 +174,61 @@ def generate_requests(
     on_generate: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     desc: str = "Generating",
 ) -> List[Dict[str, Any]]:
-    """Run batched generation, strip ``<think>``, and fire batch/generate callbacks."""
-    records: List[Dict[str, Any]] = []
+    """Run continuous-batching generation, strip ``<think>``, and fire callbacks."""
     kw = gen_cfg.engine_kwargs()
+    if requests and hasattr(engine, "generate_completed"):
+        # Schedule longest prompts first to minimize tail bubbles while keeping
+        # samples of the same prompt adjacent for KV prefix-cache reuse.
+        order = sorted(
+            range(len(requests)),
+            key=lambda i: (
+                -len(requests[i].prompt),
+                requests[i].index,
+                requests[i].sample_index,
+            ),
+        )
+        ordered_prompts = [requests[i].prompt for i in order]
+        slots: List[Optional[Dict[str, Any]]] = [None] * len(requests)
+        pending: List[Dict[str, Any]] = []
+        with tqdm(total=len(requests), desc=desc, unit="req") as pbar:
+            for pos, resp in engine.generate_completed(
+                ordered_prompts, max_in_flight=max(gen_cfg.batch_size * 2, 1), **kw
+            ):
+                orig_idx = order[pos]
+                row = _build_record(
+                    requests[orig_idx],
+                    resp,
+                    strip_thinking=strip_thinking,
+                    extra_fields=extra_fields,
+                )
+                slots[orig_idx] = row
+                pending.append(row)
+                pbar.update(1)
+                if len(pending) >= gen_cfg.batch_size:
+                    if on_batch is not None:
+                        on_batch(pending)
+                    pending = []
+        if pending and on_batch is not None:
+            on_batch(pending)
+        if any(row is None for row in slots):
+            raise RuntimeError("Generation returned an incomplete batch")
+        records = [row for row in slots if row is not None]
+        if on_generate is not None:
+            on_generate(records)
+        return records
+
+    records = []
     for start in tqdm(range(0, len(requests), gen_cfg.batch_size), desc=desc):
         batch = requests[start : start + gen_cfg.batch_size]
         responses = engine.generate([r.prompt for r in batch], stream=False, **kw)
         if len(responses) != len(batch):
             raise RuntimeError("Generation returned an incomplete batch")
-        batch_records: List[Dict[str, Any]] = []
-        for req, resp in zip(batch, responses):
-            think, answer, closed = (
-                split_thinking(resp, prefilled_think=req.prefilled_think)
-                if strip_thinking
-                else ("", resp, True)
+        batch_records = [
+            _build_record(
+                req, resp, strip_thinking=strip_thinking, extra_fields=extra_fields
             )
-            row: Dict[str, Any] = {
-                "index": req.index,
-                "sample_index": req.sample_index,
-                "response": resp,
-                "think": think,
-                "answer": answer,
-                "think_closed": closed,
-                "prefilled_think": req.prefilled_think,
-            }
-            if extra_fields is not None:
-                row.update(extra_fields(req, answer))
-            batch_records.append(row)
+            for req, resp in zip(batch, responses)
+        ]
         records.extend(batch_records)
         if on_batch is not None:
             on_batch(batch_records)

@@ -250,6 +250,95 @@ class InferenceEngine:
 
         return gen()
 
+    def generate_completed(
+        self,
+        prompts: Sequence[str],
+        sampling: Optional[SamplingParams] = None,
+        *,
+        max_tokens: Optional[int] = None,
+        max_in_flight: Optional[int] = None,
+        idle_timeout: float = _GENERATE_TIMEOUT_S,
+        **generation_kwargs,
+    ) -> Generator[Tuple[int, str], None, None]:
+        """Continuously feed prompts through a sliding window, yielding ``(index, text)`` as each completes."""
+        total = len(prompts)
+        if total == 0:
+            return
+        if max_tokens is not None and max_tokens <= 0:
+            for idx in range(total):
+                yield idx, ""
+            return
+
+        limit = max(
+            1,
+            self._core.max_batch_size * 2 if max_in_flight is None else max_in_flight,
+        )
+        bulk_decode = getattr(self.tokenizer, "_tokenizer", None) is not None
+        active: Dict[str, int] = {}
+        next_idx = 0
+        completed_count = 0
+
+        def refill() -> None:
+            nonlocal next_idx
+            free = limit - len(active)
+            if free <= 0 or next_idx >= total:
+                return
+            end = min(next_idx + free, total)
+            chunk = list(prompts[next_idx:end])
+            processed = self._input_processor.process_batch(chunk)
+            admission = self._submit_processed(
+                processed,
+                self._core.enqueue_requests,
+                sampling=sampling,
+                max_tokens=max_tokens,
+                **generation_kwargs,
+            )
+            try:
+                admission.result(timeout=idle_timeout)
+            except BaseException:
+                if admission.cancel() or (
+                    admission.done() and admission.exception() is not None
+                ):
+                    for item in processed:
+                        self._tracker.unregister(item.request_id)
+                else:
+                    self._release_requests([item.request_id for item in processed])
+                raise
+            for offset, item in enumerate(processed):
+                active[item.request_id] = next_idx + offset
+            next_idx = end
+
+        try:
+            refill()
+            while active:
+                done_rids = [rid for rid in active if self._tracker.is_finished(rid)]
+                if not done_rids:
+                    self._tracker.wait_for_finished(list(active), timeout=idle_timeout)
+                    done_rids = [
+                        rid for rid in active if self._tracker.is_finished(rid)
+                    ]
+                    if not done_rids:
+                        raise TimeoutError(
+                            f"Generation stalled after {idle_timeout}s "
+                            f"({completed_count}/{total} completed)"
+                        )
+                completed: List[Tuple[int, str]] = []
+                for rid in done_rids:
+                    idx = active.pop(rid)
+                    try:
+                        text = self._decode_finished(rid, bulk_decode=bulk_decode)
+                    finally:
+                        self._release_requests([rid])
+                    completed.append((idx, text))
+                    completed_count += 1
+                # Refill freed slots before yielding so the GPU stays saturated
+                # while consumer callbacks / disk flushes execute.
+                refill()
+                yield from completed
+        finally:
+            if active:
+                self._release_requests(list(active))
+
     def generate_events(
         self,
         prompt: str,
@@ -389,33 +478,33 @@ class InferenceEngine:
                         f"({completed}/{len(request_ids)} completed)"
                     )
 
-            results = [""] * len(request_ids)
-            for idx, rid in enumerate(request_ids):
-                try:
-                    events = self._tracker.drain(rid)
-                    if not bulk_decode:
-                        results[idx] = self._fold_text(rid, events)
-                        continue
-                    token_ids = []
-                    for event in events:
-                        if isinstance(event, RequestError):
-                            results[idx] = self._fold_text(rid, events)
-                            break
-                        if isinstance(event, TokenDelta):
-                            token_ids.append(event.token_id)
-                    else:
-                        try:
-                            results[idx] = self.tokenizer.decode(
-                                token_ids, skip_special_tokens=True
-                            )
-                        except Exception:
-                            logger.exception("bulk output decode failed for %s", rid)
-                            results[idx] = self._fold_text(rid, events)
-                except Exception:
-                    logger.exception("output fold failed for %s", rid)
+            results = [
+                self._decode_finished(rid, bulk_decode=bulk_decode)
+                for rid in request_ids
+            ]
             return results if is_batch else results[0]
         finally:
             self._release_requests(request_ids)
+
+    def _decode_finished(self, rid: str, *, bulk_decode: bool) -> str:
+        try:
+            events = self._tracker.drain(rid)
+            if not bulk_decode:
+                return self._fold_text(rid, events)
+            token_ids = []
+            for event in events:
+                if isinstance(event, RequestError):
+                    return self._fold_text(rid, events)
+                if isinstance(event, TokenDelta):
+                    token_ids.append(event.token_id)
+            try:
+                return self.tokenizer.decode(token_ids, skip_special_tokens=True)
+            except Exception:
+                logger.exception("bulk output decode failed for %s", rid)
+                return self._fold_text(rid, events)
+        except Exception:
+            logger.exception("output fold failed for %s", rid)
+            return ""
 
     @staticmethod
     def _fold_events(

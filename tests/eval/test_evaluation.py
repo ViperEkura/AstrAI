@@ -606,6 +606,93 @@ def test_task_scripts_extraction_and_cli():
     )
 
 
+def test_generate_requests_continuous_batching_lpt_and_canonical_order(tmp_path: Path):
+    submitted: List[str] = []
+    seen_in_flight: List[int] = []
+
+    class _ContinuousEngine:
+        tokenizer = _FakeTokenizer()
+        shutdown_called = False
+
+        def generate_completed(self, prompts, *, max_in_flight=None, **kwargs):
+            submitted.extend(prompts)
+            seen_in_flight.append(max_in_flight)
+            # Yield in reverse order to simulate short prompts finishing first.
+            for pos in range(len(prompts) - 1, -1, -1):
+                yield pos, f"<think>t</think>{prompts[pos]}"
+
+        def shutdown(self):
+            self.shutdown_called = True
+
+    items = [{"q": "s"}, {"q": "longest_prompt"}, {"q": "mid_p"}]
+    cfg = GenerationEvalConfig(
+        thinking="on",
+        temperature=0.6,
+        top_p=0.95,
+        top_k=20,
+        max_tokens=32,
+        max_seq_len=128,
+        batch_size=2,
+        num_samples=2,
+    )
+    batches: List[int] = []
+    output = tmp_path / "cb.json"
+    engine = _ContinuousEngine()
+    res = run_generative_eval(
+        param_path="unused",
+        gen_cfg=cfg,
+        load_items=lambda: items,
+        build_prompt=lambda item, _tok: item["q"],
+        score_records=lambda recs, _s, meta: EvaluationResult(
+            "cb",
+            len(items),
+            {"first_answer": Metric(float(recs[0]["answer"] == "s"), "ratio")},
+            meta,
+        ),
+        output=output,
+        engine_factory=lambda *a, **kw: engine,
+        callbacks=EvalCallbacks(on_batch=lambda rows: batches.append(len(rows))),
+    )
+    assert res is not None and engine.shutdown_called
+    # Longest prompts first, with num_samples for each prompt kept strictly adjacent.
+    assert submitted == [
+        "longest_prompt",
+        "longest_prompt",
+        "mid_p",
+        "mid_p",
+        "s",
+        "s",
+    ]
+    assert seen_in_flight == [4]
+    assert batches == [2, 2, 2]
+    assert res.metrics["first_answer"].value == 1.0
+
+    # score_only restores canonical (index, sample_index) order from out-of-order jsonl.
+    saved = output.with_suffix(".responses.jsonl")
+    seen_order: List[tuple] = []
+    run_generative_eval(
+        param_path="unused",
+        gen_cfg=cfg,
+        load_items=lambda: [],
+        build_prompt=lambda *_: "",
+        score_records=lambda recs, _s, meta: (
+            seen_order.extend((r["index"], r["sample_index"]) for r in recs)
+            or EvaluationResult("cb", len(items), {}, meta)
+        ),
+        output=tmp_path / "cb_rescore.json",
+        score_only=saved,
+    )
+    assert seen_order == [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]
+
+    class _IncompleteEngine:
+        def generate_completed(self, prompts, **_kw):
+            yield 0, "only_one"
+
+    reqs = prepare_requests(items[:2], _FakeTokenizer(), lambda x, _: x["q"], cfg)
+    with pytest.raises(RuntimeError, match="incomplete"):
+        generate_requests(_IncompleteEngine(), reqs, cfg)
+
+
 @pytest.mark.parametrize(
     ("name", "overrides"),
     [

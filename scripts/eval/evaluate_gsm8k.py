@@ -187,7 +187,7 @@ def _load_splits(data_path: str, n_shot: int):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = build_eval_parser(__doc__, default_batch_size=8)
+    parser = build_eval_parser(__doc__)
     parser.add_argument("--n_shot", type=int, default=5)
     parser.add_argument("--prompt_format", choices=["raw", "chat"], default="raw")
     return parser

@@ -143,6 +143,19 @@ class RequestTracker(OutputEventSink):
                 timeout=timeout,
             )
 
+    def wait_for_finished(
+        self, request_ids: List[str], timeout: Optional[float] = None
+    ) -> bool:
+        """Wait until at least one tracked request reaches its terminal event."""
+        with self._condition:
+            return self._condition.wait_for(
+                lambda: any(
+                    rid not in self._requests or self._requests[rid].finished.is_set()
+                    for rid in request_ids
+                ),
+                timeout=timeout,
+            )
+
     def wait(self, request_id: str, timeout: Optional[float] = None) -> bool:
         with self._condition:
             state = self._requests.get(request_id)

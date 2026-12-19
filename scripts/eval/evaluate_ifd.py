@@ -123,13 +123,16 @@ def _score_batch(
     # ---- conditional pass (packed varlen via cu_seqlens) ----
     for bin_items in bins:
         bin_rows = [list(c) + list(r) for _, c, r in bin_items]
-        logits_full, spans = packed_sequence_logits(model, bin_rows, device)
+        bin_slices = [(len(c) - 1, len(c) + len(r) - 1) for _, c, r in bin_items]
+        logits_full, spans = packed_sequence_logits(
+            model, bin_rows, device, row_slices=bin_slices
+        )
         assert logits_full is not None
 
         for (orig_idx, c, r), (start, end) in zip(bin_items, spans):
             ctx_len = len(c)
             rl = len(r)
-            resp_logits = logits_full[start + ctx_len - 1 : end - 1]
+            resp_logits = logits_full[start:end]
             resp_targets = torch.tensor(r, device=device, dtype=torch.long)
             cond_losses = F.cross_entropy(
                 resp_logits, resp_targets, reduction="none"
@@ -161,12 +164,15 @@ def _score_batch(
 
     for u_bin in u_bins:
         bin_u_rows = [u_rows_all[idx] for idx in u_bin]
-        logits_resp, spans = packed_sequence_logits(model, bin_u_rows, device)
+        bin_u_slices = [(prefix_len - 1, len(row) - 1) for row in bin_u_rows]
+        logits_resp, spans = packed_sequence_logits(
+            model, bin_u_rows, device, row_slices=bin_u_slices
+        )
         assert logits_resp is not None
 
         for idx, (start, end) in zip(u_bin, spans):
             orig_idx, rl, ctx_len, cond_losses, r_ids = valid_items[idx]
-            unp_logits = logits_resp[start + prefix_len - 1 : end - 1]
+            unp_logits = logits_resp[start:end]
             unp_targets = torch.tensor(r_ids, dtype=torch.long, device=device)
             uncond_losses = F.cross_entropy(
                 unp_logits, unp_targets, reduction="none"

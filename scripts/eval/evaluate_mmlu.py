@@ -19,6 +19,7 @@ from astrai.evaluation import (
     check_output,
     load_jsonl,
     loglikelihood_batched,
+    packed_sequence_logits,
     save_result,
 )
 from astrai.model import AutoModel
@@ -224,36 +225,20 @@ def choice_logprobs_batched(
         raise ValueError(
             "MMLU prompt exceeds context; reduce the number of demonstrations"
         )
+    if not context_ids_list:
+        return []
     if all(len(ids) == 1 for ids in choice_ids_list):
-        # One shared context forward suffices for four one-token answers.
-        rows = context_ids_list
-        width = max(map(len, rows))
-        ids = torch.zeros(len(rows), width, dtype=torch.long, device=device)
-        lengths = torch.tensor(list(map(len, rows)), device=device)
-        for i, row in enumerate(rows):
-            ids[i, : len(row)] = torch.tensor(row, device=device)
-        positions = torch.arange(width, device=device)[None].expand(len(rows), -1)
-        mask = torch.tril(torch.ones(width, width, dtype=torch.bool, device=device))[
-            None, None
-        ]
-        mask = mask & (positions < lengths[:, None])[:, None, None, :]
-        with torch.inference_mode():
-            output = model(
-                ids,
-                position_ids=positions,
-                input_mask=mask,
-                skip_lm_head=True,
-                return_lm_head_weight=True,
-            )
-            hidden = output["hidden_states"][
-                torch.arange(len(rows), device=device), lengths - 1
-            ]
-            logits = torch.nn.functional.linear(
-                hidden, output["lm_head_weight"], output.get("lm_head_bias")
-            )
-            scores = torch.log_softmax(logits.float(), dim=-1)[
-                :, [c[0] for c in choice_ids_list]
-            ].tolist()
+        # One packed varlen forward suffices for four one-token answers.
+        logits, _ = packed_sequence_logits(
+            model,
+            context_ids_list,
+            device,
+            row_slices=[(len(row) - 1, len(row)) for row in context_ids_list],
+        )
+        assert logits is not None
+        scores = torch.log_softmax(logits.float(), dim=-1)[
+            :, [c[0] for c in choice_ids_list]
+        ].tolist()
         return [dict(zip(letters, row)) for row in scores]
     requests = []
     for ctx_ids in context_ids_list:

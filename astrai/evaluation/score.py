@@ -150,56 +150,30 @@ def score_results(
     return output
 
 
-def causal_sequence_logits(
-    model: torch.nn.Module,
-    rows: List[List[int]],
-    device: str,
-    position_ids: Optional[List[List[int]]] = None,
-    group_ids: Optional[List[List[int]]] = None,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Return logits [B, S, V] and valid-token mask [B, S]."""
-    n = len(rows)
-    max_len = max(len(r) for r in rows)
-    ids = torch.zeros(n, max_len, dtype=torch.long, device=device)
-    key_pad = torch.zeros(n, 1, 1, max_len, dtype=torch.bool, device=device)
-    for i, r in enumerate(rows):
-        ids[i, : len(r)] = torch.tensor(r, dtype=torch.long, device=device)
-        key_pad[i, 0, 0, : len(r)] = True
-
-    pos = None
-    if position_ids is not None:
-        pos = torch.zeros(n, max_len, dtype=torch.long, device=device)
-        for i, p in enumerate(position_ids):
-            pos[i, : len(p)] = torch.tensor(p, dtype=torch.long, device=device)
-
-    causal = torch.tril(torch.ones(max_len, max_len, dtype=torch.bool, device=device))
-    mask = key_pad & causal
-    if group_ids is not None:
-        doc = torch.full((n, max_len), -1, dtype=torch.long, device=device)
-        for i, g in enumerate(group_ids):
-            doc[i, : len(g)] = torch.tensor(g, dtype=torch.long, device=device)
-        mask = mask & (doc[:, None, :, None] == doc[:, None, None, :])
-
-    with torch.inference_mode():
-        logits = model(ids, position_ids=pos, input_mask=mask)["logits"]
-    return logits, key_pad.squeeze(1).squeeze(1)
-
-
 def packed_sequence_logits(
     model: torch.nn.Module,
     rows: Sequence[Sequence[int]],
     device: str,
+    *,
+    row_slices: Optional[Sequence[Tuple[int, int]]] = None,
 ) -> Tuple[Optional[torch.Tensor], List[Tuple[int, int]]]:
     """Run packed varlen causal forward via ``cu_seqlens`` (zero padding, no 4D mask).
 
+    When ``row_slices`` is provided, each ``(lo, hi)`` selects the exclusive
+    per-row token range to project through the LM head via ``skip_lm_head``,
+    avoiding full-sequence logit materialization on unscored prefixes.
+
     Returns ``(flat_logits, spans)`` where ``flat_logits`` has shape
-    ``[total_tokens, vocab]`` (or ``None`` when all rows are empty) and
-    ``spans[i] = (start, end)`` slices row ``i`` inside ``flat_logits``.
+    ``[selected_tokens, vocab]`` (or ``None`` when no positions are selected)
+    and ``spans[i] = (start, end)`` slices row ``i`` inside ``flat_logits``.
     """
+    if row_slices is not None and len(row_slices) != len(rows):
+        raise ValueError("row_slices must match rows length")
+
     flat_ids: List[int] = []
     flat_pos: List[int] = []
     cu: List[int] = [0]
-    spans: List[Tuple[int, int]] = []
+    row_offsets: List[Tuple[int, int]] = []
     for row in rows:
         start = len(flat_ids)
         n = len(row)
@@ -207,17 +181,49 @@ def packed_sequence_logits(
             flat_ids.extend(row)
             flat_pos.extend(range(n))
             cu.append(start + n)
-        spans.append((start, start + n))
+        row_offsets.append((start, n))
 
     if not flat_ids:
-        return None, spans
+        return None, [(0, 0) for _ in rows]
 
     ids = torch.tensor([flat_ids], dtype=torch.long, device=device)
     pos = torch.tensor([flat_pos], dtype=torch.long, device=device)
     cu_seqlens = torch.tensor(cu, dtype=torch.int32, device=device)
+
+    if row_slices is None:
+        with torch.inference_mode():
+            logits = model(ids, position_ids=pos, cu_seqlens=cu_seqlens)["logits"]
+        return logits.squeeze(0), [(s, s + n) for s, n in row_offsets]
+
+    select: List[int] = []
+    spans: List[Tuple[int, int]] = []
+    for (base, n), (lo, hi) in zip(row_offsets, row_slices):
+        lo_c = max(0, min(lo, n))
+        hi_c = max(lo_c, min(hi, n))
+        out_start = len(select)
+        select.extend(range(base + lo_c, base + hi_c))
+        spans.append((out_start, len(select)))
+
+    if not select:
+        return None, spans
+
     with torch.inference_mode():
-        logits = model(ids, position_ids=pos, cu_seqlens=cu_seqlens)["logits"]
-    return logits.squeeze(0), spans
+        output = model(
+            ids,
+            position_ids=pos,
+            cu_seqlens=cu_seqlens,
+            skip_lm_head=True,
+            return_lm_head_weight=True,
+        )
+        hidden = (
+            output["hidden_states"]
+            .squeeze(0)
+            .index_select(0, torch.tensor(select, dtype=torch.long, device=device))
+        )
+        logits = torch.nn.functional.linear(
+            hidden, output["lm_head_weight"], output.get("lm_head_bias")
+        )
+    return logits, spans
 
 
 def loglikelihood_batched(
@@ -233,63 +239,64 @@ def loglikelihood_batched(
     if max_model_len <= 1:
         return [-math.inf] * len(requests)
 
-    if hasattr(model, "score") and not isinstance(model, torch.nn.Module):
-        effective_max = min(
-            max_model_len, getattr(model, "_max_seq_len", None) or max_model_len
-        )
-        scores = [-math.inf] * len(requests)
-        scorable_indices: List[int] = []
-        prompts: List[List[int]] = []
-        conts: List[List[int]] = []
-        for idx, (ctx_ids, cont_ids) in enumerate(requests):
-            if not cont_ids:
-                continue
-            full = list(ctx_ids) + list(cont_ids)
-            if len(full) > effective_max:
-                full = full[len(full) - effective_max :]
-            split = max(len(full) - len(cont_ids), 1)
-            if split >= len(full):
-                continue
-            scorable_indices.append(idx)
-            prompts.append(full[:split])
-            conts.append(full[split:])
-        if scorable_indices:
-            raw_scores = model.score(prompts, conts)
-            for idx, score in zip(scorable_indices, raw_scores):
-                if score is not None:
-                    scores[idx] = float(score)
-        return scores
-
-    rows: List[List[int]] = []
-    starts: List[int] = []
-    for ctx_ids, cont_ids in requests:
-        input_ids = list(ctx_ids) + list(cont_ids)
-        if len(input_ids) > max_model_len:
-            input_ids = input_ids[len(input_ids) - max_model_len :]
-        rows.append(input_ids)
-        starts.append(len(input_ids) - len(cont_ids))
-
-    if not any(rows):
-        return [-math.inf] * len(requests)
-
-    logits, _ = causal_sequence_logits(model, rows, device)
+    use_engine = hasattr(model, "score") and not isinstance(model, torch.nn.Module)
+    effective_max = (
+        min(max_model_len, getattr(model, "_max_seq_len", None) or max_model_len)
+        if use_engine
+        else max_model_len
+    )
 
     scores = [-math.inf] * len(requests)
-    for i, (ids, start) in enumerate(zip(rows, starts)):
-        end = min(len(ids), logits.size(1) + 1)
-        valid_start = max(start, 1)
-        if valid_start >= end:
+    scorable_indices: List[int] = []
+    rows: List[List[int]] = []
+    splits: List[int] = []
+    for idx, (ctx_ids, cont_ids) in enumerate(requests):
+        if not cont_ids:
             continue
-        pos_logits = logits[i, valid_start - 1 : end - 1].float()
-        targets = torch.tensor(
-            ids[valid_start:end], dtype=torch.long, device=logits.device
+        full = list(ctx_ids) + list(cont_ids)
+        if len(full) > effective_max:
+            full = full[len(full) - effective_max :]
+        split = max(len(full) - len(cont_ids), 1)
+        if split >= len(full):
+            continue
+        scorable_indices.append(idx)
+        rows.append(full)
+        splits.append(split)
+
+    if not scorable_indices:
+        return scores
+
+    if use_engine:
+        raw_scores = model.score(
+            [row[:s] for row, s in zip(rows, splits)],
+            [row[s:] for row, s in zip(rows, splits)],
         )
-        scores[i] = (
-            torch.nn.functional.log_softmax(pos_logits, dim=-1)
-            .gather(1, targets.unsqueeze(-1))
-            .sum()
-            .item()
-        )
+        for idx, score in zip(scorable_indices, raw_scores):
+            if score is not None:
+                scores[idx] = float(score)
+        return scores
+
+    logits, spans = packed_sequence_logits(
+        model,
+        rows,
+        device,
+        row_slices=[(s - 1, len(row) - 1) for row, s in zip(rows, splits)],
+    )
+    assert logits is not None
+    targets = torch.tensor(
+        [tok for row, s in zip(rows, splits) for tok in row[s:]],
+        dtype=torch.long,
+        device=logits.device,
+    )
+    token_lps = (
+        torch.nn.functional.log_softmax(logits.float(), dim=-1)
+        .gather(1, targets.unsqueeze(-1))
+        .squeeze(-1)
+        .cpu()
+        .tolist()
+    )
+    for idx, (start, end) in zip(scorable_indices, spans):
+        scores[idx] = math.fsum(token_lps[start:end])
     return scores
 
 

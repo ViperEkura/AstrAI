@@ -79,39 +79,25 @@ def _compute_batch(
 
     result[i][j] = log P(row[i][j+1] | row[i][0..j])
     """
-    flat_logits, spans = packed_sequence_logits(model, rows, device)
+    flat_logits, spans = packed_sequence_logits(
+        model,
+        rows,
+        device,
+        row_slices=[(0, max(0, len(row) - 1)) for row in rows],
+    )
     if flat_logits is None:
         return [[] for _ in rows]
 
-    pred_pos: List[int] = []
-    flat_targets: List[int] = []
-    row_counts: List[int] = []
-    for row, (start, end) in zip(rows, spans):
-        n_pred = max(0, end - start - 1)
-        row_counts.append(n_pred)
-        if n_pred > 0:
-            pred_pos.extend(range(start, end - 1))
-            flat_targets.extend(row[1:])
-
-    if not pred_pos:
-        return [[] for _ in rows]
-
-    pos_t = torch.tensor(pred_pos, dtype=torch.long, device=flat_logits.device)
+    flat_targets = [tok for row in rows if len(row) > 1 for tok in row[1:]]
     tgt_t = torch.tensor(flat_targets, dtype=torch.long, device=flat_logits.device)
     log_probs = (
-        F.log_softmax(flat_logits.index_select(0, pos_t).float(), dim=-1)
+        F.log_softmax(flat_logits.float(), dim=-1)
         .gather(1, tgt_t.unsqueeze(-1))
         .squeeze(-1)
         .cpu()
         .tolist()
     )
-
-    out: List[List[float]] = []
-    offset = 0
-    for count in row_counts:
-        out.append(log_probs[offset : offset + count])
-        offset += count
-    return out
+    return [log_probs[start:end] for start, end in spans]
 
 
 def _token_type(token_id: int, special_ids: FrozenSet, decode_fn) -> str:

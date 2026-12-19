@@ -19,7 +19,6 @@ from astrai.evaluation.report import (
 )
 from astrai.evaluation.runner import EvalCallbacks, run_generative_eval
 from astrai.evaluation.score import (
-    causal_sequence_logits,
     group_by_index,
     loglikelihood_batched,
     mean,
@@ -38,7 +37,6 @@ __all__ = [
     "Metric",
     "PreparedRequest",
     "build_eval_parser",
-    "causal_sequence_logits",
     "check_output",
     "collect_results",
     "format_chat_prompt",

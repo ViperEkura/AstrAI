@@ -8,7 +8,9 @@ from types import SimpleNamespace
 from typing import List
 
 import pytest
+import torch
 
+from astrai.config import ModelConfig
 from astrai.evaluation import (
     EvalCallbacks,
     EvaluationResult,
@@ -22,6 +24,7 @@ from astrai.evaluation import (
     load_result,
     loglikelihood_batched,
     mean,
+    packed_sequence_logits,
     pass_at_k,
     render_table,
     resolve_generation_config,
@@ -34,6 +37,8 @@ from astrai.evaluation import (
 from astrai.evaluation.generate import SAMPLING_PRESETS, generate_requests
 from astrai.evaluation.prepare import prepare_requests
 from astrai.evaluation.score import summarize_generation_stats
+from astrai.model import AutoRegressiveLM
+from tests.support.models import TINY_CONFIG
 
 
 def test_scores_and_pass_at_k():
@@ -686,3 +691,89 @@ def test_generate_requests_continuous_batching_lpt_and_canonical_order(tmp_path:
     reqs = prepare_requests(items[:2], _FakeTokenizer(), lambda x, _: x["q"], cfg)
     with pytest.raises(RuntimeError, match="incomplete"):
         generate_requests(_IncompleteEngine(), reqs, cfg)
+
+
+@pytest.mark.parametrize(
+    ("name", "overrides"),
+    [
+        ("gqa", {}),
+        (
+            "mla",
+            {
+                "attn_type": "mla",
+                "kv_lora_rank": 16,
+                "qk_nope_head_dim": 8,
+                "qk_rope_head_dim": 8,
+                "head_dim": 16,
+            },
+        ),
+        (
+            "gdn",
+            {
+                "attn_type": "gdn",
+                "gdn_num_key_heads": 2,
+                "gdn_num_value_heads": 2,
+                "gdn_key_head_dim": 8,
+                "gdn_value_head_dim": 8,
+                "gdn_conv_kernel_size": 4,
+            },
+        ),
+    ],
+)
+def test_packed_sequence_logits_ppl_and_ifd_match_single_seq(name, overrides):
+    torch.manual_seed(7)
+    model = AutoRegressiveLM(ModelConfig(**TINY_CONFIG, **overrides)).eval()
+    ppl_mod = _load_script("evaluate_ppl.py")
+    ifd_mod = _load_script("evaluate_ifd.py")
+
+    rows = [[1, 5, 9, 12, 3], [], [2, 7], [4, 8, 15, 19, 22, 25], [9]]
+    packed, spans = packed_sequence_logits(model, rows, "cpu")
+    assert packed is not None
+    assert spans[1] == (5, 5)
+    for r, (s, e) in zip(rows, spans):
+        if not r:
+            assert s == e
+            continue
+        with torch.inference_mode():
+            single = model(torch.tensor([r], dtype=torch.long))["logits"][0]
+        torch.testing.assert_close(packed[s:e], single, rtol=1e-5, atol=1e-5)
+
+    # Empty-only batch returns (None, [(0, 0)]) and empty logprob lists.
+    assert packed_sequence_logits(model, [[]], "cpu") == (None, [(0, 0)])
+    assert ppl_mod._compute_batch(model, [[], [9]], "cpu") == [[], []]
+
+    ppl_lps = ppl_mod._compute_batch(model, rows, "cpu")
+    for r, got_lps in zip(rows, ppl_lps):
+        if len(r) <= 1:
+            assert got_lps == []
+            continue
+        with torch.inference_mode():
+            single = model(torch.tensor([r], dtype=torch.long))["logits"][0]
+        expected = (
+            torch.nn.functional.log_softmax(single[:-1].float(), dim=-1)
+            .gather(1, torch.tensor(r[1:], dtype=torch.long).unsqueeze(-1))
+            .squeeze(-1)
+            .tolist()
+        )
+        assert got_lps == pytest.approx(expected, abs=1e-5)
+
+    pairs = [
+        ([1, 5, 9], [12, 3, 7]),
+        ([2, 7, 11, 14], [19]),
+        ([4, 8], [15, 22, 25, 31]),
+    ]
+    got_ifd = ifd_mod._score_batch(
+        pairs, model, "cpu", max_len=64, sentinel_ids=[2], per_token=True
+    )
+    for idx, (c, r) in enumerate(pairs):
+        with torch.inference_mode():
+            lc = model(torch.tensor([c + r], dtype=torch.long))["logits"][0]
+            lu = model(torch.tensor([[2] + r], dtype=torch.long))["logits"][0]
+        cond = torch.nn.functional.cross_entropy(
+            lc[len(c) - 1 : len(c) + len(r) - 1], torch.tensor(r), reduction="none"
+        )
+        uncond = torch.nn.functional.cross_entropy(
+            lu[: len(r)], torch.tensor(r), reduction="none"
+        )
+        assert got_ifd[idx]["L_cond"] == pytest.approx(cond.mean().item(), abs=2e-5)
+        assert got_ifd[idx]["L_uncond"] == pytest.approx(uncond.mean().item(), abs=2e-5)

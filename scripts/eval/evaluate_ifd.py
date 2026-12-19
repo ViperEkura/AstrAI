@@ -37,8 +37,8 @@ from astrai.data.preprocess.packing import plan_bfd
 from astrai.evaluation import (
     EvaluationResult,
     Metric,
-    causal_sequence_logits,
     check_output,
+    packed_sequence_logits,
     save_json,
     save_result,
 )
@@ -120,39 +120,17 @@ def _score_batch(
     bins = _pack_bins(pairs, max_len)
     result = [None] * len(pairs)
 
-    # ---- conditional pass (packed, per-document position IDs) ----
+    # ---- conditional pass (packed varlen via cu_seqlens) ----
     for bin_items in bins:
-        seq_ids = []
-        global_pos = []
-        doc_ids = []
-        doc_offsets = []
+        bin_rows = [list(c) + list(r) for _, c, r in bin_items]
+        logits_full, spans = packed_sequence_logits(model, bin_rows, device)
+        assert logits_full is not None
 
-        for di, (orig_idx, c, r) in enumerate(bin_items):
+        for (orig_idx, c, r), (start, end) in zip(bin_items, spans):
             ctx_len = len(c)
-            start = len(seq_ids)
-            item_len = len(c) + len(r)
-            seq_ids.extend(c)
-            seq_ids.extend(r)
-            end = len(seq_ids)
-            global_pos.extend(range(item_len))
-            doc_ids.extend([di] * item_len)
-            doc_offsets.append((start, end, orig_idx, ctx_len))
-
-        logits_full = causal_sequence_logits(
-            model,
-            [seq_ids],
-            device,
-            position_ids=[global_pos],
-            group_ids=[doc_ids],
-        )[0][0]
-
-        for start, end, orig_idx, ctx_len in doc_offsets:
-            rl = end - start - ctx_len
-            resp_start = start + ctx_len - 1
-            resp_logits = logits_full[resp_start : end - 1]
-            resp_targets = torch.tensor(
-                seq_ids[start + ctx_len : end], device=device, dtype=torch.long
-            )
+            rl = len(r)
+            resp_logits = logits_full[start + ctx_len - 1 : end - 1]
+            resp_targets = torch.tensor(r, device=device, dtype=torch.long)
             cond_losses = F.cross_entropy(
                 resp_logits, resp_targets, reduction="none"
             ).cpu()
@@ -162,7 +140,7 @@ def _score_batch(
                 "_ctx_len": ctx_len,
             }
 
-    # ---- unconditional pass (sentinel-prefixed, batched 2D) ----
+    # ---- unconditional pass (sentinel-prefixed, packed varlen via cu_seqlens) ----
     valid_items = [
         (
             i,
@@ -177,39 +155,41 @@ def _score_batch(
     if not valid_items:
         return result
 
-    valid_items.sort(key=lambda x: -x[1])
     prefix_len = len(sentinel_ids)
+    u_rows_all = [list(sentinel_ids) + list(r_ids) for _, _, _, _, r_ids in valid_items]
+    u_bins = plan_bfd([len(row) for row in u_rows_all], max_len)
 
-    u_rows = [list(sentinel_ids) + list(r_ids) for _, _, _, _, r_ids in valid_items]
-    u_targets = [
-        torch.tensor(list(sentinel_ids) + list(r_ids), dtype=torch.long, device=device)
-        for _, _, _, _, r_ids in valid_items
-    ]
-    logits_resp, _ = causal_sequence_logits(model, u_rows, device)
+    for u_bin in u_bins:
+        bin_u_rows = [u_rows_all[idx] for idx in u_bin]
+        logits_resp, spans = packed_sequence_logits(model, bin_u_rows, device)
+        assert logits_resp is not None
 
-    for ri, (orig_idx, rl, ctx_len, cond_losses, _) in enumerate(valid_items):
-        unp_logits = logits_resp[ri, prefix_len - 1 : prefix_len - 1 + rl]
-        unp_targets = u_targets[ri][prefix_len : prefix_len + rl]
-        uncond_losses = F.cross_entropy(unp_logits, unp_targets, reduction="none").cpu()
+        for idx, (start, end) in zip(u_bin, spans):
+            orig_idx, rl, ctx_len, cond_losses, r_ids = valid_items[idx]
+            unp_logits = logits_resp[start + prefix_len - 1 : end - 1]
+            unp_targets = torch.tensor(r_ids, dtype=torch.long, device=device)
+            uncond_losses = F.cross_entropy(
+                unp_logits, unp_targets, reduction="none"
+            ).cpu()
 
-        L_cond = cond_losses.mean().item()
-        L_uncond = uncond_losses.mean().item()
-        ifd = L_cond / L_uncond if L_uncond > 0 else None
+            L_cond = cond_losses.mean().item()
+            L_uncond = uncond_losses.mean().item()
+            ifd = L_cond / L_uncond if L_uncond > 0 else None
 
-        out = {
-            "L_cond": round(L_cond, 6),
-            "L_uncond": round(L_uncond, 6),
-            "ifd": round(ifd, 6) if ifd is not None else None,
-            "ctx_len": ctx_len,
-            "resp_len": rl,
-        }
-        if per_token:
-            per = [
-                (round(c.item() / u.item(), 6) if u.item() > 0 else None)
-                for c, u in zip(cond_losses, uncond_losses)
-            ]
-            out["ifd_per_token"] = per
-        result[orig_idx] = out
+            out = {
+                "L_cond": round(L_cond, 6),
+                "L_uncond": round(L_uncond, 6),
+                "ifd": round(ifd, 6) if ifd is not None else None,
+                "ctx_len": ctx_len,
+                "resp_len": rl,
+            }
+            if per_token:
+                per = [
+                    (round(c.item() / u.item(), 6) if u.item() > 0 else None)
+                    for c, u in zip(cond_losses, uncond_losses)
+                ]
+                out["ifd_per_token"] = per
+            result[orig_idx] = out
 
     return result
 

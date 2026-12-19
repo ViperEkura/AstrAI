@@ -6,7 +6,7 @@ import os
 import random
 import statistics
 from numbers import Integral
-from typing import Dict, FrozenSet, List, Optional, Tuple
+from typing import Dict, FrozenSet, List, Optional
 
 import torch
 import torch.nn.functional as F
@@ -15,8 +15,8 @@ import tqdm
 from astrai.evaluation import (
     EvaluationResult,
     Metric,
-    causal_sequence_logits,
     check_output,
+    packed_sequence_logits,
     save_json,
     save_result,
 )
@@ -64,9 +64,8 @@ def _encode_rows(
 ) -> List[List[int]]:
     """Tokenize *texts*, truncating each to *max_length* tokens.
 
-    Rows stay ragged: padding and the attention mask belong to the shared
-    scorer (``scripts.eval.model_utils.causal_sequence_logits``), which is the only
-    place that is allowed to build one.
+    Rows stay ragged and are packed into a single varlen sequence via
+    :func:`astrai.evaluation.packed_sequence_logits` (``cu_seqlens``).
     """
     return [tokenizer.encode(t)[:max_length] for t in texts]
 
@@ -75,25 +74,44 @@ def _compute_batch(
     model,
     rows: List[List[int]],
     device: str,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Forward pass and return (log_probs, valid_mask) of shape [B, S-1].
+) -> List[List[float]]:
+    """Packed varlen forward pass returning per-row target log-probabilities.
 
-    log_probs[i, j] = log P(token j+1 | tokens 0..j)
+    result[i][j] = log P(row[i][j+1] | row[i][0..j])
     """
-    logits, valid = causal_sequence_logits(model, rows, device)
-    batch, seq_len = valid.shape
+    flat_logits, spans = packed_sequence_logits(model, rows, device)
+    if flat_logits is None:
+        return [[] for _ in rows]
 
-    targets = torch.zeros(batch, seq_len - 1, dtype=torch.long, device=device)
-    for i, row in enumerate(rows):
-        if len(row) > 1:
-            targets[i, : len(row) - 1] = torch.tensor(
-                row[1:], dtype=torch.long, device=device
-            )
+    pred_pos: List[int] = []
+    flat_targets: List[int] = []
+    row_counts: List[int] = []
+    for row, (start, end) in zip(rows, spans):
+        n_pred = max(0, end - start - 1)
+        row_counts.append(n_pred)
+        if n_pred > 0:
+            pred_pos.extend(range(start, end - 1))
+            flat_targets.extend(row[1:])
 
-    log_probs = F.log_softmax(logits[:, :-1].float(), dim=-1)  # [B, S-1, V]
-    token_log_probs = log_probs.gather(2, targets.unsqueeze(-1)).squeeze(-1).cpu()
+    if not pred_pos:
+        return [[] for _ in rows]
 
-    return token_log_probs, valid[:, 1:].float().cpu()
+    pos_t = torch.tensor(pred_pos, dtype=torch.long, device=flat_logits.device)
+    tgt_t = torch.tensor(flat_targets, dtype=torch.long, device=flat_logits.device)
+    log_probs = (
+        F.log_softmax(flat_logits.index_select(0, pos_t).float(), dim=-1)
+        .gather(1, tgt_t.unsqueeze(-1))
+        .squeeze(-1)
+        .cpu()
+        .tolist()
+    )
+
+    out: List[List[float]] = []
+    offset = 0
+    for count in row_counts:
+        out.append(log_probs[offset : offset + count])
+        offset += count
+    return out
 
 
 def _token_type(token_id: int, special_ids: FrozenSet, decode_fn) -> str:
@@ -271,19 +289,17 @@ def process_file(
         batch_texts = texts[i : i + batch_size]
         padded_ids = _encode_rows(tokenizer, batch_texts, max_length)
 
-        token_log_probs, valid = _compute_batch(model, padded_ids, device)
+        batch_log_probs = _compute_batch(model, padded_ids, device)
 
-        for b in range(len(batch_texts)):
-            seq_len = int(valid[b].sum().item())
-            lps = token_log_probs[b, :seq_len].tolist()
+        for b, lps in enumerate(batch_log_probs):
             losses = [-lp for lp in lps]
             acc.add(losses)
 
             if token_level:
-                # log_probs correspond to positions 1..seq_len (predicted
-                # from position 0..seq_len-1), so token_ids must skip BOS
+                # log_probs correspond to positions 1..len(lps) (predicted
+                # from position 0..len(lps)-1), so token_ids must skip BOS
                 # at position 0 to stay aligned with log_probs.
-                ids = padded_ids[b][1 : seq_len + 1]
+                ids = padded_ids[b][1 : len(lps) + 1]
                 per_sample.append(
                     {
                         "text": batch_texts[b][:200],

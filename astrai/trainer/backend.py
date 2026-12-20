@@ -1,12 +1,13 @@
 """Rollout backends: where online-RL generation physically runs."""
 
 from contextlib import nullcontext
-from typing import Callable, List, Optional, Protocol, TypeVar
+from typing import Callable, List, Optional, Protocol, Sequence, TypeVar
 
 import torch
 from torch import nn
 
 from astrai.inference.core.loop import EngineLoop
+from astrai.inference.types import EngineConfig, GenerationResult, RequestSpec
 
 T = TypeVar("T")
 
@@ -29,7 +30,9 @@ class RolloutBackend(Protocol):
     @property
     def policy_version(self) -> int: ...
 
-    def generate(self, prompt_ids_list: List[List[int]], **kwargs): ...
+    def generate(
+        self, specs: Sequence[RequestSpec], *, return_logprobs: bool = False
+    ) -> List[GenerationResult]: ...
 
     def apply_weight_update(
         self, policy_version: Optional[int], update: Callable[[int], T]
@@ -52,13 +55,15 @@ class ColocatedBackend:
     def policy_version(self) -> int:
         return self.engine_loop.policy_version
 
-    def generate(self, prompt_ids_list: List[List[int]], **kwargs):
+    def generate(
+        self, specs: Sequence[RequestSpec], *, return_logprobs: bool = False
+    ) -> List[GenerationResult]:
         def generate_with_snapshot(_version):
             model = self.engine_loop.model
             was_training = model.training
             model.eval()
             try:
-                return self.engine_loop.run_batch(prompt_ids_list, **kwargs)
+                return self.engine_loop.run(specs, return_logprobs=return_logprobs)
             finally:
                 model.train(was_training)
 
@@ -79,7 +84,6 @@ class ReplicaBackend:
     def __init__(
         self,
         model: nn.Module,
-        tokenizer,
         device,
         max_batch_size: int = 16,
         max_seq_len: Optional[int] = None,
@@ -90,12 +94,13 @@ class ReplicaBackend:
         with _device_context(device):
             self.engine_loop = EngineLoop(
                 model=model,
-                tokenizer=tokenizer,
-                max_batch_size=max_batch_size,
-                max_seq_len=max_seq_len,
-                device=str(device) if isinstance(device, torch.device) else device,
-                enable_cuda_graph=enable_cuda_graph,
-                policy_version=policy_version,
+                config=EngineConfig(
+                    max_batch_size=max_batch_size,
+                    max_seq_len=max_seq_len,
+                    device=str(device) if isinstance(device, torch.device) else device,
+                    enable_cuda_graph=enable_cuda_graph,
+                    policy_version=policy_version,
+                ),
             )
         self.model = model
         self.device = torch.device(device) if isinstance(device, str) else device
@@ -104,9 +109,11 @@ class ReplicaBackend:
     def policy_version(self) -> int:
         return self.engine_loop.policy_version
 
-    def generate(self, prompt_ids_list: List[List[int]], **kwargs):
+    def generate(
+        self, specs: Sequence[RequestSpec], *, return_logprobs: bool = False
+    ) -> List[GenerationResult]:
         with _device_context(self.device):
-            return self.engine_loop.run_batch(prompt_ids_list, **kwargs)
+            return self.engine_loop.run(specs, return_logprobs=return_logprobs)
 
     def apply_weight_update(
         self, policy_version: Optional[int], update: Callable[[int], T]

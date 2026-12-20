@@ -64,11 +64,9 @@ class _RecordingBackend:
     def with_policy_snapshot(self, fn):
         return fn(self.policy_version)
 
-    def generate(self, prompt_ids_list: List[List[int]], **kwargs):
-        self.calls.append({"prompt_ids_list": prompt_ids_list, "kwargs": kwargs})
-        return [
-            GenerationResult([10, 11], [-0.1, -0.2], "stop") for _ in prompt_ids_list
-        ]
+    def generate(self, specs, *, return_logprobs: bool = False):
+        self.calls.append({"specs": list(specs), "return_logprobs": return_logprobs})
+        return [GenerationResult([10, 11], [-0.1, -0.2], "stop") for _ in specs]
 
 
 def test_rollout_generator_passes_closure_and_thinking_budget_caps():
@@ -81,23 +79,23 @@ def test_rollout_generator_passes_closure_and_thinking_budget_caps():
     gen.generate({"messages": [[{"role": "user", "content": "hi"}]]})
 
     assert len(backend.calls) == 1
-    caps_list = backend.calls[0]["kwargs"]["caps_list"]
-    assert len(caps_list) == 2
-    for req_caps in caps_list:
-        assert len(req_caps) == 1
-        cap = req_caps[0]
+    specs = backend.calls[0]["specs"]
+    assert len(specs) == 2
+    for spec in specs:
+        assert len(spec.sampling.caps) == 1
+        cap = spec.sampling.caps[0]
         assert isinstance(cap, BlockCap)
         assert cap.open_id == 101
         assert cap.close_id == 102
         assert cap.starts_open is True
         assert cap.max_tokens == 32
 
-    # When disabled, caps_list is not passed at all
+    # When disabled, caps is empty on every spec
     gen_plain = RolloutGenerator(
         backend, tok, SamplingParams(max_tokens=64, group_size=2)
     )
     gen_plain.generate({"messages": [[{"role": "user", "content": "hi"}]]})
-    assert "caps_list" not in backend.calls[1]["kwargs"]
+    assert all(not spec.sampling.caps for spec in backend.calls[1]["specs"])
 
 
 class _ScriptedGenerator:

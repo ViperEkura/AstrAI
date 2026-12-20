@@ -104,7 +104,6 @@ def run_rollout_worker(conn, spec: RolloutWorkerSpec):
         model.generation_config = load_generation_config(spec.param_path)
         backend = ReplicaBackend(
             model=model,
-            tokenizer=tokenizer,
             device=device,
             max_batch_size=spec.max_batch_size,
             max_seq_len=spec.max_seq_len,

@@ -11,7 +11,6 @@ import asyncio
 import gc
 import logging
 import time
-from functools import partial
 from pathlib import Path
 from typing import (
     Any,
@@ -28,6 +27,10 @@ from typing import (
 import torch
 import torch.nn as nn
 
+from astrai.config.inference_config import (
+    normalize_eos_token_ids,
+    resolve_generation_parameters,
+)
 from astrai.extension.runtime import OpSelection
 from astrai.inference.cache import BlockPool
 from astrai.inference.caps import (
@@ -48,10 +51,13 @@ from astrai.inference.engine.tracker import (
     StreamChunk,
 )
 from astrai.inference.types import (
+    EngineConfig,
     RequestError,
+    RequestSpec,
     SamplingParams,
     TokenDelta,
     map_finish_reason,
+    normalize_hf_generation_config,
 )
 from astrai.model import AutoModel
 from astrai.tokenize import AutoTokenizer
@@ -79,16 +85,25 @@ class InferenceEngine:
     ):
         self.model = model
         self.tokenizer = tokenizer
+        self._generation_config = normalize_hf_generation_config(
+            generation_config
+            if generation_config is not None
+            else getattr(model, "generation_config", None)
+        )
+        default_eos = normalize_eos_token_ids(
+            self._generation_config.get("eos_token_id")
+        )
         if core is None:
             core = EngineLoop(
                 model=self.model,
-                tokenizer=self.tokenizer,
-                max_batch_size=max_batch_size,
-                max_seq_len=max_seq_len,
+                config=EngineConfig(
+                    max_batch_size=max_batch_size,
+                    max_seq_len=max_seq_len,
+                    enable_cuda_graph=enable_cuda_graph,
+                    enable_overlap=enable_overlap,
+                ),
                 cache=cache,
-                enable_cuda_graph=enable_cuda_graph,
-                enable_overlap=enable_overlap,
-                generation_config=generation_config,
+                default_eos_ids=default_eos,
             )
         self._core = core
         self._tracker = RequestTracker()
@@ -135,10 +150,111 @@ class InferenceEngine:
         )
         return tuple(resolved) if resolved else None
 
+    def _build_specs(
+        self,
+        processed: List[ProcessedInput],
+        *,
+        sampling: Optional[SamplingParams] = None,
+        max_tokens: Optional[int] = None,
+        caps: Optional[Sequence[LogitCap]] = None,
+        ensure_token_closure: bool = False,
+        cap_budgets: Optional[Dict[str, int]] = None,
+        thinking_budget: Optional[int] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        top_k: Optional[int] = None,
+        frequency_penalty: float = 0.0,
+        rep_window: int = 64,
+        do_sample: Optional[bool] = None,
+        max_new_tokens: Optional[int] = None,
+        max_length: Optional[int] = None,
+        generation_config: Optional[Dict] = None,
+        **generation_kwargs,
+    ) -> List[RequestSpec]:
+        unknown = generation_kwargs.keys() - {
+            "eos_token_id",
+            "num_beams",
+            "num_return_sequences",
+            "repetition_penalty",
+            "min_length",
+            "min_new_tokens",
+            "stop_strings",
+        }
+        if unknown:
+            raise TypeError(f"Unexpected generation parameters: {sorted(unknown)}")
+        overrides = normalize_hf_generation_config(generation_config)
+        if sampling is not None:
+            overrides.setdefault("temperature", sampling.temperature)
+            overrides.setdefault("top_p", sampling.top_p)
+            overrides.setdefault("top_k", sampling.top_k)
+            if do_sample is None and "do_sample" not in overrides:
+                overrides["do_sample"] = sampling.temperature > 0
+            frequency_penalty = sampling.frequency_penalty
+            rep_window = sampling.rep_window
+        seed = sampling.seed if sampling is not None else None
+        base_caps: List[LogitCap] = list(
+            caps
+            if caps is not None
+            else (sampling.caps if sampling is not None else ())
+        )
+        for name, value in (
+            ("temperature", temperature),
+            ("top_p", top_p),
+            ("top_k", top_k),
+            ("do_sample", do_sample),
+            ("max_new_tokens", max_new_tokens),
+            ("max_length", max_length),
+        ):
+            if value is not None:
+                overrides[name] = value
+        if max_tokens is not None:
+            if max_new_tokens is not None:
+                raise ValueError("pass max_new_tokens or max_tokens, not both")
+            overrides["max_new_tokens"] = max(0, max_tokens)
+        overrides.update(generation_kwargs)
+        specs: List[RequestSpec] = []
+        for item in processed:
+            params = resolve_generation_parameters(
+                self._generation_config,
+                overrides,
+                len(item.prompt_ids),
+                self._max_seq_len,
+            )
+            item_caps = tuple(
+                [
+                    *base_caps,
+                    *resolve_closure_caps(
+                        self._tag_pairs,
+                        item.prompt_ids,
+                        im_start_id=self._im_start_id,
+                        ensure_token_closure=ensure_token_closure,
+                        thinking_budget=thinking_budget,
+                        cap_budgets=cap_budgets,
+                    ),
+                ]
+            )
+            specs.append(
+                RequestSpec(
+                    prompt_ids=tuple(item.prompt_ids),
+                    max_tokens=params["max_tokens"],
+                    sampling=SamplingParams(
+                        temperature=params["temperature"],
+                        top_p=params["top_p"],
+                        top_k=params["top_k"],
+                        frequency_penalty=frequency_penalty,
+                        rep_window=rep_window,
+                        seed=seed,
+                        caps=item_caps,
+                    ),
+                    request_id=item.request_id,
+                    eos_token_ids=frozenset(params["eos_token_ids"]),
+                )
+            )
+        return specs
+
     def _submit_processed(
         self,
         processed: List[ProcessedInput],
-        submit,
         *,
         sampling: Optional[SamplingParams] = None,
         max_tokens: Optional[int] = None,
@@ -149,26 +265,21 @@ class InferenceEngine:
         **generation_kwargs,
     ):
         """Register every consumer before admitting the prepared requests."""
-        resolved_caps = self._resolve_caps(
+        specs = self._build_specs(
             processed,
             sampling=sampling,
+            max_tokens=max_tokens,
             caps=caps,
             ensure_token_closure=ensure_token_closure,
             cap_budgets=cap_budgets,
             thinking_budget=thinking_budget,
+            **generation_kwargs,
         )
         request_ids = [item.request_id for item in processed]
         for request_id in request_ids:
             self._tracker.register(request_id, event_capacity=self._max_seq_len + 1)
         try:
-            return submit(
-                max_tokens=max_tokens,
-                sampling=sampling,
-                caps=resolved_caps,
-                **generation_kwargs,
-                request_ids=request_ids,
-                prompts_ids=[item.prompt_ids for item in processed],
-            )
+            return self._core.submit(specs)
         except BaseException:
             self._release_requests(request_ids)
             raise
@@ -178,7 +289,7 @@ class InferenceEngine:
         for request_id in request_ids:
             try:
                 if not self._tracker.is_finished(request_id):
-                    self._core.cancel_request(request_id)
+                    self._core.cancel(request_id)
             except Exception:
                 logger.exception("request cancellation failed for %s", request_id)
             finally:
@@ -204,21 +315,32 @@ class InferenceEngine:
 
         processed = self._input_processor.process_batch(prompts)
         request_ids = [item.request_id for item in processed]
-        submit = partial(
-            self._submit_processed,
-            processed,
-            self._core.add_requests,
-            sampling=sampling,
-            max_tokens=max_tokens,
-            **generation_kwargs,
-        )
+
+        def submit_sync():
+            admission = self._submit_processed(
+                processed,
+                sampling=sampling,
+                max_tokens=max_tokens,
+                **generation_kwargs,
+            )
+            try:
+                admission.result(timeout=_GENERATE_TIMEOUT_S)
+            except BaseException:
+                if admission.cancel() or (
+                    admission.done() and admission.exception() is not None
+                ):
+                    for rid in request_ids:
+                        self._tracker.unregister(rid)
+                else:
+                    self._release_requests(request_ids)
+                raise
 
         if not stream:
-            submit()
+            submit_sync()
             return self._collect_blocking(request_ids, is_batch)
 
         def gen():
-            submit()
+            submit_sync()
             try:
                 remaining = len(prompts)
                 finished = [False] * remaining
@@ -288,7 +410,6 @@ class InferenceEngine:
             processed = self._input_processor.process_batch(chunk)
             admission = self._submit_processed(
                 processed,
-                self._core.enqueue_requests,
                 sampling=sampling,
                 max_tokens=max_tokens,
                 **generation_kwargs,
@@ -354,7 +475,6 @@ class InferenceEngine:
             processed = self._input_processor.process(prompt)
             admission = self._submit_processed(
                 [processed],
-                self._core.enqueue_requests,
                 sampling=sampling,
                 max_tokens=max_tokens,
                 **generation_kwargs,
@@ -452,9 +572,12 @@ class InferenceEngine:
         results: List[Any] = []
         for start in range(0, len(prompts), chunk):
             results.extend(
-                self._core.score_ids(
-                    prompts[start : start + chunk],
-                    conts[start : start + chunk],
+                self._core.score(
+                    list(
+                        zip(
+                            prompts[start : start + chunk], conts[start : start + chunk]
+                        )
+                    ),
                     per_token=per_token,
                 )
             )

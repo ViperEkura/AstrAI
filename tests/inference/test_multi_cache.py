@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
@@ -15,8 +13,7 @@ from astrai.config.model_config import (
     ModelConfig,
 )
 from astrai.inference.core.loop import EngineLoop
-from astrai.inference.core.request import Request
-from astrai.inference.types import SamplingParams
+from astrai.inference.types import EngineConfig, RequestSpec, SamplingParams
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.model.kv_cache import cache_layout_from_config
 from tests.support.cache import make_pool_for_layout
@@ -112,36 +109,43 @@ def test_pure_mla_engine_matches_stateless_and_prefix_cache(kv_tokens):
 
     core = EngineLoop(
         model=model,
-        tokenizer=SimpleNamespace(eos_token_id=0),
-        max_batch_size=4,
-        max_seq_len=32,
-        device=torch.device("cpu"),
-        dtype=torch.float32,
-        page_size=4,
-        kv_tokens=kv_tokens,
-        enable_cuda_graph=False,
+        config=EngineConfig(
+            max_batch_size=4,
+            max_seq_len=32,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            page_size=4,
+            kv_tokens=kv_tokens,
+            enable_cuda_graph=False,
+        ),
     )
     try:
-        req_a = Request(
-            request_id="mla-a",
-            prompt_ids=prompt_a,
-            max_tokens=steps,
-            sampling=SamplingParams(temperature=0.0),
-        )
-        core.execute_requests([req_a])
+        res_a = core.run(
+            [
+                RequestSpec(
+                    prompt_a,
+                    max_tokens=steps,
+                    sampling=SamplingParams(temperature=0.0),
+                    request_id="mla-a",
+                )
+            ]
+        )[0]
         # Second request exercises radix prefix cache hit when kv_tokens is finite.
-        req_b = Request(
-            request_id="mla-b",
-            prompt_ids=prompt_b,
-            max_tokens=steps,
-            sampling=SamplingParams(temperature=0.0),
-        )
-        core.execute_requests([req_b])
+        res_b = core.run(
+            [
+                RequestSpec(
+                    prompt_b,
+                    max_tokens=steps,
+                    sampling=SamplingParams(temperature=0.0),
+                    request_id="mla-b",
+                )
+            ]
+        )[0]
     finally:
         core.stop()
 
-    assert req_a.output_ids == expected_a
-    assert req_b.output_ids == expected_b
+    assert res_a.token_ids == expected_a
+    assert res_b.token_ids == expected_b
 
 
 def test_three_way_hybrid_gqa_mla_gdn_matches_stateless_batched():
@@ -155,31 +159,33 @@ def test_three_way_hybrid_gqa_mla_gdn_matches_stateless_batched():
 
     core = EngineLoop(
         model=model,
-        tokenizer=SimpleNamespace(eos_token_id=0),
-        max_batch_size=4,
-        max_seq_len=32,
-        device=torch.device("cpu"),
-        dtype=torch.float32,
-        page_size=4,
-        kv_tokens=64,
-        enable_cuda_graph=False,
+        config=EngineConfig(
+            max_batch_size=4,
+            max_seq_len=32,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            page_size=4,
+            kv_tokens=64,
+            enable_cuda_graph=False,
+        ),
     )
     try:
         pool = core.scheduler._cache
         assert pool.latent is not None
         assert pool.recurrent is not None
         assert pool.prefix is None  # disabled by recurrent layer
-        reqs = [
-            Request(
-                request_id=f"hyb-{i}",
-                prompt_ids=p,
-                max_tokens=steps,
-                sampling=SamplingParams(temperature=0.0),
-            )
-            for i, p in enumerate(prompts)
-        ]
-        core.execute_requests(reqs)
+        results = core.run(
+            [
+                RequestSpec(
+                    p,
+                    max_tokens=steps,
+                    sampling=SamplingParams(temperature=0.0),
+                    request_id=f"hyb-{i}",
+                )
+                for i, p in enumerate(prompts)
+            ]
+        )
     finally:
         core.stop()
 
-    assert [r.output_ids for r in reqs] == expected
+    assert [r.token_ids for r in results] == expected

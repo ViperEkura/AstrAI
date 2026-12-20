@@ -8,26 +8,45 @@ import torch
 from astrai.extension import op_backend, snapshot_op_selection
 from astrai.inference import GenerationResult
 from astrai.inference.core.loop import EngineLoop
-from astrai.inference.types import OutputEventSink
+from astrai.inference.core.request import Request
+from astrai.inference.types import (
+    EngineConfig,
+    OutputEventSink,
+    RequestSpec,
+    SamplingParams,
+)
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from tests.support.models import make_rollout_config
 from tests.support.tokenizers import FakeTokenizer
 
 
-def make_real_scheduler(device, *, max_batch_size=8, **loop_kwargs):
-    """Build a scheduler backed by a tiny real model for run_batch tests."""
+def make_real_scheduler(device, *, max_batch_size=8, **config_kwargs):
+    """Build an EngineLoop backed by a tiny real model for lifecycle/run tests."""
     cfg = make_rollout_config(max_position_embeddings=64)
     model = AutoRegressiveLM(cfg).to(device=device, dtype=torch.bfloat16).eval()
     tokenizer = FakeTokenizer()
     model.generation_config = {"eos_token_id": tokenizer.eos_token_id}
-    scheduler = EngineLoop(
+    loop = EngineLoop(
         model=model,
-        tokenizer=tokenizer,
-        max_batch_size=max_batch_size,
-        max_seq_len=64,
-        **loop_kwargs,
+        config=EngineConfig(
+            max_batch_size=max_batch_size,
+            max_seq_len=64,
+            **config_kwargs,
+        ),
     )
-    return scheduler, tokenizer, model
+    return loop, tokenizer, model
+
+
+def _enqueue_direct(loop: EngineLoop, spec: RequestSpec) -> str:
+    with loop.lock:
+        req = Request.from_spec(
+            spec,
+            max_seq_len=loop.max_seq_len,
+            default_eos_ids=loop.scheduler.stop_ids,
+            truncate_prompt=True,
+            emit_events=True,
+        )
+        return loop.scheduler.enqueue([req], emit_events=True)[0]
 
 
 def _run_threads(*workers, timeout=10.0):
@@ -60,9 +79,12 @@ def test_concurrent_submission_cancellation_and_stats():
         ready.wait(timeout=5)
         for index in range(10):
             request_id = f"{worker}-{index}"
-            assert scheduler.add_request("prompt", request_id=request_id) == request_id
+            got = _enqueue_direct(
+                scheduler, RequestSpec((1, 2, 3), request_id=request_id)
+            )
+            assert got == request_id
             if index % 2 == 0:
-                assert scheduler.cancel_request(request_id)
+                assert scheduler.cancel(request_id)
 
     def observe():
         ready.wait(timeout=5)
@@ -112,11 +134,11 @@ def test_cancel_waiting_task_storm_returns_to_baseline(cpu_device):
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
     try:
         request_ids = [
-            scheduler.add_request(f"waiting-{index}", max_tokens=32)
+            _enqueue_direct(scheduler, RequestSpec((10 + index, 20), max_tokens=32))
             for index in range(32)
         ]
 
-        assert all(scheduler.cancel_request(request_id) for request_id in request_ids)
+        assert all(scheduler.cancel(request_id) for request_id in request_ids)
         stats = scheduler.get_stats()
         assert stats["running"] == 0
         assert stats["waiting_tasks"] == 0
@@ -130,7 +152,7 @@ def test_cancel_waiting_task_storm_returns_to_baseline(cpu_device):
 def test_cancel_active_task_releases_metrics_and_kv(cpu_device):
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
     try:
-        request_id = scheduler.add_request("active", max_tokens=32)
+        request_id = _enqueue_direct(scheduler, RequestSpec((1, 2, 3), max_tokens=32))
         scheduler.scheduler.admit_requests()
 
         before = scheduler.get_stats()
@@ -138,7 +160,7 @@ def test_cancel_active_task_releases_metrics_and_kv(cpu_device):
         assert before["in_flight_tasks"] == 1
         assert before["kv_cache_tasks"] == 1
 
-        assert scheduler.cancel_request(request_id)
+        assert scheduler.cancel(request_id)
         scheduler.start()
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -176,9 +198,11 @@ def test_cancel_during_kv_allocation_releases_metrics_and_kv(cpu_device):
             scheduler.scheduler.kv_manager, "alloc", side_effect=blocking_alloc
         ):
             scheduler.start()
-            request_id = scheduler.add_request("allocation-race", max_tokens=32)
+            request_id = scheduler.submit(
+                [RequestSpec((1, 2, 3), max_tokens=32)]
+            ).result(timeout=5)[0]
             assert allocation_started.wait(timeout=5)
-            assert scheduler.cancel_request(request_id)
+            assert scheduler.cancel(request_id)
             continue_allocation.set()
 
             deadline = time.monotonic() + 5
@@ -203,32 +227,33 @@ def test_cancel_during_kv_allocation_releases_metrics_and_kv(cpu_device):
         scheduler.stop()
 
 
-def test_run_batch_queues_beyond_active_capacity(cpu_device):
+def test_run_queues_beyond_active_capacity(cpu_device):
     scheduler, _, _ = make_real_scheduler(
         cpu_device, max_batch_size=2, enable_cuda_graph=False
     )
     prompts = [[10, 20 + index] for index in range(5)]
     seeds = [100 + index for index in range(5)]
-    try:
-        batch = scheduler.run_batch(
-            prompts, max_tokens=3, top_k=0, seeds=seeds, return_logprobs=True
+    specs = [
+        RequestSpec(
+            prompt,
+            max_tokens=3,
+            sampling=SamplingParams(top_k=0, seed=seed),
         )
-        single = [
-            scheduler.run_batch(
-                [prompt], max_tokens=3, top_k=0, seeds=[seed], return_logprobs=True
-            )[0]
-            for prompt, seed in zip(prompts, seeds)
-        ]
-        assert [tokens for tokens, _ in batch] == [tokens for tokens, _ in single]
-        for (_, actual), (_, expected) in zip(batch, single):
-            assert actual == pytest.approx(expected)
+        for prompt, seed in zip(prompts, seeds)
+    ]
+    try:
+        batch = scheduler.run(specs, return_logprobs=True)
+        single = [scheduler.run([spec], return_logprobs=True)[0] for spec in specs]
+        assert [r.token_ids for r in batch] == [r.token_ids for r in single]
+        for actual, expected in zip(batch, single):
+            assert actual.logprobs == pytest.approx(expected.logprobs)
         assert scheduler.get_stats()["kv_cache_tasks"] == 0
         assert scheduler.get_stats()["waiting"] == 0
     finally:
         scheduler.stop()
 
 
-def test_run_batch_execution_failure_releases_queued_kv(cpu_device):
+def test_run_execution_failure_releases_queued_kv(cpu_device):
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
     scheduler.scheduler.max_batch_size = 2
     try:
@@ -238,7 +263,12 @@ def test_run_batch_execution_failure_releases_queued_kv(cpu_device):
             side_effect=RuntimeError("injected execution failure"),
         ):
             with pytest.raises(RuntimeError, match="injected execution failure"):
-                scheduler.run_batch([[10, 20], [11, 21], [12, 22]], max_tokens=2)
+                scheduler.run(
+                    [
+                        RequestSpec(p, max_tokens=2)
+                        for p in ([10, 20], [11, 21], [12, 22])
+                    ]
+                )
         assert scheduler.get_stats()["waiting"] == 0
         assert scheduler.get_stats()["kv_cache_tasks"] == 0
         assert scheduler.scheduler.metrics._timings == {}
@@ -246,7 +276,7 @@ def test_run_batch_execution_failure_releases_queued_kv(cpu_device):
         scheduler.stop()
 
 
-def test_run_batch_tokens_match_full_sequence_forward(cpu_device):
+def test_run_tokens_match_full_sequence_forward(cpu_device):
     scheduler, _tok, model = make_real_scheduler(cpu_device)
     prompt = [10, 20, 30, 40]
     try:
@@ -266,84 +296,101 @@ def test_run_batch_tokens_match_full_sequence_forward(cpu_device):
             expected.append(token)
             sequence.append(token)
 
-        result = scheduler.run_batch(
-            prompt_ids_list=[prompt], max_tokens=2, temperature=0
+        result = scheduler.run(
+            [
+                RequestSpec(
+                    prompt, max_tokens=2, sampling=SamplingParams(temperature=0.0)
+                )
+            ]
         )
-        assert result == [expected]
+        assert [r.token_ids for r in result] == [expected]
     finally:
         scheduler.stop()
 
 
-def test_run_batch_return_logprobs_aligned(cpu_device):
-    """return_logprobs=True gives (token_ids, logprobs) tuples with equal len."""
+def test_run_return_logprobs_aligned(cpu_device):
+    """return_logprobs=True populates logprobs aligned with token_ids."""
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
     try:
-        prompts = [[10, 20, 30, 40]]
-        results = scheduler.run_batch(
-            prompts, max_tokens=5, temperature=1.0, return_logprobs=True
+        results = scheduler.run(
+            [
+                RequestSpec(
+                    [10, 20, 30, 40],
+                    max_tokens=5,
+                    sampling=SamplingParams(temperature=1.0),
+                )
+            ],
+            return_logprobs=True,
         )
         assert len(results) == 1
-        token_ids, logprobs = results[0]
-        assert len(token_ids) == len(logprobs)
-        assert all(lp <= 1e-5 for lp in logprobs)  # logprobs ≤ 0
+        assert len(results[0].token_ids) == len(results[0].logprobs)
+        assert all(lp <= 1e-5 for lp in results[0].logprobs)
     finally:
         scheduler.stop()
 
 
 def test_ragged_prefill_matches_sequential_greedy_tokens_and_logprobs(cpu_device):
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
-    prompts = [[10, 20, 30], [5, 6, 7, 8], [40, 41, 42, 43, 44]]
+    specs = [
+        RequestSpec(p, max_tokens=1, sampling=SamplingParams(temperature=0.0))
+        for p in ([10, 20, 30], [5, 6, 7, 8], [40, 41, 42, 43, 44])
+    ]
     try:
-        ragged = scheduler.run_batch(
-            prompts, max_tokens=1, temperature=0, return_logprobs=True
-        )
-        sequential = [
-            scheduler.run_batch(
-                [prompt], max_tokens=1, temperature=0, return_logprobs=True
-            )[0]
-            for prompt in prompts
-        ]
+        ragged = scheduler.run(specs, return_logprobs=True)
+        sequential = [scheduler.run([spec], return_logprobs=True)[0] for spec in specs]
 
-        assert [result[0] for result in ragged] == [result[0] for result in sequential]
+        assert [r.token_ids for r in ragged] == [r.token_ids for r in sequential]
         for ragged_result, sequential_result in zip(ragged, sequential):
-            assert ragged_result[1] == pytest.approx(sequential_result[1], abs=1e-6)
+            assert ragged_result.logprobs == pytest.approx(
+                sequential_result.logprobs, abs=1e-6
+            )
     finally:
         scheduler.stop()
 
 
-def test_run_batch_stop_id_terminates(cpu_device):
-    """A token matching stop_ids terminates generation for that prompt."""
+def test_run_stop_id_terminates(cpu_device):
+    """A token matching eos_token_ids terminates generation for that prompt."""
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
     try:
-        # Make every token a stop id: generation must end after exactly
-        # one token (the stop token itself) instead of running to max_tokens.
-        scheduler.scheduler.generation_config["eos_token_id"] = list(range(200))
-        prompts = [[10, 20, 30]]
-        results = scheduler.run_batch(prompts, max_tokens=32, temperature=1.0)
-        assert len(results[0]) == 1
+        results = scheduler.run(
+            [
+                RequestSpec(
+                    [10, 20, 30],
+                    max_tokens=32,
+                    sampling=SamplingParams(temperature=1.0),
+                    eos_token_ids=frozenset(range(200)),
+                )
+            ]
+        )
+        assert len(results[0].token_ids) == 1
+        assert results[0].finish_reason == "stop"
     finally:
         scheduler.stop()
 
 
-def test_run_batch_empty_prompts(cpu_device):
-    """Empty prompt list yields empty result list."""
+def test_run_empty_prompts(cpu_device):
+    """Empty spec list yields empty result list."""
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
     try:
-        assert scheduler.run_batch([], max_tokens=4) == []
+        assert scheduler.run([]) == []
     finally:
         scheduler.stop()
 
 
-def test_run_batch_details_distinguish_rejection_from_success(cpu_device):
+def test_run_details_distinguish_rejection_from_success(cpu_device):
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
     try:
         long_prompt = list(range(100))
-        results = scheduler.run_batch(
-            [long_prompt, [10, 20]],
-            max_tokens=2,
-            temperature=0,
+        results = scheduler.run(
+            [
+                RequestSpec(
+                    long_prompt, max_tokens=2, sampling=SamplingParams(temperature=0.0)
+                ),
+                RequestSpec(
+                    [10, 20], max_tokens=2, sampling=SamplingParams(temperature=0.0)
+                ),
+            ],
             return_logprobs=True,
-            return_details=True,
         )
 
         assert results[0] == GenerationResult(
@@ -359,42 +406,38 @@ def test_run_batch_details_distinguish_rejection_from_success(cpu_device):
         scheduler.stop()
 
 
-def test_run_batch_details_report_non_positive_max_tokens(cpu_device):
+def test_run_details_report_non_positive_max_tokens(cpu_device):
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
     try:
-        result = scheduler.run_batch([[10, 20]], max_tokens=0, return_details=True)[0]
+        result = scheduler.run([RequestSpec([10, 20], max_tokens=0)])[0]
         assert result.finish_reason == "rejected"
         assert result.error_reason == "max_tokens_non_positive"
     finally:
         scheduler.stop()
 
 
-def test_run_batch_details_report_allocation_failure(cpu_device):
+def test_run_details_report_allocation_failure(cpu_device):
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
     try:
         with patch.object(
             scheduler.scheduler.kv_manager, "alloc", return_value=[False]
         ):
-            result = scheduler.run_batch([[10, 20]], max_tokens=2, return_details=True)[
-                0
-            ]
+            result = scheduler.run([RequestSpec([10, 20], max_tokens=2)])[0]
         assert result.finish_reason == "rejected"
         assert result.error_reason == "kv_cache_allocation_failed"
     finally:
         scheduler.stop()
 
 
-def test_run_batch_details_report_extension_failure_and_cleanup(cpu_device):
+def test_run_details_report_extension_failure_and_cleanup(cpu_device):
     scheduler, _tok, _model = make_real_scheduler(cpu_device)
     try:
         with patch.object(
             scheduler,
-            "execute_synchronously",
+            "_step_sync",
             side_effect=lambda requests, **_kwargs: ([], list(requests)),
         ):
-            result = scheduler.run_batch([[10, 20]], max_tokens=2, return_details=True)[
-                0
-            ]
+            result = scheduler.run([RequestSpec([10, 20], max_tokens=2)])[0]
 
         assert result.finish_reason == "rejected"
         assert result.error_reason == "kv_cache_extension_failed"
@@ -405,8 +448,7 @@ def test_run_batch_details_report_extension_failure_and_cleanup(cpu_device):
 
 
 def test_admission_rejects_requests_that_can_never_fit(cpu_device):
-    """The livelock guard: a prompt larger than the whole paged pool is
-    terminated (FINISH_REJECTED) instead of retrying alloc forever."""
+    """Oversized prompts are rejected instead of retrying allocation forever."""
     scheduler, _, _ = make_real_scheduler(
         cpu_device, max_batch_size=2, enable_cuda_graph=False, page_size=2, kv_tokens=16
     )
@@ -419,8 +461,9 @@ def test_admission_rejects_requests_that_can_never_fit(cpu_device):
     scheduler.set_event_sink(_Capture())
     try:
         scheduler.start()
-        # 60-token prompt can never fit a 16-slot pool.
-        rid = scheduler.add_request(prompt="x" * 60, max_tokens=4)
+        rid = scheduler.submit([RequestSpec(tuple(range(1, 61)), max_tokens=4)]).result(
+            timeout=5
+        )[0]
         deadline = time.time() + 10
         while time.time() < deadline:
             if any(
@@ -432,7 +475,6 @@ def test_admission_rejects_requests_that_can_never_fit(cpu_device):
             time.sleep(0.05)
         else:
             pytest.fail("oversized request was never rejected")
-        # And the queue drained: no spinning leftovers.
         deadline = time.time() + 5
         while time.time() < deadline and scheduler.scheduler.waiting:
             time.sleep(0.05)
@@ -441,7 +483,7 @@ def test_admission_rejects_requests_that_can_never_fit(cpu_device):
         scheduler.stop()
 
 
-def test_enqueue_during_a_tick_preserves_batch_validation_and_cancellation():
+def test_submit_during_a_tick_preserves_batch_validation_and_cancellation():
     core, _, _ = make_real_scheduler("cpu")
     entered, resume = threading.Event(), threading.Event()
     tick = core.tick
@@ -455,13 +497,14 @@ def test_enqueue_during_a_tick_preserves_batch_validation_and_cancellation():
     core.start()
     try:
         assert entered.wait(5)
-        good = core.enqueue_requests(
-            prompts_ids=[[1]], request_ids=["good"], max_tokens=1
+        good = core.submit([RequestSpec((1,), request_id="good", max_tokens=1)])
+        duplicate = core.submit(
+            [
+                RequestSpec((2,), request_id="other"),
+                RequestSpec((3,), request_id="good"),
+            ]
         )
-        duplicate = core.enqueue_requests(
-            prompts_ids=[[2], [3]], request_ids=["other", "good"]
-        )
-        cancelled = core.enqueue_requests(prompts_ids=[[4]], request_ids=["unused"])
+        cancelled = core.submit([RequestSpec((4,), request_id="unused")])
         assert cancelled.cancel()
         assert not good.done()
         resume.set()
@@ -490,20 +533,20 @@ def test_queued_admission_settles_when_the_loop_exits(crash):
     core.start()
     try:
         assert entered.wait(5)
-        reply = core.enqueue_requests(prompts_ids=[[1]], request_ids=["pending"])
+        reply = core.submit([RequestSpec((1,), request_id="pending")])
         if not crash:
             assert not core.stop(timeout=0)
         resume.set()
         with pytest.raises(RuntimeError, match="failed tick" if crash else "stopped"):
             reply.result(timeout=5)
         with pytest.raises(RuntimeError, match="stopping or stopped"):
-            core.enqueue_requests(prompts_ids=[[2]], request_ids=["late"])
+            core.submit([RequestSpec((2,), request_id="late")])
     finally:
         resume.set()
         core.stop()
 
 
-def test_cancel_request_drains_on_next_tick_without_lock_starvation():
+def test_cancel_drains_on_next_tick_without_lock_starvation():
     core, _, _ = make_real_scheduler("cpu")
     in_tick = threading.Event()
     resume = threading.Event()
@@ -521,16 +564,13 @@ def test_cancel_request_drains_on_next_tick_without_lock_starvation():
     core.tick = gated_tick
     core.start()
     try:
-        admit = core.enqueue_requests(
-            prompts_ids=[[1, 2]], request_ids=["req-1"], max_tokens=64
-        )
+        admit = core.submit([RequestSpec((1, 2), request_id="req-1", max_tokens=64)])
         assert admit.result(timeout=5) == ["req-1"]
         assert in_tick.wait(5)
 
-        # Non-blocking cancellation queues without waiting on the tick lock
-        assert core.cancel_request("req-1") is True
-        assert core.cancel_request("req-1") is False
-        assert core.cancel_request("nonexistent") is False
+        assert core.cancel("req-1") is True
+        assert core.cancel("req-1") is False
+        assert core.cancel("nonexistent") is False
         resume.set()
 
         deadline = time.perf_counter() + 5.0

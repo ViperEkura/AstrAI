@@ -2,26 +2,17 @@
 
 import logging
 import threading
-import time
-import uuid
 from collections import deque
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from astrai.config.inference_config import (
     DEFAULT_INFERENCE_CONFIG,
     normalize_eos_token_ids,
-    resolve_generation_parameters,
 )
 from astrai.inference.cache import BlockPool
-from astrai.inference.caps import LogitCap
 from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.metrics import MetricsCollector
-from astrai.inference.core.request import (
-    Request,
-    RequestStatus,
-    encode_one,
-    validate_prompt_ids,
-)
+from astrai.inference.core.request import Request, RequestStatus
 from astrai.inference.interface import (
     ExecutionRequest,
     ModelRunnerOutput,
@@ -37,7 +28,6 @@ from astrai.inference.types import (
     OutputEventSink,
     RequestError,
     RequestFinished,
-    SamplingParams,
     TokenDelta,
 )
 
@@ -50,19 +40,17 @@ class Scheduler:
 
     def __init__(
         self,
-        tokenizer,
         max_batch_size: int,
         max_seq_len: int,
         cache: BlockPool,
         token_budget: Optional[int] = None,
         policy_version: int = 0,
-        generation_config: Optional[Dict] = None,
+        default_eos_ids: Sequence[int] = (),
     ):
         self.max_seq_len = max_seq_len
         self._cache = cache
         self._metrics = MetricsCollector()
         self._kv_manager = CacheManager(cache)
-        self.tokenizer = tokenizer
         self.max_batch_size = max_batch_size
         self.waiting = deque()
         self.running: List[Request] = []
@@ -70,12 +58,7 @@ class Scheduler:
         self._total_requests = 0
         self._total_tokens = 0
         self._cancelled_total = 0
-        self.generation_config = (
-            generation_config.to_dict()
-            if hasattr(generation_config, "to_dict")
-            else dict(generation_config or {})
-        )
-        self.refresh_stop_ids()
+        self._stop_ids = frozenset(normalize_eos_token_ids(list(default_eos_ids)))
         effective_budget = token_budget or _config.max_num_batched_tokens or None
         if effective_budget is not None and effective_budget <= 0:
             raise ValueError("token_budget must be positive or None")
@@ -91,6 +74,9 @@ class Scheduler:
     @property
     def stop_ids(self):
         return self._stop_ids
+
+    def set_stop_ids(self, eos_ids: Sequence[int]) -> None:
+        self._stop_ids = frozenset(normalize_eos_token_ids(list(eos_ids)))
 
     @property
     def kv_manager(self):
@@ -121,11 +107,6 @@ class Scheduler:
     def set_policy_version(self, policy_version):
         self._policy_version = policy_version
 
-    def refresh_stop_ids(self):
-        self._stop_ids = frozenset(
-            normalize_eos_token_ids(self.generation_config.get("eos_token_id"))
-        )
-
     def set_event_sink(self, sink):
         self._event_sink = sink
 
@@ -146,172 +127,15 @@ class Scheduler:
         self._states[request.request_id] = request
         request.input_tokens = len(request.prompt_ids)
 
-    def add_request(
-        self,
-        prompt: str,
-        max_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
-        top_p: Optional[float] = None,
-        top_k: Optional[int] = None,
-        frequency_penalty: float = 0.0,
-        rep_window: int = 64,
-        request_id: Optional[str] = None,
-        prompt_ids: Optional[List[int]] = None,
-        **kwargs,
-    ) -> str:
-        request_id = request_id or f"req_{int(time.time())}_{uuid.uuid4().hex[:8]}"
-        if prompt_ids is None:
-            prompt_ids = encode_one(self.tokenizer, prompt)
-        if not prompt_ids:
-            raise ValueError("prompt encoded to zero tokens; refusing to schedule")
-        return self.add_requests(
-            [prompt],
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            frequency_penalty=frequency_penalty,
-            rep_window=rep_window,
-            request_ids=[request_id],
-            prompts_ids=[prompt_ids],
-            **kwargs,
-        )[0]
-
-    def add_requests(
-        self,
-        prompts: Optional[List[str]] = None,
-        max_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
-        top_p: Optional[float] = None,
-        top_k: Optional[int] = None,
-        frequency_penalty: float = 0.0,
-        rep_window: int = 64,
-        request_ids: Optional[List[str]] = None,
-        prompts_ids: Optional[List[List[int]]] = None,
-        *,
-        sampling: Optional[SamplingParams] = None,
-        caps: Optional[Sequence[LogitCap]] = None,
-        generation_config: Optional[Dict] = None,
-        max_new_tokens: Optional[int] = None,
-        max_length: Optional[int] = None,
-        do_sample: Optional[bool] = None,
-        **generation_kwargs,
+    def enqueue(
+        self, requests: Sequence[Request], *, emit_events: bool = True
     ) -> List[str]:
-        """Encode and validate a batch before registering any request.
-
-        Explicit keyword arguments override generation_config, which overrides
-        model defaults. eos_token_id=None or [] disables EOS stopping.
-        """
-        unknown = generation_kwargs.keys() - {
-            "eos_token_id",
-            "num_beams",
-            "num_return_sequences",
-            "repetition_penalty",
-            "min_length",
-            "min_new_tokens",
-            "stop_strings",
-        }
-        if unknown:
-            raise TypeError(f"Unexpected generation parameters: {sorted(unknown)}")
-        if prompts is not None and not prompts:
-            return []
-        if prompts_ids is None:
-            if prompts is None:
-                raise TypeError("prompts or prompts_ids is required")
-            encoded = self.tokenizer.encode(list(prompts))
-            if not isinstance(encoded, list) or len(encoded) != len(prompts):
-                raise ValueError("batch tokenizer returned unexpected shape")
-        else:
-            if prompts is not None and len(prompts_ids) != len(prompts):
-                raise ValueError("prompts_ids must match prompts in length")
-            encoded = prompts_ids
-        if request_ids is not None and len(request_ids) != len(encoded):
-            raise ValueError("request_ids must match prompts in length")
-        if not encoded:
-            return []
-
-        overrides = (
-            generation_config.to_dict()
-            if hasattr(generation_config, "to_dict")
-            else dict(generation_config or {})
-        )
-        if sampling is not None:
-            overrides.setdefault("temperature", sampling.temperature)
-            overrides.setdefault("top_p", sampling.top_p)
-            overrides.setdefault("top_k", sampling.top_k)
-            frequency_penalty = sampling.frequency_penalty
-            rep_window = sampling.rep_window
-        seed = sampling.seed if sampling is not None else None
-        resolved_caps: Tuple[LogitCap, ...] = ()
-        if caps is not None:
-            resolved_caps = tuple(caps)
-        elif sampling is not None and sampling.caps:
-            resolved_caps = tuple(sampling.caps)
-        for name, value in (
-            ("temperature", temperature),
-            ("top_p", top_p),
-            ("top_k", top_k),
-            ("do_sample", do_sample),
-            ("max_new_tokens", max_new_tokens),
-            ("max_length", max_length),
-        ):
-            if value is not None:
-                overrides[name] = value
-        if max_tokens is not None:
-            if max_new_tokens is not None:
-                raise ValueError("pass max_new_tokens or max_tokens, not both")
-            overrides["max_new_tokens"] = max(0, max_tokens)
-        overrides.update(generation_kwargs)
-        defaults = self.generation_config
-        request_ids_out: List[str] = []
-        requests: List[Request] = []
-        stamp = time.time()
-        for i, raw_ids in enumerate(encoded):
-            prompt_ids, _, error = validate_prompt_ids(
-                raw_ids, self.max_seq_len, truncate=True
-            )
-            if error is not None or prompt_ids is None:
-                raise ValueError(
-                    f"prompt {i} encoded to zero tokens; refusing to schedule"
-                )
-            request_id = (
-                request_ids[i]
-                if request_ids is not None
-                else f"req_{int(stamp)}_{uuid.uuid4().hex[:8]}"
-            )
-            params = resolve_generation_parameters(
-                defaults, overrides, len(prompt_ids), self.max_seq_len
-            )
-            request = Request(
-                request_id=request_id,
-                prompt_ids=prompt_ids,
-                max_tokens=params["max_tokens"],
-                sampling=SamplingParams(
-                    temperature=params["temperature"],
-                    top_p=params["top_p"],
-                    top_k=params["top_k"],
-                    frequency_penalty=frequency_penalty,
-                    rep_window=rep_window,
-                    seed=seed,
-                    caps=tuple(
-                        cap.with_eos(tuple(sorted(params["eos_token_ids"])))
-                        for cap in resolved_caps
-                    ),
-                ),
-                eos_token_ids=params["eos_token_ids"],
-            )
-            requests.append(request)
-            request_ids_out.append(request_id)
-
-        self.enqueue_tokenized_requests(requests, emit_events=True)
-        return request_ids_out
-
-    def enqueue_tokenized_requests(self, requests: List[Request], *, emit_events=False):
-        """Register a whole batch atomically, including synchronous rollout work."""
-        ids = [request.request_id for request in requests]
+        """Register a tokenized batch atomically and wake the scheduling loop."""
+        batch = list(requests)
+        ids = [request.request_id for request in batch]
         if len(set(ids)) != len(ids) or any(rid in self._states for rid in ids):
             raise ValueError("duplicate live request id in batch")
-        for request in requests:
+        for request in batch:
             request.emit_events = emit_events
             self.remember(request)
             self.waiting.append(request)
@@ -320,8 +144,9 @@ class Scheduler:
             if request.max_tokens is not None and request.max_tokens <= 0:
                 self.finish(request, FINISH_LENGTH)
         self.release_finished()
-        if requests:
+        if batch:
             self.wake()
+        return ids
 
     def reject_waiting_for_capacity(self) -> None:
         """End a synchronous batch when no active request can free capacity."""
@@ -331,7 +156,7 @@ class Scheduler:
             )
         self.release_finished()
 
-    def cancel_request(self, request_id: str) -> bool:
+    def cancel(self, request_id: str) -> bool:
         request = self._states.get(request_id)
         if request is None or request.terminal_emitted:
             return False
@@ -590,7 +415,7 @@ class Scheduler:
         for request in self._states.values():
             request.num_computed_tokens = request.num_materialized_tokens
 
-    def reserve_tokenized_request(self, request, register_metrics=False):
+    def reserve(self, request, register_metrics=False):
         if request.request_id in self._states:
             raise ValueError(f"duplicate live request id: {request.request_id}")
         if not self._kv_manager.alloc([request])[0]:
@@ -601,13 +426,13 @@ class Scheduler:
             self._metrics.register(request.request_id)
         return True
 
-    def release_tokenized_request(self, request):
+    def release(self, request):
         self._kv_manager.free([request])
         self._states.pop(request.request_id, None)
 
     def _plan_step(
         self, requests: List[Request]
-    ) -> tuple[List[ExecutionRequest], List[Request]]:
+    ) -> Tuple[List[ExecutionRequest], List[Request]]:
         """Share the step budget across prefill windows and reserve decode KV."""
         entries: List[ExecutionRequest] = []
         groups: Dict[int, List[Request]] = {}

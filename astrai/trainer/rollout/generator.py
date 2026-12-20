@@ -9,7 +9,7 @@ from astrai.inference.caps import (
     lookup_added_token_id,
     resolve_closure_caps,
 )
-from astrai.inference.types import GenerationResult
+from astrai.inference.types import GenerationResult, RequestSpec
 from astrai.trainer.backend import RolloutBackend
 from astrai.trainer.rollout.types import _PAD, RawRollout, SamplingParams, T
 
@@ -69,31 +69,34 @@ class RolloutGenerator:
         )
         B, G = len(prompt_texts), params.group_size
         expanded_ids = [list(ids) for ids in flat_prompt_ids for _ in range(G)]
-
-        extra_kw: Dict = {}
-        if seeds is not None:
-            extra_kw["seeds"] = seeds
-        if params.ensure_token_closure or params.thinking_budget is not None:
-            extra_kw["caps_list"] = [
-                resolve_closure_caps(
-                    self._tag_pairs,
-                    ids,
-                    im_start_id=self._im_start_id,
-                    ensure_token_closure=params.ensure_token_closure,
-                    thinking_budget=params.thinking_budget,
+        if seeds is not None and len(seeds) != len(expanded_ids):
+            raise ValueError("seeds must contain one entry per generated sample")
+        base_sampling = params.to_inference_params()
+        use_caps = params.ensure_token_closure or params.thinking_budget is not None
+        specs: List[RequestSpec] = []
+        for idx, ids in enumerate(expanded_ids):
+            req_sampling = base_sampling
+            if seeds is not None:
+                req_sampling = req_sampling.with_overrides(seed=seeds[idx])
+            if use_caps:
+                req_sampling = req_sampling.with_overrides(
+                    caps=resolve_closure_caps(
+                        self._tag_pairs,
+                        ids,
+                        im_start_id=self._im_start_id,
+                        ensure_token_closure=params.ensure_token_closure,
+                        thinking_budget=params.thinking_budget,
+                    )
                 )
-                for ids in flat_prompt_ids
-                for _ in range(G)
-            ]
+            specs.append(
+                RequestSpec(
+                    prompt_ids=tuple(ids),
+                    max_tokens=params.max_tokens,
+                    sampling=req_sampling,
+                )
+            )
 
-        results = self.backend.generate(
-            expanded_ids,
-            max_tokens=params.max_tokens,
-            sampling=params.to_inference_params(),
-            return_logprobs=True,
-            return_details=True,
-            **extra_kw,
-        )
+        results = self.backend.generate(specs, return_logprobs=True)
         if len(results) != B * G:
             raise RuntimeError(
                 f"Rollout scheduler returned {len(results)} results, expected {B * G}"

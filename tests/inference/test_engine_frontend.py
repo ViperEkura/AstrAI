@@ -10,6 +10,7 @@ from astrai.inference.core.loop import EngineLoop
 from astrai.inference.engine.engine import InferenceEngine
 from astrai.inference.types import (
     FINISH_CANCELLED,
+    EngineConfig,
     RequestError,
     RequestFinished,
     TokenDelta,
@@ -28,7 +29,7 @@ def event_engine(monkeypatch):
         core_cls.return_value.max_seq_len = 32
         engine = InferenceEngine(MagicMock(), FakeTokenizer(), max_seq_len=32)
     engine._core = MagicMock()
-    engine._core.cancel_request.side_effect = lambda rid: (
+    engine._core.cancel.side_effect = lambda rid: (
         engine._tracker([RequestFinished(rid, FINISH_CANCELLED)]) or True
     )
     _emit_on_submission(engine)
@@ -45,24 +46,16 @@ def _emit_on_submission(engine, text="", reason=None, error=False):
             events.append(RequestFinished(rid, reason, len(prompt_ids), len(text)))
         engine._tracker(events)
 
-    def add_request(**kwargs):
-        rid = kwargs["request_id"]
-        emit(rid, kwargs["prompt_ids"])
-        return rid
-
-    def add_requests(**kwargs):
-        for rid, ids in zip(kwargs["request_ids"], kwargs["prompts_ids"]):
-            emit(rid, ids)
-        return kwargs["request_ids"]
-
-    def enqueue_requests(**kwargs):
+    def submit(specs):
         reply = Future()
-        reply.set_result(engine._core.add_requests(**kwargs))
+        ids = []
+        for spec in specs:
+            emit(spec.request_id, spec.prompt_ids)
+            ids.append(spec.request_id)
+        reply.set_result(ids)
         return reply
 
-    engine._core.enqueue_requests.side_effect = enqueue_requests
-    engine._core.add_request.side_effect = add_request
-    engine._core.add_requests.side_effect = add_requests
+    engine._core.submit.side_effect = submit
 
 
 def _collect_async(stream):
@@ -95,7 +88,7 @@ def test_generate_events_text_stop_aborts_before_yielding_final(
         async for chunk in stream:
             chunks.append(chunk)
             if chunk.is_final:
-                engine._core.cancel_request.assert_called_once()
+                engine._core.cancel.assert_called_once()
                 assert not engine._tracker._requests
                 break
         await stream.aclose()
@@ -113,7 +106,7 @@ def test_generate_events_text_stop_aborts_before_yielding_final(
         ("ab" + stop).encode()
     )
     assert sum(chunk.is_final for chunk in chunks) == 1
-    engine._core.cancel_request.assert_called_once()
+    engine._core.cancel.assert_called_once()
 
 
 @pytest.mark.parametrize("reason", [FINISH_STOP_TOKEN, FINISH_LENGTH, FINISH_CANCELLED])
@@ -131,7 +124,7 @@ def test_generate_events_core_terminal_flushes_tail_without_abort(event_engine, 
     )
     assert not final.stopped
     assert sum(chunk.is_final for chunk in chunks) == 1
-    event_engine._core.cancel_request.assert_not_called()
+    event_engine._core.cancel.assert_not_called()
 
 
 def test_generate_events_stop_after_core_terminal_needs_no_abort(event_engine):
@@ -140,7 +133,7 @@ def test_generate_events_stop_after_core_terminal_needs_no_abort(event_engine):
     assert chunks[-1].stopped
     assert "".join(chunk.text for chunk in chunks) == "ab"
     assert chunks[-1].prompt_tokens == 2
-    event_engine._core.cancel_request.assert_not_called()
+    event_engine._core.cancel.assert_not_called()
 
 
 @pytest.mark.parametrize("method", ["generate_events"])
@@ -165,7 +158,7 @@ def test_async_consumer_exit_cancels_and_releases(event_engine, method, exit_kin
         await stream.aclose()
 
     asyncio.run(asyncio.wait_for(consume(), timeout=2))
-    event_engine._core.cancel_request.assert_called_once()
+    event_engine._core.cancel.assert_called_once()
 
 
 @pytest.mark.parametrize("method", ["generate_events"])
@@ -178,7 +171,7 @@ def test_async_close_after_core_terminal_is_not_cancelled(event_engine, method):
         await stream.aclose()
 
     asyncio.run(asyncio.wait_for(consume(), timeout=2))
-    event_engine._core.cancel_request.assert_not_called()
+    event_engine._core.cancel.assert_not_called()
 
 
 @pytest.mark.parametrize("method", ["generate_events"])
@@ -187,7 +180,7 @@ def test_unstarted_async_stream_does_not_submit_or_leak(event_engine, method):
     asyncio.run(stream.aclose())
     event_engine._core.add_request.assert_not_called()
     event_engine._core.add_requests.assert_not_called()
-    event_engine._core.cancel_request.assert_not_called()
+    event_engine._core.cancel.assert_not_called()
 
 
 @pytest.mark.parametrize("method", ["generate_events"])
@@ -202,23 +195,23 @@ def test_async_submission_preserves_scalar_only_tokenizer(
     monkeypatch.setattr(event_engine.tokenizer, "encode", encode)
     _emit_on_submission(event_engine, reason=FINISH_LENGTH)
 
-    _collect_async(getattr(event_engine, method)("hi", temperature=0.7, top_k=3))
+    _collect_async(
+        getattr(event_engine, method)("hi", temperature=0.7, top_k=3, do_sample=True)
+    )
 
     encode.assert_called_once_with("hi", add_special_tokens=True)
-    event_engine._core.add_request.assert_not_called()
-    event_engine._core.add_requests.assert_called_once()
-    submitted = event_engine._core.add_requests.call_args.kwargs
-    assert "prompts" not in submitted
-    assert submitted["prompts_ids"] == [[10, 11]]
-    assert len(submitted["request_ids"]) == 1
-    assert submitted["temperature"] == 0.7 and submitted["top_k"] == 3
+    event_engine._core.submit.assert_called_once()
+    specs = event_engine._core.submit.call_args.args[0]
+    assert len(specs) == 1
+    assert specs[0].prompt_ids == (10, 11)
+    assert specs[0].sampling.temperature == 0.7 and specs[0].sampling.top_k == 3
 
 
 def test_unstarted_sync_stream_does_not_submit_or_leak(event_engine):
     stream = event_engine.generate("hi", stream=True)
     stream.close()
     event_engine._core.add_requests.assert_not_called()
-    event_engine._core.cancel_request.assert_not_called()
+    event_engine._core.cancel.assert_not_called()
 
 
 @pytest.mark.parametrize("core_finished", [False, True])
@@ -227,7 +220,7 @@ def test_sync_stream_close_cancels_only_unfinished_core(event_engine, core_finis
     stream = event_engine.generate("hi", stream=True)
     assert next(stream) == "a"
     stream.close()
-    assert event_engine._core.cancel_request.call_count == int(not core_finished)
+    assert event_engine._core.cancel.call_count == int(not core_finished)
 
 
 @pytest.mark.parametrize("method", ["generate", "stream", "generate_events"])
@@ -261,7 +254,7 @@ def test_request_error_terminates_every_frontend_path(
             assert chunks[-1].completion_tokens == 2
         else:
             assert "".join(chunks) == "ab"
-    event_engine._core.cancel_request.assert_not_called()
+    event_engine._core.cancel.assert_not_called()
 
 
 @pytest.mark.parametrize("max_tokens", [0, -1, None])
@@ -298,7 +291,7 @@ def test_zero_token_terminal_does_not_wait_for_token_delta(
             assert chunks[0].completion_tokens == 0
         else:
             assert chunks == []
-    event_engine._core.cancel_request.assert_not_called()
+    event_engine._core.cancel.assert_not_called()
 
 
 def test_non_streaming_still_bulk_decodes_once_without_helper_threads(
@@ -318,22 +311,24 @@ def test_non_streaming_still_bulk_decodes_once_without_helper_threads(
     )
     assert event_engine.generate(["hi", "there"]) == ["abc", "abc"]
     assert event_engine.tokenizer.decode.call_count == 2
-    event_engine._core.cancel_request.assert_not_called()
+    event_engine._core.cancel.assert_not_called()
 
 
 def test_blocking_timeout_cancels_only_unfinished_requests(event_engine, monkeypatch):
-    def submit(**kwargs):
+    def submit(specs):
         event_engine._tracker(
-            [RequestFinished(kwargs["request_ids"][0], FINISH_LENGTH, 2, 0)]
+            [RequestFinished(specs[0].request_id, FINISH_LENGTH, 2, 0)]
         )
-        return kwargs["request_ids"]
+        reply = Future()
+        reply.set_result([s.request_id for s in specs])
+        return reply
 
-    event_engine._core.add_requests.side_effect = submit
+    event_engine._core.submit.side_effect = submit
     monkeypatch.setattr("astrai.inference.engine.engine._GENERATE_TIMEOUT_S", 0.01)
     with pytest.raises(TimeoutError, match="1/2 completed"):
         event_engine.generate(["hi", "there"])
-    request_ids = event_engine._core.add_requests.call_args.kwargs["request_ids"]
-    event_engine._core.cancel_request.assert_called_once_with(request_ids[1])
+    request_ids = [s.request_id for s in event_engine._core.submit.call_args.args[0]]
+    event_engine._core.cancel.assert_called_once_with(request_ids[1])
 
 
 def test_blocking_wait_exception_cancels_and_releases_batch(event_engine, monkeypatch):
@@ -342,13 +337,13 @@ def test_blocking_wait_exception_cancels_and_releases_batch(event_engine, monkey
     )
     with pytest.raises(KeyboardInterrupt):
         event_engine.generate(["hi", "there"])
-    assert event_engine._core.cancel_request.call_count == 2
+    assert event_engine._core.cancel.call_count == 2
 
 
 @pytest.mark.parametrize("method", ["generate", "stream", "generate_events"])
 def test_submission_failure_releases_frontend_state(event_engine, method):
     event_engine._core.add_request.side_effect = RuntimeError("submit failed")
-    event_engine._core.add_requests.side_effect = RuntimeError("submit failed")
+    event_engine._core.submit.side_effect = RuntimeError("submit failed")
     with pytest.raises(RuntimeError, match="submit failed"):
         if method == "generate":
             event_engine.generate("hi")
@@ -356,22 +351,22 @@ def test_submission_failure_releases_frontend_state(event_engine, method):
             list(event_engine.generate("hi", stream=True))
         else:
             _collect_async(getattr(event_engine, method)("hi"))
-    event_engine._core.cancel_request.assert_called_once()
+    event_engine._core.cancel.assert_called_once()
 
 
 def test_batch_submission_failure_releases_all_registered_consumers(event_engine):
-    def submit(**kwargs):
-        request_ids = kwargs["request_ids"]
+    def submit(specs):
+        request_ids = [s.request_id for s in specs]
         assert set(request_ids) == set(event_engine._tracker._requests)
         event_engine._tracker([RequestFinished(request_ids[0], FINISH_LENGTH)])
         raise RuntimeError("submit failed after first completion")
 
-    event_engine._core.add_requests.side_effect = submit
+    event_engine._core.submit.side_effect = submit
     with pytest.raises(RuntimeError, match="submit failed"):
         event_engine.generate(["first", "second"])
 
-    request_ids = event_engine._core.add_requests.call_args.kwargs["request_ids"]
-    event_engine._core.cancel_request.assert_called_once_with(request_ids[1])
+    request_ids = [s.request_id for s in event_engine._core.submit.call_args.args[0]]
+    event_engine._core.cancel.assert_called_once_with(request_ids[1])
 
 
 def test_output_fold_exception_cancels_and_releases_stream(event_engine, monkeypatch):
@@ -382,7 +377,7 @@ def test_output_fold_exception_cancels_and_releases_stream(event_engine, monkeyp
     )
     with pytest.raises(RuntimeError, match="fold failed"):
         _collect_async(event_engine.generate_events("hi"))
-    event_engine._core.cancel_request.assert_called_once()
+    event_engine._core.cancel.assert_called_once()
 
 
 def test_async_backlog_is_bounded_for_full_context_without_token_loss(event_engine):
@@ -391,7 +386,7 @@ def test_async_backlog_is_bounded_for_full_context_without_token_loss(event_engi
     chunks = _collect_async(event_engine.generate_events("hi"))
     assert "".join(chunk.text for chunk in chunks) == "a" * 4500
     assert chunks[-1].completion_tokens == 4500
-    event_engine._core.cancel_request.assert_not_called()
+    event_engine._core.cancel.assert_not_called()
 
 
 @pytest.mark.parametrize("method", ["generate_events"])
@@ -400,14 +395,14 @@ def test_cancellation_before_first_token_releases_request(event_engine, method):
         stream = getattr(event_engine, method)("hi")
         pending = asyncio.create_task(anext(stream))
         await asyncio.sleep(0)
-        event_engine._core.add_requests.assert_called_once()
+        event_engine._core.submit.assert_called_once()
         pending.cancel()
         with pytest.raises(asyncio.CancelledError):
             await pending
         await stream.aclose()
 
     asyncio.run(asyncio.wait_for(consume(), timeout=2))
-    event_engine._core.cancel_request.assert_called_once()
+    event_engine._core.cancel.assert_called_once()
 
 
 @pytest.mark.parametrize("method", ["generate", "stream", "generate_events"])
@@ -434,7 +429,7 @@ def test_real_cpu_engine_zero_output_boundaries(monkeypatch, method, full_prompt
             return original_wait(rid, timeout=timeout)
 
         monkeypatch.setattr(engine._tracker, "wait", bounded_wait)
-        engine._core.cancel_request = MagicMock(wraps=engine._core.cancel_request)
+        engine._core.cancel = MagicMock(wraps=engine._core.cancel)
         prompt, max_tokens = ("p" * 32, None) if full_prompt else ("hi", 0)
         if method == "generate":
             assert engine.generate(prompt, max_tokens=max_tokens) == ""
@@ -454,7 +449,7 @@ def test_real_cpu_engine_zero_output_boundaries(monkeypatch, method, full_prompt
                 assert chunks[0].completion_tokens == 0
             else:
                 assert chunks == []
-        engine._core.cancel_request.assert_not_called()
+        engine._core.cancel.assert_not_called()
         assert not engine._tracker._requests
 
 
@@ -492,7 +487,9 @@ def test_build_engine_rejects_invalid_arguments(kwargs, error, message):
 def test_injected_core_controls_prompt_truncation_and_usage(frontend_limit):
     model, _ = make_model("cpu", max_position_embeddings=64)
     tokenizer = FakeTokenizer()
-    core = EngineLoop(model, tokenizer, max_seq_len=4, enable_cuda_graph=False)
+    core = EngineLoop(
+        model, config=EngineConfig(max_seq_len=4, enable_cuda_graph=False)
+    )
     with InferenceEngine(
         model, tokenizer, max_seq_len=frontend_limit, core=core
     ) as engine:
@@ -513,8 +510,8 @@ class _CharacterDecoder:
 
 def test_async_cancel_before_admission_discards_the_unregistered_request(event_engine):
     admission = Future()
-    event_engine._core.enqueue_requests.side_effect = None
-    event_engine._core.enqueue_requests.return_value = admission
+    event_engine._core.submit.side_effect = None
+    event_engine._core.submit.return_value = admission
 
     async def consume():
         stream = event_engine.generate_events("hi")
@@ -528,21 +525,23 @@ def test_async_cancel_before_admission_discards_the_unregistered_request(event_e
 
     asyncio.run(consume())
     assert admission.cancelled()
-    event_engine._core.cancel_request.assert_not_called()
+    event_engine._core.cancel.assert_not_called()
 
 
 def test_generate_completed_refills_window_and_yields_out_of_order(event_engine):
     submitted_batches = []
     admitted = {}
 
-    def add_requests(**kwargs):
-        rids = list(kwargs["request_ids"])
+    def add_requests(specs):
+        rids = [s.request_id for s in specs]
         submitted_batches.append(rids)
-        for rid, ids in zip(rids, kwargs["prompts_ids"]):
-            admitted[rid] = ids
-        return rids
+        for spec in specs:
+            admitted[spec.request_id] = list(spec.prompt_ids)
+        reply = Future()
+        reply.set_result(rids)
+        return reply
 
-    event_engine._core.add_requests.side_effect = add_requests
+    event_engine._core.submit.side_effect = add_requests
 
     def finish(rid, text):
         events = [TokenDelta(rid, ord(ch), i + 1) for i, ch in enumerate(text)]
@@ -582,21 +581,24 @@ def test_generate_completed_refills_window_and_yields_out_of_order(event_engine)
 def test_generate_completed_early_close_cancels_remaining(event_engine):
     admitted = []
 
-    def add_requests(**kwargs):
-        admitted.extend(kwargs["request_ids"])
+    def add_requests(specs):
+        rids = [s.request_id for s in specs]
+        admitted.extend(rids)
         if len(admitted) == 2:
             r0 = admitted[0]
             event_engine._tracker(
                 [TokenDelta(r0, ord("X"), 1), RequestFinished(r0, "stop", 1, 1)]
             )
-        return kwargs["request_ids"]
+        reply = Future()
+        reply.set_result(rids)
+        return reply
 
-    event_engine._core.add_requests.side_effect = add_requests
+    event_engine._core.submit.side_effect = add_requests
     stream = event_engine.generate_completed(["a", "b", "c"], max_in_flight=2)
     assert next(stream) == (0, "X")
     stream.close()
     # Both r1 (still running) and r2 (refilled before yield) must be cancelled on close.
-    assert event_engine._core.cancel_request.call_count == 2
+    assert event_engine._core.cancel.call_count == 2
 
 
 def test_generate_completed_idle_timeout_and_zero_max_tokens(event_engine):
@@ -604,12 +606,17 @@ def test_generate_completed_idle_timeout_and_zero_max_tokens(event_engine):
         (0, ""),
         (1, ""),
     ]
-    event_engine._core.add_requests.assert_not_called()
+    event_engine._core.submit.assert_not_called()
 
-    event_engine._core.add_requests.side_effect = lambda **kw: kw["request_ids"]
+    def _resolved(specs):
+        reply = Future()
+        reply.set_result([s.request_id for s in specs])
+        return reply
+
+    event_engine._core.submit.side_effect = _resolved
     with pytest.raises(TimeoutError, match="stalled"):
         list(event_engine.generate_completed(["a"], max_in_flight=1, idle_timeout=0.02))
-    event_engine._core.cancel_request.assert_called_once()
+    event_engine._core.cancel.assert_called_once()
 
 
 def test_generate_completed_real_cpu_engine_matches_generate():
@@ -619,12 +626,13 @@ def test_generate_completed_real_cpu_engine_matches_generate():
     tokenizer = FakeTokenizer()
     core = EngineLoop(
         model=model,
-        tokenizer=tokenizer,
-        max_batch_size=2,
-        max_seq_len=32,
-        device="cpu",
-        dtype=torch.float32,
-        enable_cuda_graph=False,
+        config=EngineConfig(
+            max_batch_size=2,
+            max_seq_len=32,
+            device="cpu",
+            dtype=torch.float32,
+            enable_cuda_graph=False,
+        ),
     )
     engine = InferenceEngine(model, tokenizer, core=core)
     prompts = ["hi", "hello world", "a", "testing continuous", "xy"]

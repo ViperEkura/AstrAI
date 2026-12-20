@@ -7,10 +7,11 @@ from collections import deque
 from concurrent.futures import Future
 from contextlib import contextmanager
 from functools import wraps
-from typing import Any, Callable, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, List, Optional, Sequence, Tuple, TypeVar
 
 import torch
 
+from astrai.config.inference_config import normalize_eos_token_ids
 from astrai.extension.runtime import use_op_selection
 from astrai.inference.cache import BlockPool
 from astrai.inference.caps import BlockCap
@@ -20,14 +21,15 @@ from astrai.inference.core.versioning import PolicyVersionGuard
 from astrai.inference.types import (
     FINISH_ABORTED,
     FINISH_CANCELLED,
+    EngineConfig,
     GenerationResult,
-    SamplingParams,
+    RequestSpec,
     map_finish_reason,
+    normalize_hf_generation_config,
 )
 from astrai.inference.worker.model_runner import GPUModelRunner, select_inference_ops
 from astrai.model.automodel import AutoModel
 from astrai.model.kv_cache import cache_layout_from_config
-from astrai.tokenize.tokenizer import AutoTokenizer
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -48,48 +50,37 @@ class EngineLoop:
     def __init__(
         self,
         model: AutoModel,
-        tokenizer: AutoTokenizer,
-        max_batch_size: int = 16,
-        max_seq_len: Optional[int] = None,
-        device: Optional[str] = None,
-        dtype: Optional[torch.dtype] = None,
+        config: Optional[EngineConfig] = None,
+        *,
         cache: Optional[BlockPool] = None,
-        enable_cuda_graph: bool = True,
-        policy_version: int = 0,
-        enable_overlap: bool = True,
-        page_size: Optional[int] = None,
-        kv_tokens: Optional[int] = None,
-        token_budget: Optional[int] = None,
-        generation_config=None,
+        default_eos_ids: Optional[Sequence[int]] = None,
     ):
-        if (
-            isinstance(policy_version, bool)
-            or not isinstance(policy_version, int)
-            or policy_version < 0
-        ):
-            raise ValueError("policy_version must be a non-negative integer")
-        config = model.config
+        cfg = config if config is not None else EngineConfig()
+        self.config = cfg
+        model_cfg = model.config
         self.max_seq_len = (
-            max_seq_len if max_seq_len is not None else config.max_position_embeddings
+            cfg.max_seq_len
+            if cfg.max_seq_len is not None
+            else model_cfg.max_position_embeddings
         )
         if self.max_seq_len is None:
             raise ValueError("max_seq_len must be provided as argument or model config")
-        self.device = device or next(model.parameters()).device
-        self.dtype = dtype or next(model.parameters()).dtype
-        self.op_selection = select_inference_ops(config, self.device, self.dtype)
-        self.enable_overlap = enable_overlap
+        self.device = cfg.device or next(model.parameters()).device
+        self.dtype = cfg.dtype or next(model.parameters()).dtype
+        self.op_selection = select_inference_ops(model_cfg, self.device, self.dtype)
+        self.enable_overlap = cfg.enable_overlap
         if cache is None:
             pool_kwargs = {}
-            if page_size is not None:
-                pool_kwargs["page_size"] = page_size
-            if kv_tokens is not None:
-                pool_kwargs["n_tokens"] = kv_tokens
-            layout = cache_layout_from_config(config)
+            if cfg.page_size is not None:
+                pool_kwargs["page_size"] = cfg.page_size
+            if cfg.kv_tokens is not None:
+                pool_kwargs["n_tokens"] = cfg.kv_tokens
+            layout = cache_layout_from_config(model_cfg)
             cache = BlockPool(
                 n_layers=layout.n_kv_layers,
                 n_kv_heads=layout.n_kv_heads,
                 head_dim=layout.head_dim,
-                max_batch_size=max_batch_size,
+                max_batch_size=cfg.max_batch_size,
                 max_seq_len=self.max_seq_len,
                 device=self.device,
                 dtype=self.dtype,
@@ -100,16 +91,20 @@ class EngineLoop:
                 latent_layer_indices=layout.latent_layer_indices,
                 **pool_kwargs,
             )
+        if default_eos_ids is None:
+            hf_cfg = normalize_hf_generation_config(
+                getattr(model, "generation_config", None)
+            )
+            eos_ids = normalize_eos_token_ids(hf_cfg.get("eos_token_id"))
+        else:
+            eos_ids = normalize_eos_token_ids(list(default_eos_ids))
         self.scheduler = Scheduler(
-            tokenizer,
-            max_batch_size,
-            self.max_seq_len,
-            cache,
-            token_budget,
-            policy_version,
-            generation_config=generation_config
-            if generation_config is not None
-            else getattr(model, "generation_config", {}),
+            max_batch_size=cfg.max_batch_size,
+            max_seq_len=self.max_seq_len,
+            cache=cache,
+            token_budget=cfg.token_budget,
+            policy_version=cfg.policy_version,
+            default_eos_ids=eos_ids,
         )
         with use_op_selection(self.op_selection):
             self.model_runner = GPUModelRunner(
@@ -117,12 +112,12 @@ class EngineLoop:
                 pool=cache,
                 device=self.device,
                 dtype=self.dtype,
-                enable_cuda_graph=enable_cuda_graph,
+                enable_cuda_graph=cfg.enable_cuda_graph,
             )
             if self.model_runner.cuda_graph_enabled:
                 self._warmup_cuda_graphs()
         self._policy_guard = PolicyVersionGuard(
-            policy_version,
+            cfg.policy_version,
             ensure_ready=self._ensure_weight_update_ready,
             on_commit=self.scheduler.kv_manager.clear_prefix_cache,
         )
@@ -178,28 +173,19 @@ class EngineLoop:
         with self.lock:
             self.scheduler.set_event_sink(sink)
 
-    def add_request(self, prompt: str, **kwargs) -> str:
-        with self.lock:
-            self.ensure_accepting()
-            return self.scheduler.add_request(prompt, **kwargs)
-
-    def add_requests(self, prompts: Optional[List[str]] = None, **kwargs) -> List[str]:
-        with self.lock:
-            self.ensure_accepting()
-            return self.scheduler.add_requests(prompts, **kwargs)
-
-    def enqueue_requests(self, **kwargs) -> Future[List[str]]:
-        """Queue a frontend batch for validation and admission by the running loop."""
+    def submit(self, specs: Sequence[RequestSpec]) -> Future[List[str]]:
+        """Queue a tokenized batch for validation and admission by the running loop."""
+        batch = tuple(specs)
         with self._lifecycle_lock:
             self.ensure_accepting()
             if self.loop_thread is None or not self.loop_thread.is_alive():
-                raise RuntimeError("scheduler must be running to enqueue requests")
-            reply = Future()
-            self._admissions.append((kwargs, reply))
+                raise RuntimeError("scheduler must be running to submit requests")
+            reply: Future[List[str]] = Future()
+            self._admissions.append((batch, reply))
             self.scheduler.wake()
         return reply
 
-    def cancel_request(self, request_id: str) -> bool:
+    def cancel(self, request_id: str) -> bool:
         with self._lifecycle_lock:
             thread = self.loop_thread
             running = (
@@ -213,8 +199,9 @@ class EngineLoop:
                     return False
                 state = self.scheduler._states.get(request_id)
                 in_admissions = any(
-                    request_id in (kw.get("request_ids") or ())
-                    for kw, _ in self._admissions
+                    spec.request_id == request_id
+                    for specs, _ in self._admissions
+                    for spec in specs
                 )
                 if (state is None or state.terminal_emitted) and not in_admissions:
                     return False
@@ -223,7 +210,7 @@ class EngineLoop:
                 self.scheduler.wake()
                 return True
         with self.lock:
-            return self.scheduler.cancel_request(request_id)
+            return self.scheduler.cancel(request_id)
 
     def get_stats(self):
         with self.lock:
@@ -299,7 +286,7 @@ class EngineLoop:
             self._shutdown_failed = True
             raise
 
-    def submit(self, plan):
+    def _dispatch(self, plan):
         for pending in self.model_runner.execute_model(plan):
             self._pending.append(pending)
 
@@ -317,14 +304,14 @@ class EngineLoop:
         if latest is not None and latest.committed:
             self.model_runner.clear_pending()
 
-    def execute_synchronously(self, requests, return_logprobs: bool = False):
+    def _step_sync(self, requests, return_logprobs: bool = False):
         with self.lock:
             self.drain()
             plan = self.scheduler.schedule(
                 requests, self.policy_version, return_logprobs=return_logprobs
             )
             try:
-                self.submit(plan)
+                self._dispatch(plan)
                 self.drain()
             except BaseException:
                 self.fence()
@@ -387,7 +374,7 @@ class EngineLoop:
             active = scheduler.active_requests()
             plan = scheduler.schedule(active, self.policy_version)
             overlap = False
-        self.submit(plan)
+        self._dispatch(plan)
         if (
             overlap
             and plan.requests
@@ -455,10 +442,22 @@ class EngineLoop:
                     with self.lock:
                         # A bounded snapshot gives a busy producer and decode a turn each.
                         for _ in range(len(self._admissions)):
-                            kwargs, reply = self._admissions.popleft()
+                            specs, reply = self._admissions.popleft()
                             if reply.set_running_or_notify_cancel():
                                 try:
-                                    ids = self.scheduler.add_requests(**kwargs)
+                                    requests = [
+                                        Request.from_spec(
+                                            spec,
+                                            max_seq_len=self.max_seq_len,
+                                            default_eos_ids=self.scheduler.stop_ids,
+                                            truncate_prompt=True,
+                                            emit_events=True,
+                                        )
+                                        for spec in specs
+                                    ]
+                                    ids = self.scheduler.enqueue(
+                                        requests, emit_events=True
+                                    )
                                 except BaseException as exc:
                                     reply.set_exception(exc)
                                     if not isinstance(exc, Exception):
@@ -469,7 +468,7 @@ class EngineLoop:
                             cancels = list(self._cancellations)
                             self._cancellations.clear()
                         for request_id in cancels:
-                            self.scheduler.cancel_request(request_id)
+                            self.scheduler.cancel(request_id)
                         if cancels:
                             with self._lifecycle_lock:
                                 self._pending_cancels.difference_update(cancels)
@@ -507,7 +506,6 @@ class EngineLoop:
                 return
             if self._shutdown_failed:
                 raise RuntimeError("engine must drain safely before restart")
-            self.scheduler.refresh_stop_ids()
             self._closing = False
             self.stop_event.clear()
             self.loop_thread = threading.Thread(target=self._run_busy_loop, daemon=True)
@@ -536,13 +534,11 @@ class EngineLoop:
             self.loop_thread = None
         return True
 
-    @_synchronous
-    def execute_requests(
+    def _execute_requests(
         self, requests: List[Request], return_logprobs: bool = False
     ) -> None:
         """Drive tokenized requests through admission and execution to terminal."""
-        self.scheduler.refresh_stop_ids()
-        self.scheduler.enqueue_tokenized_requests(requests)
+        self.scheduler.enqueue(requests, emit_events=False)
         try:
             with use_op_selection(self.op_selection):
                 while any(not request.terminal_emitted for request in requests):
@@ -551,7 +547,7 @@ class EngineLoop:
                     if not active:
                         self.scheduler.reject_waiting_for_capacity()
                         break
-                    _, aborted = self.execute_synchronously(
+                    _, aborted = self._step_sync(
                         active, return_logprobs=return_logprobs
                     )
                     for request in aborted:
@@ -570,88 +566,49 @@ class EngineLoop:
                     )
             self._release_finished()
 
-    def run_batch(
+    @_synchronous
+    def run(
         self,
-        prompt_ids_list: List[List[int]],
+        specs: Sequence[RequestSpec],
         *,
-        max_tokens: Optional[int] = None,
-        sampling: Optional[SamplingParams] = None,
-        temperature: Optional[float] = None,
-        top_p: Optional[float] = None,
-        top_k: Optional[int] = None,
-        frequency_penalty: Optional[float] = None,
-        rep_window: Optional[int] = None,
         return_logprobs: bool = False,
-        return_details: bool = False,
-        seeds: Optional[List[int]] = None,
-        caps_list: Optional[List[Tuple]] = None,
-    ) -> List[Any]:
-        """Generate a synchronous tokenized batch and restore original request order."""
-        if seeds is not None and (
-            len(seeds) != len(prompt_ids_list)
-            or any(
-                isinstance(seed, bool)
-                or not isinstance(seed, int)
-                or not 0 <= seed < 2**63
-                for seed in seeds
-            )
-        ):
-            raise ValueError("seeds must contain one integer in [0, 2**63) per request")
-        if caps_list is not None and len(caps_list) != len(prompt_ids_list):
-            raise ValueError("caps_list must contain one entry per request")
-
-        base = sampling if sampling is not None else SamplingParams()
-        resolved_temp = base.temperature if temperature is None else temperature
-        resolved_top_p = base.top_p if top_p is None else top_p
-        resolved_top_k = base.top_k if top_k is None else top_k
-        resolved_freq = (
-            base.frequency_penalty if frequency_penalty is None else frequency_penalty
-        )
-        resolved_rep = base.rep_window if rep_window is None else rep_window
-
+    ) -> List[GenerationResult]:
+        """Generate a synchronous tokenized batch and return structured results in order."""
         requests: List[Optional[Request]] = []
         errors: List[Optional[str]] = []
-        for index, raw_ids in enumerate(prompt_ids_list):
-            ids, limit, error = validate_prompt_ids(
-                raw_ids, self.max_seq_len, max_tokens=max_tokens
+        default_eos = self.scheduler.stop_ids
+        for spec in specs:
+            ids, _, error = validate_prompt_ids(
+                spec.prompt_ids, self.max_seq_len, max_tokens=spec.max_tokens
             )
             request = None
             if error is None and ids is not None:
-                req_seed = base.seed if seeds is None else seeds[index]
-                req_caps = base.caps if caps_list is None else tuple(caps_list[index])
-                request = Request(
-                    f"batch_{uuid.uuid4().hex}",
-                    ids,
-                    limit,
-                    SamplingParams(
-                        temperature=resolved_temp,
-                        top_p=resolved_top_p,
-                        top_k=resolved_top_k,
-                        frequency_penalty=resolved_freq,
-                        rep_window=resolved_rep,
-                        seed=req_seed,
-                        caps=req_caps,
-                    ),
+                request = Request.from_spec(
+                    spec,
+                    max_seq_len=self.max_seq_len,
+                    default_eos_ids=default_eos,
+                    truncate_prompt=False,
+                    emit_events=False,
+                    id_prefix="batch",
                 )
             requests.append(request)
             errors.append(error)
 
-        self.execute_requests(
-            [request for request in requests if request is not None],
-            return_logprobs=return_logprobs,
-        )
+        live = [request for request in requests if request is not None]
+        if live:
+            self._execute_requests(live, return_logprobs=return_logprobs)
 
-        details: List[GenerationResult] = []
+        results: List[GenerationResult] = []
         for request, error in zip(requests, errors):
             if request is None:
-                details.append(GenerationResult([], [], "rejected", error))
+                results.append(GenerationResult([], [], "rejected", error))
             else:
                 reason = (
                     "rejected"
                     if request.error_reason
                     else map_finish_reason(request.finish_reason)
                 )
-                details.append(
+                results.append(
                     GenerationResult(
                         list(request.output_ids),
                         list(request.output_logprobs),
@@ -659,18 +616,18 @@ class EngineLoop:
                         request.error_reason,
                     )
                 )
-        if return_details:
-            return details
-        if return_logprobs:
-            return [(result.token_ids, result.logprobs) for result in details]
-        return [result.token_ids for result in details]
+        return results
 
     @_synchronous
-    def score_ids(self, prompt_ids_list, continuation_ids_list, per_token=False):
-        if len(prompt_ids_list) != len(continuation_ids_list):
-            raise ValueError("prompt and continuation lists must have equal length")
-        requests = []
-        for prompt_ids, cont_ids in zip(prompt_ids_list, continuation_ids_list):
+    def score(
+        self,
+        pairs: Sequence[Tuple[Sequence[int], Sequence[int]]],
+        *,
+        per_token: bool = False,
+    ) -> List[Any]:
+        """Score tokenized ``(prompt_ids, continuation_ids)`` pairs."""
+        requests: List[Optional[Request]] = []
+        for prompt_ids, cont_ids in pairs:
             if (
                 not prompt_ids
                 or not cont_ids
@@ -684,7 +641,7 @@ class EngineLoop:
                 max_tokens=0,
             )
             request.cont_len = len(cont_ids)
-            if not self.scheduler.reserve_tokenized_request(request):
+            if not self.scheduler.reserve(request):
                 requests.append(None)
                 continue
             requests.append(request)
@@ -699,8 +656,7 @@ class EngineLoop:
                     )
                 results = {r.request_id: value for r, value in zip(live, scored)}
         finally:
-            # Score has no PendingExecution, including when forward throws.
             self.fence()
             for request in live:
-                self.scheduler.release_tokenized_request(request)
+                self.scheduler.release(request)
         return [results.get(r.request_id) if r is not None else None for r in requests]

@@ -50,7 +50,7 @@ and tool results outside those blocks. Generation blocks are authoritative:
 Ordinary chat rows can be mixed with tool dialogues. The causal label shift
 still happens in the SFT collator; do not shift the stored mask yourself.
 
-The server's `SimpleJsonToolParser` recognizes call objects containing `name`
+The server's `JsonToolParser` (`astrai.inference.parsers`) recognizes call objects containing `name`
 and `arguments`, including multiple separate objects. It returns complete JSON
 argument values for execution and replay. Use the same saved template during
 preprocessing and serving, with delimiters and stop tokens matching the model's

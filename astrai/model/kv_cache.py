@@ -1,68 +1,189 @@
-"""Device KV and recurrent state storage, page mappings, and per-step metadata."""
+"""Polymorphic cache specs, storage implementations, and single-table step view."""
 
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, TypeVar, Union
 
 import torch
 from torch import Tensor
 
 from astrai.config.model_config import ModelConfig
+from astrai.extension.attention import cuda as attention_cuda
+from astrai.extension.runtime import is_available, snapshot_op_selection
+
+_SpecT = TypeVar("_SpecT", bound="CacheSpec")
 
 
 @dataclass(frozen=True)
-class LatentSpec:
+class CacheAllocContext:
+    """Allocation parameters passed to :meth:`CacheSpec.create_storage`."""
+
+    max_batch_size: int
+    n_tokens: int
+    page_size: int
+    device: torch.device
+    dtype: torch.dtype
+
+
+@dataclass(frozen=True)
+class LatentLayerHandle:
+    """Single-layer MLA cache handle stored in :attr:`BaseKVCache.layers`."""
+
+    storage: "LatentStorage"
+    buffer: Tensor
+    layer_id: int
+
+
+class CacheStorage(ABC):
+    """Uniform runtime contract for per-family cache storage."""
+
+    layer_ids: Tuple[int, ...]
+    is_paged: bool
+
+    def __init__(self, layer_ids: Tuple[int, ...]) -> None:
+        self.layer_ids = layer_ids
+        self._slot_of: Dict[int, int] = {
+            layer_id: idx for idx, layer_id in enumerate(layer_ids)
+        }
+
+    def _slot(self, layer_id: int) -> int:
+        slot = self._slot_of.get(layer_id)
+        if slot is None:
+            raise KeyError(f"layer {layer_id} not managed by {type(self).__name__}")
+        return slot
+
+    @abstractmethod
+    def layer(self, layer_id: int) -> Any:
+        """Return the raw tensor or tensor pair for *layer_id*."""
+
+    def handle(self, layer_id: int) -> Any:
+        """Return the object placed into :attr:`BaseKVCache.layers`."""
+        return self.layer(layer_id)
+
+    def reset_slots(self, slots: Sequence[int]) -> None:
+        """Reset per-request state for *slots* (no-op for paged storages)."""
+
+
+class CacheSpec(ABC):
+    """Immutable cache geometry + factory method for one layer family."""
+
+    layer_ids: Tuple[int, ...]
+    is_paged: bool
+
+    @property
+    def n_layers(self) -> int:
+        return len(self.layer_ids)
+
+    @abstractmethod
+    def create_storage(self, ctx: CacheAllocContext) -> CacheStorage:
+        """Allocate storage for this spec under *ctx*."""
+
+    def workspace_dim(self) -> int:
+        """Head dimension requirement for the shared decode split-KV workspace."""
+        return 0
+
+    def supports_cuda_graph(self, config: ModelConfig, dtype: torch.dtype) -> bool:
+        """Whether decode steps using this cache spec are CUDA-Graph capturable."""
+        return True
+
+
+@dataclass(frozen=True)
+class PagedKVSpec(CacheSpec):
+    """Geometry for paged GQA K/V cache buffers."""
+
+    layer_ids: Tuple[int, ...]
+    n_kv_heads: int
+    head_dim: int
+    is_paged: bool = field(default=True, init=False)
+
+    def create_storage(self, ctx: CacheAllocContext) -> "KVStorage":
+        return KVStorage(ctx.n_tokens, self, ctx.page_size, ctx.device, ctx.dtype)
+
+    def workspace_dim(self) -> int:
+        return self.head_dim
+
+    def supports_cuda_graph(self, config: ModelConfig, dtype: torch.dtype) -> bool:
+        choice = snapshot_op_selection().choice("attention")[0] or "auto"
+        return (
+            choice in ("auto", "cuda", "cuda_consistent")
+            and torch.cuda.is_available()
+            and dtype in (torch.bfloat16, torch.float16)
+            and is_available("attention")
+            and self.head_dim in attention_cuda.HEAD_DIMS
+        )
+
+
+@dataclass(frozen=True)
+class LatentSpec(CacheSpec):
     """Geometry for paged single-tensor MLA compressed latent cache buffers."""
 
-    n_layers: int
+    layer_ids: Tuple[int, ...]
     kv_lora_rank: int
     qk_rope_head_dim: int
+    is_paged: bool = field(default=True, init=False)
 
     @property
     def latent_dim(self) -> int:
         return self.kv_lora_rank + self.qk_rope_head_dim
 
+    def create_storage(self, ctx: CacheAllocContext) -> "LatentStorage":
+        return LatentStorage(ctx.n_tokens, self, ctx.page_size, ctx.device, ctx.dtype)
+
+    def workspace_dim(self) -> int:
+        return self.kv_lora_rank
+
+    def supports_cuda_graph(self, config: ModelConfig, dtype: torch.dtype) -> bool:
+        choice = snapshot_op_selection().choice("mla")[0] or "auto"
+        return (
+            choice in ("auto", "cuda", "cuda_consistent")
+            and torch.cuda.is_available()
+            and dtype in (torch.bfloat16, torch.float16)
+            and is_available("attention")
+            and not config.backbone.attention.qk_norm
+            and 0 < self.kv_lora_rank <= self.latent_dim <= 1024
+        )
+
 
 @dataclass(frozen=True)
-class RecurrentSpec:
+class RecurrentSpec(CacheSpec):
     """Geometry for slot-indexed Gated DeltaNet inference state buffers."""
 
-    n_layers: int
+    layer_ids: Tuple[int, ...]
     conv_width: int
     conv_channels: int
     n_value_heads: int
     key_dim: int
     value_dim: int
+    is_paged: bool = field(default=False, init=False)
+
+    def create_storage(self, ctx: CacheAllocContext) -> "RecurrentStateStorage":
+        return RecurrentStateStorage(self, ctx.max_batch_size, ctx.device, ctx.dtype)
 
 
 @dataclass(frozen=True)
 class CacheLayout:
-    """Per-model inference cache geometry derived from a model config."""
+    """Per-model inference cache layout composed of polymorphic cache specs."""
 
     layer_types: Tuple[str, ...]
-    n_kv_layers: int
-    kv_layer_indices: Optional[Tuple[Optional[int], ...]]
-    n_kv_heads: int
-    head_dim: int
-    recurrent_spec: Optional[RecurrentSpec]
-    recurrent_layer_indices: Optional[Tuple[Optional[int], ...]]
-    latent_spec: Optional[LatentSpec] = None
-    latent_layer_indices: Optional[Tuple[Optional[int], ...]] = None
+    specs: Tuple[CacheSpec, ...]
 
     @property
-    def has_recurrent(self) -> bool:
-        return self.recurrent_spec is not None
+    def has_paged(self) -> bool:
+        return any(spec.is_paged for spec in self.specs)
 
     @property
-    def has_mla(self) -> bool:
-        return self.latent_spec is not None
+    def head_dim(self) -> int:
+        return max((spec.workspace_dim() for spec in self.specs), default=0)
 
-    @property
-    def has_latent(self) -> bool:
-        return self.latent_spec is not None
+    def specs_of(self, spec_type: Type[_SpecT]) -> Tuple[_SpecT, ...]:
+        return tuple(s for s in self.specs if isinstance(s, spec_type))
+
+    def supports_cuda_graph(self, config: ModelConfig, dtype: torch.dtype) -> bool:
+        return all(spec.supports_cuda_graph(config, dtype) for spec in self.specs)
 
 
 def cache_layout_from_config(config: ModelConfig) -> CacheLayout:
-    """Derive paged KV, MLA latent, and recurrent-state layout from a model config."""
+    """Derive polymorphic cache specs directly from a model config."""
     if not isinstance(config, ModelConfig):
         raise TypeError(
             f"cache_layout_from_config requires ModelConfig, got {type(config).__name__}"
@@ -75,118 +196,104 @@ def cache_layout_from_config(config: ModelConfig) -> CacheLayout:
     n_kv_heads = attention.num_kv_heads
     head_dim = attention.gqa.head_dim or (backbone.hidden_size // n_heads)
 
-    kv_indices = []
-    kv_count = 0
-    rec_indices = []
-    rec_count = 0
-    mla_indices = []
-    mla_count = 0
-    for kind in layer_types:
+    kv_ids: List[int] = []
+    mla_ids: List[int] = []
+    gdn_ids: List[int] = []
+    for layer_id, kind in enumerate(layer_types):
         if kind == "gdn":
-            kv_indices.append(None)
-            mla_indices.append(None)
-            rec_indices.append(rec_count)
-            rec_count += 1
+            gdn_ids.append(layer_id)
         elif kind == "mla":
-            kv_indices.append(None)
-            rec_indices.append(None)
-            mla_indices.append(mla_count)
-            mla_count += 1
+            mla_ids.append(layer_id)
         else:
-            kv_indices.append(kv_count)
-            kv_count += 1
-            rec_indices.append(None)
-            mla_indices.append(None)
+            kv_ids.append(layer_id)
 
-    kv_layer_indices: Optional[Tuple[Optional[int], ...]] = (
-        None if kv_count == n_layers else tuple(kv_indices)
-    )
-
-    latent_spec: Optional[LatentSpec] = None
-    latent_layer_indices: Optional[Tuple[Optional[int], ...]] = None
-    if mla_count > 0:
+    specs: List[CacheSpec] = []
+    if kv_ids:
+        specs.append(
+            PagedKVSpec(
+                layer_ids=tuple(kv_ids),
+                n_kv_heads=n_kv_heads,
+                head_dim=head_dim,
+            )
+        )
+    if mla_ids:
         kv_lora_rank = attention.mla.kv_lora_rank
         qk_rope_head_dim = attention.mla.qk_rope_head_dim
         if not kv_lora_rank or not qk_rope_head_dim:
             raise ValueError(
                 "MLA layers require positive kv_lora_rank and qk_rope_head_dim"
             )
-        latent_spec = LatentSpec(
-            n_layers=mla_count,
-            kv_lora_rank=kv_lora_rank,
-            qk_rope_head_dim=qk_rope_head_dim,
+        specs.append(
+            LatentSpec(
+                layer_ids=tuple(mla_ids),
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=qk_rope_head_dim,
+            )
         )
-        latent_layer_indices = None if mla_count == n_layers else tuple(mla_indices)
-
-    recurrent_spec: Optional[RecurrentSpec] = None
-    recurrent_layer_indices: Optional[Tuple[Optional[int], ...]] = None
-    if rec_count > 0:
+    if gdn_ids:
         gdn_cfg = attention.gdn
         n_key_heads = gdn_cfg.num_key_heads or n_heads
         n_value_heads = gdn_cfg.num_value_heads or n_heads
         key_dim = gdn_cfg.key_head_dim or (backbone.hidden_size // n_heads)
-        value_dim = gdn_cfg.value_head_dim or (backbone.hidden_size // n_heads)
-        conv_kernel_size = gdn_cfg.conv_kernel_size
+        value_dim = gdn_cfg.value_head_dim or key_dim
+        conv_width = max(gdn_cfg.conv_kernel_size - 1, 0)
         conv_channels = 2 * n_key_heads * key_dim + n_value_heads * value_dim
-        recurrent_spec = RecurrentSpec(
-            n_layers=rec_count,
-            conv_width=conv_kernel_size - 1,
-            conv_channels=conv_channels,
-            n_value_heads=n_value_heads,
-            key_dim=key_dim,
-            value_dim=value_dim,
+        specs.append(
+            RecurrentSpec(
+                layer_ids=tuple(gdn_ids),
+                conv_width=conv_width,
+                conv_channels=conv_channels,
+                n_value_heads=n_value_heads,
+                key_dim=key_dim,
+                value_dim=value_dim,
+            )
         )
-        recurrent_layer_indices = tuple(rec_indices)
 
-    return CacheLayout(
-        layer_types=layer_types,
-        n_kv_layers=kv_count,
-        kv_layer_indices=kv_layer_indices,
-        n_kv_heads=n_kv_heads,
-        head_dim=head_dim,
-        recurrent_spec=recurrent_spec,
-        recurrent_layer_indices=recurrent_layer_indices,
-        latent_spec=latent_spec,
-        latent_layer_indices=latent_layer_indices,
-    )
+    return CacheLayout(layer_types=layer_types, specs=tuple(specs))
 
 
-class KVStorage:
+class KVStorage(CacheStorage):
     """Per-layer K/V storage indexed by physical page and in-page position."""
+
+    is_paged = True
 
     def __init__(
         self,
         size: int,
-        n_layers: int,
+        spec: PagedKVSpec,
         page_size: int,
-        n_kv_heads: int,
-        head_dim: int,
         device: torch.device,
         dtype: torch.dtype,
-        layer_indices: Optional[Tuple[Optional[int], ...]] = None,
     ):
+        super().__init__(spec.layer_ids)
         self.size = size
-        self.layer_indices = layer_indices
+        self.spec = spec
+        self.page_size = page_size
+        n_pages = size // page_size
         with torch.inference_mode(False):
             self.k_buffer = torch.empty(
-                (n_layers, size // page_size, page_size, n_kv_heads, head_dim),
+                (spec.n_layers, n_pages, page_size, spec.n_kv_heads, spec.head_dim),
                 device=device,
                 dtype=dtype,
             )
             self.v_buffer = torch.empty(
-                (n_layers, size // page_size, page_size, n_kv_heads, head_dim),
+                (spec.n_layers, n_pages, page_size, spec.n_kv_heads, spec.head_dim),
                 device=device,
                 dtype=dtype,
             )
-        # Storage never changes shape; create layer views once for every step.
         self.layer_views = tuple(
             (self.k_buffer[i].detach(), self.v_buffer[i].detach())
-            for i in range(n_layers)
+            for i in range(spec.n_layers)
         )
 
+    def layer(self, layer_id: int) -> Tuple[Tensor, Tensor]:
+        return self.layer_views[self._slot(layer_id)]
 
-class LatentStorage:
+
+class LatentStorage(CacheStorage):
     """Per-layer single-tensor MLA latent storage indexed by physical page."""
+
+    is_paged = True
 
     def __init__(
         self,
@@ -195,12 +302,11 @@ class LatentStorage:
         page_size: int,
         device: torch.device,
         dtype: torch.dtype,
-        layer_indices: Optional[Tuple[Optional[int], ...]] = None,
     ):
+        super().__init__(spec.layer_ids)
         self.size = size
         self.spec = spec
         self.page_size = page_size
-        self.layer_indices = layer_indices
         with torch.inference_mode(False):
             self.buffer = torch.empty(
                 (spec.n_layers, size // page_size, page_size, 1, spec.latent_dim),
@@ -210,15 +316,12 @@ class LatentStorage:
         self.layer_views = tuple(self.buffer[i].detach() for i in range(spec.n_layers))
 
     def layer(self, layer_id: int) -> Tensor:
-        if self.layer_indices is None:
-            buf_idx = layer_id
-        else:
-            if layer_id < 0 or layer_id >= len(self.layer_indices):
-                raise KeyError(f"layer {layer_id} out of range for latent storage")
-            buf_idx = self.layer_indices[layer_id]
-            if buf_idx is None:
-                raise KeyError(f"layer {layer_id} does not use latent storage")
-        return self.layer_views[buf_idx]
+        return self.layer_views[self._slot(layer_id)]
+
+    def handle(self, layer_id: int) -> LatentLayerHandle:
+        return LatentLayerHandle(
+            storage=self, buffer=self.layer(layer_id), layer_id=layer_id
+        )
 
     def write_prefill(
         self,
@@ -289,8 +392,10 @@ class LatentStorage:
         return lat_hist, mask
 
 
-class RecurrentStateStorage:
+class RecurrentStateStorage(CacheStorage):
     """Per-layer GDN inference state indexed by active request slot."""
+
+    is_paged = False
 
     def __init__(
         self,
@@ -298,13 +403,12 @@ class RecurrentStateStorage:
         max_batch_size: int,
         device: torch.device,
         dtype: torch.dtype,
-        layer_indices: Optional[Tuple[Optional[int], ...]] = None,
     ):
+        super().__init__(spec.layer_ids)
         self.spec = spec
         self.max_batch_size = max_batch_size
         self.device = device
         self.dtype = dtype
-        self.layer_indices = layer_indices
         with torch.inference_mode(False):
             self.conv_buffer = torch.zeros(
                 (spec.n_layers, max_batch_size, spec.conv_width, spec.conv_channels),
@@ -328,15 +432,7 @@ class RecurrentStateStorage:
         )
 
     def layer(self, layer_id: int) -> Tuple[Tensor, Tensor]:
-        if self.layer_indices is None:
-            buf_idx = layer_id
-        else:
-            if layer_id < 0 or layer_id >= len(self.layer_indices):
-                raise KeyError(f"layer {layer_id} out of range for recurrent storage")
-            buf_idx = self.layer_indices[layer_id]
-            if buf_idx is None:
-                raise KeyError(f"layer {layer_id} does not use recurrent storage")
-        return self.layer_views[buf_idx]
+        return self.layer_views[self._slot(layer_id)]
 
     def reset_slots(self, slots: Sequence[int]) -> None:
         if not slots:
@@ -349,41 +445,18 @@ class RecurrentStateStorage:
 
 @dataclass
 class BaseKVCache:
-    """Layer buffers and workspace-backed metadata shared by a model forward."""
+    """Single-table per-layer cache facade and workspace metadata for one step."""
 
-    k_buffer: Tensor
-    v_buffer: Tensor
+    layers: Tuple[Any, ...]
     page_table: Tensor
     cache_seqlens: Tensor
-    layer_views: Optional[Tuple[Tuple[Tensor, Tensor], ...]] = field(
-        default=None, kw_only=True, repr=False
-    )
-    layer_indices: Optional[Tuple[Optional[int], ...]] = field(
-        default=None, kw_only=True, repr=False
-    )
     req_indices: Optional[Tensor] = field(default=None, kw_only=True, repr=False)
-    recurrent: Optional[RecurrentStateStorage] = field(
-        default=None, kw_only=True, repr=False
-    )
-    latent: Optional[LatentStorage] = field(default=None, kw_only=True, repr=False)
 
-    def layer(self, index: int) -> Tuple[Tensor, Tensor]:
-        buf_idx = index if self.layer_indices is None else self.layer_indices[index]
-        if buf_idx is None:
-            raise KeyError(f"layer {index} does not use paged KV storage")
-        if self.layer_views is not None and not torch.is_grad_enabled():
-            return self.layer_views[buf_idx]
-        return self.k_buffer[buf_idx], self.v_buffer[buf_idx]
-
-    def recurrent_layer(self, index: int) -> Tuple[Tensor, Tensor]:
-        if self.recurrent is None:
-            raise ValueError("recurrent state storage is not attached to this cache")
-        return self.recurrent.layer(index)
-
-    def latent_layer(self, index: int) -> Tensor:
-        if self.latent is None:
-            raise ValueError("latent storage is not attached to this cache")
-        return self.latent.layer(index)
+    def layer(self, index: int) -> Any:
+        handle = self.layers[index]
+        if handle is None:
+            raise KeyError(f"layer {index} has no cache handle attached")
+        return handle
 
 
 @dataclass

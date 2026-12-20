@@ -413,7 +413,7 @@ def test_mla_multibatch_paged_decode_and_cuda_graph_match_prefill():
     x = torch.randn(batch, seq_len, dim, device="cuda", dtype=torch.bfloat16)
     positions = torch.arange(seq_len, device="cuda")[None].expand(batch, -1)
 
-    spec = LatentSpec(n_layers=1, kv_lora_rank=lora, qk_rope_head_dim=rope)
+    spec = LatentSpec(layer_ids=(0,), kv_lora_rank=lora, qk_rope_head_dim=rope)
     pages_per_seq = (seq_len + page_size - 1) // page_size
     storage = LatentStorage(
         size=batch * pages_per_seq * page_size,
@@ -431,12 +431,10 @@ def test_mla_multibatch_paged_decode_and_cuda_graph_match_prefill():
 
         prefix_len = 5
         prefill_cache = PrefillKVCache(
-            k_buffer=None,
-            v_buffer=None,
+            layers=(storage.handle(0),),
             page_table=page_table,
             cache_seqlens=torch.zeros(batch, device="cuda", dtype=torch.int32),
             cu_seqlens_q=None,
-            latent=storage,
         )
         prefill_out = layer(
             x[:, :prefix_len],
@@ -452,8 +450,7 @@ def test_mla_multibatch_paged_decode_and_cuda_graph_match_prefill():
             step_x = x[:, step : step + 1]
             step_rot = rotary(step_x, positions[:, step : step + 1])
             dec_cache = DecodeKVCache(
-                k_buffer=None,
-                v_buffer=None,
+                layers=(storage.handle(0),),
                 page_table=page_table,
                 cache_seqlens=torch.full(
                     (batch,), step, device="cuda", dtype=torch.int32
@@ -461,7 +458,6 @@ def test_mla_multibatch_paged_decode_and_cuda_graph_match_prefill():
                 o_part=None,
                 ml_part=None,
                 output=None,
-                latent=storage,
             )
             step_out = layer(step_x, step_rot, kv_cache=dec_cache)
             torch.testing.assert_close(
@@ -471,8 +467,7 @@ def test_mla_multibatch_paged_decode_and_cuda_graph_match_prefill():
         last_x = x[:, seq_len - 1 : seq_len]
         last_rot = rotary(last_x, positions[:, seq_len - 1 : seq_len])
         last_cache = DecodeKVCache(
-            k_buffer=None,
-            v_buffer=None,
+            layers=(storage.handle(0),),
             page_table=page_table,
             cache_seqlens=torch.full(
                 (batch,), seq_len - 1, device="cuda", dtype=torch.int32
@@ -480,7 +475,6 @@ def test_mla_multibatch_paged_decode_and_cuda_graph_match_prefill():
             o_part=None,
             ml_part=None,
             output=None,
-            latent=storage,
         )
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -695,12 +689,10 @@ def test_mla_decode_masked_qknorm_fp32_and_mixed_dtype():
         with torch.no_grad():
             dense = layer(x, rotary(x, positions), attn_mask=mask_full, is_causal=True)
             prefill_cache = PrefillKVCache(
-                k_buffer=None,
-                v_buffer=None,
+                layers=(storage.handle(0),),
                 page_table=page_table,
                 cache_seqlens=torch.zeros(batch, device="cuda", dtype=torch.int32),
                 cu_seqlens_q=None,
-                latent=storage,
             )
             layer(
                 x[:, :-1],
@@ -710,8 +702,7 @@ def test_mla_decode_masked_qknorm_fp32_and_mixed_dtype():
                 is_causal=True,
             )
             dec_cache = DecodeKVCache(
-                k_buffer=None,
-                v_buffer=None,
+                layers=(storage.handle(0),),
                 page_table=page_table,
                 cache_seqlens=torch.full(
                     (batch,), seq_len - 1, device="cuda", dtype=torch.int32
@@ -719,7 +710,6 @@ def test_mla_decode_masked_qknorm_fp32_and_mixed_dtype():
                 o_part=None,
                 ml_part=None,
                 output=None,
-                latent=storage,
             )
             step_out = layer(
                 x[:, -1:],

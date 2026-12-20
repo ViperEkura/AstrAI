@@ -1,6 +1,6 @@
-"""Physical KV storage and request allocation lifecycle."""
+"""Polymorphic BlockPool backed by CacheSpec factories and a single layer table."""
 
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Tuple, Type, TypeVar
 
 import torch
 
@@ -10,23 +10,98 @@ from astrai.inference.cache.pages import (
     RequestPageTable,
 )
 from astrai.model.kv_cache import (
-    KVStorage,
-    LatentSpec,
-    LatentStorage,
-    RecurrentSpec,
+    CacheAllocContext,
+    CacheLayout,
+    CacheStorage,
+    PagedKVSpec,
     RecurrentStateStorage,
 )
 
+_StorageT = TypeVar("_StorageT", bound=CacheStorage)
+
 
 class BlockPool:
-    """KV buffers, request page table and optional dynamic page allocator.
-
-    Does not know about requests — request lifecycle is managed by
-    :class:`CacheManager`, which holds a reference to this pool.
-    """
+    """Owns cache storages, O(1) layer handles, page table, and allocator."""
 
     def __init__(
         self,
+        layout: CacheLayout,
+        *,
+        max_batch_size: int,
+        max_seq_len: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        page_size: int = 1,
+        n_tokens: Optional[int] = None,
+        enable_prefix_cache: Optional[bool] = None,
+    ):
+        if page_size <= 0:
+            raise ValueError("page_size must be positive")
+        self.layout = layout
+        self.page_size = page_size
+        self.max_batch_size = max_batch_size
+        self.max_seq_len = max_seq_len
+        self.device = device
+        self.dtype = dtype
+        self.has_paged = layout.has_paged
+        self.head_dim = layout.head_dim
+        self.enable_prefix_cache = enable_prefix_cache
+
+        self.contiguous = (n_tokens is None) if self.has_paged else True
+        pages_per_req = (
+            (max_seq_len + page_size - 1) // page_size if self.has_paged else 0
+        )
+        if not self.has_paged:
+            self.n_tokens = 0
+        elif self.contiguous:
+            self.n_tokens = max_batch_size * pages_per_req * page_size
+        else:
+            self.n_tokens = n_tokens
+        if self.n_tokens > torch.iinfo(torch.int32).max:
+            raise ValueError("KV cache token count exceeds the int32 slot index limit")
+
+        ctx = CacheAllocContext(
+            max_batch_size=max_batch_size,
+            n_tokens=self.n_tokens,
+            page_size=page_size,
+            device=device,
+            dtype=dtype,
+        )
+        self.storages: Tuple[CacheStorage, ...] = tuple(
+            spec.create_storage(ctx) for spec in layout.specs
+        )
+
+        # Build one flat O(1) handle table indexed directly by model layer_id.
+        handles: List[Any] = [None] * len(layout.layer_types)
+        for storage in self.storages:
+            for layer_id in storage.layer_ids:
+                handles[layer_id] = storage.handle(layer_id)
+        self.layer_handles: Tuple[Any, ...] = tuple(handles)
+
+        self.req_pool = RequestPageTable(max_batch_size, pages_per_req, device)
+        self.allocator: Optional[Allocator] = None
+        self.prefix: Optional[RadixCache] = None
+
+        if not self.has_paged:
+            return
+
+        if self.contiguous:
+            self.req_pool.page_table.copy_(
+                torch.arange(
+                    max_batch_size * pages_per_req, dtype=torch.int32, device=device
+                ).view(max_batch_size, pages_per_req)
+            )
+        else:
+            self.allocator = Allocator(self.n_tokens // page_size)
+            use_prefix = True if enable_prefix_cache is None else enable_prefix_cache
+            if page_size > 1 and use_prefix:
+                self.prefix = RadixCache(page_size)
+                self.allocator.on_evict = self.prefix.evict
+
+    @classmethod
+    def for_kv(
+        cls,
+        *,
         n_layers: int,
         n_kv_heads: int,
         head_dim: int,
@@ -36,90 +111,37 @@ class BlockPool:
         dtype: torch.dtype,
         page_size: int = 1,
         n_tokens: Optional[int] = None,
-        kv_layer_indices: Optional[Tuple[Optional[int], ...]] = None,
-        recurrent_spec: Optional[RecurrentSpec] = None,
-        recurrent_layer_indices: Optional[Tuple[Optional[int], ...]] = None,
-        latent_spec: Optional[LatentSpec] = None,
-        latent_layer_indices: Optional[Tuple[Optional[int], ...]] = None,
         enable_prefix_cache: Optional[bool] = None,
-    ):
-        if page_size <= 0:
-            raise ValueError("page_size must be positive")
-        self.page_size = page_size
-        self.max_batch_size = max_batch_size
-        self.max_seq_len = max_seq_len
-        self.device = device
-        self.dtype = dtype
-        self.n_kv_heads = n_kv_heads
-        self.head_dim = head_dim
-        self.kv_layer_indices = kv_layer_indices
+    ) -> "BlockPool":
+        """Convenience factory for homogeneous GQA K/V pools."""
+        spec = PagedKVSpec(
+            layer_ids=tuple(range(n_layers)),
+            n_kv_heads=n_kv_heads,
+            head_dim=head_dim,
+        )
+        layout = CacheLayout(
+            layer_types=("gqa",) * n_layers,
+            specs=(spec,) if n_layers > 0 else (),
+        )
+        return cls(
+            layout,
+            max_batch_size=max_batch_size,
+            max_seq_len=max_seq_len,
+            device=device,
+            dtype=dtype,
+            page_size=page_size,
+            n_tokens=n_tokens,
+            enable_prefix_cache=enable_prefix_cache,
+        )
 
-        self.contiguous = n_tokens is None
-        pages_per_req = (max_seq_len + page_size - 1) // page_size
-        self.n_tokens = (
-            max_batch_size * pages_per_req * page_size if self.contiguous else n_tokens
-        )
-        if self.n_tokens > torch.iinfo(torch.int32).max:
-            raise ValueError("KV cache token count exceeds the int32 slot index limit")
-
-        self._storage = KVStorage(
-            self.n_tokens,
-            n_layers,
-            page_size,
-            n_kv_heads,
-            head_dim,
-            device,
-            dtype,
-            layer_indices=kv_layer_indices,
-        )
-        self._latent = (
-            LatentStorage(
-                self.n_tokens,
-                latent_spec,
-                page_size,
-                device,
-                dtype,
-                layer_indices=latent_layer_indices,
-            )
-            if latent_spec is not None
-            else None
-        )
-        self._recurrent = (
-            RecurrentStateStorage(
-                recurrent_spec,
-                max_batch_size,
-                device,
-                dtype,
-                layer_indices=recurrent_layer_indices,
-            )
-            if recurrent_spec is not None
-            else None
-        )
-        self.req_pool = RequestPageTable(max_batch_size, pages_per_req, device)
-
-        self.allocator = None
-        self.prefix = None
-        use_prefix = (
-            (recurrent_spec is None)
-            if enable_prefix_cache is None
-            else enable_prefix_cache
-        )
-        if self.contiguous:
-            self.req_pool.page_table.copy_(
-                torch.arange(
-                    max_batch_size * pages_per_req, dtype=torch.int32, device=device
-                ).view(max_batch_size, pages_per_req)
-            )
-        else:
-            self.allocator = Allocator(self.n_tokens // page_size)
-            if page_size > 1 and use_prefix:
-                self.prefix = RadixCache(page_size)
-                self.allocator.on_evict = self.prefix.evict
+    def storages_of(self, storage_type: Type[_StorageT]) -> Tuple[_StorageT, ...]:
+        """Return all storages matching *storage_type*."""
+        return tuple(s for s in self.storages if isinstance(s, storage_type))
 
     @property
-    def latent(self) -> Optional[LatentStorage]:
-        return self._latent
+    def has_recurrent(self) -> bool:
+        return bool(self.storages_of(RecurrentStateStorage))
 
     @property
-    def recurrent(self) -> Optional[RecurrentStateStorage]:
-        return self._recurrent
+    def prefix_cache_enabled(self) -> bool:
+        return self.prefix is not None

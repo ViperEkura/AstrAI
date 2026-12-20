@@ -15,7 +15,12 @@ from astrai.model.components.attention.common import (
 )
 from astrai.model.components.linear import Linear
 from astrai.model.components.norm import RMSNorm
-from astrai.model.kv_cache import DecodeKVCache, KVCache, PrefillKVCache
+from astrai.model.kv_cache import (
+    DecodeKVCache,
+    KVCache,
+    LatentLayerHandle,
+    PrefillKVCache,
+)
 
 
 def split_kv_b_projection(
@@ -312,7 +317,7 @@ class MLA(nn.Module):
         k_rope_rot = self._rotate_shared_key(k_rope, rotary_emb)
         latent = torch.cat((c_kv, k_rope_rot), dim=-1).unsqueeze(-2)
 
-        storage = kv_cache.latent
+        storage = kv_cache.layer(self.layer_id).storage
         past = kv_cache.cache_seqlens
         storage.write_prefill(
             self.layer_id, kv_cache.page_table, past, latent, offsets_q
@@ -408,7 +413,7 @@ class MLA(nn.Module):
             if attn_mask is None:
                 attn_out, _ = flash_mla_with_kvcache(
                     q_absorbed.unsqueeze(1),
-                    kv_cache.latent.layer(self.layer_id),
+                    kv_cache.layer(self.layer_id).buffer,
                     kv_cache.page_table,
                     kv_cache.cache_seqlens,
                     head_dim_v=self.kv_lora_rank,
@@ -421,7 +426,9 @@ class MLA(nn.Module):
                 values = self._project_absorbed_values(attn_out, w_uv)
                 out = self._project_output(values, x3)
             else:
-                lat_hist, mask = kv_cache.latent.write_decode_and_gather(
+                lat_hist, mask = kv_cache.layer(
+                    self.layer_id
+                ).storage.write_decode_and_gather(
                     self.layer_id,
                     kv_cache.page_table,
                     kv_cache.cache_seqlens,
@@ -434,7 +441,9 @@ class MLA(nn.Module):
             q_rope = apply_rotary_emb(q_rope, rot3)
             k_rope_rot = self._rotate_shared_key(k_rope, rot3)
             latent_tok = torch.cat((c_kv, k_rope_rot), dim=-1).unsqueeze(-2)[:, 0]
-            lat_hist, mask = kv_cache.latent.write_decode_and_gather(
+            lat_hist, mask = kv_cache.layer(
+                self.layer_id
+            ).storage.write_decode_and_gather(
                 self.layer_id,
                 kv_cache.page_table,
                 kv_cache.cache_seqlens,
@@ -467,7 +476,9 @@ class MLA(nn.Module):
         is_causal: bool = False,
         cu_seqlens: Optional[Tensor] = None,
     ) -> Tensor:
-        if kv_cache is not None and getattr(kv_cache, "latent", None) is not None:
+        if isinstance(kv_cache, (PrefillKVCache, DecodeKVCache)) and isinstance(
+            kv_cache.layer(self.layer_id), LatentLayerHandle
+        ):
             if isinstance(kv_cache, DecodeKVCache):
                 return self._forward_decode_cache(x, rotary_emb, kv_cache, attn_mask)
             if isinstance(kv_cache, PrefillKVCache):
@@ -477,7 +488,7 @@ class MLA(nn.Module):
         if kv_cache is not None and self.v_head_dim != self.head_dim:
             raise NotImplementedError(
                 "MLA paged latent cache requires LatentStorage on KVCache; "
-                "pass latent_spec to BlockPool or call prefill()/decode_step()"
+                "provide a LatentLayerHandle or call prefill()/decode_step()"
             )
         out, _ = self._materialize(
             x, rotary_emb, attn_mask, kv_cache, is_causal, cu_seqlens

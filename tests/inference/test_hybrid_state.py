@@ -11,7 +11,13 @@ from astrai.inference.core.request import Request
 from astrai.inference.engine.engine import InferenceEngine
 from astrai.inference.types import EngineConfig, SamplingParams
 from astrai.model.autoregressive_lm import AutoRegressiveLM
-from astrai.model.kv_cache import cache_layout_from_config
+from astrai.model.kv_cache import (
+    KVStorage,
+    PagedKVSpec,
+    RecurrentSpec,
+    RecurrentStateStorage,
+    cache_layout_from_config,
+)
 from tests.support.cache import make_pool_for_layout
 from tests.support.capabilities import skip_no_cuda
 
@@ -65,21 +71,22 @@ def _pure_gdn_config():
     )
 
 
-def test_hybrid_cache_layout_compacts_kv_and_disables_prefix_cache():
+def test_hybrid_cache_layout_uses_polymorphic_specs():
     cfg = _hybrid_config()
     layout = cache_layout_from_config(cfg)
-    assert layout.n_kv_layers == 2
-    assert layout.kv_layer_indices == (None, 0, None, 1)
+    assert layout.has_paged
     assert layout.head_dim == 16
-    assert layout.has_recurrent
-    assert layout.recurrent_spec.n_layers == 2
-    assert layout.recurrent_layer_indices == (0, None, 1, None)
+    kv_spec = layout.specs_of(PagedKVSpec)[0]
+    rec_spec = layout.specs_of(RecurrentSpec)[0]
+    assert kv_spec.layer_ids == (1, 3)
+    assert rec_spec.layer_ids == (0, 2)
 
     pool = make_pool_for_layout(layout, n_tokens=32)
-    assert pool._storage.k_buffer.shape[0] == 2
-    assert pool._storage.k_buffer.shape[-1] == 16
-    assert pool.prefix is None
-    assert pool.recurrent is not None
+    kv_storage = pool.storages_of(KVStorage)[0]
+    assert kv_storage.k_buffer.shape[0] == 2
+    assert kv_storage.k_buffer.shape[-1] == 16
+    assert pool.storages_of(RecurrentStateStorage)
+    assert len(pool.layer_handles) == 4
 
 
 @pytest.mark.parametrize("cfg_fn", [_hybrid_config, _pure_gdn_config])

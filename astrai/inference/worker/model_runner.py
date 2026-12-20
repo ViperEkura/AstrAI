@@ -244,8 +244,9 @@ class GPUModelRunner:
             pending = PendingExecution(snapshot=plan)
         # Even a KV-only chunk must complete before publishing pages/freeing KV.
         if torch.device(self.device).type == "cuda":
-            pending.completion_event = torch.cuda.Event()
-            pending.completion_event.record()
+            with torch.cuda.device(self.device):
+                pending.completion_event = torch.cuda.Event()
+                pending.completion_event.record()
         return pending
 
     def execute_score(
@@ -482,7 +483,11 @@ class GPUModelRunner:
                     row * vocab + token
                     for row, request in enumerate(requests)
                     for token in (
-                        request.prompt_ids[-request.sampling.rep_window :]
+                        (
+                            request.prompt_ids[-request.sampling.rep_window :]
+                            if request.sampling.rep_window > 0
+                            else ()
+                        )
                         + request.output_ids
                     )
                 ],

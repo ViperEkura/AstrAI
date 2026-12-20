@@ -5,7 +5,7 @@ import threading
 import uuid
 from collections import deque
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 from typing import Any, Callable, List, Optional, Sequence, Tuple, TypeVar
 
@@ -33,6 +33,13 @@ from astrai.model.kv_cache import cache_layout_from_config
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
+
+
+def _device_context(device):
+    dev = torch.device(device)
+    if dev.type == "cuda" and torch.cuda.is_available():
+        return torch.cuda.device(dev)
+    return nullcontext()
 
 
 def _synchronous(method):
@@ -99,7 +106,7 @@ class EngineLoop:
             policy_version=cfg.policy_version,
             default_eos_ids=eos_ids,
         )
-        with use_op_selection(self.op_selection):
+        with _device_context(self.device), use_op_selection(self.op_selection):
             self.model_runner = GPUModelRunner(
                 model=model,
                 pool=cache,
@@ -430,7 +437,7 @@ class EngineLoop:
     def _run_busy_loop(self):
         error = None
         try:
-            with use_op_selection(self.op_selection):
+            with _device_context(self.device), use_op_selection(self.op_selection):
                 while not self.stop_event.is_set():
                     with self.lock:
                         # A bounded snapshot gives a busy producer and decode a turn each.
@@ -533,7 +540,7 @@ class EngineLoop:
         """Drive tokenized requests through admission and execution to terminal."""
         self.scheduler.enqueue(requests, emit_events=False)
         try:
-            with use_op_selection(self.op_selection):
+            with _device_context(self.device), use_op_selection(self.op_selection):
                 while any(not request.terminal_emitted for request in requests):
                     self.scheduler.admit_requests()
                     active = self.scheduler.active_requests()
@@ -551,7 +558,8 @@ class EngineLoop:
                         )
                     self._release_finished()
         finally:
-            self.drain()
+            if not self._shutdown_failed:
+                self.drain()
             for request in requests:
                 if not request.terminal_emitted:
                     self.scheduler.finish(
@@ -642,7 +650,7 @@ class EngineLoop:
         results = {}
         try:
             if live:
-                with use_op_selection(self.op_selection):
+                with _device_context(self.device), use_op_selection(self.op_selection):
                     scored = self.model_runner.execute_score(
                         [r.execution("score", 0, len(r.prompt_ids)) for r in live],
                         per_token=per_token,

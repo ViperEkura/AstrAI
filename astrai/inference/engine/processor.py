@@ -52,19 +52,27 @@ class InputProcessor:
         prompt: str,
         *,
         add_special_tokens: bool = True,
+        max_tokens: Optional[int] = None,
     ) -> ProcessedInput:
         """Tokenize one prompt into a :class:`ProcessedInput`.
 
-        Empty encodes
-        are refused (a zero-token prompt never completes prefill), and
-        over-length prompts are truncated to the model window from the
-        left (keep the tail).
+        Empty encodes are refused (a zero-token prompt never completes prefill),
+        and over-length prompts are left-truncated while reserving headroom for
+        ``max_tokens`` when explicitly positive.
         """
         ids = encode_one(self._tokenizer, prompt, add_special_tokens=add_special_tokens)
-        return self._make_processed_input(prompt, ids)
+        return self._make_processed_input(prompt, ids, max_tokens=max_tokens)
 
-    def _make_processed_input(self, prompt: str, ids: List[int]) -> ProcessedInput:
-        validated, _, error = validate_prompt_ids(ids, self._max_seq_len, truncate=True)
+    def _make_processed_input(
+        self,
+        prompt: str,
+        ids: List[int],
+        *,
+        max_tokens: Optional[int] = None,
+    ) -> ProcessedInput:
+        validated, _, error = validate_prompt_ids(
+            ids, self._max_seq_len, truncate=True, max_tokens=max_tokens
+        )
         if error is not None or validated is None:
             raise ValueError("prompt encoded to zero tokens; refusing to schedule")
         return ProcessedInput(
@@ -73,7 +81,9 @@ class InputProcessor:
             prompt_text=prompt,
         )
 
-    def process_batch(self, prompts: List[str]) -> List[ProcessedInput]:
+    def process_batch(
+        self, prompts: List[str], *, max_tokens: Optional[int] = None
+    ) -> List[ProcessedInput]:
         """Batched variant: one ``encode`` call for the whole list."""
         if not prompts:
             return []
@@ -88,7 +98,7 @@ class InputProcessor:
         ):
             encoded = [encode_one(self._tokenizer, p) for p in prompts]
         return [
-            self._make_processed_input(prompt, ids)
+            self._make_processed_input(prompt, ids, max_tokens=max_tokens)
             for prompt, ids in zip(prompts, encoded)
         ]
 

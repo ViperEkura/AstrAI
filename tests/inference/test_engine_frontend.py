@@ -435,8 +435,8 @@ def test_injected_core_controls_prompt_truncation_and_usage(frontend_limit):
         core=core,
     ) as engine:
         chunks = _collect_async(engine.stream("abcdefgh", max_tokens=1))
-    assert chunks[-1].prompt_tokens == 4
-    assert chunks[-1].completion_tokens == 0
+    assert chunks[-1].prompt_tokens == 3
+    assert chunks[-1].completion_tokens == 1
 
 
 def test_async_cancel_before_admission_discards_the_unregistered_request(event_engine):

@@ -31,7 +31,13 @@ def validate_prompt_ids(
         return None, None, "prompt_empty"
     if truncate:
         if len(ids) > max_seq_len:
-            ids = ids[-max_seq_len:]
+            reserve = (
+                min(max_tokens, max(0, max_seq_len - 1))
+                if max_tokens is not None and max_tokens > 0
+                else 0
+            )
+            keep = max(1, max_seq_len - reserve)
+            ids = ids[-keep:]
         return ids, max_tokens, None
     if len(ids) >= max_seq_len:
         return None, None, "prompt_too_long"

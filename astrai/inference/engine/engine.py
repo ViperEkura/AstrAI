@@ -322,7 +322,7 @@ class InferenceEngine:
         if max_tokens is not None and max_tokens <= 0:
             return [""] * len(batch)
 
-        processed = self._input_processor.process_batch(batch)
+        processed = self._input_processor.process_batch(batch, max_tokens=max_tokens)
         request_ids = self._admit_sync(
             processed,
             sampling=sampling,
@@ -371,7 +371,9 @@ class InferenceEngine:
             if free <= 0 or next_idx >= total:
                 return
             end = min(next_idx + free, total)
-            processed = self._input_processor.process_batch(list(prompts[next_idx:end]))
+            processed = self._input_processor.process_batch(
+                list(prompts[next_idx:end]), max_tokens=max_tokens
+            )
             self._admit_sync(
                 processed,
                 sampling=sampling,
@@ -428,7 +430,7 @@ class InferenceEngine:
         """Async generation yielding structured :class:`StreamChunk` updates."""
 
         async def _agen():
-            processed = self._input_processor.process(prompt)
+            processed = self._input_processor.process(prompt, max_tokens=max_tokens)
             admission = self._submit_processed(
                 [processed],
                 sampling=sampling,

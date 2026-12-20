@@ -6,6 +6,7 @@ from astrai.config.cli import (
     merge_yaml_into_kwargs,
     opt,
 )
+from astrai.config.inference_config import InferenceConfig, ParserConfig
 from astrai.config.model_config import (
     AttentionConfig,
     EmbeddingHeadConfig,
@@ -52,6 +53,7 @@ __all__ = [
     "GQAConfig",
     "GroupedCommand",
     "GroupedOption",
+    "InferenceConfig",
     "InputConfig",
     "LMHeadConfig",
     "LoRAConfig",
@@ -59,6 +61,7 @@ __all__ = [
     "ModelConfig",
     "OptSpec",
     "OutputConfig",
+    "ParserConfig",
     "PipelineConfig",
     "PrecisionConfig",
     "ProcessingConfig",

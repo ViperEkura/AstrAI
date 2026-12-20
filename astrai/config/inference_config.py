@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Union
+from typing import Dict, Optional, Tuple, Union
 
 from astrai.config.base import BaseConfig
 
@@ -115,3 +115,31 @@ class InferenceConfig(BaseConfig):
 
 
 DEFAULT_INFERENCE_CONFIG = InferenceConfig()
+
+
+@dataclass
+class ParserConfig(BaseConfig):
+    """Configuration for model output reasoning and tool-call parsing.
+
+    Args:
+        reasoning_parser (Optional[str]): Registered reasoning parser name, or None/"none" to disable.
+        tool_parser (Optional[str]): Registered tool parser name, or None/"none" to disable.
+        think_start_token (str): Opening delimiter token for reasoning blocks.
+        think_end_token (str): Closing delimiter token for reasoning blocks.
+        tool_call_start_token (str): Opening delimiter token for tagged tool calls.
+        tool_call_end_token (str): Closing delimiter token for tagged tool calls.
+        turn_start_tokens (Tuple[str, ...]): Turn-boundary tokens used to detect prefilled thinking in prompts.
+        allow_bare_json (bool): Whether the JSON tool parser also matches untagged bare JSON tool calls.
+    """
+
+    reasoning_parser: Optional[str] = "think"
+    tool_parser: Optional[str] = "json"
+    think_start_token: str = "<think>"
+    think_end_token: str = "</think>"
+    tool_call_start_token: str = "<tool_call>"
+    tool_call_end_token: str = "</tool_call>"
+    turn_start_tokens: Tuple[str, ...] = ("<｜im▁start｜>", "<|im_start|>")
+    allow_bare_json: bool = True
+
+
+DEFAULT_PARSER_CONFIG = ParserConfig()

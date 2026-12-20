@@ -4,12 +4,13 @@ import pytest
 import torch
 
 from astrai.config import ModelConfig
+from astrai.inference.cache import BlockPool
 from astrai.inference.cache.workspace import InferenceWorkspace
 from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import Request
 from astrai.inference.engine.engine import InferenceEngine
-from astrai.inference.types import EngineConfig, SamplingParams
+from astrai.inference.types import EngineConfig, RequestSpec, SamplingParams
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.model.kv_cache import (
     KVStorage,
@@ -18,7 +19,7 @@ from astrai.model.kv_cache import (
     RecurrentStateStorage,
     cache_layout_from_config,
 )
-from tests.support.cache import make_pool_for_layout
+from tests.support.cache import assert_allocator_cache_consistent, make_pool_for_layout
 from tests.support.capabilities import skip_no_cuda
 
 
@@ -226,3 +227,167 @@ def test_inference_engine_greedy_generate_matches_stateless_hybrid(
     )
     engine.shutdown()
     assert outputs == expected
+
+
+def _mla_gdn_hybrid_config():
+    return ModelConfig(
+        **_gdn_base(),
+        num_hidden_layers=4,
+        num_key_value_heads=2,
+        kv_lora_rank=12,
+        qk_nope_head_dim=8,
+        qk_rope_head_dim=4,
+        mla_v_head_dim=6,
+        layer_types=["gdn", "mla", "gdn", "mla"],
+    )
+
+
+def _greedy_stateless(model, prompt_ids, steps):
+    ids = list(prompt_ids)
+    out = []
+    with torch.no_grad():
+        for _ in range(steps):
+            logits = model(torch.tensor([ids], dtype=torch.long))["logits"][0, -1]
+            nxt = int(logits.argmax().item())
+            out.append(nxt)
+            ids.append(nxt)
+    return out
+
+
+def test_pure_gdn_decouples_from_paged_kv_quota():
+    cfg = _pure_gdn_config()
+    layout = cache_layout_from_config(cfg)
+    assert not layout.has_paged
+    pool = make_pool_for_layout(
+        layout, max_batch_size=3, max_seq_len=64, page_size=4, n_tokens=8
+    )
+    assert not pool.has_paged
+    assert not hasattr(pool, "allocator")
+    assert not hasattr(pool, "prefix")
+    assert not pool.storages_of(KVStorage)
+    assert pool.page_table.shape == (3, 0)
+    assert len(pool.layer_handles) == 2
+
+    mgr = CacheManager(pool)
+    assert mgr.allocator is None
+    assert mgr.prefix is None
+    assert mgr.can_ever_fit(48)
+    assert not mgr.can_ever_fit(65)
+    reqs = [Request(f"r{i}", list(range(3, 51))) for i in range(3)]
+    assert mgr.alloc(reqs) == [True, True, True]
+    ws = InferenceWorkspace(
+        max_batch_size=3,
+        max_q_heads=cfg.backbone.attention.num_heads,
+        head_dim=layout.head_dim,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    bound = ws.bind(pool, [r.execution("prefill", 0, 8) for r in reqs])
+    assert bound.page_table.shape == (3, 0)
+    assert bound.layer(0)[0].shape[0] == 3
+    mgr.free(reqs)
+
+
+@pytest.mark.parametrize("cfg_fn", [_hybrid_config, _mla_gdn_hybrid_config])
+def test_hybrid_gdn_prefix_cache_hits_and_matches_stateless(cfg_fn):
+    torch.manual_seed(11)
+    cfg = cfg_fn()
+    model = AutoRegressiveLM(cfg).eval()
+    layout = cache_layout_from_config(cfg)
+    disabled = BlockPool(
+        layout,
+        max_batch_size=2,
+        max_seq_len=32,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        page_size=4,
+        n_tokens=32,
+        enable_prefix_cache=False,
+    )
+    disabled_mgr = CacheManager(disabled)
+    assert disabled_mgr.prefix is None
+    assert disabled_mgr.snapshots is None
+
+    loop = EngineLoop(
+        model,
+        config=EngineConfig(
+            max_batch_size=2,
+            max_seq_len=64,
+            device="cpu",
+            dtype=torch.float32,
+            page_size=4,
+            kv_tokens=64,
+            enable_cuda_graph=False,
+            enable_overlap=False,
+        ),
+    )
+    mgr = loop.scheduler.kv_manager
+    assert mgr.prefix is not None and mgr.snapshots is not None
+
+    shared = [5, 11, 19, 23, 7, 3, 14, 29]  # 8 tokens = 2 exact pages
+    p1 = shared + [41, 12]
+    p2 = shared + [55, 6, 17]
+    p3 = list(shared)
+    greedy = SamplingParams(temperature=0.0)
+
+    r1 = loop.run([RequestSpec(p1, max_tokens=5, sampling=greedy, request_id="r1")])[0]
+    assert r1.token_ids == _greedy_stateless(model, p1, 5)
+    assert mgr.snapshots.count >= 1
+
+    seen_hits = {}
+    orig_alloc = mgr.alloc
+
+    def _spy_alloc(reqs, ends=None):
+        res = orig_alloc(reqs, ends)
+        for r in reqs:
+            if r.request_id not in seen_hits:
+                seen_hits[r.request_id] = r.cached_tokens
+        return res
+
+    mgr.alloc = _spy_alloc
+    r2, r3 = loop.run(
+        [
+            RequestSpec(p2, max_tokens=5, sampling=greedy, request_id="r2"),
+            RequestSpec(p3, max_tokens=5, sampling=greedy, request_id="r3"),
+        ]
+    )
+    assert seen_hits["r2"] == 8
+    assert seen_hits["r3"] <= 4
+    assert r2.token_ids == _greedy_stateless(model, p2, 5)
+    assert r3.token_ids == _greedy_stateless(model, p3, 5)
+    assert_allocator_cache_consistent(mgr.allocator, mgr.prefix)
+    mgr.clear_prefix_cache()
+    assert mgr.snapshots.count == 0
+    assert_allocator_cache_consistent(mgr.allocator, mgr.prefix)
+
+
+def test_hybrid_gdn_snapshot_pool_evicts_cleanly_under_page_pressure():
+    torch.manual_seed(13)
+    model = AutoRegressiveLM(_hybrid_config()).eval()
+    loop = EngineLoop(
+        model,
+        config=EngineConfig(
+            max_batch_size=1,
+            max_seq_len=32,
+            device="cpu",
+            dtype=torch.float32,
+            page_size=4,
+            kv_tokens=12,
+            enable_cuda_graph=False,
+            enable_overlap=False,
+        ),
+    )
+    mgr = loop.scheduler.kv_manager
+    prompts = [
+        [2, 3, 4, 5, 6, 7, 8, 9, 10],
+        [20, 21, 22, 23, 24, 25, 26, 27, 28],
+        [30, 31, 32, 33, 34, 35, 36, 37, 38],
+    ]
+    greedy = SamplingParams(temperature=0.0)
+    for idx, prompt in enumerate(prompts):
+        res = loop.run(
+            [RequestSpec(prompt, max_tokens=2, sampling=greedy, request_id=f"ev{idx}")]
+        )[0]
+        assert res.token_ids == _greedy_stateless(model, prompt, 2)
+        assert_allocator_cache_consistent(mgr.allocator, mgr.prefix)
+        assert mgr.snapshots.count <= mgr.allocator._n_pages

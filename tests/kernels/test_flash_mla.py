@@ -671,7 +671,7 @@ def test_mla_decode_masked_qknorm_fp32_and_mixed_dtype():
         x = torch.randn(batch, seq_len, dim, device="cuda", dtype=dtype) * 0.5
         storage = LatentStorage(
             size=batch * pages_per_seq * page_size,
-            spec=LatentSpec(n_layers=1, kv_lora_rank=lora, qk_rope_head_dim=rope),
+            spec=LatentSpec(layer_ids=(0,), kv_lora_rank=lora, qk_rope_head_dim=rope),
             page_size=page_size,
             device=torch.device("cuda"),
             dtype=dtype,

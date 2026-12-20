@@ -628,7 +628,7 @@ def test_mla_cached_prefill_honors_attn_mask_with_past_tokens():
     rot_full = rope(full, torch.arange(7))
 
     spec = LatentSpec(
-        n_layers=1,
+        layer_ids=(0,),
         kv_lora_rank=attn.kv_lora_rank,
         qk_rope_head_dim=attn.qk_rope_head_dim,
     )
@@ -637,12 +637,10 @@ def test_mla_cached_prefill_honors_attn_mask_with_past_tokens():
     )
     page_table = torch.tensor([[0, 1]], dtype=torch.int32)
     cache_prefix = PrefillKVCache(
-        k_buffer=None,
-        v_buffer=None,
+        layers=(storage.handle(0),),
         page_table=page_table,
         cache_seqlens=torch.tensor([0], dtype=torch.int32),
         cu_seqlens_q=None,
-        latent=storage,
     )
     with torch.no_grad():
         attn(prefix, rot_prefix, kv_cache=cache_prefix, is_causal=True)
@@ -650,12 +648,10 @@ def test_mla_cached_prefill_honors_attn_mask_with_past_tokens():
         # Mask out past key positions 0 and 1 during continuation prefill.
         key_mask = torch.tensor([[False, False, True, True, True, True, True]])
         cache_suffix = PrefillKVCache(
-            k_buffer=None,
-            v_buffer=None,
+            layers=(storage.handle(0),),
             page_table=page_table,
             cache_seqlens=torch.tensor([4], dtype=torch.int32),
             cu_seqlens_q=None,
-            latent=storage,
         )
         masked_cached = attn(
             suffix,
@@ -676,12 +672,10 @@ def test_mla_cached_prefill_honors_attn_mask_with_past_tokens():
             prefix,
             rot_prefix,
             kv_cache=PrefillKVCache(
-                k_buffer=None,
-                v_buffer=None,
+                layers=(storage_unmasked.handle(0),),
                 page_table=page_table,
                 cache_seqlens=torch.tensor([0], dtype=torch.int32),
                 cu_seqlens_q=None,
-                latent=storage_unmasked,
             ),
             is_causal=True,
         )
@@ -689,12 +683,10 @@ def test_mla_cached_prefill_honors_attn_mask_with_past_tokens():
             suffix,
             rot_suffix,
             kv_cache=PrefillKVCache(
-                k_buffer=None,
-                v_buffer=None,
+                layers=(storage_unmasked.handle(0),),
                 page_table=page_table,
                 cache_seqlens=torch.tensor([4], dtype=torch.int32),
                 cu_seqlens_q=None,
-                latent=storage_unmasked,
             ),
             is_causal=True,
         )

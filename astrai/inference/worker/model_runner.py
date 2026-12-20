@@ -71,17 +71,6 @@ def select_inference_ops(config, device, dtype: torch.dtype) -> OpSelection:
     return selection.with_choices({"attention": "cuda_consistent"})
 
 
-def _attention_supports_graph(head_dim: int, dtype: torch.dtype) -> bool:
-    choice = snapshot_op_selection().choice("attention")[0] or "auto"
-    return (
-        choice in ("auto", "cuda", "cuda_consistent")
-        and torch.cuda.is_available()
-        and dtype in (torch.bfloat16, torch.float16)
-        and is_available("attention")
-        and head_dim in attention_cuda.HEAD_DIMS
-    )
-
-
 _config = DEFAULT_INFERENCE_CONFIG
 
 
@@ -126,17 +115,13 @@ class GPUModelRunner:
         # during capture.
         config = model.config
         layout = cache_layout_from_config(config)
+        self._layout = layout
+        self._config = config
         max_q_heads = config.backbone.attention.num_heads
         head_dim = layout.head_dim
-        self._n_kv_layers = layout.n_kv_layers
         graph_device = torch.device(self.device).type == "cuda"
-        self._graph_supported = (
-            graph_device
-            and not layout.has_mla
-            and (
-                layout.n_kv_layers == 0
-                or _attention_supports_graph(head_dim, self.dtype)
-            )
+        self._graph_supported = graph_device and layout.supports_cuda_graph(
+            config, self.dtype
         )
         self._workspace = InferenceWorkspace(
             max_batch_size=pool.max_batch_size,
@@ -144,11 +129,6 @@ class GPUModelRunner:
             head_dim=head_dim,
             device=self.device,
             dtype=self.dtype,
-            split_head_dim=(
-                layout.latent_spec.kv_lora_rank
-                if layout.latent_spec is not None
-                else None
-            ),
         )
 
         self._graph_ctx = CUDAGraphRunner()
@@ -402,10 +382,7 @@ class GPUModelRunner:
         use_graph = (
             self._graph_ctx.enabled
             and self._graph_supported
-            and (
-                self._n_kv_layers == 0
-                or _attention_supports_graph(self._workspace.head_dim, self.dtype)
-            )
+            and self._layout.supports_cuda_graph(self._config, self.dtype)
         )
         key = (b,)
         inf_ctx = (

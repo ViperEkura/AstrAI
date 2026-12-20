@@ -15,7 +15,15 @@ from astrai.config.model_config import (
 from astrai.inference.core.loop import EngineLoop
 from astrai.inference.types import EngineConfig, RequestSpec, SamplingParams
 from astrai.model.autoregressive_lm import AutoRegressiveLM
-from astrai.model.kv_cache import cache_layout_from_config
+from astrai.model.kv_cache import (
+    KVStorage,
+    LatentSpec,
+    LatentStorage,
+    PagedKVSpec,
+    RecurrentSpec,
+    RecurrentStateStorage,
+    cache_layout_from_config,
+)
 from tests.support.cache import make_pool_for_layout
 
 
@@ -63,34 +71,30 @@ def _greedy_stateless(
 
 def test_cache_layout_compacts_kv_latent_and_recurrent_independently():
     pure_mla = cache_layout_from_config(_mla_config(("mla", "mla")))
-    assert pure_mla.n_kv_layers == 0
-    assert pure_mla.has_latent and pure_mla.latent_spec.n_layers == 2
-    assert pure_mla.latent_spec.latent_dim == 16
-    assert pure_mla.latent_layer_indices is None
-    assert not pure_mla.has_recurrent
+    assert not pure_mla.specs_of(PagedKVSpec)
+    assert not pure_mla.specs_of(RecurrentSpec)
+    mla_spec = pure_mla.specs_of(LatentSpec)[0]
+    assert mla_spec.layer_ids == (0, 1)
+    assert mla_spec.latent_dim == 16
 
     pure_gdn = cache_layout_from_config(_mla_config(("gdn", "gdn")))
-    assert pure_gdn.n_kv_layers == 0
-    assert not pure_gdn.has_latent
-    assert pure_gdn.has_recurrent and pure_gdn.recurrent_spec.n_layers == 2
+    assert not pure_gdn.has_paged
+    assert pure_gdn.specs_of(RecurrentSpec)[0].layer_ids == (0, 1)
 
     hybrid = cache_layout_from_config(_mla_config(("gqa", "mla", "gdn", "mla")))
-    assert hybrid.n_kv_layers == 1
-    assert hybrid.kv_layer_indices == (0, None, None, None)
-    assert hybrid.latent_spec.n_layers == 2
-    assert hybrid.latent_layer_indices == (None, 0, None, 1)
-    assert hybrid.recurrent_spec.n_layers == 1
-    assert hybrid.recurrent_layer_indices == (None, None, 0, None)
+    assert hybrid.specs_of(PagedKVSpec)[0].layer_ids == (0,)
+    assert hybrid.specs_of(LatentSpec)[0].layer_ids == (1, 3)
+    assert hybrid.specs_of(RecurrentSpec)[0].layer_ids == (2,)
 
 
-def test_block_pool_allocates_zero_kv_bytes_for_pure_mla_and_enables_prefix_cache():
+def test_block_pool_allocates_only_latent_storage_for_pure_mla():
     cfg = _mla_config(("mla", "mla"))
     layout = cache_layout_from_config(cfg)
     pool = make_pool_for_layout(layout)
-    assert pool._storage.k_buffer.numel() == 0
-    assert pool.latent is not None
-    assert pool.latent.buffer.shape == (2, 16, 4, 1, 16)
-    assert pool.recurrent is None
+    assert not pool.storages_of(KVStorage)
+    assert not pool.storages_of(RecurrentStateStorage)
+    lat = pool.storages_of(LatentStorage)[0]
+    assert lat.buffer.shape == (2, 16, 4, 1, 16)
     assert pool.prefix is not None
 
 
@@ -171,9 +175,8 @@ def test_three_way_hybrid_gqa_mla_gdn_matches_stateless_batched():
     )
     try:
         pool = core.scheduler._cache
-        assert pool.latent is not None
-        assert pool.recurrent is not None
-        assert pool.prefix is None  # disabled by recurrent layer
+        assert pool.storages_of(LatentStorage)
+        assert pool.storages_of(RecurrentStateStorage)
         results = core.run(
             [
                 RequestSpec(

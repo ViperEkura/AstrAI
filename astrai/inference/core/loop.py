@@ -77,18 +77,11 @@ class EngineLoop:
                 pool_kwargs["n_tokens"] = cfg.kv_tokens
             layout = cache_layout_from_config(model_cfg)
             cache = BlockPool(
-                n_layers=layout.n_kv_layers,
-                n_kv_heads=layout.n_kv_heads,
-                head_dim=layout.head_dim,
+                layout,
                 max_batch_size=cfg.max_batch_size,
                 max_seq_len=self.max_seq_len,
                 device=self.device,
                 dtype=self.dtype,
-                kv_layer_indices=layout.kv_layer_indices,
-                recurrent_spec=layout.recurrent_spec,
-                recurrent_layer_indices=layout.recurrent_layer_indices,
-                latent_spec=layout.latent_spec,
-                latent_layer_indices=layout.latent_layer_indices,
                 **pool_kwargs,
             )
         if default_eos_ids is None:

@@ -2,11 +2,10 @@
 
 from typing import Dict, List, Optional, Sequence
 
-import torch
-
 from astrai.inference.cache.pages import RequestCacheState
 from astrai.inference.cache.pool import BlockPool
 from astrai.inference.core.request import Request
+from astrai.model.kv_cache import RecurrentStateStorage
 
 
 class CacheManager:
@@ -79,8 +78,8 @@ class CacheManager:
                 self._states[key] = state
                 request.cache_slot = state.req_idx
                 request.cached_tokens = state.published * self._page_size
-                if self.pool.recurrent is not None:
-                    self.pool.recurrent.reset_slots([state.req_idx])
+                for storage in self.pool.storages_of(RecurrentStateStorage):
+                    storage.reset_slots([state.req_idx])
             state.length = end
             results.append(True)
         if dirty:
@@ -129,8 +128,8 @@ class CacheManager:
                 pages, self._prefix.has_page if self._prefix else None
             )
         if slots:
-            if self.pool.recurrent is not None:
-                self.pool.recurrent.reset_slots(slots)
+            for storage in self.pool.storages_of(RecurrentStateStorage):
+                storage.reset_slots(slots)
             self._req_pool.free(slots)
 
     @property
@@ -151,7 +150,8 @@ class CacheManager:
         rejected outright by the scheduler instead of retrying forever.
         """
         return n_tokens <= self._max_seq_len and (
-            self._alloc is None
+            not self.pool.has_paged
+            or self._alloc is None
             or self._alloc.can_ever_satisfy(
                 (n_tokens + self._page_size - 1) // self._page_size
             )

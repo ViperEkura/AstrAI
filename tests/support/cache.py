@@ -59,7 +59,7 @@ def make_contiguous_pool(**kwargs):
         dtype=torch.float32,
     )
     defaults.update(kwargs)
-    return BlockPool(**defaults)
+    return BlockPool.for_kv(**defaults)
 
 
 def make_paged_pool(**kwargs):
@@ -75,7 +75,7 @@ def make_paged_pool(**kwargs):
         n_tokens=128,
     )
     defaults.update(kwargs)
-    return BlockPool(**defaults)
+    return BlockPool.for_kv(**defaults)
 
 
 def make_paged_pool_ps64(**kwargs):
@@ -90,7 +90,7 @@ def physical_slots(row, page_size, start, end):
 
 
 def appended_slots(cache):
-    size = cache.k_buffer.size(2)
+    size = cache.layer(0)[0].size(1)
     lengths = (
         cache.cu_seqlens_q.diff().tolist()
         if getattr(cache, "cu_seqlens_q", None) is not None
@@ -135,20 +135,13 @@ def make_pool_for_layout(
 ):
     """Build a BlockPool from a CacheLayout returned by cache_layout_from_config."""
     return BlockPool(
-        n_layers=layout.n_kv_layers,
-        n_kv_heads=layout.n_kv_heads,
-        head_dim=layout.head_dim,
+        layout,
         max_batch_size=max_batch_size,
         max_seq_len=max_seq_len,
         device=torch.device("cpu") if device is None else device,
         dtype=dtype,
         page_size=page_size,
         n_tokens=n_tokens,
-        kv_layer_indices=layout.kv_layer_indices,
-        latent_spec=layout.latent_spec,
-        latent_layer_indices=layout.latent_layer_indices,
-        recurrent_spec=layout.recurrent_spec,
-        recurrent_layer_indices=layout.recurrent_layer_indices,
     )
 
 
@@ -163,7 +156,7 @@ def make_cache_and_workspace(
     dev = torch.device("cpu") if device is None else torch.device(device)
     bb = config.backbone
     head_dim = bb.hidden_size // bb.attention.num_heads
-    pool = BlockPool(
+    pool = BlockPool.for_kv(
         n_layers=bb.num_hidden_layers,
         n_kv_heads=bb.attention.num_kv_heads,
         head_dim=head_dim,

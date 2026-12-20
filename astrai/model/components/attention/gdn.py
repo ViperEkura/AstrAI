@@ -406,15 +406,13 @@ class GDN(nn.Module):
         """Execute prefill or decode against slot-indexed recurrent state buffers."""
         if (
             not isinstance(kv_cache, (PrefillKVCache, DecodeKVCache))
-            or kv_cache.recurrent is None
             or kv_cache.req_indices is None
         ):
             raise ValueError(
-                "Gated DeltaNet cached forward requires a KVCache with recurrent "
-                "state storage and request slot indices"
+                "Gated DeltaNet cached forward requires a KVCache with recurrent state storage and request slot indices"
             )
         slots = kv_cache.req_indices
-        conv_pool, rec_pool = kv_cache.recurrent_layer(self.layer_id)
+        conv_pool, rec_pool = kv_cache.layer(self.layer_id)
         prev_conv = conv_pool.index_select(0, slots)
         prev_rec = rec_pool.index_select(0, slots)
 

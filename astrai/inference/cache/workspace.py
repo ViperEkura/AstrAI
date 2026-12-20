@@ -6,7 +6,7 @@ the hot loop — a prerequisite for CUDA-graph capture.
 """
 
 from itertools import accumulate
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, List, Sequence
 
 import torch
 from torch import Tensor
@@ -48,13 +48,11 @@ class InferenceWorkspace:
         head_dim: int,
         device: torch.device,
         dtype: torch.dtype,
-        *,
-        split_head_dim: int | None = None,
     ):
         self.max_batch_size = max_batch_size
         self.head_dim = head_dim
         self.device = device
-        o_part_dim = max(head_dim, split_head_dim) if split_head_dim else head_dim
+        o_part_dim = head_dim
 
         # Invariant: all workspace buffers are plain (non-inference)
         # tensors.  The scheduler's loop thread mutates them in-place every
@@ -97,6 +95,9 @@ class InferenceWorkspace:
             )
             # The pool knows page size. Allocate this graph-stable table at first bind.
             self.page_table = None
+            self._empty_page_table = torch.empty(
+                (max_batch_size, 0), dtype=torch.int32, device=device
+            )
             self._source_table = None
             self._page_version = -1
             self._rows = ()
@@ -133,38 +134,38 @@ class InferenceWorkspace:
         rows = tuple(entry.cache_slot for entry in entries)
         if not rows or min(rows) < 0:
             raise ValueError("batch contains an unallocated cache slot")
-        storage = pool._storage
         table, version = pool.req_pool.page_table, pool.req_pool.version
         changed = self._source_table is not table or self._rows != rows
-        if self.page_table is None or self.page_table.size(1) != table.size(1):
-            with torch.inference_mode(False):
-                self.page_table = table.new_empty((self.max_batch_size, table.size(1)))
         if changed:
             row_tensor = torch.as_tensor(rows, dtype=torch.int32, device=self.device)
             self.req_pool_indices[:b].copy_(row_tensor)
             self.req_slots[:b].copy_(row_tensor)
-        if changed or version != self._page_version:
-            torch.index_select(
-                table, 0, self.req_pool_indices[:b], out=self.page_table[:b]
-            )
+        if pool.has_paged:
+            if self.page_table is None or self.page_table.size(1) != table.size(1):
+                with torch.inference_mode(False):
+                    self.page_table = table.new_empty(
+                        (self.max_batch_size, table.size(1))
+                    )
+            if changed or version != self._page_version:
+                torch.index_select(
+                    table, 0, self.req_pool_indices[:b], out=self.page_table[:b]
+                )
+            bound_pages = self.page_table[:b]
+        else:
+            bound_pages = self._empty_page_table[:b]
         self._source_table, self._rows, self._page_version = table, rows, version
         if entries[0].phase == "decode":
             positions = tuple(entry.position for entry in entries)
             reuse = not changed and self._decode is not None
             if not reuse:
                 self._decode = DecodeKVCache(
-                    storage.k_buffer,
-                    storage.v_buffer,
-                    self.page_table[:b],
+                    pool.layer_handles,
+                    bound_pages,
                     self.cache_seqlens[:b],
                     self.o_part,
                     self.ml_part,
                     self.output,
-                    layer_views=storage.layer_views,
-                    layer_indices=storage.layer_indices,
                     req_indices=self.req_slots[:b],
-                    recurrent=pool.recurrent,
-                    latent=pool.latent,
                 )
             past = self._decode.cache_seqlens
             if reuse and all(
@@ -177,7 +178,7 @@ class InferenceWorkspace:
                 )
             self._positions = positions
             return self._decode
-        pages, past = self.page_table[:b], self.cache_seqlens[:b]
+        pages, past = bound_pages, self.cache_seqlens[:b]
         self._decode = None
         positions = [entry.position for entry in entries]
         if positions.count(positions[0]) == b:
@@ -198,20 +199,15 @@ class InferenceWorkspace:
                 torch.tensor(bounds, device=self.device, dtype=torch.int32)
             )
         return PrefillKVCache(
-            storage.k_buffer,
-            storage.v_buffer,
+            pool.layer_handles,
             pages,
             past,
             cu_seqlens_q,
             q_len=q_len,
-            layer_views=storage.layer_views,
-            layer_indices=storage.layer_indices,
             req_indices=self.req_slots[:b],
-            recurrent=pool.recurrent,
-            latent=pool.latent,
         )
 
-    def fill_input_ids(self, ids: "list[int]") -> Tensor:
+    def fill_input_ids(self, ids: List[int]) -> Tensor:
         """Write ``ids`` into the device buffer and return ``[B]``.
 
         Host values are staged through a pinned buffer and copied synchronously

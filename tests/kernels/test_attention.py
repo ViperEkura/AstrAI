@@ -811,8 +811,8 @@ def test_paged_decode_appends_new_kv_in_kernel():
     task_cache.alloc([req_t1], [9])[0]
     task_cache.alloc([req_t2], [7])[0]
     kv_cache = bind_cache(task_cache, ws, [req_t1, req_t2])
-    kv_cache.k_buffer[0].zero_()
-    kv_cache.v_buffer[0].zero_()
+    kv_cache.layer(0)[0].zero_()
+    kv_cache.layer(0)[1].zero_()
 
     q = torch.randn(2, 2, D, device="cuda", dtype=torch.bfloat16)
     new_k = torch.randn(2, 1, D, device="cuda", dtype=torch.bfloat16)
@@ -821,8 +821,8 @@ def test_paged_decode_appends_new_kv_in_kernel():
         q[:, None],
         new_k[:, None],
         new_v[:, None],
-        k_cache=kv_cache.k_buffer[0],
-        v_cache=kv_cache.v_buffer[0],
+        k_cache=kv_cache.layer(0)[0],
+        v_cache=kv_cache.layer(0)[1],
         cache_seqlens=kv_cache.cache_seqlens,
         page_table=kv_cache.page_table,
         is_causal=True,
@@ -830,13 +830,13 @@ def test_paged_decode_appends_new_kv_in_kernel():
     torch.cuda.synchronize()
 
     torch.testing.assert_close(
-        kv_cache.k_buffer[0].flatten(0, 1)[appended_slots(kv_cache)],
+        kv_cache.layer(0)[0].flatten(0, 1)[appended_slots(kv_cache)],
         new_k,
         rtol=0,
         atol=0,
     )
     torch.testing.assert_close(
-        kv_cache.v_buffer[0].flatten(0, 1)[appended_slots(kv_cache)],
+        kv_cache.layer(0)[1].flatten(0, 1)[appended_slots(kv_cache)],
         new_v,
         rtol=0,
         atol=0,
@@ -891,8 +891,8 @@ def test_decode_cuda_graph_replay_is_exact(cuda_model):
         graph.forward(model, key=(1,), **decode_args)
         first = graph.forward(model, key=(1,), **decode_args)["logits"].clone()
         slot = appended_slots(kv_cache)[0]
-        first_k = kv_cache.k_buffer.flatten(1, 2)[:, slot].clone()
-        first_v = kv_cache.v_buffer.flatten(1, 2)[:, slot].clone()
+        first_k = kv_cache.layer(0)[0].flatten(0, 1)[slot].clone()
+        first_v = kv_cache.layer(0)[1].flatten(0, 1)[slot].clone()
 
         second = graph.forward(model, key=(1,), **decode_args)["logits"].clone()
         torch.cuda.synchronize()
@@ -900,10 +900,10 @@ def test_decode_cuda_graph_replay_is_exact(cuda_model):
     assert graph.has_graph((1,))
     torch.testing.assert_close(second, first, rtol=0, atol=0)
     torch.testing.assert_close(
-        kv_cache.k_buffer.flatten(1, 2)[:, slot], first_k, rtol=0, atol=0
+        kv_cache.layer(0)[0].flatten(0, 1)[slot], first_k, rtol=0, atol=0
     )
     torch.testing.assert_close(
-        kv_cache.v_buffer.flatten(1, 2)[:, slot], first_v, rtol=0, atol=0
+        kv_cache.layer(0)[1].flatten(0, 1)[slot], first_v, rtol=0, atol=0
     )
 
     # Replay the same capture with a different request, then cross a page boundary.
@@ -935,7 +935,6 @@ def test_run_batch_cuda_matches_torch_greedy(cuda_model):
     """Greedy decode (temperature=0) should produce identical tokens."""
     model, _ = cuda_model
     prompts = [[1, 2, 3, 4, 5], [10, 11, 12, 13, 14, 15, 16]]
-
     cfg = EngineConfig(
         max_batch_size=4,
         max_seq_len=64,

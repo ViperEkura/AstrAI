@@ -8,6 +8,7 @@ import torch
 from astrai.inference.cache import Allocator, RadixCache
 from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.request import Request
+from astrai.model.kv_cache import KVStorage
 from tests.support.cache import (
     appended_slots,
     assert_allocator_cache_consistent,
@@ -363,16 +364,17 @@ def test_chunked_prefix_only_reuses_fully_written_kv(kv_device):
     req_writer = Request("writer", prompt)
     assert task_cache.alloc([req_writer])[0]
     writer = task_cache._states["writer"]
-    pool._storage.k_buffer.fill_(float("nan"))
-    pool._storage.v_buffer.fill_(float("nan"))
+    kv_storage = pool.storages_of(KVStorage)[0]
+    kv_storage.k_buffer.fill_(float("nan"))
+    kv_storage.v_buffer.fill_(float("nan"))
     expected_k = torch.arange(64, dtype=pool.dtype, device=kv_device).reshape(8, 2, 4)
     expected_v = expected_k + 1000
 
     for start, end in [(0, 2), (2, 4), (4, 6), (6, 8)]:
         kv = bind_cache(task_cache, ws, [req_writer], start_pos=start, seq_ends=[end])
         assert appended_slots(kv).numel() == end - start
-        kv.k_buffer[0].flatten(0, 1)[appended_slots(kv)] = expected_k[start:end]
-        kv.v_buffer[0].flatten(0, 1)[appended_slots(kv)] = expected_v[start:end]
+        kv.layer(0)[0].flatten(0, 1)[appended_slots(kv)] = expected_k[start:end]
+        kv.layer(0)[1].flatten(0, 1)[appended_slots(kv)] = expected_v[start:end]
         task_cache.commit([req_writer], [end])
 
         req_reader = Request("reader", prompt)
@@ -387,16 +389,16 @@ def test_chunked_prefix_only_reuses_fully_written_kv(kv_device):
             pool.req_pool.page_table[reader.req_idx], pool.page_size, 0, n_cached
         )
         torch.testing.assert_close(
-            kv.k_buffer[0].flatten(0, 1)[cached_slots], expected_k[:n_cached]
+            kv.layer(0)[0].flatten(0, 1)[cached_slots], expected_k[:n_cached]
         )
         torch.testing.assert_close(
-            kv.v_buffer[0].flatten(0, 1)[cached_slots], expected_v[:n_cached]
+            kv.layer(0)[1].flatten(0, 1)[cached_slots], expected_v[:n_cached]
         )
         unwritten = physical_slots(
             pool.req_pool.page_table[writer.req_idx], pool.page_size, end, len(prompt)
         )
-        assert torch.isnan(kv.k_buffer[0].flatten(0, 1)[unwritten]).all().item()
-        assert torch.isnan(kv.v_buffer[0].flatten(0, 1)[unwritten]).all().item()
+        assert torch.isnan(kv.layer(0)[0].flatten(0, 1)[unwritten]).all().item()
+        assert torch.isnan(kv.layer(0)[1].flatten(0, 1)[unwritten]).all().item()
         task_cache.free([req_reader])
         assert_allocator_cache_consistent(pool.allocator, pool.prefix)
 

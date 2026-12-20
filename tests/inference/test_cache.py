@@ -288,7 +288,7 @@ def test_page_pool_prefix_hit_populates_request_mapping():
     assert req_second.cached_tokens == len(prompt)
     assert (
         physical_slots(
-            pool.req_pool.page_table[second_state.req_idx],
+            pool.page_table[second_state.req_idx],
             pool.page_size,
             0,
             len(prompt),
@@ -329,7 +329,7 @@ def test_publish_prefix_requires_explicit_materialized_end():
 
     with pytest.raises(TypeError, match="ends"):
         task_cache.commit([req_writer])
-    assert pool.prefix.lookup(prompt) == []
+    assert task_cache.prefix.lookup(prompt) == []
 
 
 @pytest.mark.parametrize("allocated, ids_len, end", [(8, 6, 8), (4, 8, 8)])
@@ -342,7 +342,9 @@ def test_publish_prefix_is_bounded_by_token_ids_and_allocated_pages(
     assert task_cache.alloc([req_writer])[0]
     req_writer.prompt_ids = list(range(ids_len))
     task_cache.commit([req_writer], [end])
-    assert pool.prefix.lookup(list(range(8))) == [task_cache._states["writer"].pages[0]]
+    assert task_cache.prefix.lookup(list(range(8))) == [
+        task_cache._states["writer"].pages[0]
+    ]
 
 
 def test_commit_rejects_negative_end():
@@ -353,7 +355,7 @@ def test_commit_rejects_negative_end():
     assert task_cache.alloc([req_writer])[0]
     with pytest.raises(ValueError, match="nonnegative"):
         task_cache.commit([req_writer], [-1])
-    assert pool.prefix.lookup(prompt) == []
+    assert task_cache.prefix.lookup(prompt) == []
 
 
 def test_chunked_prefix_only_reuses_fully_written_kv(kv_device):
@@ -386,7 +388,7 @@ def test_chunked_prefix_only_reuses_fully_written_kv(kv_device):
         assert reader.pages[:n_pages] == writer.pages[:n_pages]
         assert set(reader.pages[n_pages:]).isdisjoint(writer.pages[n_pages:])
         cached_slots = physical_slots(
-            pool.req_pool.page_table[reader.req_idx], pool.page_size, 0, n_cached
+            pool.page_table[reader.req_idx], pool.page_size, 0, n_cached
         )
         torch.testing.assert_close(
             kv.layer(0)[0].flatten(0, 1)[cached_slots], expected_k[:n_cached]
@@ -395,16 +397,16 @@ def test_chunked_prefix_only_reuses_fully_written_kv(kv_device):
             kv.layer(0)[1].flatten(0, 1)[cached_slots], expected_v[:n_cached]
         )
         unwritten = physical_slots(
-            pool.req_pool.page_table[writer.req_idx], pool.page_size, end, len(prompt)
+            pool.page_table[writer.req_idx], pool.page_size, end, len(prompt)
         )
         assert torch.isnan(kv.layer(0)[0].flatten(0, 1)[unwritten]).all().item()
         assert torch.isnan(kv.layer(0)[1].flatten(0, 1)[unwritten]).all().item()
         task_cache.free([req_reader])
-        assert_allocator_cache_consistent(pool.allocator, pool.prefix)
+        assert_allocator_cache_consistent(task_cache.allocator, task_cache.prefix)
 
     task_cache.free([req_writer])
     assert task_cache.clear_prefix_cache() == 2
-    assert_allocator_cache_consistent(pool.allocator, pool.prefix)
+    assert_allocator_cache_consistent(task_cache.allocator, task_cache.prefix)
 
 
 @pytest.mark.parametrize("release_first", [False, True])
@@ -426,8 +428,8 @@ def test_prefix_replacement_keeps_allocator_identity_consistent(release_first):
     # Replacing the first page leaves the already-materialized descendant
     # reusable, but drops the old first page's cached allocator identity.
     task_cache.commit([req_second], [4])
-    prefix = pool.prefix
-    alloc = pool.allocator
+    prefix = task_cache.prefix
+    alloc = task_cache.allocator
     assert prefix.lookup(prompt) == [second_pages[0], first_pages[1]]
     assert not prefix.has_page(first_pages[0])
     assert alloc.ref_count(first_pages[0]) == (0 if release_first else 1)
@@ -455,8 +457,8 @@ def test_batched_commit_and_free_preserve_prefix_and_slot_ownership():
     assert cache.alloc([a, b]) == [True, True]
     cache.commit([a, b], [3, 4])
     cache.commit([a, b], [2, 4])
-    assert len(pool.prefix.lookup(a.prompt_ids)) == 1
-    assert len(pool.prefix.lookup(b.prompt_ids)) == 2
+    assert len(cache.prefix.lookup(a.prompt_ids)) == 1
+    assert len(cache.prefix.lookup(b.prompt_ids)) == 2
     cache.free([a, b])
     replacement = Request("a", a.prompt_ids)
     assert cache.alloc([replacement]) == [True]
@@ -464,6 +466,6 @@ def test_batched_commit_and_free_preserve_prefix_and_slot_ownership():
     cache.commit([a], [4])
     cache.free([a, b])
     assert cache.request_count == 1
-    assert len(pool.prefix.lookup(a.prompt_ids)) == 1
+    assert len(cache.prefix.lookup(a.prompt_ids)) == 1
     cache.free([replacement])
     assert cache.request_count == 0

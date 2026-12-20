@@ -134,7 +134,7 @@ class InferenceWorkspace:
         rows = tuple(entry.cache_slot for entry in entries)
         if not rows or min(rows) < 0:
             raise ValueError("batch contains an unallocated cache slot")
-        table, version = pool.req_pool.page_table, pool.req_pool.version
+        table, version = pool.page_table, pool.page_table_version
         changed = self._source_table is not table or self._rows != rows
         if changed:
             row_tensor = torch.as_tensor(rows, dtype=torch.int32, device=self.device)

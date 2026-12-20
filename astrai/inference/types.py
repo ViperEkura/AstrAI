@@ -1,9 +1,22 @@
-"""Public inference types, sampling parameters, and output events."""
+"""Public inference types, configuration, sampling parameters, and output events."""
 
-from dataclasses import dataclass
-from typing import List, Literal, Optional, Tuple, Union
+import math
+from dataclasses import dataclass, replace
+from typing import Any, Dict, FrozenSet, List, Literal, Optional, Sequence, Tuple, Union
 
+import torch
+
+from astrai.config.inference_config import resolve_generation_parameters
 from astrai.inference.caps import LogitCap
+
+_UNSET: Any = object()
+
+
+def normalize_hf_generation_config(generation_config: Any) -> Dict[str, Any]:
+    """Convert an HF GenerationConfig or mapping into a plain dict copy."""
+    if hasattr(generation_config, "to_dict"):
+        return dict(generation_config.to_dict())
+    return dict(generation_config or {})
 
 
 @dataclass(frozen=True)
@@ -18,6 +31,8 @@ class GenerationResult:
 
 @dataclass(frozen=True)
 class SamplingParams:
+    """Immutable per-request decoding parameters."""
+
     temperature: float = 1.0
     top_p: float = 1.0
     top_k: int = 50
@@ -25,6 +40,147 @@ class SamplingParams:
     rep_window: int = 64
     seed: Optional[int] = None
     caps: Tuple[LogitCap, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.temperature, bool)
+            or not isinstance(self.temperature, (int, float))
+            or not math.isfinite(self.temperature)
+            or self.temperature < 0
+        ):
+            raise ValueError("temperature must be a non-negative finite number")
+        if (
+            isinstance(self.top_p, bool)
+            or not isinstance(self.top_p, (int, float))
+            or not math.isfinite(self.top_p)
+            or not 0 < self.top_p <= 1
+        ):
+            raise ValueError("top_p must be in (0, 1]")
+        if (
+            isinstance(self.top_k, bool)
+            or not isinstance(self.top_k, int)
+            or self.top_k < 0
+        ):
+            raise ValueError("top_k must be a non-negative integer")
+        if (
+            isinstance(self.rep_window, bool)
+            or not isinstance(self.rep_window, int)
+            or self.rep_window < 0
+        ):
+            raise ValueError("rep_window must be a non-negative integer")
+        if self.seed is not None and (
+            isinstance(self.seed, bool)
+            or not isinstance(self.seed, int)
+            or not 0 <= self.seed < 2**63
+        ):
+            raise ValueError("seed must be an integer in [0, 2**63)")
+        if not isinstance(self.caps, tuple):
+            object.__setattr__(self, "caps", tuple(self.caps))
+
+    @classmethod
+    def from_hf(
+        cls,
+        generation_config: Any = None,
+        *,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        top_k: Optional[int] = None,
+        do_sample: Optional[bool] = None,
+        frequency_penalty: float = 0.0,
+        rep_window: int = 64,
+        seed: Optional[int] = None,
+        caps: Sequence[LogitCap] = (),
+    ) -> "SamplingParams":
+        """Build validated ``SamplingParams`` from an HF generation_config and overrides."""
+        defaults = normalize_hf_generation_config(generation_config)
+        overrides: Dict[str, Any] = {}
+        for name, value in (
+            ("temperature", temperature),
+            ("top_p", top_p),
+            ("top_k", top_k),
+            ("do_sample", do_sample),
+        ):
+            if value is not None:
+                overrides[name] = value
+        resolved = resolve_generation_parameters(
+            defaults, overrides, prompt_length=1, max_seq_len=2
+        )
+        return cls(
+            temperature=resolved["temperature"],
+            top_p=resolved["top_p"],
+            top_k=resolved["top_k"],
+            frequency_penalty=frequency_penalty,
+            rep_window=rep_window,
+            seed=seed,
+            caps=tuple(caps),
+        )
+
+    def with_overrides(
+        self,
+        *,
+        seed: Any = _UNSET,
+        caps: Any = _UNSET,
+    ) -> "SamplingParams":
+        """Return a copy with optional per-request ``seed`` or ``caps`` replaced."""
+        updates: Dict[str, Any] = {}
+        if seed is not _UNSET:
+            updates["seed"] = seed
+        if caps is not _UNSET:
+            updates["caps"] = tuple(caps)
+        return replace(self, **updates) if updates else self
+
+
+@dataclass(frozen=True)
+class RequestSpec:
+    """Typed tokenized request contract accepted by :class:`EngineLoop`."""
+
+    prompt_ids: Tuple[int, ...]
+    max_tokens: Optional[int] = None
+    sampling: SamplingParams = SamplingParams()
+    request_id: Optional[str] = None
+    eos_token_ids: Optional[FrozenSet[int]] = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.prompt_ids, tuple):
+            object.__setattr__(self, "prompt_ids", tuple(self.prompt_ids))
+        if self.eos_token_ids is not None and not isinstance(
+            self.eos_token_ids, frozenset
+        ):
+            object.__setattr__(self, "eos_token_ids", frozenset(self.eos_token_ids))
+        if self.max_tokens is not None and (
+            isinstance(self.max_tokens, bool) or not isinstance(self.max_tokens, int)
+        ):
+            raise ValueError("max_tokens must be an integer or None")
+
+
+@dataclass(frozen=True)
+class EngineConfig:
+    """Typed runtime configuration shared by EngineLoop, InferenceEngine, and factories."""
+
+    max_batch_size: int = 16
+    max_seq_len: Optional[int] = None
+    device: Optional[Union[str, torch.device]] = None
+    dtype: Optional[torch.dtype] = None
+    enable_cuda_graph: bool = True
+    enable_overlap: bool = True
+    policy_version: int = 0
+    page_size: Optional[int] = None
+    kv_tokens: Optional[int] = None
+    token_budget: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.policy_version, bool)
+            or not isinstance(self.policy_version, int)
+            or self.policy_version < 0
+        ):
+            raise ValueError("policy_version must be a non-negative integer")
+        if (
+            isinstance(self.max_batch_size, bool)
+            or not isinstance(self.max_batch_size, int)
+            or self.max_batch_size < 1
+        ):
+            raise ValueError("max_batch_size must be a positive integer")
 
 
 # Finish reasons shared by every entry point.  Protocol adapters map these

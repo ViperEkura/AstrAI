@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from astrai.inference import build_engine, get_app
+from astrai.inference import EngineConfig, InferenceEngine, get_app
 from astrai.inference.engine.tracker import StreamChunk
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.serialization import save_model
@@ -40,7 +40,7 @@ def test_http_protocol_preserves_text_usage_and_terminal_sequence(
         finally:
             closed.append(True)
 
-    loaded_model.generate_events.return_value = events()
+    loaded_model.stream.return_value = events()
     endpoint = "/v1/chat/completions" if protocol == "openai" else "/v1/messages"
     response = client.post(
         endpoint,
@@ -139,7 +139,7 @@ def test_chat_rejects_invalid_tool_arguments(
     )
     assert response.status_code == 400
     assert response.json() == {"detail": detail}
-    loaded_model.generate_events.assert_not_called()
+    loaded_model.stream.assert_not_called()
 
 
 def test_chat_does_not_relabel_internal_value_errors(client, loaded_model):
@@ -151,7 +151,7 @@ def test_chat_does_not_relabel_internal_value_errors(client, loaded_model):
             "/v1/chat/completions",
             json={"messages": [{"role": "user", "content": "Hi"}]},
         )
-    loaded_model.generate_events.assert_not_called()
+    loaded_model.stream.assert_not_called()
 
 
 def test_chat_completions_real_engine(tmp_path, client):
@@ -163,12 +163,14 @@ def test_chat_completions_real_engine(tmp_path, client):
     tokenizer = build_test_tokenizer(vocab_size=256, chat_template=CHAT_TEMPLATE)
     tokenizer.save_pretrained(str(tmp_path))
 
-    engine = build_engine(
+    engine = InferenceEngine.from_path(
         Path(tmp_path),
-        device="cpu",
-        dtype=torch.float32,
-        max_batch_size=1,
-        max_seq_len=64,
+        config=EngineConfig(
+            device="cpu",
+            dtype=torch.float32,
+            max_batch_size=1,
+            max_seq_len=64,
+        ),
     )
     try:
         get_app().state.engine = engine
@@ -200,7 +202,7 @@ def test_chat_thinking_option_reaches_template(client, loaded_model):
         yield StreamChunk("ok", [1], True)
 
     for value, expected in [(True, "on"), (False, "off")]:
-        loaded_model.generate_events.return_value = events()
+        loaded_model.stream.return_value = events()
         response = client.post(
             "/v1/chat/completions",
             json={
@@ -209,5 +211,5 @@ def test_chat_thinking_option_reaches_template(client, loaded_model):
             },
         )
         assert response.status_code == 200
-        args, kwargs = loaded_model.generate_events.call_args
+        args, kwargs = loaded_model.stream.call_args
         assert (args[0] if args else kwargs["prompt"]) == expected

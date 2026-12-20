@@ -32,7 +32,7 @@ from astrai.evaluation import (
     save_json,
     save_result,
 )
-from astrai.inference import build_engine
+from astrai.inference import EngineConfig, InferenceEngine
 
 HELLASWAG_HF_DATASET = "Rowan/hellaswag"
 
@@ -182,12 +182,14 @@ def main():
         items = items[: args.limit]
 
     details = []
-    with build_engine(
-        param_path=args.param_path,
-        device=args.device,
-        dtype=args.dtype,
-        max_batch_size=max(1, args.batch_size * 4),
-        enable_cuda_graph=False,
+    with InferenceEngine.from_path(
+        args.param_path,
+        config=EngineConfig(
+            device=args.device,
+            dtype=args.dtype,
+            max_batch_size=max(1, args.batch_size * 4),
+            enable_cuda_graph=False,
+        ),
     ) as engine:
         correct, correct_norm, total = evaluate(
             engine, engine.tokenizer, items, args.device, args.batch_size, details

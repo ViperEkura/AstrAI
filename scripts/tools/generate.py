@@ -6,7 +6,7 @@ import click
 import torch
 from tqdm import tqdm
 
-from astrai.inference import build_engine
+from astrai.inference import EngineConfig, InferenceEngine, SamplingParams
 from astrai.logging import setup_logging
 
 
@@ -27,10 +27,12 @@ def processor(
 ):
     print(f"Loading model from {param_path} ...")
     t0 = time.time()
-    engine = build_engine(
-        param_path=param_path,
-        max_batch_size=batch_size * num_samples,
-        max_seq_len=max_seq_len,
+    engine = InferenceEngine.from_path(
+        param_path,
+        config=EngineConfig(
+            max_batch_size=batch_size * num_samples,
+            max_seq_len=max_seq_len,
+        ),
     )
     tokenizer = engine.tokenizer
     print(f"  model loaded in {time.time() - t0:.1f}s")
@@ -59,33 +61,22 @@ def processor(
         for chunk_start in range(0, len(prompts), chunk_size):
             chunk = prompts[chunk_start : chunk_start + chunk_size]
 
+            sampling = SamplingParams(
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                frequency_penalty=frequency_penalty,
+                rep_window=rep_window,
+            )
             if num_samples > 1:
                 chunk_expanded = [p for p in chunk for _ in range(num_samples)]
-                resp_chunk = engine.generate(
-                    prompt=chunk_expanded,
-                    stream=False,
-                    temperature=temperature,
-                    do_sample=temperature > 0,
-                    top_p=top_p,
-                    top_k=top_k,
-                    frequency_penalty=frequency_penalty,
-                    rep_window=rep_window,
-                )
+                resp_chunk = engine.generate(chunk_expanded, sampling=sampling)
                 resp_chunk = [
                     resp_chunk[i * num_samples : (i + 1) * num_samples]
                     for i in range(len(chunk))
                 ]
             else:
-                resp_chunk = engine.generate(
-                    prompt=chunk,
-                    stream=False,
-                    temperature=temperature,
-                    do_sample=temperature > 0,
-                    top_p=top_p,
-                    top_k=top_k,
-                    frequency_penalty=frequency_penalty,
-                    rep_window=rep_window,
-                )
+                resp_chunk = engine.generate(chunk, sampling=sampling)
 
             for i, prompt in enumerate(chunk):
                 if input_data and "messages" in input_data[0]:

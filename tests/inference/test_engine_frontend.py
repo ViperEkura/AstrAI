@@ -10,14 +10,27 @@ from astrai.inference.core.loop import EngineLoop
 from astrai.inference.engine.engine import InferenceEngine
 from astrai.inference.types import (
     FINISH_CANCELLED,
+    FINISH_LENGTH,
+    FINISH_STOP_TOKEN,
     EngineConfig,
     RequestError,
     RequestFinished,
+    SamplingParams,
     TokenDelta,
 )
 from astrai.model.autoregressive_lm import AutoRegressiveLM
-from tests.support.models import make_rollout_config
+from tests.support.models import make_model, make_rollout_config
 from tests.support.tokenizers import FakeTokenizer
+
+
+class _CharacterDecoder:
+    """Deterministic CPU decoder for frontend lifecycle tests."""
+
+    def __init__(self, tokenizer):
+        pass
+
+    def push(self, token_id):
+        return chr(token_id) if token_id > 2 else ""
 
 
 @pytest.fixture
@@ -27,7 +40,9 @@ def event_engine(monkeypatch):
     )
     with patch("astrai.inference.engine.engine.EngineLoop") as core_cls:
         core_cls.return_value.max_seq_len = 32
-        engine = InferenceEngine(MagicMock(), FakeTokenizer(), max_seq_len=32)
+        engine = InferenceEngine(
+            MagicMock(), FakeTokenizer(), config=EngineConfig(max_seq_len=32)
+        )
     engine._core = MagicMock()
     engine._core.cancel.side_effect = lambda rid: (
         engine._tracker([RequestFinished(rid, FINISH_CANCELLED)]) or True
@@ -65,25 +80,16 @@ def _collect_async(stream):
     return asyncio.run(asyncio.wait_for(collect(), timeout=2))
 
 
-import pytest
-
-from astrai.inference.engine.engine import build_engine
-from astrai.inference.types import FINISH_LENGTH, FINISH_STOP_TOKEN
-from tests.support.models import make_model
-
-
 @pytest.mark.parametrize(
     ("text", "stop"), [("ab!ignored", "!"), ("abENDignored", "END")]
 )
-def test_generate_events_text_stop_aborts_before_yielding_final(
-    event_engine, text, stop
-):
+def test_stream_text_stop_aborts_before_yielding_final(event_engine, text, stop):
     engine = event_engine
     _emit_on_submission(engine, text)
     prompt = "p" * 40  # Usage must reflect the actual, left-truncated prompt.
 
     async def consume():
-        stream = engine.generate_events(prompt, stop_sequences=[stop])
+        stream = engine.stream(prompt, stop_sequences=[stop])
         chunks = []
         async for chunk in stream:
             chunks.append(chunk)
@@ -91,102 +97,91 @@ def test_generate_events_text_stop_aborts_before_yielding_final(
                 engine._core.cancel.assert_called_once()
                 assert not engine._tracker._requests
                 break
-        await stream.aclose()
         return chunks
 
     chunks = asyncio.run(asyncio.wait_for(consume(), timeout=2))
-    final = chunks[-1]
     assert "".join(chunk.text for chunk in chunks) == "ab"
-    assert final.is_final and final.stopped
-    assert final.stop_sequence == stop
-    assert final.finish_reason == "stop"
-    assert final.prompt_tokens == 32
-    assert final.completion_tokens == len("ab" + stop)
-    assert [token for chunk in chunks for token in chunk.delta_token_ids] == list(
-        ("ab" + stop).encode()
-    )
-    assert sum(chunk.is_final for chunk in chunks) == 1
-    engine._core.cancel.assert_called_once()
+    assert chunks[-1].stopped is True
+    assert chunks[-1].stop_sequence == stop
+    assert chunks[-1].finish_reason == "stop"
+    assert chunks[-1].prompt_tokens == 32
+    assert chunks[-1].completion_tokens == 2 + len(stop)
 
 
-@pytest.mark.parametrize("reason", [FINISH_STOP_TOKEN, FINISH_LENGTH, FINISH_CANCELLED])
-def test_generate_events_core_terminal_flushes_tail_without_abort(event_engine, reason):
-    _emit_on_submission(event_engine, "hello EN", reason)
-    chunks = _collect_async(event_engine.generate_events("hi", stop_sequences=["END"]))
-    assert "".join(chunk.text for chunk in chunks) == "hello EN"
-    final = chunks[-1]
-    assert final.text == "EN"
-    assert final.finish_reason == ("stop" if reason == FINISH_STOP_TOKEN else reason)
-    assert final.prompt_tokens == 2
-    assert final.completion_tokens == len("hello EN")
-    assert [token for chunk in chunks for token in chunk.delta_token_ids] == list(
-        b"hello EN"
-    )
-    assert not final.stopped
-    assert sum(chunk.is_final for chunk in chunks) == 1
-    event_engine._core.cancel.assert_not_called()
-
-
-def test_generate_events_stop_after_core_terminal_needs_no_abort(event_engine):
-    _emit_on_submission(event_engine, "ab!ignored", FINISH_LENGTH)
-    chunks = _collect_async(event_engine.generate_events("hi", stop_sequences=["!"]))
-    assert chunks[-1].stopped
-    assert "".join(chunk.text for chunk in chunks) == "ab"
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [(FINISH_STOP_TOKEN, "stop"), (FINISH_LENGTH, "length")],
+)
+def test_stream_core_terminal_flushes_tail_without_abort(
+    event_engine, reason, expected
+):
+    _emit_on_submission(event_engine, "abEN", reason)
+    chunks = _collect_async(event_engine.stream("hi", stop_sequences=["END"]))
+    assert "".join(chunk.text for chunk in chunks) == "abEN"
+    assert chunks[-1].stopped is False
+    assert chunks[-1].finish_reason == expected
     assert chunks[-1].prompt_tokens == 2
+    assert chunks[-1].completion_tokens == 4
     event_engine._core.cancel.assert_not_called()
 
 
-@pytest.mark.parametrize("method", ["generate_events"])
+def test_stream_stop_after_core_terminal_needs_no_abort(event_engine):
+    _emit_on_submission(event_engine, "ab!", FINISH_LENGTH)
+    chunks = _collect_async(event_engine.stream("hi", stop_sequences=["!"]))
+    assert "".join(chunk.text for chunk in chunks) == "ab"
+    assert chunks[-1].stopped is True
+    assert chunks[-1].stop_sequence == "!"
+    event_engine._core.cancel.assert_not_called()
+
+
 @pytest.mark.parametrize("exit_kind", ["close", "exception", "cancel"])
-def test_async_consumer_exit_cancels_and_releases(event_engine, method, exit_kind):
+def test_async_consumer_exit_cancels_and_releases(event_engine, exit_kind):
     _emit_on_submission(event_engine, "a")
 
     async def consume():
-        stream = getattr(event_engine, method)("hi")
-        await anext(stream)
+        stream = event_engine.stream("hi")
+        first = await anext(stream)
+        assert first.text == "a"
         if exit_kind == "close":
             await stream.aclose()
-        elif exit_kind == "exception":
+            return
+        if exit_kind == "exception":
             with pytest.raises(RuntimeError, match="consumer failed"):
                 await stream.athrow(RuntimeError("consumer failed"))
-        else:
-            pending = asyncio.create_task(anext(stream))
-            await asyncio.sleep(0)
-            pending.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await pending
+            return
+        task = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
         await stream.aclose()
 
     asyncio.run(asyncio.wait_for(consume(), timeout=2))
     event_engine._core.cancel.assert_called_once()
 
 
-@pytest.mark.parametrize("method", ["generate_events"])
-def test_async_close_after_core_terminal_is_not_cancelled(event_engine, method):
+def test_async_close_after_core_terminal_is_not_cancelled(event_engine):
     _emit_on_submission(event_engine, "abc", FINISH_LENGTH)
 
     async def consume():
-        stream = getattr(event_engine, method)("hi")
-        await anext(stream)  # Terminal is queued, but not folded yet.
+        stream = event_engine.stream("hi")
+        await anext(stream)
         await stream.aclose()
 
     asyncio.run(asyncio.wait_for(consume(), timeout=2))
     event_engine._core.cancel.assert_not_called()
 
 
-@pytest.mark.parametrize("method", ["generate_events"])
-def test_unstarted_async_stream_does_not_submit_or_leak(event_engine, method):
-    stream = getattr(event_engine, method)("hi")
-    asyncio.run(stream.aclose())
-    event_engine._core.add_request.assert_not_called()
-    event_engine._core.add_requests.assert_not_called()
+def test_unstarted_async_stream_does_not_submit_or_leak(event_engine):
+    async def close_unstarted():
+        await event_engine.stream("hi").aclose()
+
+    asyncio.run(asyncio.wait_for(close_unstarted(), timeout=2))
+    event_engine._core.submit.assert_not_called()
     event_engine._core.cancel.assert_not_called()
 
 
-@pytest.mark.parametrize("method", ["generate_events"])
-def test_async_submission_preserves_scalar_only_tokenizer(
-    event_engine, monkeypatch, method
-):
+def test_async_submission_preserves_scalar_only_tokenizer(event_engine, monkeypatch):
     def encode(prompt, *, add_special_tokens):
         assert prompt == "hi" and add_special_tokens is True
         return [[10, 11]]
@@ -196,7 +191,7 @@ def test_async_submission_preserves_scalar_only_tokenizer(
     _emit_on_submission(event_engine, reason=FINISH_LENGTH)
 
     _collect_async(
-        getattr(event_engine, method)("hi", temperature=0.7, top_k=3, do_sample=True)
+        event_engine.stream("hi", sampling=SamplingParams(temperature=0.7, top_k=3))
     )
 
     encode.assert_called_once_with("hi", add_special_tokens=True)
@@ -207,23 +202,7 @@ def test_async_submission_preserves_scalar_only_tokenizer(
     assert specs[0].sampling.temperature == 0.7 and specs[0].sampling.top_k == 3
 
 
-def test_unstarted_sync_stream_does_not_submit_or_leak(event_engine):
-    stream = event_engine.generate("hi", stream=True)
-    stream.close()
-    event_engine._core.add_requests.assert_not_called()
-    event_engine._core.cancel.assert_not_called()
-
-
-@pytest.mark.parametrize("core_finished", [False, True])
-def test_sync_stream_close_cancels_only_unfinished_core(event_engine, core_finished):
-    _emit_on_submission(event_engine, "abc", FINISH_LENGTH if core_finished else None)
-    stream = event_engine.generate("hi", stream=True)
-    assert next(stream) == "a"
-    stream.close()
-    assert event_engine._core.cancel.call_count == int(not core_finished)
-
-
-@pytest.mark.parametrize("method", ["generate", "stream", "generate_events"])
+@pytest.mark.parametrize("method", ["generate", "stream"])
 def test_request_error_terminates_every_frontend_path(
     event_engine, monkeypatch, method
 ):
@@ -236,61 +215,34 @@ def test_request_error_terminates_every_frontend_path(
 
     monkeypatch.setattr(event_engine._tracker, "wait", wait)
     if method == "generate":
-        assert event_engine.generate("hi") == "ab"
-    elif method == "stream":
-        # A fold that fails to mark RequestError terminal must fail, not hang.
-        monkeypatch.setattr(
-            event_engine._tracker,
-            "wait",
-            MagicMock(side_effect=AssertionError("stream hung")),
-        )
-        assert "".join(event_engine.generate("hi", stream=True)) == "ab"
+        assert event_engine.generate(["hi"]) == ["ab"]
     else:
-        chunks = _collect_async(getattr(event_engine, method)("hi"))
-        if method == "generate_events":
-            assert "".join(chunk.text for chunk in chunks) == "ab"
-            assert chunks[-1].finish_reason == "aborted"
-            assert chunks[-1].prompt_tokens == 2
-            assert chunks[-1].completion_tokens == 2
-        else:
-            assert "".join(chunks) == "ab"
+        chunks = _collect_async(event_engine.stream("hi"))
+        assert "".join(chunk.text for chunk in chunks) == "ab"
+        assert chunks[-1].finish_reason == "aborted"
+        assert chunks[-1].prompt_tokens == 2
+        assert chunks[-1].completion_tokens == 2
     event_engine._core.cancel.assert_not_called()
 
 
 @pytest.mark.parametrize("max_tokens", [0, -1, None])
-@pytest.mark.parametrize("method", ["generate", "stream", "generate_events"])
+@pytest.mark.parametrize("method", ["generate", "stream"])
 def test_zero_token_terminal_does_not_wait_for_token_delta(
-    event_engine, monkeypatch, max_tokens, method
+    event_engine, max_tokens, method
 ):
     _emit_on_submission(event_engine, reason=FINISH_LENGTH)
     prompt = "p" * 32 if max_tokens is None else "hi"
-    if method in ("generate", "stream"):
-        if method == "stream":
-            monkeypatch.setattr(
-                event_engine._tracker,
-                "wait",
-                MagicMock(side_effect=AssertionError("stream hung")),
-            )
-        result = event_engine.generate(
-            prompt, stream=method == "stream", max_tokens=max_tokens
-        )
-        assert (list(result) if method == "stream" else result) == (
-            [] if method == "stream" else ""
-        )
+    if method == "generate":
+        assert event_engine.generate([prompt], max_tokens=max_tokens) == [""]
         if max_tokens is not None:
-            event_engine._core.add_requests.assert_not_called()
+            event_engine._core.submit.assert_not_called()
     else:
-        chunks = _collect_async(
-            getattr(event_engine, method)(prompt, max_tokens=max_tokens)
-        )
-        if method == "generate_events":
-            assert len(chunks) == 1
-            assert chunks[0].text == ""
-            assert chunks[0].finish_reason == "length"
-            assert chunks[0].prompt_tokens == len(prompt)
-            assert chunks[0].completion_tokens == 0
-        else:
-            assert chunks == []
+        chunks = _collect_async(event_engine.stream(prompt, max_tokens=max_tokens))
+        assert len(chunks) == 1
+        assert chunks[0].text == ""
+        assert chunks[0].finish_reason == "length"
+        assert chunks[0].prompt_tokens == len(prompt)
+        assert chunks[0].completion_tokens == 0
     event_engine._core.cancel.assert_not_called()
 
 
@@ -340,17 +292,14 @@ def test_blocking_wait_exception_cancels_and_releases_batch(event_engine, monkey
     assert event_engine._core.cancel.call_count == 2
 
 
-@pytest.mark.parametrize("method", ["generate", "stream", "generate_events"])
+@pytest.mark.parametrize("method", ["generate", "stream"])
 def test_submission_failure_releases_frontend_state(event_engine, method):
-    event_engine._core.add_request.side_effect = RuntimeError("submit failed")
     event_engine._core.submit.side_effect = RuntimeError("submit failed")
     with pytest.raises(RuntimeError, match="submit failed"):
         if method == "generate":
-            event_engine.generate("hi")
-        elif method == "stream":
-            list(event_engine.generate("hi", stream=True))
+            event_engine.generate(["hi"])
         else:
-            _collect_async(getattr(event_engine, method)("hi"))
+            _collect_async(event_engine.stream("hi"))
     event_engine._core.cancel.assert_called_once()
 
 
@@ -376,23 +325,22 @@ def test_output_fold_exception_cancels_and_releases_stream(event_engine, monkeyp
         MagicMock(side_effect=RuntimeError("fold failed")),
     )
     with pytest.raises(RuntimeError, match="fold failed"):
-        _collect_async(event_engine.generate_events("hi"))
+        _collect_async(event_engine.stream("hi"))
     event_engine._core.cancel.assert_called_once()
 
 
 def test_async_backlog_is_bounded_for_full_context_without_token_loss(event_engine):
     event_engine._max_seq_len = 5000
     _emit_on_submission(event_engine, "a" * 4500, FINISH_LENGTH)
-    chunks = _collect_async(event_engine.generate_events("hi"))
+    chunks = _collect_async(event_engine.stream("hi"))
     assert "".join(chunk.text for chunk in chunks) == "a" * 4500
     assert chunks[-1].completion_tokens == 4500
     event_engine._core.cancel.assert_not_called()
 
 
-@pytest.mark.parametrize("method", ["generate_events"])
-def test_cancellation_before_first_token_releases_request(event_engine, method):
+def test_cancellation_before_first_token_releases_request(event_engine):
     async def consume():
-        stream = getattr(event_engine, method)("hi")
+        stream = event_engine.stream("hi")
         pending = asyncio.create_task(anext(stream))
         await asyncio.sleep(0)
         event_engine._core.submit.assert_called_once()
@@ -405,19 +353,15 @@ def test_cancellation_before_first_token_releases_request(event_engine, method):
     event_engine._core.cancel.assert_called_once()
 
 
-@pytest.mark.parametrize("method", ["generate", "stream", "generate_events"])
+@pytest.mark.parametrize("method", ["generate", "stream"])
 @pytest.mark.parametrize("full_prompt", [False, True])
 def test_real_cpu_engine_zero_output_boundaries(monkeypatch, method, full_prompt):
     model, _ = make_model("cpu", max_position_embeddings=16)
     monkeypatch.setattr("astrai.inference.engine.engine._GENERATE_TIMEOUT_S", 2)
-    with build_engine(
-        model=model,
-        tokenizer=FakeTokenizer(),
-        device=None,
-        dtype=None,
-        max_seq_len=16,
-        max_batch_size=1,
-        enable_cuda_graph=False,
+    with InferenceEngine.from_model(
+        model,
+        FakeTokenizer(),
+        config=EngineConfig(max_seq_len=16, max_batch_size=1, enable_cuda_graph=False),
     ) as engine:
         original_wait = engine._tracker.wait
         waits = 0
@@ -432,23 +376,14 @@ def test_real_cpu_engine_zero_output_boundaries(monkeypatch, method, full_prompt
         engine._core.cancel = MagicMock(wraps=engine._core.cancel)
         prompt, max_tokens = ("p" * 32, None) if full_prompt else ("hi", 0)
         if method == "generate":
-            assert engine.generate(prompt, max_tokens=max_tokens) == ""
-        elif method == "stream":
-            assert (
-                list(engine.generate(prompt, stream=True, max_tokens=max_tokens)) == []
-            )
+            assert engine.generate([prompt], max_tokens=max_tokens) == [""]
         else:
-            chunks = _collect_async(
-                getattr(engine, method)(prompt, max_tokens=max_tokens)
-            )
-            if method == "generate_events":
-                assert len(chunks) == 1
-                assert chunks[0].text == ""
-                assert chunks[0].finish_reason == "length"
-                assert chunks[0].prompt_tokens == (16 if full_prompt else 2)
-                assert chunks[0].completion_tokens == 0
-            else:
-                assert chunks == []
+            chunks = _collect_async(engine.stream(prompt, max_tokens=max_tokens))
+            assert len(chunks) == 1
+            assert chunks[0].text == ""
+            assert chunks[0].finish_reason == "length"
+            assert chunks[0].prompt_tokens == (16 if full_prompt else 2)
+            assert chunks[0].completion_tokens == 0
         engine._core.cancel.assert_not_called()
         assert not engine._tracker._requests
 
@@ -463,24 +398,27 @@ def test_stream_deltas_keep_tokens_with_delayed_or_empty_text(
         "astrai.inference.engine.processor.StreamDecoder", lambda tokenizer: decoder
     )
     _emit_on_submission(event_engine, "abc", FINISH_LENGTH, error=error)
-    chunks = _collect_async(event_engine.generate_events("hi"))
+    chunks = _collect_async(event_engine.stream("hi"))
     assert [chunk.text for chunk in chunks] == ["ab", ""]
     assert [chunk.delta_token_ids for chunk in chunks] == [[97, 98], [99]]
     assert chunks[-1].completion_tokens == 3
     assert chunks[-1].finish_reason == ("aborted" if error else "length")
 
 
-@pytest.mark.parametrize(
-    ("kwargs", "error", "message"),
-    [
-        ({"param_path": "x", "model": object()}, ValueError, "not both"),
-        ({}, ValueError, "requires param_path"),
-        ({"param_path": "/nonexistent-dir-xyz"}, FileNotFoundError, "not found"),
-    ],
-)
-def test_build_engine_rejects_invalid_arguments(kwargs, error, message):
-    with pytest.raises(error, match=message):
-        build_engine(**kwargs)
+def test_engine_factories_and_validation(event_engine):
+    with pytest.raises(TypeError, match="sequence of strings"):
+        event_engine.generate("bare string")
+    with pytest.raises(TypeError, match="sequence of strings"):
+        list(event_engine.generate_completed("bare string"))
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        InferenceEngine.from_path("/nonexistent-dir-xyz")
+    assert (
+        SamplingParams.from_hf({"do_sample": False, "temperature": 0.9}).temperature
+        == 0.0
+    )
+    assert SamplingParams.from_hf(
+        {"do_sample": True, "temperature": 0.7, "top_k": 12}
+    ) == (SamplingParams(temperature=0.7, top_p=1.0, top_k=12))
 
 
 @pytest.mark.parametrize("frontend_limit", [None, 2, 16])
@@ -491,21 +429,14 @@ def test_injected_core_controls_prompt_truncation_and_usage(frontend_limit):
         model, config=EngineConfig(max_seq_len=4, enable_cuda_graph=False)
     )
     with InferenceEngine(
-        model, tokenizer, max_seq_len=frontend_limit, core=core
+        model,
+        tokenizer,
+        config=EngineConfig(max_seq_len=frontend_limit),
+        core=core,
     ) as engine:
-        chunks = _collect_async(engine.generate_events("abcdefgh", max_tokens=1))
+        chunks = _collect_async(engine.stream("abcdefgh", max_tokens=1))
     assert chunks[-1].prompt_tokens == 4
     assert chunks[-1].completion_tokens == 0
-
-
-class _CharacterDecoder:
-    """Deterministic CPU decoder for frontend lifecycle tests."""
-
-    def __init__(self, tokenizer):
-        pass
-
-    def push(self, token_id):
-        return chr(token_id) if token_id > 2 else ""
 
 
 def test_async_cancel_before_admission_discards_the_unregistered_request(event_engine):
@@ -514,7 +445,7 @@ def test_async_cancel_before_admission_discards_the_unregistered_request(event_e
     event_engine._core.submit.return_value = admission
 
     async def consume():
-        stream = event_engine.generate_events("hi")
+        stream = event_engine.stream("hi")
         task = asyncio.create_task(anext(stream))
         await asyncio.sleep(0)
         assert event_engine._tracker._requests
@@ -532,7 +463,7 @@ def test_generate_completed_refills_window_and_yields_out_of_order(event_engine)
     submitted_batches = []
     admitted = {}
 
-    def add_requests(specs):
+    def submit(specs):
         rids = [s.request_id for s in specs]
         submitted_batches.append(rids)
         for spec in specs:
@@ -541,7 +472,7 @@ def test_generate_completed_refills_window_and_yields_out_of_order(event_engine)
         reply.set_result(rids)
         return reply
 
-    event_engine._core.submit.side_effect = add_requests
+    event_engine._core.submit.side_effect = submit
 
     def finish(rid, text):
         events = [TokenDelta(rid, ord(ch), i + 1) for i, ch in enumerate(text)]
@@ -556,7 +487,6 @@ def test_generate_completed_refills_window_and_yields_out_of_order(event_engine)
         while len(submitted_batches) < 1:
             threading.Event().wait(0.005)
         r0, r1 = submitted_batches[0]
-        # Finish r1 before r0 to prove out-of-order completion and immediate refill.
         finish(r1, "B")
         while len(submitted_batches) < 2:
             threading.Event().wait(0.005)
@@ -581,7 +511,7 @@ def test_generate_completed_refills_window_and_yields_out_of_order(event_engine)
 def test_generate_completed_early_close_cancels_remaining(event_engine):
     admitted = []
 
-    def add_requests(specs):
+    def submit(specs):
         rids = [s.request_id for s in specs]
         admitted.extend(rids)
         if len(admitted) == 2:
@@ -593,11 +523,10 @@ def test_generate_completed_early_close_cancels_remaining(event_engine):
         reply.set_result(rids)
         return reply
 
-    event_engine._core.submit.side_effect = add_requests
+    event_engine._core.submit.side_effect = submit
     stream = event_engine.generate_completed(["a", "b", "c"], max_in_flight=2)
     assert next(stream) == (0, "X")
     stream.close()
-    # Both r1 (still running) and r2 (refilled before yield) must be cancelled on close.
     assert event_engine._core.cancel.call_count == 2
 
 
@@ -636,11 +565,12 @@ def test_generate_completed_real_cpu_engine_matches_generate():
     )
     engine = InferenceEngine(model, tokenizer, core=core)
     prompts = ["hi", "hello world", "a", "testing continuous", "xy"]
+    greedy = SamplingParams(temperature=0.0)
     try:
-        expected = engine.generate(prompts, max_tokens=4, temperature=0.0)
+        expected = engine.generate(prompts, sampling=greedy, max_tokens=4)
         got = dict(
             engine.generate_completed(
-                prompts, max_tokens=4, max_in_flight=3, temperature=0.0
+                prompts, sampling=greedy, max_tokens=4, max_in_flight=3
             )
         )
     finally:

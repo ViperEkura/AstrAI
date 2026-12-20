@@ -1,16 +1,16 @@
 """Unified inference engine for continuous batching (vLLM-style frontend).
 
-The engine is the frontend layer: it owns input processing (tokenization,
-request-id minting), output processing (detokenization, stop handling,
-usage) and the request tracker that bridges the scheduler's output events
-to consumers.  The scheduler loop itself only emits token ids and terminal
-facts — it never renders text and never runs consumer code.
+The engine is the sole text/tokenizer boundary: it owns input processing
+(tokenization, request-id minting, HF generation-config defaults), output
+processing (detokenization, stop handling, usage), and the request tracker
+bridging scheduler output events to consumers.
 """
 
 import asyncio
 import gc
 import logging
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import (
     Any,
@@ -34,22 +34,18 @@ from astrai.config.inference_config import (
 from astrai.extension.runtime import OpSelection
 from astrai.inference.cache import BlockPool
 from astrai.inference.caps import (
-    LogitCap,
     discover_tag_pairs,
     lookup_added_token_id,
     resolve_closure_caps,
 )
 from astrai.inference.core.loop import EngineLoop
-from astrai.inference.core.request import encode_one
 from astrai.inference.engine.processor import (
     InputProcessor,
     OutputProcessor,
     ProcessedInput,
+    encode_one,
 )
-from astrai.inference.engine.tracker import (
-    RequestTracker,
-    StreamChunk,
-)
+from astrai.inference.engine.tracker import RequestTracker, StreamChunk
 from astrai.inference.types import (
     EngineConfig,
     RequestError,
@@ -68,20 +64,39 @@ logger = logging.getLogger(__name__)
 _GENERATE_TIMEOUT_S = 300.0
 
 
+def _place_model(
+    model: nn.Module,
+    *,
+    device: Optional[Union[str, torch.device]],
+    dtype: Optional[torch.dtype],
+) -> nn.Module:
+    target_dtype = dtype
+    if device is not None or target_dtype is not None:
+        if device is not None and torch.device(device).type == "cpu" and dtype is None:
+            target_dtype = None
+        model = model.to(
+            **{
+                k: v
+                for k, v in (("device", device), ("dtype", target_dtype))
+                if v is not None
+            }
+        )
+    model.eval()
+    return model
+
+
 class InferenceEngine:
-    """Unified inference engine backed by continuous-batching scheduler."""
+    """Unified inference engine backed by continuous-batching EngineLoop."""
 
     def __init__(
         self,
         model: nn.Module,
         tokenizer: AutoTokenizer,
-        max_batch_size: int = 1,
-        max_seq_len: Optional[int] = None,
+        config: Optional[EngineConfig] = None,
+        *,
         cache: Optional[BlockPool] = None,
-        enable_cuda_graph: bool = True,
-        enable_overlap: bool = True,
         core: Optional[EngineLoop] = None,
-        generation_config=None,
+        generation_config: Any = None,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -90,20 +105,17 @@ class InferenceEngine:
             if generation_config is not None
             else getattr(model, "generation_config", None)
         )
-        default_eos = normalize_eos_token_ids(
-            self._generation_config.get("eos_token_id")
+        self._default_sampling = SamplingParams.from_hf(self._generation_config)
+        self._default_eos_ids = frozenset(
+            normalize_eos_token_ids(self._generation_config.get("eos_token_id"))
         )
         if core is None:
+            cfg = config if config is not None else EngineConfig(max_batch_size=1)
             core = EngineLoop(
                 model=self.model,
-                config=EngineConfig(
-                    max_batch_size=max_batch_size,
-                    max_seq_len=max_seq_len,
-                    enable_cuda_graph=enable_cuda_graph,
-                    enable_overlap=enable_overlap,
-                ),
+                config=cfg,
                 cache=cache,
-                default_eos_ids=default_eos,
+                default_eos_ids=self._default_eos_ids,
             )
         self._core = core
         self._tracker = RequestTracker()
@@ -112,43 +124,69 @@ class InferenceEngine:
         self._input_processor = InputProcessor(tokenizer, self._max_seq_len)
         self._tag_pairs = discover_tag_pairs(tokenizer)
         self._im_start_id = lookup_added_token_id(tokenizer, "<|im_start|>")
-
         self._core.start()
 
-    def __enter__(self):
+    @classmethod
+    def from_model(
+        cls,
+        model: nn.Module,
+        tokenizer: AutoTokenizer,
+        *,
+        config: Optional[EngineConfig] = None,
+        cache: Optional[BlockPool] = None,
+        generation_config: Any = None,
+    ) -> "InferenceEngine":
+        """Build an engine from an already loaded model and tokenizer."""
+        cfg = config if config is not None else EngineConfig()
+        placed = _place_model(model, device=cfg.device, dtype=cfg.dtype)
+        return cls(
+            placed,
+            tokenizer,
+            config=cfg,
+            cache=cache,
+            generation_config=generation_config,
+        )
+
+    @classmethod
+    def from_path(
+        cls,
+        param_path: Union[str, Path],
+        *,
+        config: Optional[EngineConfig] = None,
+        cache: Optional[BlockPool] = None,
+        generation_config: Any = None,
+    ) -> "InferenceEngine":
+        """Load model and tokenizer from ``param_path`` and build an engine."""
+        path = Path(param_path)
+        if not path.exists():
+            raise FileNotFoundError(f"Model path does not exist: {path}")
+        cfg = config if config is not None else EngineConfig()
+        device = cfg.device if cfg.device is not None else "cuda"
+        dtype = cfg.dtype if cfg.dtype is not None else torch.bfloat16
+        model = AutoModel.from_pretrained(str(path))
+        tokenizer = AutoTokenizer.from_pretrained(str(path))
+        resolved_cfg = replace(cfg, device=device, dtype=dtype)
+        return cls.from_model(
+            model,
+            tokenizer,
+            config=resolved_cfg,
+            cache=cache,
+            generation_config=generation_config,
+        )
+
+    def __enter__(self) -> "InferenceEngine":
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         self.shutdown()
         return False
 
-    def _resolve_caps(
-        self,
-        processed: List[ProcessedInput],
-        *,
-        sampling: Optional[SamplingParams] = None,
-        caps: Optional[Sequence[LogitCap]] = None,
-        ensure_token_closure: bool = False,
-        cap_budgets: Optional[Dict[str, int]] = None,
-        thinking_budget: Optional[int] = None,
-    ) -> Optional[Tuple[LogitCap, ...]]:
-        resolved: List[LogitCap] = list(
-            caps
-            if caps is not None
-            else (sampling.caps if sampling is not None else ())
-        )
-        prompt_ids = processed[0].prompt_ids if processed else ()
-        resolved.extend(
-            resolve_closure_caps(
-                self._tag_pairs,
-                prompt_ids,
-                im_start_id=self._im_start_id,
-                ensure_token_closure=ensure_token_closure,
-                thinking_budget=thinking_budget,
-                cap_budgets=cap_budgets,
-            )
-        )
-        return tuple(resolved) if resolved else None
+    def _resolve_max_tokens(self, prompt_len: int, max_tokens: Optional[int]) -> int:
+        if max_tokens is not None:
+            return max(0, min(max_tokens, self._max_seq_len - prompt_len))
+        return resolve_generation_parameters(
+            self._generation_config, {}, prompt_len, self._max_seq_len
+        )["max_tokens"]
 
     def _build_specs(
         self,
@@ -156,98 +194,39 @@ class InferenceEngine:
         *,
         sampling: Optional[SamplingParams] = None,
         max_tokens: Optional[int] = None,
-        caps: Optional[Sequence[LogitCap]] = None,
         ensure_token_closure: bool = False,
         cap_budgets: Optional[Dict[str, int]] = None,
         thinking_budget: Optional[int] = None,
-        temperature: Optional[float] = None,
-        top_p: Optional[float] = None,
-        top_k: Optional[int] = None,
-        frequency_penalty: float = 0.0,
-        rep_window: int = 64,
-        do_sample: Optional[bool] = None,
-        max_new_tokens: Optional[int] = None,
-        max_length: Optional[int] = None,
-        generation_config: Optional[Dict] = None,
-        **generation_kwargs,
     ) -> List[RequestSpec]:
-        unknown = generation_kwargs.keys() - {
-            "eos_token_id",
-            "num_beams",
-            "num_return_sequences",
-            "repetition_penalty",
-            "min_length",
-            "min_new_tokens",
-            "stop_strings",
-        }
-        if unknown:
-            raise TypeError(f"Unexpected generation parameters: {sorted(unknown)}")
-        overrides = normalize_hf_generation_config(generation_config)
-        if sampling is not None:
-            overrides.setdefault("temperature", sampling.temperature)
-            overrides.setdefault("top_p", sampling.top_p)
-            overrides.setdefault("top_k", sampling.top_k)
-            if do_sample is None and "do_sample" not in overrides:
-                overrides["do_sample"] = sampling.temperature > 0
-            frequency_penalty = sampling.frequency_penalty
-            rep_window = sampling.rep_window
-        seed = sampling.seed if sampling is not None else None
-        base_caps: List[LogitCap] = list(
-            caps
-            if caps is not None
-            else (sampling.caps if sampling is not None else ())
+        base = self._default_sampling if sampling is None else sampling
+        need_closure = (
+            ensure_token_closure
+            or thinking_budget is not None
+            or cap_budgets is not None
         )
-        for name, value in (
-            ("temperature", temperature),
-            ("top_p", top_p),
-            ("top_k", top_k),
-            ("do_sample", do_sample),
-            ("max_new_tokens", max_new_tokens),
-            ("max_length", max_length),
-        ):
-            if value is not None:
-                overrides[name] = value
-        if max_tokens is not None:
-            if max_new_tokens is not None:
-                raise ValueError("pass max_new_tokens or max_tokens, not both")
-            overrides["max_new_tokens"] = max(0, max_tokens)
-        overrides.update(generation_kwargs)
         specs: List[RequestSpec] = []
         for item in processed:
-            params = resolve_generation_parameters(
-                self._generation_config,
-                overrides,
-                len(item.prompt_ids),
-                self._max_seq_len,
-            )
-            item_caps = tuple(
-                [
-                    *base_caps,
-                    *resolve_closure_caps(
-                        self._tag_pairs,
-                        item.prompt_ids,
-                        im_start_id=self._im_start_id,
-                        ensure_token_closure=ensure_token_closure,
-                        thinking_budget=thinking_budget,
-                        cap_budgets=cap_budgets,
-                    ),
-                ]
-            )
+            req_sampling = base
+            if need_closure:
+                closure_caps = resolve_closure_caps(
+                    self._tag_pairs,
+                    item.prompt_ids,
+                    im_start_id=self._im_start_id,
+                    ensure_token_closure=ensure_token_closure,
+                    thinking_budget=thinking_budget,
+                    cap_budgets=cap_budgets,
+                )
+                if closure_caps:
+                    req_sampling = base.with_overrides(caps=(*base.caps, *closure_caps))
             specs.append(
                 RequestSpec(
                     prompt_ids=tuple(item.prompt_ids),
-                    max_tokens=params["max_tokens"],
-                    sampling=SamplingParams(
-                        temperature=params["temperature"],
-                        top_p=params["top_p"],
-                        top_k=params["top_k"],
-                        frequency_penalty=frequency_penalty,
-                        rep_window=rep_window,
-                        seed=seed,
-                        caps=item_caps,
+                    max_tokens=self._resolve_max_tokens(
+                        len(item.prompt_ids), max_tokens
                     ),
+                    sampling=req_sampling,
                     request_id=item.request_id,
-                    eos_token_ids=frozenset(params["eos_token_ids"]),
+                    eos_token_ids=self._default_eos_ids,
                 )
             )
         return specs
@@ -258,22 +237,18 @@ class InferenceEngine:
         *,
         sampling: Optional[SamplingParams] = None,
         max_tokens: Optional[int] = None,
-        caps: Optional[Sequence[LogitCap]] = None,
         ensure_token_closure: bool = False,
         cap_budgets: Optional[Dict[str, int]] = None,
         thinking_budget: Optional[int] = None,
-        **generation_kwargs,
     ):
         """Register every consumer before admitting the prepared requests."""
         specs = self._build_specs(
             processed,
             sampling=sampling,
             max_tokens=max_tokens,
-            caps=caps,
             ensure_token_closure=ensure_token_closure,
             cap_budgets=cap_budgets,
             thinking_budget=thinking_budget,
-            **generation_kwargs,
         )
         request_ids = [item.request_id for item in processed]
         for request_id in request_ids:
@@ -283,6 +258,39 @@ class InferenceEngine:
         except BaseException:
             self._release_requests(request_ids)
             raise
+
+    def _admit_sync(
+        self,
+        processed: List[ProcessedInput],
+        *,
+        sampling: Optional[SamplingParams] = None,
+        max_tokens: Optional[int] = None,
+        timeout: float = _GENERATE_TIMEOUT_S,
+        ensure_token_closure: bool = False,
+        cap_budgets: Optional[Dict[str, int]] = None,
+        thinking_budget: Optional[int] = None,
+    ) -> List[str]:
+        request_ids = [item.request_id for item in processed]
+        admission = self._submit_processed(
+            processed,
+            sampling=sampling,
+            max_tokens=max_tokens,
+            ensure_token_closure=ensure_token_closure,
+            cap_budgets=cap_budgets,
+            thinking_budget=thinking_budget,
+        )
+        try:
+            admission.result(timeout=timeout)
+        except BaseException:
+            if admission.cancel() or (
+                admission.done() and admission.exception() is not None
+            ):
+                for rid in request_ids:
+                    self._tracker.unregister(rid)
+            else:
+                self._release_requests(request_ids)
+            raise
+        return request_ids
 
     def _release_requests(self, request_ids: List[str]) -> None:
         """Cancel unfinished core work and always discard frontend bookkeeping."""
@@ -297,92 +305,49 @@ class InferenceEngine:
 
     def generate(
         self,
-        prompt: Union[str, List[str]],
-        sampling: Optional[SamplingParams] = None,
+        prompts: Sequence[str],
         *,
-        stream: bool = False,
+        sampling: Optional[SamplingParams] = None,
         max_tokens: Optional[int] = None,
-        **generation_kwargs,
-    ) -> Union[Generator, str, List[str]]:
-        """Generate text synchronously (or stream chunks) for one or more prompts."""
-        is_batch = isinstance(prompt, list)
-        prompts = prompt if is_batch else [prompt]
-
+        ensure_token_closure: bool = False,
+        cap_budgets: Optional[Dict[str, int]] = None,
+        thinking_budget: Optional[int] = None,
+    ) -> List[str]:
+        """Generate text synchronously for a batch of prompts."""
+        if isinstance(prompts, str):
+            raise TypeError("prompts must be a sequence of strings, not a single str")
+        batch = list(prompts)
+        if not batch:
+            return []
         if max_tokens is not None and max_tokens <= 0:
-            if stream:
-                return iter(())
-            return [""] * len(prompts) if is_batch else ""
+            return [""] * len(batch)
 
-        processed = self._input_processor.process_batch(prompts)
-        request_ids = [item.request_id for item in processed]
-
-        def submit_sync():
-            admission = self._submit_processed(
-                processed,
-                sampling=sampling,
-                max_tokens=max_tokens,
-                **generation_kwargs,
-            )
-            try:
-                admission.result(timeout=_GENERATE_TIMEOUT_S)
-            except BaseException:
-                if admission.cancel() or (
-                    admission.done() and admission.exception() is not None
-                ):
-                    for rid in request_ids:
-                        self._tracker.unregister(rid)
-                else:
-                    self._release_requests(request_ids)
-                raise
-
-        if not stream:
-            submit_sync()
-            return self._collect_blocking(request_ids, is_batch)
-
-        def gen():
-            submit_sync()
-            try:
-                remaining = len(prompts)
-                finished = [False] * remaining
-                idx_of = {rid: i for i, rid in enumerate(request_ids)}
-                processors = {
-                    rid: OutputProcessor(rid, self.tokenizer) for rid in request_ids
-                }
-                while remaining > 0:
-                    progressed = False
-                    for rid in request_ids:
-                        if finished[idx_of[rid]]:
-                            continue
-                        proc = processors[rid]
-                        for text, _, done in self._fold_events(
-                            proc, self._tracker.drain(rid)
-                        ):
-                            progressed = True
-                            if text:
-                                yield (idx_of[rid], text) if is_batch else text
-                            if done:
-                                finished[idx_of[rid]] = True
-                                remaining -= 1
-                    if remaining > 0 and not progressed:
-                        self._tracker.wait_for_events(
-                            [rid for rid in request_ids if not finished[idx_of[rid]]]
-                        )
-            finally:
-                self._release_requests(request_ids)
-
-        return gen()
+        processed = self._input_processor.process_batch(batch)
+        request_ids = self._admit_sync(
+            processed,
+            sampling=sampling,
+            max_tokens=max_tokens,
+            ensure_token_closure=ensure_token_closure,
+            cap_budgets=cap_budgets,
+            thinking_budget=thinking_budget,
+        )
+        return self._collect_blocking(request_ids)
 
     def generate_completed(
         self,
         prompts: Sequence[str],
-        sampling: Optional[SamplingParams] = None,
         *,
+        sampling: Optional[SamplingParams] = None,
         max_tokens: Optional[int] = None,
         max_in_flight: Optional[int] = None,
         idle_timeout: float = _GENERATE_TIMEOUT_S,
-        **generation_kwargs,
+        ensure_token_closure: bool = False,
+        cap_budgets: Optional[Dict[str, int]] = None,
+        thinking_budget: Optional[int] = None,
     ) -> Generator[Tuple[int, str], None, None]:
-        """Continuously feed prompts through a sliding window, yielding ``(index, text)`` as each completes."""
+        """Feed prompts through a sliding window, yielding ``(index, text)`` as each completes."""
+        if isinstance(prompts, str):
+            raise TypeError("prompts must be a sequence of strings, not a single str")
         total = len(prompts)
         if total == 0:
             return
@@ -406,25 +371,16 @@ class InferenceEngine:
             if free <= 0 or next_idx >= total:
                 return
             end = min(next_idx + free, total)
-            chunk = list(prompts[next_idx:end])
-            processed = self._input_processor.process_batch(chunk)
-            admission = self._submit_processed(
+            processed = self._input_processor.process_batch(list(prompts[next_idx:end]))
+            self._admit_sync(
                 processed,
                 sampling=sampling,
                 max_tokens=max_tokens,
-                **generation_kwargs,
+                timeout=idle_timeout,
+                ensure_token_closure=ensure_token_closure,
+                cap_budgets=cap_budgets,
+                thinking_budget=thinking_budget,
             )
-            try:
-                admission.result(timeout=idle_timeout)
-            except BaseException:
-                if admission.cancel() or (
-                    admission.done() and admission.exception() is not None
-                ):
-                    for item in processed:
-                        self._tracker.unregister(item.request_id)
-                else:
-                    self._release_requests([item.request_id for item in processed])
-                raise
             for offset, item in enumerate(processed):
                 active[item.request_id] = next_idx + offset
             next_idx = end
@@ -452,24 +408,24 @@ class InferenceEngine:
                         self._release_requests([rid])
                     completed.append((idx, text))
                     completed_count += 1
-                # Refill freed slots before yielding so the GPU stays saturated
-                # while consumer callbacks / disk flushes execute.
                 refill()
                 yield from completed
         finally:
             if active:
                 self._release_requests(list(active))
 
-    def generate_events(
+    def stream(
         self,
         prompt: str,
-        sampling: Optional[SamplingParams] = None,
         *,
+        sampling: Optional[SamplingParams] = None,
         max_tokens: Optional[int] = None,
-        stop_sequences: Optional[List[str]] = None,
-        **generation_kwargs,
-    ) -> AsyncGenerator["StreamChunk", None]:
-        """Async generation yielding structured chunks (vLLM OutputProcessor)."""
+        stop_sequences: Optional[Sequence[str]] = None,
+        ensure_token_closure: bool = False,
+        cap_budgets: Optional[Dict[str, int]] = None,
+        thinking_budget: Optional[int] = None,
+    ) -> AsyncGenerator[StreamChunk, None]:
+        """Async generation yielding structured :class:`StreamChunk` updates."""
 
         async def _agen():
             processed = self._input_processor.process(prompt)
@@ -477,7 +433,9 @@ class InferenceEngine:
                 [processed],
                 sampling=sampling,
                 max_tokens=max_tokens,
-                **generation_kwargs,
+                ensure_token_closure=ensure_token_closure,
+                cap_budgets=cap_budgets,
+                thinking_budget=thinking_budget,
             )
             request_id = processed.request_id
             tracker = self._tracker
@@ -488,7 +446,9 @@ class InferenceEngine:
                 processor = OutputProcessor(
                     request_id,
                     self.tokenizer,
-                    stop_sequences=stop_sequences,
+                    stop_sequences=list(stop_sequences)
+                    if stop_sequences is not None
+                    else None,
                     prompt_tokens=len(processed.prompt_ids),
                 )
                 queue, pending = tracker.subscribe_async(
@@ -529,63 +489,52 @@ class InferenceEngine:
 
         return _agen()
 
-    def score(
+    def _score_pairs(
         self,
-        prompt: Union[str, List[int], List[Union[str, List[int]]]],
-        continuation: Union[str, List[int], List[Union[str, List[int]]]],
-        per_token: bool = False,
-    ) -> Union[float, None, List[Any]]:
-        """Teacher-forced log-probability of ``continuation`` given ``prompt``."""
-
-        def _is_batch(side) -> bool:
-            return isinstance(side, list) and (
-                not side or isinstance(side[0], (str, list))
+        pairs: Sequence[Tuple[Union[str, Sequence[int]], Union[str, Sequence[int]]]],
+        *,
+        per_token: bool,
+    ) -> List[Any]:
+        if not pairs:
+            return []
+        encoded: List[Tuple[List[int], List[int]]] = []
+        for prompt, cont in pairs:
+            p_ids = (
+                encode_one(self.tokenizer, prompt)
+                if isinstance(prompt, str)
+                else list(prompt)
             )
-
-        is_batch = _is_batch(prompt)
-        if is_batch != _is_batch(continuation):
-            raise ValueError(
-                "prompt and continuation must both be single or both batches"
+            c_ids = (
+                encode_one(self.tokenizer, cont, add_special_tokens=False)
+                if isinstance(cont, str)
+                else list(cont)
             )
-        if is_batch and len(prompt) != len(continuation):
-            raise ValueError("prompt and continuation batches must have equal length")
-        if not is_batch:
-            prompt, continuation = [prompt], [continuation]
-
-        def _ids(side) -> List[int]:
-            return (
-                encode_one(self.tokenizer, side)
-                if isinstance(side, str)
-                else list(side)
-            )
-
-        def _cont_ids(side) -> List[int]:
-            return (
-                encode_one(self.tokenizer, side, add_special_tokens=False)
-                if isinstance(side, str)
-                else list(side)
-            )
-
-        prompts = [_ids(p) for p in prompt]
-        conts = [_cont_ids(c) for c in continuation]
+            if not p_ids or not c_ids:
+                raise ValueError("prompt and continuation must both be non-empty")
+            encoded.append((p_ids, c_ids))
         chunk = max(1, self._core.max_batch_size)
         results: List[Any] = []
-        for start in range(0, len(prompts), chunk):
+        for start in range(0, len(encoded), chunk):
             results.extend(
-                self._core.score(
-                    list(
-                        zip(
-                            prompts[start : start + chunk], conts[start : start + chunk]
-                        )
-                    ),
-                    per_token=per_token,
-                )
+                self._core.score(encoded[start : start + chunk], per_token=per_token)
             )
-        return results if is_batch else results[0]
+        return results
 
-    def _collect_blocking(
-        self, request_ids: List[str], is_batch: bool
-    ) -> Union[str, List[str]]:
+    def score(
+        self,
+        pairs: Sequence[Tuple[Union[str, Sequence[int]], Union[str, Sequence[int]]]],
+    ) -> List[Optional[float]]:
+        """Teacher-forced summed log-probability for each ``(prompt, continuation)`` pair."""
+        return self._score_pairs(pairs, per_token=False)
+
+    def score_tokens(
+        self,
+        pairs: Sequence[Tuple[Union[str, Sequence[int]], Union[str, Sequence[int]]]],
+    ) -> List[Optional[List[float]]]:
+        """Teacher-forced per-token log-probabilities for each ``(prompt, continuation)`` pair."""
+        return self._score_pairs(pairs, per_token=True)
+
+    def _collect_blocking(self, request_ids: List[str]) -> List[str]:
         """Wait for terminal events, then decode each request's tokens once."""
         bulk_decode = getattr(self.tokenizer, "_tokenizer", None) is not None
         deadline = time.monotonic() + _GENERATE_TIMEOUT_S
@@ -600,12 +549,10 @@ class InferenceEngine:
                         f"Generation timeout after {_GENERATE_TIMEOUT_S}s "
                         f"({completed}/{len(request_ids)} completed)"
                     )
-
-            results = [
+            return [
                 self._decode_finished(rid, bulk_decode=bulk_decode)
                 for rid in request_ids
             ]
-            return results if is_batch else results[0]
         finally:
             self._release_requests(request_ids)
 
@@ -622,12 +569,11 @@ class InferenceEngine:
                     token_ids.append(event.token_id)
             try:
                 return self.tokenizer.decode(token_ids, skip_special_tokens=True)
-            except Exception:
-                logger.exception("bulk output decode failed for %s", rid)
-                return self._fold_text(rid, events)
-        except Exception:
-            logger.exception("output fold failed for %s", rid)
-            return ""
+            except TypeError:
+                return self.tokenizer.decode(token_ids)
+        except Exception as e:
+            logger.error("Error decoding request %s: %s", rid, e)
+            return f"Error: {e}"
 
     @staticmethod
     def _fold_events(
@@ -668,52 +614,8 @@ class InferenceEngine:
     def cuda_graph_enabled(self) -> bool:
         return self._core.cuda_graph_enabled
 
-    def shutdown(self):
+    def shutdown(self) -> None:
         self._core.stop(timeout=10.0)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         gc.collect()
-
-
-def build_engine(
-    param_path: Optional[Union[str, Path]] = None,
-    *,
-    model: Optional[nn.Module] = None,
-    tokenizer: Optional[AutoTokenizer] = None,
-    device: Optional[str] = "cuda",
-    dtype: Optional[torch.dtype] = torch.bfloat16,
-    max_batch_size: int = 1,
-    max_seq_len: Optional[int] = None,
-    **engine_kwargs: Any,
-) -> InferenceEngine:
-    """Composition root for inference assembly."""
-    if param_path is not None:
-        if model is not None or tokenizer is not None:
-            raise ValueError("pass either param_path or model+tokenizer, not both")
-        path = Path(param_path)
-        if not path.exists():
-            raise FileNotFoundError(f"Parameter directory not found: {path}")
-        tokenizer = AutoTokenizer.from_pretrained(path)
-        model = AutoModel.from_pretrained(path)
-    elif model is None or tokenizer is None:
-        raise ValueError("build_engine requires param_path or both model and tokenizer")
-
-    placement: Dict[str, Any] = {}
-    if device is not None:
-        placement["device"] = device
-    if dtype is not None:
-        placement["dtype"] = dtype
-    if placement:
-        model.to(**placement)
-        logger.info(
-            f"Model placed on {placement.get('device')} "
-            f"with dtype {placement.get('dtype')}"
-        )
-
-    return InferenceEngine(
-        model=model,
-        tokenizer=tokenizer,
-        max_batch_size=max_batch_size,
-        max_seq_len=max_seq_len,
-        **engine_kwargs,
-    )

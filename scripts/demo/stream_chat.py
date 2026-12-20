@@ -17,7 +17,7 @@ try:
 except ImportError:
     pass
 
-from astrai.inference import build_engine
+from astrai.inference import EngineConfig, InferenceEngine, SamplingParams
 from astrai.inference.server.thinking_parser import (
     ThinkingStreamParser,
     prompt_starts_in_thinking,
@@ -193,10 +193,27 @@ class TerminalUI:
             print(f"{DIM}Context full ({a[0]}/{a[1]}). /clear{RESET}\n")
 
 
-def stream_tokens(engine, prompt: str, on_token, **kw) -> tuple[int, float, float]:
+def stream_tokens(
+    engine: InferenceEngine,
+    prompt: str,
+    on_token,
+    *,
+    sampling: SamplingParams,
+    max_tokens: int,
+    ensure_token_closure: bool = False,
+    thinking_budget: int | None = None,
+) -> tuple[int, float, float]:
     async def _drive() -> tuple[int, float, float]:
         n, t0, t1 = 0, time.perf_counter(), None
-        async with aclosing(engine.generate_events(prompt, **kw)) as st:
+        async with aclosing(
+            engine.stream(
+                prompt,
+                sampling=sampling,
+                max_tokens=max_tokens,
+                ensure_token_closure=ensure_token_closure,
+                thinking_budget=thinking_budget,
+            )
+        ) as st:
             async for ch in st:
                 for tid in ch.delta_token_ids:
                     if t1 is None:
@@ -213,7 +230,9 @@ def stream_tokens(engine, prompt: str, on_token, **kw) -> tuple[int, float, floa
     return asyncio.run(_drive())
 
 
-def run_turn(engine, tok, smap, st, query: str, args, base_kw, on_event, on_tool):
+def run_turn(
+    engine, tok, smap, st, query: str, args, sampling: SamplingParams, on_event, on_tool
+):
     st["msgs"].append({"role": "user", "content": query})
     on_event("turn")
     for step in range(args.max_tool_steps + 1):
@@ -262,15 +281,15 @@ def run_turn(engine, tok, smap, st, query: str, args, base_kw, on_event, on_tool
             for ev_kind, text in think_parser.feed(piece):
                 _dispatch(ev_kind, text)
 
-        gen_kw = {
-            **base_kw,
-            "max_tokens": min(args.max_tokens, rem),
-            "frequency_penalty": args.frequency_penalty,
-            "rep_window": args.rep_window,
-            "ensure_token_closure": True,
-            "thinking_budget": st["budget"] if st["think_on"] else None,
-        }
-        n_gen, ttft_ms, tps = stream_tokens(engine, prompt, on_token, **gen_kw)
+        n_gen, ttft_ms, tps = stream_tokens(
+            engine,
+            prompt,
+            on_token,
+            sampling=sampling,
+            max_tokens=min(args.max_tokens, rem),
+            ensure_token_closure=True,
+            thinking_budget=st["budget"] if st["think_on"] else None,
+        )
         for ev_kind, text in think_parser.finalize():
             _dispatch(ev_kind, text)
         on_event("step_end", in_think_ui)
@@ -330,7 +349,9 @@ def parse_args():
 
 def run_chat(args) -> None:
     logging.getLogger("astrai").setLevel(logging.WARNING)
-    engine = build_engine(args.model_path, max_seq_len=args.max_seq_len)
+    engine = InferenceEngine.from_path(
+        args.model_path, config=EngineConfig(max_seq_len=args.max_seq_len)
+    )
     tok = engine.tokenizer
     smap = {}
     for tag in ("<think>", "</think>", "<tool_call>", "</tool_call>"):
@@ -356,12 +377,18 @@ def run_chat(args) -> None:
         "tools_on": bool(tools),
         "budget": args.thinking_budget or None,
     }
-    base_kw = {
-        "temperature": args.temperature,
-        "top_p": args.top_p,
-        "top_k": args.top_k,
-        "do_sample": args.temperature > 0,
-    }
+    chat_sampling = SamplingParams(
+        temperature=args.temperature,
+        top_p=args.top_p,
+        top_k=args.top_k,
+        frequency_penalty=args.frequency_penalty,
+        rep_window=args.rep_window,
+    )
+    raw_sampling = SamplingParams(
+        temperature=args.temperature,
+        top_p=args.top_p,
+        top_k=args.top_k,
+    )
     ui = TerminalUI()
     approve = (
         None
@@ -432,7 +459,11 @@ def run_chat(args) -> None:
                         print(d.push(tid), end="", flush=True)
 
                     stream_tokens(
-                        engine, query, raw_cb, **base_kw, max_tokens=args.max_tokens
+                        engine,
+                        query,
+                        raw_cb,
+                        sampling=raw_sampling,
+                        max_tokens=args.max_tokens,
                     )
                     print()
                 else:
@@ -440,7 +471,9 @@ def run_chat(args) -> None:
                     def on_tool(n: str, a: dict[str, Any]):
                         return execute_tool(n, a, approve=approve)
 
-                    run_turn(engine, tok, smap, st, query, args, base_kw, ui, on_tool)
+                    run_turn(
+                        engine, tok, smap, st, query, args, chat_sampling, ui, on_tool
+                    )
             except KeyboardInterrupt:
                 st["msgs"] = st["msgs"][:prev_len]
                 print(f"{RESET}\n{DIM}(interrupted){RESET}\n", flush=True)

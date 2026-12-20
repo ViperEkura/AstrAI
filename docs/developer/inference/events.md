@@ -17,11 +17,11 @@ sequenceDiagram
     participant W as GPUModelRunner
     participant O as OutputProcessor
 
-    C->>E: generate_events(prompt, stop_sequences)
+    C->>E: stream(prompt, stop_sequences)
     E->>E: tokenize and mint request_id
     E->>T: register before submission
-    E->>D: add_requests
-    D->>S: add_requests
+    E->>D: submit(specs)
+    D->>S: enqueue(requests)
     loop execution steps
         D->>S: schedule
         S-->>D: SchedulerOutput
@@ -35,7 +35,7 @@ sequenceDiagram
     O-->>C: text and token-ID chunks
     alt frontend text stop or early consumer exit
         E->>D: cancel unfinished core request
-        D->>S: cancel_request
+        D->>S: cancel
         D->>D: retire in-flight work before KV release
     else core terminal received
         O-->>C: final chunk and usage
@@ -99,9 +99,10 @@ the loop. If joining times out, the live thread and its state remain owned;
 restarting over that thread is forbidden. Successful shutdown retires all
 pending executions before freeing KV and terminating the remaining requests.
 
-Rollout `run_batch` uses the same plan/result state-application rules but returns
-structured token/logprob results directly; it does not detokenize through the
-frontend. `score_ids` runs under the same operation boundary. Active online
+Rollout `EngineLoop.run(specs)` uses the same plan/result state-application
+rules and returns structured `GenerationResult` objects directly without
+frontend detokenization. `EngineLoop.score(pairs)` runs under the same
+operation boundary. Active online
 requests are not interleaved with an independent synchronous run on shared
 workspace/KV state.
 

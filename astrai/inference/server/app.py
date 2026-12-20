@@ -17,20 +17,17 @@ import torch
 import uvicorn
 from fastapi import APIRouter, FastAPI, HTTPException
 
-from astrai.inference.engine.engine import InferenceEngine, build_engine
+from astrai.inference.engine.engine import InferenceEngine
 from astrai.inference.server.anthropic import (
-    AnthropicMessage,
     AnthropicResponseBuilder,
     MessagesRequest,
 )
 from astrai.inference.server.openai import (
     ChatCompletionRequest,
-    ChatMessage,
-    FunctionDef,
     OpenAIResponseBuilder,
-    ToolDef,
 )
 from astrai.inference.server.sse import ProtocolHandler
+from astrai.inference.types import EngineConfig
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +39,15 @@ async def lifespan(app: FastAPI):
     config = app.state.server_config
     if not config.get("_test", False):
         try:
-            app.state.engine = build_engine(**config)
+            app.state.engine = InferenceEngine.from_path(
+                config["param_path"],
+                config=EngineConfig(
+                    max_batch_size=config.get("max_batch_size", 16),
+                    max_seq_len=config.get("max_seq_len"),
+                    device=config.get("device", "cuda"),
+                    dtype=config.get("dtype", torch.bfloat16),
+                ),
+            )
         except Exception as e:
             logger.error(f"Failed to load model: {e}")
             raise

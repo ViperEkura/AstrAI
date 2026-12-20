@@ -13,6 +13,7 @@ from astrai.inference.cache.workspace import InferenceWorkspace
 from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.request import Request
 from astrai.inference.engine.engine import InferenceEngine
+from astrai.inference.types import EngineConfig, SamplingParams
 from astrai.inference.worker.graph import CUDAGraphRunner
 from astrai.model import AutoModel, AutoRegressiveLM
 from astrai.serialization import adapt_config
@@ -279,20 +280,21 @@ class GenerationBenchmark:
             engine = InferenceEngine(
                 model=self.model,
                 tokenizer=self.tokenizer,
-                max_batch_size=batch_size,
-                max_seq_len=max_seq_len,
+                config=EngineConfig(
+                    max_batch_size=batch_size,
+                    max_seq_len=max_seq_len,
+                    enable_cuda_graph=self.cuda_graph,
+                    enable_overlap=overlap,
+                ),
                 cache=pool,
-                enable_cuda_graph=self.cuda_graph,
-                enable_overlap=overlap,
             )
         prompts = [prompt] * batch_size
+        greedy = SamplingParams(temperature=0.0)
 
         try:
             # Capture graphs and populate the allocator before timing. The
             # first request also includes model/scheduler startup effects.
-            engine.generate(
-                prompts, max_tokens=gen_length, temperature=0.0, do_sample=False
-            )
+            engine.generate(prompts, sampling=greedy, max_tokens=gen_length)
             if self.device.startswith("cuda"):
                 torch.cuda.synchronize()
 
@@ -303,16 +305,14 @@ class GenerationBenchmark:
             # overcount of the prefill share — and report the per-step
             # decode cost with and without it.
             t_probe = time.perf_counter()
-            engine.generate(prompts, max_tokens=1, temperature=0.0, do_sample=False)
+            engine.generate(prompts, sampling=greedy, max_tokens=1)
             if self.device.startswith("cuda"):
                 torch.cuda.synchronize()
             prefill_ms = (time.perf_counter() - t_probe) * 1000
 
             t0 = time.perf_counter()
             for _ in range(num_trials):
-                engine.generate(
-                    prompts, max_tokens=gen_length, temperature=0.0, do_sample=False
-                )
+                engine.generate(prompts, sampling=greedy, max_tokens=gen_length)
             if self.device.startswith("cuda"):
                 torch.cuda.synchronize()
             elapsed = time.perf_counter() - t0

@@ -9,6 +9,7 @@ import torch
 from astrai.config.inference_config import load_generation_config
 from astrai.config.rollout import resolve_rollout_devices
 from astrai.config.train_config import TrainConfig
+from astrai.inference.types import EngineConfig
 from astrai.parallel import BaseExecutor
 from astrai.trainer.backend import ColocatedBackend
 from astrai.trainer.components import build_model_component
@@ -184,10 +185,11 @@ def configure_rollout(
     train_backend = ColocatedBackend(
         engine_core_cls(
             model=inference_model,
-            tokenizer=tokenizer,
-            max_batch_size=batch_capacity,
-            max_seq_len=max_seq_len,
-            policy_version=policy_version,
+            config=EngineConfig(
+                max_batch_size=batch_capacity,
+                max_seq_len=max_seq_len,
+                policy_version=policy_version,
+            ),
         )
     )
     generator = RolloutGenerator(

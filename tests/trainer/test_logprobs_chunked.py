@@ -17,6 +17,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from astrai.extension import is_available, op_backend
 from astrai.inference.core.loop import EngineLoop
+from astrai.inference.types import EngineConfig, RequestSpec, SamplingParams
 from astrai.parallel.comm import find_free_port
 from astrai.trainer.backend import ColocatedBackend
 from astrai.trainer.callbacks.optimization import GradientCheckpointingCallback
@@ -25,7 +26,6 @@ from astrai.trainer.strategy import get_logprobs, rollout_token_logprobs
 from astrai.trainer.strategy import ops as strategy_module
 from tests.support.capabilities import requires_nccl, skip_no_cuda
 from tests.support.models import make_model, make_seeded_gqa_model
-from tests.support.tokenizers import FakeTokenizer
 
 
 def _make_batch(device, seq_len=24, vocab_floor=3):
@@ -268,24 +268,25 @@ def test_fixed_attention_rollout_and_checkpointed_replay(cuda_graph):
     with op_backend(attention="cuda_consistent"):
         core = EngineLoop(
             model,
-            FakeTokenizer(),
-            max_batch_size=4,
-            max_seq_len=384,
-            enable_cuda_graph=cuda_graph,
-            generation_config={"eos_token_id": []},
+            config=EngineConfig(
+                max_batch_size=4,
+                max_seq_len=384,
+                enable_cuda_graph=cuda_graph,
+            ),
+            default_eos_ids=(),
         )
     try:
         assert core.cuda_graph_enabled is cuda_graph
-        results = ColocatedBackend(core).generate(
-            [prompt for prompt in prompts for _ in range(2)],
-            max_tokens=17,
-            temperature=1.0,
-            top_p=1.0,
-            top_k=0,
-            return_details=True,
-            return_logprobs=True,
-            seeds=[1, 2, 3, 4],
-        )
+        expanded = [prompt for prompt in prompts for _ in range(2)]
+        specs = [
+            RequestSpec(
+                prompt,
+                max_tokens=17,
+                sampling=SamplingParams(temperature=1.0, top_p=1.0, top_k=0, seed=seed),
+            )
+            for prompt, seed in zip(expanded, [1, 2, 3, 4])
+        ]
+        results = ColocatedBackend(core).generate(specs, return_logprobs=True)
     finally:
         core.stop()
 

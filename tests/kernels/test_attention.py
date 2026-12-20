@@ -12,6 +12,7 @@ from astrai.inference.cache.workspace import InferenceWorkspace
 from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import Request
+from astrai.inference.types import EngineConfig, RequestSpec, SamplingParams
 from astrai.inference.worker.graph import CUDAGraphRunner
 from tests.support.cache import (
     appended_slots,
@@ -22,7 +23,6 @@ from tests.support.cache import (
 from tests.support.capabilities import requires_kernel, skip_no_cuda
 from tests.support.kernels import cosine_similarity
 from tests.support.models import D
-from tests.support.tokenizers import FakeTokenizer
 
 skip_no_attn = requires_kernel("attention")
 
@@ -934,35 +934,28 @@ def test_decode_cuda_graph_replay_is_exact(cuda_model):
 def test_run_batch_cuda_matches_torch_greedy(cuda_model):
     """Greedy decode (temperature=0) should produce identical tokens."""
     model, _ = cuda_model
-    tokenizer = FakeTokenizer()
-
     prompts = [[1, 2, 3, 4, 5], [10, 11, 12, 13, 14, 15, 16]]
 
-    sched = EngineLoop(
-        model=model,
-        tokenizer=tokenizer,
+    cfg = EngineConfig(
         max_batch_size=4,
         max_seq_len=64,
         device="cuda",
         dtype=torch.bfloat16,
     )
-    out_torch = sched.run_batch(prompts, max_tokens=5, temperature=0.0)
+    specs = [
+        RequestSpec(p, max_tokens=5, sampling=SamplingParams(temperature=0.0))
+        for p in prompts
+    ]
+    sched = EngineLoop(model=model, config=cfg)
+    out_torch = [r.token_ids for r in sched.run(specs)]
     sched.stop()
 
     cache_cuda = make_contiguous_pool(
         n_kv_heads=1, head_dim=D, device="cuda", dtype=torch.bfloat16
     )
-    sched2 = EngineLoop(
-        model=model,
-        tokenizer=tokenizer,
-        max_batch_size=4,
-        max_seq_len=64,
-        device="cuda",
-        dtype=torch.bfloat16,
-        cache=cache_cuda,
-    )
+    sched2 = EngineLoop(model=model, config=cfg, cache=cache_cuda)
     with op_backend(attention="cuda"):
-        out_cuda = sched2.run_batch(prompts, max_tokens=5, temperature=0.0)
+        out_cuda = [r.token_ids for r in sched2.run(specs)]
     sched2.stop()
 
     assert out_torch == out_cuda, f"Torch={out_torch} != CUDA={out_cuda}"

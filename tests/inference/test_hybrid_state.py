@@ -9,6 +9,7 @@ from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import Request
 from astrai.inference.engine.engine import InferenceEngine
+from astrai.inference.types import EngineConfig
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.model.kv_cache import cache_layout_from_config
 from tests.support.cache import make_pool_for_layout
@@ -184,12 +185,13 @@ def test_inference_engine_greedy_generate_matches_stateless_hybrid(
     tokenizer = _DummyTokenizer()
     core = EngineLoop(
         model=model,
-        tokenizer=tokenizer,
-        max_batch_size=2,
-        max_seq_len=32,
-        device=device,
-        dtype=dtype,
-        enable_cuda_graph=enable_cuda_graph,
+        config=EngineConfig(
+            max_batch_size=2,
+            max_seq_len=32,
+            device=device,
+            dtype=dtype,
+            enable_cuda_graph=enable_cuda_graph,
+        ),
     )
     engine = InferenceEngine(model, tokenizer, core=core)
 

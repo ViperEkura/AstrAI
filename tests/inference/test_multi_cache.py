@@ -95,7 +95,7 @@ def test_block_pool_allocates_only_latent_storage_for_pure_mla():
     assert not pool.storages_of(RecurrentStateStorage)
     lat = pool.storages_of(LatentStorage)[0]
     assert lat.buffer.shape == (2, 16, 4, 1, 16)
-    assert pool.prefix is not None
+    assert pool.prefix_cache_enabled
 
 
 @pytest.mark.parametrize("kv_tokens", [None, 64])

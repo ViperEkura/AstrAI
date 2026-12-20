@@ -454,6 +454,7 @@ class Scheduler:
                 count = need if remaining is None else min(need, remaining)
                 if count <= 0:
                     break
+                count = self._kv_manager.constrain_prefill(request, start, count)
                 entries.append(request.execution("prefill", start, count))
                 if remaining is not None:
                     remaining -= count

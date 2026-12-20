@@ -2,22 +2,27 @@
 
 import threading
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, OrderedDict, Tuple
+from typing import (
+    Callable,
+    Dict,
+    FrozenSet,
+    List,
+    Optional,
+    OrderedDict,
+    Sequence,
+    Tuple,
+)
 
 import torch
 
 from astrai.inference.interface import RequestIdentity
 
 
-class RequestPageTable:
-    """Physical page IDs indexed by request slot and logical page."""
+class SlotPool:
+    """Thread-safe pool of integer request slot IDs ``[0, size)``."""
 
-    def __init__(self, size: int, max_pages: int, device: torch.device):
-        self.version = 0
-        self.page_table = torch.zeros(
-            (size, max_pages), dtype=torch.int32, device=device
-        )
-        self.free_slots = list(range(size))
+    def __init__(self, size: int):
+        self.free_slots: List[int] = list(range(size))
         self._lock = threading.Lock()
 
     def alloc(self, num_reqs: int) -> Optional[List[int]]:
@@ -28,36 +33,9 @@ class RequestPageTable:
             self.free_slots = self.free_slots[num_reqs:]
             return slots
 
-    def free(self, req_indices: List[int]):
+    def free(self, req_indices: Sequence[int]) -> None:
         with self._lock:
             self.free_slots.extend(req_indices)
-
-    def flush_pages(self, states: List["RequestCacheState"]) -> None:
-        dirty = [s for s in states if s._flushed < len(s.pages)]
-        if not dirty:
-            return
-        if len(dirty) == 1:
-            state = dirty[0]
-            values = torch.tensor(
-                state.pages[state._flushed :],
-                dtype=torch.int32,
-                device=self.page_table.device,
-            )
-            indices = (state.req_idx, slice(state._flushed, len(state.pages)))
-        else:
-            updates = [
-                (s.req_idx, col, s.pages[col])
-                for s in dirty
-                for col in range(s._flushed, len(s.pages))
-            ]
-            rows, columns, values = torch.tensor(
-                updates, device=self.page_table.device, dtype=torch.int32
-            ).unbind(1)
-            indices = (rows, columns)
-        self.page_table[indices] = values
-        self.version += 1
-        for state in dirty:
-            state._flushed = len(state.pages)
 
 
 @dataclass
@@ -91,7 +69,7 @@ class Allocator:
         self._lock = threading.Lock()
 
     @property
-    def free_pages(self) -> frozenset[int]:
+    def free_pages(self) -> FrozenSet[int]:
         with self._lock:
             return frozenset(self._free)
 
@@ -298,3 +276,115 @@ class RadixCache:
             if old is not None:
                 revoked.remove(page_idx)
             return revoked
+
+
+class RecurrentSnapshotPool:
+    """Fixed-capacity pool of page-aligned recurrent state snapshots.
+
+    Holds one ``(conv, recurrent)`` snapshot slot across every attached
+    :class:`RecurrentStateStorage`. Snapshots are keyed by physical
+    :class:`RadixCache` page ID and released when those pages are evicted.
+    """
+
+    def __init__(self, storages: Sequence, max_snapshots: int):
+        if max_snapshots < 1:
+            raise ValueError("max_snapshots must be positive")
+        self._max_snapshots = max_snapshots
+        self._convs = []
+        self._recurrents = []
+        with torch.inference_mode(False):
+            for storage in storages:
+                spec = storage.spec
+                self._convs.append(
+                    torch.zeros(
+                        (
+                            spec.n_layers,
+                            max_snapshots,
+                            spec.conv_width,
+                            spec.conv_channels,
+                        ),
+                        device=storage.device,
+                        dtype=storage.dtype,
+                    )
+                )
+                self._recurrents.append(
+                    torch.zeros(
+                        (
+                            spec.n_layers,
+                            max_snapshots,
+                            spec.n_value_heads,
+                            spec.key_dim,
+                            spec.value_dim,
+                        ),
+                        device=storage.device,
+                        dtype=torch.float32,
+                    )
+                )
+        self._free: List[int] = list(range(max_snapshots - 1, -1, -1))
+        self._page_to_slot: Dict[int, int] = {}
+        self._lock = threading.Lock()
+
+    @property
+    def count(self) -> int:
+        with self._lock:
+            return len(self._page_to_slot)
+
+    @property
+    def capacity(self) -> int:
+        return self._max_snapshots
+
+    def has(self, page_idx: int) -> bool:
+        with self._lock:
+            return page_idx in self._page_to_slot
+
+    def save(self, page_idx: int, req_slot: int, storages: Sequence) -> bool:
+        """Copy live ``req_slot`` state into a snapshot bound to ``page_idx``."""
+        with self._lock:
+            slot = self._page_to_slot.get(page_idx)
+            if slot is None:
+                if not self._free:
+                    return False
+                slot = self._free.pop()
+                self._page_to_slot[page_idx] = slot
+        with torch.inference_mode(False):
+            for conv_buf, rec_buf, storage in zip(
+                self._convs, self._recurrents, storages
+            ):
+                conv_buf[:, slot].copy_(storage.conv_buffer[:, req_slot])
+                rec_buf[:, slot].copy_(storage.recurrent_buffer[:, req_slot])
+        return True
+
+    def restore(self, page_idx: int, req_slot: int, storages: Sequence) -> bool:
+        """Restore the snapshot bound to ``page_idx`` into ``req_slot``."""
+        with self._lock:
+            slot = self._page_to_slot.get(page_idx)
+        if slot is None:
+            return False
+        with torch.inference_mode(False):
+            for conv_buf, rec_buf, storage in zip(
+                self._convs, self._recurrents, storages
+            ):
+                storage.conv_buffer[:, req_slot].copy_(conv_buf[:, slot])
+                storage.recurrent_buffer[:, req_slot].copy_(rec_buf[:, slot])
+        return True
+
+    def discard(self, page_idxs: Sequence[int]) -> int:
+        """Release snapshot slots bound to any revoked or evicted page IDs."""
+        if not page_idxs:
+            return 0
+        released = 0
+        with self._lock:
+            for page_idx in page_idxs:
+                slot = self._page_to_slot.pop(page_idx, None)
+                if slot is not None:
+                    self._free.append(slot)
+                    released += 1
+        return released
+
+    def clear(self) -> int:
+        """Drop all cached snapshots (e.g. on RL weight update invalidation)."""
+        with self._lock:
+            count = len(self._page_to_slot)
+            self._free.extend(self._page_to_slot.values())
+            self._page_to_slot.clear()
+            return count

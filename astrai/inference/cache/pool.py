@@ -1,14 +1,10 @@
-"""Polymorphic BlockPool backed by CacheSpec factories and a single layer table."""
+"""Pure physical BlockPool backed by polymorphic CacheSpec factories."""
 
-from typing import Any, List, Optional, Tuple, Type, TypeVar
+from typing import Any, List, Optional, Sequence, Tuple, Type, TypeVar
 
 import torch
 
-from astrai.inference.cache.pages import (
-    Allocator,
-    RadixCache,
-    RequestPageTable,
-)
+from astrai.inference.cache.pages import RequestCacheState
 from astrai.model.kv_cache import (
     CacheAllocContext,
     CacheLayout,
@@ -21,7 +17,11 @@ _StorageT = TypeVar("_StorageT", bound=CacheStorage)
 
 
 class BlockPool:
-    """Owns cache storages, O(1) layer handles, page table, and allocator."""
+    """Pure physical container owning cache storages, layer handles, and page table.
+
+    Logical allocation state (slot pool, page allocator, prefix radix tree,
+    recurrent snapshots) is owned exclusively by :class:`CacheManager`.
+    """
 
     def __init__(
         self,
@@ -71,32 +71,22 @@ class BlockPool:
             spec.create_storage(ctx) for spec in layout.specs
         )
 
-        # Build one flat O(1) handle table indexed directly by model layer_id.
         handles: List[Any] = [None] * len(layout.layer_types)
         for storage in self.storages:
             for layer_id in storage.layer_ids:
                 handles[layer_id] = storage.handle(layer_id)
         self.layer_handles: Tuple[Any, ...] = tuple(handles)
 
-        self.req_pool = RequestPageTable(max_batch_size, pages_per_req, device)
-        self.allocator: Optional[Allocator] = None
-        self.prefix: Optional[RadixCache] = None
-
-        if not self.has_paged:
-            return
-
-        if self.contiguous:
-            self.req_pool.page_table.copy_(
+        self.page_table_version = 0
+        self.page_table = torch.zeros(
+            (max_batch_size, pages_per_req), dtype=torch.int32, device=device
+        )
+        if self.has_paged and self.contiguous:
+            self.page_table.copy_(
                 torch.arange(
                     max_batch_size * pages_per_req, dtype=torch.int32, device=device
                 ).view(max_batch_size, pages_per_req)
             )
-        else:
-            self.allocator = Allocator(self.n_tokens // page_size)
-            use_prefix = True if enable_prefix_cache is None else enable_prefix_cache
-            if page_size > 1 and use_prefix:
-                self.prefix = RadixCache(page_size)
-                self.allocator.on_evict = self.prefix.evict
 
     @classmethod
     def for_kv(
@@ -134,6 +124,34 @@ class BlockPool:
             enable_prefix_cache=enable_prefix_cache,
         )
 
+    def flush_pages(self, states: Sequence[RequestCacheState]) -> None:
+        """Write newly assigned page IDs into the device page table."""
+        dirty = [s for s in states if s._flushed < len(s.pages)]
+        if not dirty:
+            return
+        if len(dirty) == 1:
+            state = dirty[0]
+            values = torch.tensor(
+                state.pages[state._flushed :],
+                dtype=torch.int32,
+                device=self.page_table.device,
+            )
+            indices = (state.req_idx, slice(state._flushed, len(state.pages)))
+        else:
+            updates = [
+                (s.req_idx, col, s.pages[col])
+                for s in dirty
+                for col in range(s._flushed, len(s.pages))
+            ]
+            rows, columns, values = torch.tensor(
+                updates, device=self.page_table.device, dtype=torch.int32
+            ).unbind(1)
+            indices = (rows, columns)
+        self.page_table[indices] = values
+        self.page_table_version += 1
+        for state in dirty:
+            state._flushed = len(state.pages)
+
     def storages_of(self, storage_type: Type[_StorageT]) -> Tuple[_StorageT, ...]:
         """Return all storages matching *storage_type*."""
         return tuple(s for s in self.storages if isinstance(s, storage_type))
@@ -144,4 +162,6 @@ class BlockPool:
 
     @property
     def prefix_cache_enabled(self) -> bool:
-        return self.prefix is not None
+        if not self.has_paged or self.contiguous or self.page_size <= 1:
+            return False
+        return True if self.enable_prefix_cache is None else self.enable_prefix_cache

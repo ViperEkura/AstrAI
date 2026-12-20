@@ -11,7 +11,7 @@ from astrai.config.cli import (
     apply_specs,
     merge_yaml_into_kwargs,
 )
-from astrai.inference import run_server
+from astrai.inference import EngineConfig, run_server
 from astrai.logging import setup_logging
 
 _DTYPES = ["bfloat16", "float16", "float32"]
@@ -162,14 +162,16 @@ def server_command(ctx, config_path, **kwargs):
         f"Device: {kwargs['device']}  |  Dtype: {kwargs['dtype']}"
     )
     run_server(
+        param_path=Path(kwargs["param_path"]),
         host=kwargs["host"],
         port=kwargs["port"],
         reload=kwargs["reload"],
-        device=kwargs["device"],
-        dtype=dtype_map[kwargs["dtype"]],
-        param_path=Path(kwargs["param_path"]),
-        max_batch_size=kwargs["max_batch_size"],
-        max_seq_len=kwargs["max_seq_len"],
+        engine_config=EngineConfig(
+            device=kwargs["device"],
+            dtype=dtype_map[kwargs["dtype"]],
+            max_batch_size=kwargs["max_batch_size"],
+            max_seq_len=kwargs["max_seq_len"],
+        ),
     )
 
 

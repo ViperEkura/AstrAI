@@ -613,7 +613,7 @@ from tests.support.cache import make_cache_workspace
 
 
 def _ws(pool: BlockPool) -> InferenceWorkspace:
-    return make_cache_workspace(pool, max_q_heads=2)
+    return make_cache_workspace(pool)
 
 
 @pytest.mark.cuda
@@ -980,7 +980,17 @@ def test_mla_chunk_and_decode_match_dense():
     )
     device = torch.device("cuda")
     model = AutoRegressiveLM(cfg).to(device=device, dtype=torch.bfloat16).eval()
-    pool = BlockPool(2, 2, 64, 1, 16, device, torch.bfloat16, page_size=4, n_tokens=16)
+    pool = BlockPool.for_kv(
+        n_layers=2,
+        n_kv_heads=2,
+        head_dim=64,
+        max_batch_size=1,
+        max_seq_len=16,
+        device=device,
+        dtype=torch.bfloat16,
+        page_size=4,
+        n_tokens=16,
+    )
     manager, workspace = CacheManager(pool), _ws(pool)
     ids = torch.arange(1, 7, device=device)
     pos = torch.arange(6, device=device)

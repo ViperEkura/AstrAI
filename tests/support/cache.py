@@ -11,7 +11,7 @@ def make_cache_workspace(pool: BlockPool) -> InferenceWorkspace:
     return InferenceWorkspace(
         pool.max_batch_size,
         max_q_heads=2,
-        head_dim=4,
+        head_dim=pool.head_dim or 4,
         device=pool.device,
         dtype=pool.dtype,
     )

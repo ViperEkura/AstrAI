@@ -5,35 +5,19 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
-from astrai.inference import get_app
+from astrai.inference import create_app
 
 
 @pytest.fixture
-def _cleanup_app_engine():
-    """Reset the lazy FastAPI singleton engine after each inference test."""
-    app = get_app()
-    engine = getattr(app.state, "engine", None)
-    config = getattr(app.state, "server_config", None)
-    try:
-        yield
-    finally:
-        app.state.engine = engine
-        app.state.server_config = config
+def app():
+    """Fresh FastAPI app instance per test with no shared global state."""
+    return create_app()
 
 
 @pytest.fixture
-def client(_cleanup_app_engine):
-    """Provide a test client for the FastAPI app."""
-    _app = get_app()
-    _app.state.server_config = {
-        "device": "cpu",
-        "dtype": "bfloat16",
-        "param_path": None,
-        "max_batch_size": 1,
-        "_test": True,
-    }
-    _app.state.engine = None
-    return TestClient(_app)
+def client(app):
+    """Provide a test client bound to a fresh FastAPI app."""
+    return TestClient(app)
 
 
 @pytest.fixture
@@ -44,7 +28,7 @@ def mock_engine():
 
 
 @pytest.fixture
-def loaded_model(client, mock_engine):
-    """Simulate that the engine is loaded."""
-    get_app().state.engine = mock_engine
+def loaded_model(app, mock_engine):
+    """Attach a mock engine to the test app instance."""
+    app.state.engine = mock_engine
     return mock_engine

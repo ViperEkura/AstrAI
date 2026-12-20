@@ -12,8 +12,8 @@ from astrai.config.preprocess_config import InputConfig, PipelineConfig
 from astrai.data import DatasetFactory, dpo_tokenize, sft_collate_fn
 from astrai.data.preprocess.builder import render_batch, render_item
 from astrai.data.preprocess.pipeline import Pipeline
+from astrai.inference.parsers import JsonToolParser
 from astrai.inference.server.openai import ChatCompletionRequest, OpenAIResponseBuilder
-from astrai.inference.server.tool_parser import SimpleJsonToolParser
 from astrai.tokenize import AutoTokenizer, ChatTemplate
 from astrai.tokenize.chat_template import strip_history_thinking_messages
 from tests.support.tokenizers import build_test_tokenizer
@@ -349,15 +349,27 @@ def test_full_conversation_mask_and_parser(tokenizer, record):
         {"name": "get_weather", "arguments": {"city": "北京"}}, ensure_ascii=False
     )
     assert supervised == call + END + "北京现在晴，气温 18°C。" + END
-    parsed = SimpleJsonToolParser().parse_complete(call)
-    assert parsed["tool_calls"][0]["function"]["name"] == "get_weather"
-    assert json.loads(parsed["tool_calls"][0]["function"]["arguments"]) == {
-        "city": "北京"
-    }
+    parsed_content, parsed_calls = JsonToolParser().parse_complete(call)
+    assert parsed_content == ""
+    assert parsed_calls[0].name == "get_weather"
+    assert json.loads(parsed_calls[0].arguments) == {"city": "北京"}
     # A returned call can be sent back unchanged in the next API request.
     replay = deepcopy(record)
-    replay["messages"][1] = {"role": "assistant", **parsed}
-    replay["messages"][2]["tool_call_id"] = parsed["tool_calls"][0]["id"]
+    replay["messages"][1] = {
+        "role": "assistant",
+        "content": parsed_content or None,
+        "tool_calls": [
+            {
+                "id": parsed_calls[0].id,
+                "type": "function",
+                "function": {
+                    "name": parsed_calls[0].name,
+                    "arguments": parsed_calls[0].arguments,
+                },
+            }
+        ],
+    }
+    replay["messages"][2]["tool_call_id"] = parsed_calls[0].id
     assert encode(tokenizer, replay) == encoded
     # Object and API JSON-string arguments have identical training tokens/masks.
     record["messages"][1]["tool_calls"][0]["function"]["arguments"] = {"city": "北京"}

@@ -1,18 +1,14 @@
+import time
 import uuid
 from enum import Enum
-from typing import (
-    List,
-    Optional,
-    Sequence,
-    Tuple,
-)
+from typing import FrozenSet, List, Optional, Sequence, Tuple
 
 from astrai.config.inference_config import (
     DEFAULT_INFERENCE_CONFIG,
     normalize_eos_token_ids,
 )
 from astrai.inference.interface import ExecutionRequest, RequestIdentity
-from astrai.inference.types import SamplingParams
+from astrai.inference.types import RequestSpec, SamplingParams
 
 _config = DEFAULT_INFERENCE_CONFIG
 
@@ -112,6 +108,55 @@ class Request:
         self.terminal_emitted = False
         self.emit_events = True
 
+    @classmethod
+    def from_spec(
+        cls,
+        spec: RequestSpec,
+        *,
+        max_seq_len: int,
+        default_eos_ids: FrozenSet[int] = frozenset(),
+        truncate_prompt: bool = False,
+        emit_events: bool = True,
+        id_prefix: str = "req",
+    ) -> "Request":
+        """Materialize a mutable :class:`Request` from an immutable :class:`RequestSpec`."""
+        prompt_ids, limit, error = validate_prompt_ids(
+            spec.prompt_ids,
+            max_seq_len,
+            truncate=truncate_prompt,
+            max_tokens=spec.max_tokens,
+        )
+        if error is not None or prompt_ids is None:
+            raise ValueError(f"invalid request prompt: {error}")
+        if truncate_prompt:
+            remaining = max(0, max_seq_len - len(prompt_ids))
+            limit = (
+                remaining
+                if spec.max_tokens is None
+                else max(0, min(spec.max_tokens, remaining))
+            )
+        eos_ids = default_eos_ids if spec.eos_token_ids is None else spec.eos_token_ids
+        sampling = spec.sampling
+        if sampling.caps:
+            eos_tuple = tuple(sorted(eos_ids))
+            sampling = sampling.with_overrides(
+                caps=tuple(cap.with_eos(eos_tuple) for cap in sampling.caps)
+            )
+        request_id = (
+            spec.request_id
+            if spec.request_id is not None
+            else f"{id_prefix}_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+        )
+        request = cls(
+            request_id=request_id,
+            prompt_ids=prompt_ids,
+            max_tokens=limit,
+            sampling=sampling,
+            eos_token_ids=tuple(sorted(eos_ids)),
+        )
+        request.emit_events = emit_events
+        return request
+
     def execution(self, phase: str, position: int, num_tokens: int) -> ExecutionRequest:
         """Detach all mutable request state at the core/worker boundary."""
         return ExecutionRequest(
@@ -145,6 +190,4 @@ class Request:
         """Terminal check; ``stop_ids`` may be a set (O(1) membership)."""
         if self.max_tokens is not None and self.output_tokens >= self.max_tokens:
             return True
-        if self.output_ids and self.output_ids[-1] in stop_ids:
-            return True
-        return False
+        return bool(self.output_ids and self.output_ids[-1] in stop_ids)

@@ -267,10 +267,7 @@ def loglikelihood_batched(
         return scores
 
     if use_engine:
-        raw_scores = model.score(
-            [row[:s] for row, s in zip(rows, splits)],
-            [row[s:] for row, s in zip(rows, splits)],
-        )
+        raw_scores = model.score([(row[:s], row[s:]) for row, s in zip(rows, splits)])
         for idx, score in zip(scorable_indices, raw_scores):
             if score is not None:
                 scores[idx] = float(score)

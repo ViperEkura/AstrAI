@@ -8,6 +8,7 @@ from tqdm import tqdm
 
 from astrai.evaluation.prepare import PreparedRequest
 from astrai.evaluation.score import split_thinking
+from astrai.inference.types import SamplingParams
 
 SAMPLING_PRESETS: Dict[str, Dict[str, Any]] = {
     "off": {"temperature": 0.0, "top_p": 1.0, "top_k": 0},
@@ -34,19 +35,13 @@ class GenerationEvalConfig:
     def enable_thinking(self) -> bool:
         return self.thinking == "on"
 
-    def engine_kwargs(self) -> Dict[str, Any]:
-        kw: Dict[str, Any] = {
-            "max_tokens": self.max_tokens,
-            "temperature": self.temperature,
-            "do_sample": self.temperature > 0,
-            "top_p": self.top_p,
-            "top_k": self.top_k,
-            "frequency_penalty": self.frequency_penalty,
-            "ensure_token_closure": self.ensure_token_closure,
-        }
-        if self.thinking_budget is not None:
-            kw["thinking_budget"] = self.thinking_budget
-        return kw
+    def to_sampling_params(self) -> SamplingParams:
+        return SamplingParams(
+            temperature=self.temperature,
+            top_p=self.top_p,
+            top_k=self.top_k,
+            frequency_penalty=self.frequency_penalty,
+        )
 
     def to_metadata(self) -> Dict[str, Any]:
         return {**asdict(self), "do_sample": self.temperature > 0}
@@ -175,7 +170,7 @@ def generate_requests(
     desc: str = "Generating",
 ) -> List[Dict[str, Any]]:
     """Run continuous-batching generation, strip ``<think>``, and fire callbacks."""
-    kw = gen_cfg.engine_kwargs()
+    sampling = gen_cfg.to_sampling_params()
     if requests and hasattr(engine, "generate_completed"):
         # Schedule longest prompts first to minimize tail bubbles while keeping
         # samples of the same prompt adjacent for KV prefix-cache reuse.
@@ -192,7 +187,12 @@ def generate_requests(
         pending: List[Dict[str, Any]] = []
         with tqdm(total=len(requests), desc=desc, unit="req") as pbar:
             for pos, resp in engine.generate_completed(
-                ordered_prompts, max_in_flight=max(gen_cfg.batch_size * 2, 1), **kw
+                ordered_prompts,
+                sampling=sampling,
+                max_tokens=gen_cfg.max_tokens,
+                max_in_flight=max(gen_cfg.batch_size * 2, 1),
+                ensure_token_closure=gen_cfg.ensure_token_closure,
+                thinking_budget=gen_cfg.thinking_budget,
             ):
                 orig_idx = order[pos]
                 row = _build_record(
@@ -220,7 +220,13 @@ def generate_requests(
     records = []
     for start in tqdm(range(0, len(requests), gen_cfg.batch_size), desc=desc):
         batch = requests[start : start + gen_cfg.batch_size]
-        responses = engine.generate([r.prompt for r in batch], stream=False, **kw)
+        responses = engine.generate(
+            [r.prompt for r in batch],
+            sampling=sampling,
+            max_tokens=gen_cfg.max_tokens,
+            ensure_token_closure=gen_cfg.ensure_token_closure,
+            thinking_budget=gen_cfg.thinking_budget,
+        )
         if len(responses) != len(batch):
             raise RuntimeError("Generation returned an incomplete batch")
         batch_records = [

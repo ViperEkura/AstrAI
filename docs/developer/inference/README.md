@@ -71,7 +71,7 @@ base classes, registries or forwarding layers.
 
 | Pattern | Current implementation | Benefit and constraint |
 | --- | --- | --- |
-| Facade | `InferenceEngine.generate`, `generate_events` and `score` | One text API hides registration and cleanup; scheduling stays in core |
+| Facade | `InferenceEngine.generate`, `generate_completed`, `stream`, `score` and `score_tokens` | One text API hides registration and cleanup; scheduling stays in core |
 | Adapter | OpenAI/Anthropic network modules | Translate protocols around the same frontend; no per-protocol scheduler |
 | Event sink | `OutputEventSink` implemented by `RequestTracker` | Core emits token/terminal events without importing consumers; this is one sink, not a general event bus |
 | Immutable execution messages | `SchedulerOutput` and `ModelRunnerOutput` | Identity and version travel with delayed work; the worker cannot mutate a live `Request` through a plan |

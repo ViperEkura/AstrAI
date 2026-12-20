@@ -18,7 +18,7 @@ from astrai.evaluation.report import (
     save_result,
 )
 from astrai.evaluation.score import summarize_generation_stats
-from astrai.inference import build_engine
+from astrai.inference import EngineConfig, InferenceEngine
 
 
 @dataclass(frozen=True)
@@ -65,12 +65,14 @@ def run_generative_eval(
     else:
         items = list(load_items())
         torch.manual_seed(gen_cfg.seed)
-        factory = build_engine if engine_factory is None else engine_factory
-        engine = factory(
-            param_path,
+        cfg = EngineConfig(
             max_batch_size=gen_cfg.batch_size,
             max_seq_len=gen_cfg.max_seq_len,
         )
+        if engine_factory is None:
+            engine = InferenceEngine.from_path(param_path, config=cfg)
+        else:
+            engine = engine_factory(param_path, config=cfg)
         dump = (
             Path(responses_path)
             if responses_path is not None

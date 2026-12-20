@@ -23,13 +23,13 @@ classDiagram
     direction TB
     class EngineLoop {
         start() / stop()
-        execute_requests() / score_ids()
+        submit() / run() / score()
         tick() / drain()
         policy operation lock
     }
     class Scheduler {
-        add_request() / add_requests()
-        cancel_request()
+        enqueue()
+        cancel()
         schedule() / update_from_output()
     }
     class GPUModelRunner {
@@ -82,16 +82,16 @@ output. Result application validates execution/request identity and policy
 version, then advances the corresponding live request. Reapplying a result
 must not append the same token twice.
 
-`Scheduler.add_request` preserves scalar tokenization and delegates its
-prepared tokens to the batch construction path. Token budgets and request
-construction have one implementation. Batch tokenization still runs once,
-and all requests are validated before a single atomic enqueue, so a bad
-request cannot leave a valid prefix registered.
+`Scheduler` is tokenizer-free: callers construct immutable `RequestSpec`
+values (token IDs, `SamplingParams`, `max_tokens`, `eos_token_ids`),
+`EngineLoop` materializes `Request` objects via `Request.from_spec(...)`,
+and `Scheduler.enqueue(...)` validates and registers each batch atomically
+so a bad request cannot leave a valid prefix registered.
 
-`astrai.trainer.backend.run_batch` is the synchronous token-ID API used by
-training rollout. It validates and formats the batch, then calls
-`EngineLoop.execute_requests` to use the same `Scheduler.schedule()` and
-submit/drain path as serving.
+`EngineLoop.run(specs, return_logprobs=...)` is the synchronous token-ID API
+used by training rollout backends (`ColocatedBackend` / `ReplicaBackend`).
+It returns structured `List[GenerationResult]` in input order through the
+same `Scheduler.schedule()` and dispatch/drain path as serving.
 
 ## Execution and event ordering
 

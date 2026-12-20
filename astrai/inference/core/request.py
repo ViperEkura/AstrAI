@@ -13,14 +13,6 @@ from astrai.inference.types import RequestSpec, SamplingParams
 _config = DEFAULT_INFERENCE_CONFIG
 
 
-def encode_one(tokenizer, text: str, **kwargs) -> List[int]:
-    """Encode a single string, unwrapping batched ``[[ids]]`` tokenizer outputs."""
-    ids = tokenizer.encode(text, **kwargs)
-    if ids and isinstance(ids[0], list):
-        ids = ids[0]
-    return list(ids)
-
-
 def validate_prompt_ids(
     prompt_ids: Sequence[int],
     max_seq_len: int,

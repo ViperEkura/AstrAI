@@ -13,6 +13,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from astrai.inference.engine.engine import InferenceEngine
+from astrai.inference.types import SamplingParams
 
 
 def sse_event(data: Dict[str, Any], event: Optional[str] = None) -> str:
@@ -101,14 +102,18 @@ class ProtocolHandler:
         prompt, ctx, stop_sequences = self.builder.prepare(self.request, self.engine)
         ctx.prompt_tokens = len(self.engine.tokenizer.encode(prompt))
 
-        agen = self.engine.generate_events(
-            prompt,
-            max_tokens=self.request.max_tokens,
-            temperature=self.request.temperature,
-            do_sample=self.request.temperature is None or self.request.temperature > 0,
-            top_p=self.request.top_p,
-            top_k=self.request.top_k,
+        sampling = SamplingParams(
+            temperature=(
+                1.0 if self.request.temperature is None else self.request.temperature
+            ),
+            top_p=1.0 if self.request.top_p is None else self.request.top_p,
+            top_k=50 if self.request.top_k is None else self.request.top_k,
             frequency_penalty=getattr(self.request, "frequency_penalty", 0.0),
+        )
+        agen = self.engine.stream(
+            prompt,
+            sampling=sampling,
+            max_tokens=self.request.max_tokens,
             stop_sequences=stop_sequences,
             ensure_token_closure=True,
         )

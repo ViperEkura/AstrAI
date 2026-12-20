@@ -12,7 +12,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
-from astrai.inference.core.request import encode_one, validate_prompt_ids
+from astrai.inference.core.request import validate_prompt_ids
 from astrai.inference.types import (
     FINISH_STOP_TOKEN,
     RequestError,
@@ -20,6 +20,14 @@ from astrai.inference.types import (
     TokenDelta,
 )
 from astrai.tokenize.tokenizer import AutoTokenizer, StreamDecoder
+
+
+def encode_one(tokenizer, text: str, **kwargs) -> List[int]:
+    """Encode a single string, unwrapping batched ``[[ids]]`` tokenizer outputs."""
+    ids = tokenizer.encode(text, **kwargs)
+    if ids and isinstance(ids[0], list):
+        ids = ids[0]
+    return list(ids)
 
 
 @dataclass(frozen=True)

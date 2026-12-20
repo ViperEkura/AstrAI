@@ -1,17 +1,20 @@
-"""Frontend layer (vLLM: API process — AsyncLLM, Input/OutputProcessor).
+"""Frontend engine layer: input/output processing, tracking, and entry points."""
 
-Everything that faces the user: the engine facade, request-id minting,
-tokenization, detokenization/stop handling, the output-event contract and
-direct engine-core calls.  Frontend code never touches KV state or
-model tensors directly.
-"""
-
-from astrai.inference.engine.engine import InferenceEngine, build_engine
-from astrai.inference.engine.processor import InputProcessor, OutputProcessor
+from astrai.inference.engine.engine import InferenceEngine
+from astrai.inference.engine.processor import (
+    InputProcessor,
+    OutputProcessor,
+    ProcessedInput,
+    ProcessedOutput,
+)
+from astrai.inference.engine.tracker import RequestTracker, StreamChunk
 
 __all__ = [
     "InferenceEngine",
     "InputProcessor",
     "OutputProcessor",
-    "build_engine",
+    "ProcessedInput",
+    "ProcessedOutput",
+    "RequestTracker",
+    "StreamChunk",
 ]

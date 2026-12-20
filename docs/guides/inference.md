@@ -3,31 +3,34 @@
 ## Engine API
 
 ```python
-from astrai.inference import build_engine
+import asyncio
+from astrai.inference import EngineConfig, InferenceEngine, SamplingParams
 
-engine = build_engine("./params")
-try:
-    print(engine.generate("Hello", max_new_tokens=128, do_sample=True, temperature=0.8))
-    for text in engine.generate("Hello", stream=True, max_new_tokens=128):
-        print(text, end="", flush=True)
-finally:
-    engine.shutdown()
+with InferenceEngine.from_path("./params", config=EngineConfig(max_batch_size=4)) as engine:
+    sampling = SamplingParams(temperature=0.8, top_p=0.95)
+    print(engine.generate(["Hello"], sampling=sampling, max_tokens=128)[0])
+
+    async def demo_stream():
+        async for chunk in engine.stream("Hello", sampling=sampling, max_tokens=128):
+            print(chunk.text, end="", flush=True)
+
+    asyncio.run(demo_stream())
 ```
 
-A string prompt returns a string, or text deltas with `stream=True`.
-A list of prompts returns a list, or `(prompt_index, text_delta)` pairs.
-`generate_async()` yields text asynchronously; `generate_events()` yields
-structured chunks with incremental `delta_token_ids`, text and terminal usage.
-Consumers needing token history must accumulate those deltas.
+`generate(prompts)` is strictly synchronous and returns `List[str]` in input
+order. `generate_completed(prompts)` yields `(index, text)` pairs as each
+request finishes through a sliding window. `stream(prompt)` yields structured
+`StreamChunk` updates asynchronously with incremental `delta_token_ids`, text
+and terminal usage; consumers needing token history accumulate those deltas.
+`score(pairs)` and `score_tokens(pairs)` compute teacher-forced summed and
+per-token log-probabilities respectively.
 
-Direct engine calls inherit the model's generation settings. Without a sampling
-setting they use greedy decoding; `temperature` alone does not enable sampling.
-Set `do_sample=True` explicitly. `max_tokens` aliases `max_new_tokens`;
-passing both is an error. See [generation configuration](../developer/huggingface.md#tokenizer-and-generation-files)
+When `sampling` is omitted, the engine uses defaults resolved via
+`SamplingParams.from_hf(model.generation_config)` (greedy when
+`do_sample=False`). When an explicit `SamplingParams` is passed,
+`temperature == 0.0` runs greedy decoding and `temperature > 0.0` samples.
+See [generation configuration](../developer/huggingface.md#tokenizer-and-generation-files)
 for EOS and length precedence.
-
-The HTTP adapter and demo scripts select sampling when temperature is positive
-and greedy decoding when it is zero. Their defaults differ from direct engine calls.
 
 ## Thinking in chat requests
 
@@ -43,31 +46,25 @@ that ignores the variable renders its usual prompt for either setting.
 ## Cache and backend selection
 
 The default contiguous cache reserves `max_batch_size × max_seq_len` slots.
-`build_engine()` defaults to batch capacity 1; the server CLI defaults to 16.
-Sequence limits apply to prompt plus output. Chunked prefill is disabled by
-default.
+`EngineConfig` defaults to `max_batch_size=16` (direct `InferenceEngine(...)`
+defaults to 1 when no config is passed). Sequence limits apply to prompt plus
+output. Chunked prefill is disabled by default.
 
-`kv_tokens`, `page_size` and `token_budget` are `EngineLoop` constructor
-options, not direct `build_engine()` or server CLI flags. With an already
-loaded and placed model/tokenizer, inject a configured core:
+Pass `kv_tokens`, `page_size` and `token_budget` directly via `EngineConfig`
+to `InferenceEngine.from_path(...)`, `InferenceEngine.from_model(...)`, or
+`EngineLoop(model, config=...)`:
 
 ```python
-from astrai.inference.core.loop import EngineLoop
-from astrai.inference.engine.engine import InferenceEngine
+from astrai.inference import EngineConfig, InferenceEngine
 
-core = EngineLoop(
-    model,
-    tokenizer,
+cfg = EngineConfig(
     max_batch_size=1,
     max_seq_len=4096,
     kv_tokens=16384,
     page_size=16,
 )
-engine = InferenceEngine(model, tokenizer, core=core)
-try:
-    print(engine.generate("Hello", max_new_tokens=128))
-finally:
-    engine.shutdown()
+with InferenceEngine.from_model(model, tokenizer, config=cfg) as engine:
+    print(engine.generate(["Hello"], max_tokens=128)[0])
 ```
 
 A finite `kv_tokens` selects paged allocation; `page_size > 1` enables prefix

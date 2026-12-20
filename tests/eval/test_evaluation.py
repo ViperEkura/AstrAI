@@ -178,9 +178,7 @@ def test_validation_on_save_and_unit_conflicts(tmp_path):
 
 def test_loglikelihood_batched_maps_unscorable_to_neg_inf():
     engine = _FakeEngine(
-        score_fn=lambda prompts, _conts: [
-            -1.5 if len(p) == 2 else None for p in prompts
-        ],
+        score_fn=lambda pairs: [-1.5 if len(p) == 2 else None for p, _c in pairs],
         max_seq_len=8,
     )
     scores = loglikelihood_batched(
@@ -343,12 +341,11 @@ class _FakeEngine:
         self.calls = []
         self.shutdown_called = False
 
-    def score(self, prompts, conts):
-        self.calls.append((prompts, conts))
-        return self._score_fn(prompts, conts)
+    def score(self, pairs):
+        self.calls.append(list(pairs))
+        return self._score_fn(pairs)
 
-    def generate(self, prompts, *, stream=False, **kwargs):
-        assert stream is False
+    def generate(self, prompts, **kwargs):
         if self._generate_fn is not None:
             return self._generate_fn(prompts)
         out, self._responses = (
@@ -399,13 +396,13 @@ def test_generation_config_presets_overrides_and_validation():
             ]
         )
     )
-    kw = custom.engine_kwargs()
-    assert (kw["temperature"], kw["frequency_penalty"], kw["thinking_budget"]) == (
+    sp = custom.to_sampling_params()
+    assert (sp.temperature, sp.frequency_penalty, custom.thinking_budget) == (
         0.3,
         0.2,
         1024,
     )
-    assert kw["ensure_token_closure"] is True
+    assert custom.ensure_token_closure is True
 
     for bad in (
         ["--max_tokens", "0"],

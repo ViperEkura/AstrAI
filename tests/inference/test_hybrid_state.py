@@ -9,7 +9,7 @@ from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import Request
 from astrai.inference.engine.engine import InferenceEngine
-from astrai.inference.types import EngineConfig
+from astrai.inference.types import EngineConfig, SamplingParams
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.model.kv_cache import cache_layout_from_config
 from tests.support.cache import make_pool_for_layout
@@ -214,8 +214,8 @@ def test_inference_engine_greedy_generate_matches_stateless_hybrid(
 
     outputs = engine.generate(
         [" ".join(str(x) for x in p) for p in prompts],
-        max_new_tokens=max_new,
-        temperature=0.0,
+        sampling=SamplingParams(temperature=0.0),
+        max_tokens=max_new,
     )
     engine.shutdown()
     assert outputs == expected

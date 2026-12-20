@@ -16,9 +16,10 @@ classDiagram
     namespace Frontend {
         class InferenceEngine {
             <<Facade>>
-            generate()
-            generate_events()
-            score()
+            from_path() / from_model()
+            generate() / generate_completed()
+            stream()
+            score() / score_tokens()
         }
         class InputProcessor
         class ProcessedInput
@@ -123,4 +124,4 @@ ambiguous suffix, while a natural terminal flushes the unmatched suffix.
 Prompt usage is initialized from the already-tokenized input so an early
 text stop still reports the correct prompt length.
 
-The frontend submits the prepared token IDs and request IDs as one batch. Direct core callers may also submit text for encoding. The output processor uses the tokenizer's incremental decoder.
+The frontend builds typed `RequestSpec` batches and submits them through `EngineLoop.submit(specs)`. Direct core callers operate purely on token IDs via `RequestSpec`. The output processor uses the tokenizer's incremental decoder.

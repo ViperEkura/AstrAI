@@ -297,7 +297,24 @@ def loglikelihood_batched(
     return scores
 
 
-def _execute_worker(code: str, timeout: float, directory: str, passed: c_byte) -> None:
+_SANDBOX_SETUP_FAILED = -1
+_SANDBOX_TEST_FAILED = 0
+_SANDBOX_TEST_PASSED = 1
+
+
+def _nofile_limit(headroom: int = 64) -> int:
+    """Compute RLIMIT_NOFILE above any inherited FDs with headroom for execution."""
+    try:
+        fds = [int(name) for name in os.listdir("/proc/self/fd") if name.isdigit()]
+    except OSError:
+        return headroom
+    return max(headroom, max(fds, default=0) + 1 + headroom)
+
+
+def _execute_worker(code: str, timeout: float, directory: str, status: c_byte) -> None:
+    # Mark setup in progress so a pre-exec harness crash raises instead of
+    # silently counting as a failed solution.
+    status.value = _SANDBOX_SETUP_FAILED
     os.setsid()
     os.chdir(directory)
     with open("/proc/self/statm") as memory:
@@ -307,7 +324,7 @@ def _execute_worker(code: str, timeout: float, directory: str, passed: c_byte) -
         (resource.RLIMIT_FSIZE, 16 * 1024**2),
         (resource.RLIMIT_CPU, max(1, ceil(timeout))),
         (resource.RLIMIT_CORE, 0),
-        (resource.RLIMIT_NOFILE, 64),
+        (resource.RLIMIT_NOFILE, _nofile_limit()),
     )
     for kind, limit in limits:
         hard = resource.getrlimit(kind)[1]
@@ -315,26 +332,31 @@ def _execute_worker(code: str, timeout: float, directory: str, passed: c_byte) -
         resource.setrlimit(kind, (limit, limit))
     with open(os.devnull, "w") as output:
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            status.value = _SANDBOX_TEST_FAILED
             try:
                 exec(code, {})
             except BaseException:
                 return
-    passed.value = True
+    status.value = _SANDBOX_TEST_PASSED
 
 
 def _execute_one(args: Tuple[str, float]) -> bool:
     """Fork a worker with 512 MiB additional address space and 16 MiB/file limits."""
     full_code, timeout = args
     context = multiprocessing.get_context("fork")
-    passed = context.Value("b", False, lock=False)
+    status = context.Value("b", _SANDBOX_SETUP_FAILED, lock=False)
     with tempfile.TemporaryDirectory(prefix="eval-") as directory:
         proc = context.Process(
-            target=_execute_worker, args=(full_code, timeout, directory, passed)
+            target=_execute_worker, args=(full_code, timeout, directory, status)
         )
         proc.start()
         try:
             proc.join(timeout)
-            return proc.exitcode == 0 and bool(passed.value)
+            if proc.exitcode not in (0, None) and status.value == _SANDBOX_SETUP_FAILED:
+                raise RuntimeError(
+                    f"Sandbox setup failed in _execute_worker (exitcode={proc.exitcode})"
+                )
+            return proc.exitcode == 0 and status.value == _SANDBOX_TEST_PASSED
         finally:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)

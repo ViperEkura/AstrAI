@@ -844,3 +844,19 @@ def test_summarize_code_counts_zero_pass_when_pass_at_10_is_none():
     result = summarize_code("mbpp", scored, {})
     assert result.metrics["zero_pass"].value == 2
     assert result.metrics["strong_pass"].value == 1
+
+
+def test_execute_one_survives_many_inherited_fds():
+    import os
+
+    from astrai.evaluation.score import _execute_one
+
+    handles = []
+    try:
+        for _ in range(80):
+            handles.append(os.open(os.devnull, os.O_RDONLY))
+        assert _execute_one(("assert 1 + 1 == 2", 5.0)) is True
+        assert _execute_one(("assert 1 + 1 == 3", 5.0)) is False
+    finally:
+        for fd in handles:
+            os.close(fd)

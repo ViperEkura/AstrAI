@@ -3,14 +3,16 @@
 import json
 import re
 import uuid
-from abc import ABC, abstractmethod
 from typing import Any, List, Optional, Sequence, Tuple
 
 import pydantic_core
 
-from astrai.config.inference_config import DEFAULT_PARSER_CONFIG, ParserConfig
-from astrai.inference.parsers.events import ParsedDelta, ToolCallDelta
-from astrai.inference.parsers.thinking import resolve_token_id, trailing_prefix_len
+from astrai.inference.parsers.base import (
+    ParsedDelta,
+    StreamParser,
+    ToolCallDelta,
+    trailing_prefix_len,
+)
 
 _POSSIBLE_NAME_PREFIX_RE = re.compile(r'^\s*"?(?:n|na|nam|name)?"?\s*:?\s*$')
 
@@ -209,32 +211,7 @@ def _extract_call_fields(
     return name, "", True
 
 
-class ToolParser(ABC):
-    """Abstract incremental + offline tool-call parser."""
-
-    @property
-    @abstractmethod
-    def has_tool_calls(self) -> bool:
-        """True if at least one tool call has been detected in the stream."""
-
-    @abstractmethod
-    def feed(
-        self,
-        text: str,
-        delta_token_ids: Optional[Sequence[int]] = None,
-    ) -> List[ParsedDelta]:
-        """Consume an incremental text/token-ID chunk and emit typed events."""
-
-    @abstractmethod
-    def finalize(self) -> List[ParsedDelta]:
-        """Flush any buffered text once generation finishes."""
-
-    @abstractmethod
-    def parse_complete(self, text: str) -> Tuple[str, Tuple[ToolCallDelta, ...]]:
-        """Parse complete model output into ``(content, tool_calls)``."""
-
-
-class JsonToolParser(ToolParser):
+class JsonToolParser(StreamParser):
     """O(1)-buffered JSON tool-call parser supporting tagged and bare JSON calls.
 
     - ``allow_bare_json=True`` (``"json"``): parses both ``<tool_call>{...}</tool_call>``
@@ -245,29 +222,18 @@ class JsonToolParser(ToolParser):
 
     def __init__(
         self,
-        config: Optional[ParserConfig] = None,
         *,
-        tokenizer: Optional[Any] = None,
+        open_tag: str = "<tool_call>",
+        close_tag: str = "</tool_call>",
         open_id: Optional[int] = None,
         close_id: Optional[int] = None,
-        allow_bare_json: Optional[bool] = None,
+        allow_bare_json: bool = True,
     ) -> None:
-        self.config = config if config is not None else DEFAULT_PARSER_CONFIG
-        self.open_tag = self.config.tool_call_start_token
-        self.close_tag = self.config.tool_call_end_token
-        self.open_id = (
-            open_id
-            if open_id is not None
-            else resolve_token_id(tokenizer, self.open_tag)
-        )
-        self.close_id = (
-            close_id
-            if close_id is not None
-            else resolve_token_id(tokenizer, self.close_tag)
-        )
-        self.allow_bare_json = (
-            self.config.allow_bare_json if allow_bare_json is None else allow_bare_json
-        )
+        self.open_tag = open_tag
+        self.close_tag = close_tag
+        self.open_id = open_id
+        self.close_id = close_id
+        self.allow_bare_json = allow_bare_json
 
         self._state = "plain"
         self._plain_buf = ""
@@ -544,9 +510,9 @@ class JsonToolParser(ToolParser):
             self._state = "plain"
         return events
 
-    def parse_complete(self, text: str) -> Tuple[str, Tuple[ToolCallDelta, ...]]:
+    def parse_complete(self, text: str) -> ParsedDelta:
         if not text:
-            return "", ()
+            return ParsedDelta()
 
         calls: List[ToolCallDelta] = []
         content_parts: List[str] = []
@@ -625,5 +591,8 @@ class JsonToolParser(ToolParser):
             pos = brace_idx + 1
 
         if not calls:
-            return text, ()
-        return "".join(content_parts).strip(), tuple(calls)
+            return ParsedDelta(content=text)
+        return ParsedDelta(
+            content="".join(content_parts).strip(),
+            tool_calls=tuple(calls),
+        )

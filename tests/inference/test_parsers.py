@@ -13,10 +13,8 @@ from astrai.inference.parsers import (
     OutputParser,
     ParsedDelta,
     ParserConfig,
-    ReasoningParser,
+    StreamParser,
     ThinkTagParser,
-    ToolCallDelta,
-    ToolParser,
     list_reasoning_parsers,
     list_tool_parsers,
     prompt_starts_in_thinking,
@@ -35,7 +33,11 @@ def _collect_thinking(
     starts_in_thinking: bool = False,
     config: Optional[ParserConfig] = None,
 ) -> Tuple[str, str]:
-    parser = ThinkTagParser(config=config, starts_in_thinking=starts_in_thinking)
+    parser = ThinkTagParser(
+        open_tag=config.think_start_token if config is not None else "<think>",
+        close_tag=config.think_end_token if config is not None else "</think>",
+        starts_in_thinking=starts_in_thinking,
+    )
     rc: List[str] = []
     body: List[str] = []
     for piece in pieces:
@@ -53,7 +55,7 @@ def _collect_thinking(
 
 
 def _simulate_tool_streaming(
-    parser: ToolParser, text: str, *, chunk_size: int = 1
+    parser: StreamParser, text: str, *, chunk_size: int = 1
 ) -> Tuple[str, Dict[int, Dict[str, str]]]:
     content: List[str] = []
     calls: Dict[int, Dict[str, str]] = {}
@@ -160,12 +162,15 @@ def test_custom_parser_config_tags_and_tokenizer_token_ids():
     )
 
     parser = OutputParser.from_config(cfg, tokenizer=tok, starts_in_thinking=False)
-    assert parser._reasoning is not None
-    assert parser._tool is not None
-    think_open_id = parser._reasoning.open_id
-    think_close_id = parser._reasoning.close_id
-    tool_open_id = parser._tool.open_id
-    tool_close_id = parser._tool.close_id
+    assert isinstance(parser, StreamParser)
+    assert len(parser.stages) == 2
+    think_stage, tool_stage = parser.stages
+    assert isinstance(think_stage, ThinkTagParser)
+    assert isinstance(tool_stage, JsonToolParser)
+    think_open_id = think_stage.open_id
+    think_close_id = think_stage.close_id
+    tool_open_id = tool_stage.open_id
+    tool_close_id = tool_stage.close_id
     assert None not in (think_open_id, think_close_id, tool_open_id, tool_close_id)
 
     deltas: List[ParsedDelta] = []
@@ -252,25 +257,25 @@ def test_openai_builder_separates_reasoning():
     ],
 )
 def test_complete_arguments_preserve_source(source, expected):
-    content, calls = JsonToolParser().parse_complete(
+    parsed = JsonToolParser().parse_complete(
         '{"name": "f", "arguments": ' + source + "}"
     )
-    assert content == ""
-    assert len(calls) == 1
-    assert calls[0].name == "f"
-    assert calls[0].arguments == expected
+    assert parsed.content == ""
+    assert len(parsed.tool_calls) == 1
+    assert parsed.tool_calls[0].name == "f"
+    assert parsed.tool_calls[0].arguments == expected
 
 
 @pytest.mark.parametrize("prefix", ["", "Some text. "])
 def test_complete_multiple_calls_preserve_content_order_and_ids(prefix):
     body = prefix + '{"name": "f1", "arguments": {"a": 1}}{"name": "f2"}'
-    content, calls = JsonToolParser().parse_complete(body)
-    assert content == prefix.strip()
-    assert [(c.index, c.name, c.arguments) for c in calls] == [
+    parsed = JsonToolParser().parse_complete(body)
+    assert parsed.content == prefix.strip()
+    assert [(c.index, c.name, c.arguments) for c in parsed.tool_calls] == [
         (0, "f1", '{"a": 1}'),
         (1, "f2", ""),
     ]
-    identifiers = [c.id for c in calls]
+    identifiers = [c.id for c in parsed.tool_calls]
     assert len(set(identifiers)) == 2
     assert all(
         identifier is not None and identifier.startswith("call_")
@@ -283,9 +288,9 @@ def test_complete_multiple_calls_preserve_content_order_and_ids(prefix):
     ["Hello world", '{"not_a_tool": true}', '{"nam', '{"name": "f", "arguments": {"x"'],
 )
 def test_complete_ignores_plain_or_unfinished_calls(body):
-    content, calls = JsonToolParser().parse_complete(body)
-    assert calls == ()
-    assert content == body
+    parsed = JsonToolParser().parse_complete(body)
+    assert parsed.tool_calls == ()
+    assert parsed.content == body
 
 
 @pytest.mark.parametrize(
@@ -331,7 +336,7 @@ def test_streamed_arguments_match_complete_source(body, arguments):
     parser = JsonToolParser()
     _, calls = _simulate_tool_streaming(parser, body, chunk_size=1)
     expected_name = json.loads(body)["name"]
-    _, completed = parser.parse_complete(body)
+    completed = parser.parse_complete(body).tool_calls
     assert list(calls) == [0]
     assert calls[0]["name"] == expected_name
     assert calls[0]["arguments"] == arguments
@@ -403,9 +408,9 @@ def test_feed_then_parse_complete_same_instance():
     parser = JsonToolParser()
     body = '{"name": "get_weather", "arguments": {"city": "Beijing"}}'
     parser.feed(body)
-    _, calls = parser.parse_complete(body)
-    assert len(calls) == 1
-    assert calls[0].name == "get_weather"
+    parsed = parser.parse_complete(body)
+    assert len(parsed.tool_calls) == 1
+    assert parsed.tool_calls[0].name == "get_weather"
     assert parser.has_tool_calls
 
 
@@ -449,9 +454,9 @@ def test_tagged_calls_preserve_text_and_stream_boundaries(
     assert [json.loads(r["arguments"]) for r in actual.values()] == [
         c["arguments"] for c in calls
     ]
-    complete_content, complete_calls = parser.parse_complete(body)
-    assert complete_content == content.strip()
-    assert [(c.name, c.arguments) for c in complete_calls] == [
+    complete = parser.parse_complete(body)
+    assert complete.content == content.strip()
+    assert [(c.name, c.arguments) for c in complete.tool_calls] == [
         (r["name"], r["arguments"]) for r in actual.values()
     ]
 
@@ -470,9 +475,9 @@ def test_literal_or_invalid_tool_tags_remain_content(body):
     content, calls = _simulate_tool_streaming(parser, body, chunk_size=1)
     assert content == body
     assert calls == {}
-    complete_content, complete_calls = parser.parse_complete(body)
-    assert complete_content == body
-    assert complete_calls == ()
+    complete = parser.parse_complete(body)
+    assert complete.content == body
+    assert complete.tool_calls == ()
     assert not parser.has_tool_calls
 
 
@@ -520,13 +525,9 @@ def test_output_parser_end_to_end_and_custom_registration():
     with pytest.raises(ValueError, match="Unknown tool parser"):
         OutputParser.from_config(ParserConfig(tool_parser="missing"))
 
-    class DummyReasoning(ReasoningParser):
+    class DummyReasoning(StreamParser):
         def __init__(self, **_kwargs) -> None:
             pass
-
-        @property
-        def in_reasoning(self) -> bool:
-            return False
 
         def feed(self, text: str, delta_token_ids=None) -> List[ParsedDelta]:
             return [ParsedDelta(reasoning=text)] if text else []
@@ -534,16 +535,12 @@ def test_output_parser_end_to_end_and_custom_registration():
         def finalize(self) -> List[ParsedDelta]:
             return []
 
-        def parse_complete(self, text: str) -> Tuple[str, str]:
-            return text, ""
+        def parse_complete(self, text: str) -> ParsedDelta:
+            return ParsedDelta(reasoning=text)
 
-    class DummyTool(ToolParser):
+    class DummyTool(StreamParser):
         def __init__(self, **_kwargs) -> None:
             pass
-
-        @property
-        def has_tool_calls(self) -> bool:
-            return False
 
         def feed(self, text: str, delta_token_ids=None) -> List[ParsedDelta]:
             return [ParsedDelta(content=text)] if text else []
@@ -551,8 +548,8 @@ def test_output_parser_end_to_end_and_custom_registration():
         def finalize(self) -> List[ParsedDelta]:
             return []
 
-        def parse_complete(self, text: str) -> Tuple[str, Tuple[ToolCallDelta, ...]]:
-            return text, ()
+        def parse_complete(self, text: str) -> ParsedDelta:
+            return ParsedDelta(content=text)
 
     try:
         register_reasoning_parser("custom_r")(DummyReasoning)
@@ -583,3 +580,22 @@ def test_streaming_output_parser_scales_linearly():
     elapsed = time.perf_counter() - t0
     assert pipe.has_tool_calls
     assert elapsed < 0.5, f"Streaming parser regressed to O(N^2): {elapsed:.3f}s"
+
+
+def test_leaf_parsers_and_composite_require_no_parser_config():
+    think = ThinkTagParser(open_tag="<thought>", close_tag="</thought>")
+    tool = JsonToolParser(open_tag="<call>", close_tag="</call>", allow_bare_json=False)
+    pipe = OutputParser([think, tool])
+
+    raw = (
+        '<thought>step</thought>Hi <call>{"name": "ping", "arguments": {"x": 1}}</call>'
+    )
+    assert think.parse_complete("<thought>step</thought>Hi") == ParsedDelta(
+        reasoning="step", content="Hi"
+    )
+    complete = pipe.parse_complete(raw)
+    assert complete.reasoning == "step"
+    assert complete.content == "Hi"
+    assert [(c.name, c.arguments) for c in complete.tool_calls] == [
+        ("ping", '{"x": 1}')
+    ]

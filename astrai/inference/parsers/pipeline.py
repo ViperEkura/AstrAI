@@ -1,35 +1,39 @@
-"""Facade and lightweight registries composing reasoning and tool-call parsers."""
+"""Composite output parser pipeline and lightweight parser registries."""
 
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from astrai.config.inference_config import DEFAULT_PARSER_CONFIG, ParserConfig
-from astrai.inference.parsers.events import ParsedDelta
-from astrai.inference.parsers.thinking import ReasoningParser, ThinkTagParser
-from astrai.inference.parsers.tool import JsonToolParser, ToolParser
+from astrai.inference.parsers.base import (
+    ParsedDelta,
+    StreamParser,
+    ToolCallDelta,
+    resolve_token_id,
+)
+from astrai.inference.parsers.thinking import ThinkTagParser
+from astrai.inference.parsers.tool import JsonToolParser
 
-ReasoningFactory = Callable[..., ReasoningParser]
-ToolFactory = Callable[..., ToolParser]
+ParserFactory = Callable[..., StreamParser]
 
-REASONING_PARSERS: Dict[str, ReasoningFactory] = {}
-TOOL_PARSERS: Dict[str, ToolFactory] = {}
+REASONING_PARSERS: Dict[str, ParserFactory] = {}
+TOOL_PARSERS: Dict[str, ParserFactory] = {}
 
 
 def register_reasoning_parser(
     name: str,
-) -> Callable[[ReasoningFactory], ReasoningFactory]:
+) -> Callable[[ParserFactory], ParserFactory]:
     """Register a reasoning parser factory under *name*."""
 
-    def decorator(factory: ReasoningFactory) -> ReasoningFactory:
+    def decorator(factory: ParserFactory) -> ParserFactory:
         REASONING_PARSERS[name] = factory
         return factory
 
     return decorator
 
 
-def register_tool_parser(name: str) -> Callable[[ToolFactory], ToolFactory]:
+def register_tool_parser(name: str) -> Callable[[ParserFactory], ParserFactory]:
     """Register a tool parser factory under *name*."""
 
-    def decorator(factory: ToolFactory) -> ToolFactory:
+    def decorator(factory: ParserFactory) -> ParserFactory:
         TOOL_PARSERS[name] = factory
         return factory
 
@@ -46,35 +50,54 @@ def list_tool_parsers() -> Tuple[str, ...]:
     return tuple(sorted(TOOL_PARSERS))
 
 
-register_reasoning_parser("think")(ThinkTagParser)
-register_tool_parser("json")(
-    lambda config=None, **kwargs: JsonToolParser(
-        config=config, allow_bare_json=None, **kwargs
+def _build_think_parser(
+    *,
+    config: ParserConfig,
+    tokenizer: Optional[Any] = None,
+    starts_in_thinking: bool = False,
+) -> ThinkTagParser:
+    return ThinkTagParser(
+        open_tag=config.think_start_token,
+        close_tag=config.think_end_token,
+        open_id=resolve_token_id(tokenizer, config.think_start_token),
+        close_id=resolve_token_id(tokenizer, config.think_end_token),
+        starts_in_thinking=starts_in_thinking,
     )
-)
+
+
+def _build_json_tool_parser(
+    *,
+    config: ParserConfig,
+    tokenizer: Optional[Any] = None,
+    allow_bare_json: Optional[bool] = None,
+) -> JsonToolParser:
+    return JsonToolParser(
+        open_tag=config.tool_call_start_token,
+        close_tag=config.tool_call_end_token,
+        open_id=resolve_token_id(tokenizer, config.tool_call_start_token),
+        close_id=resolve_token_id(tokenizer, config.tool_call_end_token),
+        allow_bare_json=(
+            config.allow_bare_json if allow_bare_json is None else allow_bare_json
+        ),
+    )
+
+
+register_reasoning_parser("think")(_build_think_parser)
+register_tool_parser("json")(_build_json_tool_parser)
 register_tool_parser("hermes")(
-    lambda config=None, **kwargs: JsonToolParser(
-        config=config, allow_bare_json=False, **kwargs
-    )
+    lambda **kwargs: _build_json_tool_parser(allow_bare_json=False, **kwargs)
 )
 
 
-class OutputParser:
-    """Protocol-neutral streaming and offline output parser pipeline.
+class OutputParser(StreamParser):
+    """Composite :class:`StreamParser` chaining ordered parsing stages.
 
-    Composes an optional :class:`ReasoningParser` followed by an optional
-    :class:`ToolParser`. Setting a parser name to ``None`` or ``"none"`` in
-    :class:`ParserConfig` bypasses that stage with zero overhead.
+    Each stage receives the previous stage's ``delta.content`` while
+    ``reasoning`` and ``tool_calls`` pass straight through.
     """
 
-    def __init__(
-        self,
-        *,
-        reasoning: Optional[ReasoningParser] = None,
-        tool: Optional[ToolParser] = None,
-    ) -> None:
-        self._reasoning = reasoning
-        self._tool = tool
+    def __init__(self, stages: Sequence[StreamParser] = ()) -> None:
+        self.stages: Tuple[StreamParser, ...] = tuple(stages)
 
     @classmethod
     def from_config(
@@ -87,100 +110,107 @@ class OutputParser:
     ) -> "OutputParser":
         """Build a pipeline from :class:`ParserConfig` and optional *tokenizer*."""
         cfg = config if config is not None else DEFAULT_PARSER_CONFIG
+        stages: List[StreamParser] = []
 
-        rp: Optional[ReasoningParser] = None
         if cfg.reasoning_parser is not None and cfg.reasoning_parser != "none":
             if cfg.reasoning_parser not in REASONING_PARSERS:
                 raise ValueError(
                     f"Unknown reasoning parser {cfg.reasoning_parser!r}; "
                     f"registered: {list_reasoning_parsers()}"
                 )
-            rp = REASONING_PARSERS[cfg.reasoning_parser](
-                config=cfg,
-                tokenizer=tokenizer,
-                starts_in_thinking=starts_in_thinking,
+            stages.append(
+                REASONING_PARSERS[cfg.reasoning_parser](
+                    config=cfg,
+                    tokenizer=tokenizer,
+                    starts_in_thinking=starts_in_thinking,
+                )
             )
 
-        tp: Optional[ToolParser] = None
         if enable_tools and cfg.tool_parser is not None and cfg.tool_parser != "none":
             if cfg.tool_parser not in TOOL_PARSERS:
                 raise ValueError(
                     f"Unknown tool parser {cfg.tool_parser!r}; "
                     f"registered: {list_tool_parsers()}"
                 )
-            tp = TOOL_PARSERS[cfg.tool_parser](
-                config=cfg,
-                tokenizer=tokenizer,
+            stages.append(
+                TOOL_PARSERS[cfg.tool_parser](
+                    config=cfg,
+                    tokenizer=tokenizer,
+                )
             )
 
-        return cls(reasoning=rp, tool=tp)
+        return cls(stages)
 
     @property
     def in_reasoning(self) -> bool:
-        return self._reasoning is not None and self._reasoning.in_reasoning
+        return any(stage.in_reasoning for stage in self.stages)
 
     @property
     def has_tool_calls(self) -> bool:
-        return self._tool is not None and self._tool.has_tool_calls
+        return any(stage.has_tool_calls for stage in self.stages)
 
     def feed(
         self,
         text: str,
         delta_token_ids: Optional[Sequence[int]] = None,
     ) -> List[ParsedDelta]:
-        if self._reasoning is None:
-            if self._tool is None:
-                return [ParsedDelta(content=text)] if text else []
-            return self._tool.feed(text, delta_token_ids=delta_token_ids)
+        if not self.stages:
+            return [ParsedDelta(content=text)] if text else []
 
-        r_deltas = self._reasoning.feed(text, delta_token_ids=delta_token_ids)
-        if self._tool is None:
-            return r_deltas
-
-        if (
-            not r_deltas
-            and not text
-            and delta_token_ids
-            and not self._reasoning.in_reasoning
-        ):
-            return self._tool.feed("", delta_token_ids=delta_token_ids)
-
-        out: List[ParsedDelta] = []
-        for delta in r_deltas:
-            if delta.reasoning:
-                out.append(ParsedDelta(reasoning=delta.reasoning))
-            if delta.content:
-                out.extend(self._tool.feed(delta.content))
-        return out
+        deltas = self.stages[0].feed(text, delta_token_ids=delta_token_ids)
+        for idx, stage in enumerate(self.stages[1:], start=1):
+            prev = self.stages[idx - 1]
+            if not deltas and not text and delta_token_ids and not prev.in_reasoning:
+                deltas = stage.feed("", delta_token_ids=delta_token_ids)
+                continue
+            next_deltas: List[ParsedDelta] = []
+            for delta in deltas:
+                if delta.reasoning or delta.tool_calls:
+                    next_deltas.append(
+                        ParsedDelta(
+                            reasoning=delta.reasoning,
+                            tool_calls=delta.tool_calls,
+                        )
+                    )
+                if delta.content:
+                    next_deltas.extend(stage.feed(delta.content))
+            deltas = next_deltas
+        return deltas
 
     def finalize(self) -> List[ParsedDelta]:
-        out: List[ParsedDelta] = []
-        if self._reasoning is not None:
-            for delta in self._reasoning.finalize():
-                if delta.reasoning:
-                    out.append(ParsedDelta(reasoning=delta.reasoning))
+        if not self.stages:
+            return []
+
+        deltas = self.stages[0].finalize()
+        for stage in self.stages[1:]:
+            next_deltas: List[ParsedDelta] = []
+            for delta in deltas:
+                if delta.reasoning or delta.tool_calls:
+                    next_deltas.append(
+                        ParsedDelta(
+                            reasoning=delta.reasoning,
+                            tool_calls=delta.tool_calls,
+                        )
+                    )
                 if delta.content:
-                    if self._tool is not None:
-                        out.extend(self._tool.feed(delta.content))
-                    else:
-                        out.append(ParsedDelta(content=delta.content))
-        if self._tool is not None:
-            out.extend(self._tool.finalize())
-        return out
+                    next_deltas.extend(stage.feed(delta.content))
+            next_deltas.extend(stage.finalize())
+            deltas = next_deltas
+        return deltas
 
     def parse_complete(self, text: str) -> ParsedDelta:
-        if self._reasoning is not None:
-            reasoning, body = self._reasoning.parse_complete(text)
-        else:
-            reasoning, body = "", text
-
-        if self._tool is not None:
-            content, tool_calls = self._tool.parse_complete(body)
-        else:
-            content, tool_calls = body, ()
-
+        reasoning_parts: List[str] = []
+        tool_calls: List[ToolCallDelta] = []
+        body = text
+        for stage in self.stages:
+            parsed = stage.parse_complete(body)
+            if parsed.reasoning:
+                reasoning_parts.append(parsed.reasoning)
+            if parsed.tool_calls:
+                tool_calls.extend(parsed.tool_calls)
+            body = parsed.content
         return ParsedDelta(
-            reasoning=reasoning,
-            content=content,
-            tool_calls=tool_calls,
+            reasoning="".join(reasoning_parts),
+            content=body,
+            tool_calls=tuple(tool_calls),
         )

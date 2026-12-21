@@ -1,7 +1,12 @@
 """Model output parsers for reasoning blocks and structured tool calls."""
 
 from astrai.config.inference_config import DEFAULT_PARSER_CONFIG, ParserConfig
-from astrai.inference.parsers.events import ParsedDelta, ToolCallDelta
+from astrai.inference.parsers.base import (
+    ParsedDelta,
+    StreamParser,
+    ToolCallDelta,
+    resolve_token_id,
+)
 from astrai.inference.parsers.pipeline import (
     REASONING_PARSERS,
     TOOL_PARSERS,
@@ -12,13 +17,11 @@ from astrai.inference.parsers.pipeline import (
     register_tool_parser,
 )
 from astrai.inference.parsers.thinking import (
-    ReasoningParser,
     ThinkTagParser,
     prompt_starts_in_thinking,
-    resolve_token_id,
     split_thinking,
 )
-from astrai.inference.parsers.tool import JsonToolParser, ToolParser
+from astrai.inference.parsers.tool import JsonToolParser
 
 __all__ = [
     "DEFAULT_PARSER_CONFIG",
@@ -27,11 +30,10 @@ __all__ = [
     "ParsedDelta",
     "ParserConfig",
     "REASONING_PARSERS",
-    "ReasoningParser",
+    "StreamParser",
     "TOOL_PARSERS",
     "ThinkTagParser",
     "ToolCallDelta",
-    "ToolParser",
     "list_reasoning_parsers",
     "list_tool_parsers",
     "prompt_starts_in_thinking",

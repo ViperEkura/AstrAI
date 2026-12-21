@@ -5,7 +5,9 @@ from astrai.inference.parsers.base import (
     ParsedDelta,
     StreamParser,
     ToolCallDelta,
+    resolve_parser_config,
     resolve_token_id,
+    resolve_turn_start_token,
 )
 from astrai.inference.parsers.pipeline import (
     REASONING_PARSERS,
@@ -39,6 +41,8 @@ __all__ = [
     "prompt_starts_in_thinking",
     "register_reasoning_parser",
     "register_tool_parser",
+    "resolve_parser_config",
     "resolve_token_id",
+    "resolve_turn_start_token",
     "split_thinking",
 ]

@@ -102,7 +102,7 @@ def test_bpe_split_tags_without_prefill():
 
 
 def test_prefilled_prompt_starts_in_thinking():
-    prompt = "<｜im▁start｜>user\nhi<｜im▁end｜>\n<｜im▁start｜>assistant\n<think>\n"
+    prompt = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
     assert prompt_starts_in_thinking(prompt) is True
     pieces = ["thinking...", "</", "think", ">\n", "Hello!"]
     rc, body = _collect_thinking(pieces, starts_in_thinking=True)
@@ -118,7 +118,7 @@ def test_plain_content_and_false_prefix():
 
 
 def test_closed_empty_think_in_prompt():
-    prompt = "<｜im▁start｜>assistant\n<think>\n\n</think>\n"
+    prompt = "<|im_start|>assistant\n<think>\n\n</think>\n"
     assert prompt_starts_in_thinking(prompt) is False
 
 
@@ -139,7 +139,7 @@ def test_custom_parser_config_tags_and_tokenizer_token_ids():
         think_end_token="</thought>",
         tool_call_start_token="<call>",
         tool_call_end_token="</call>",
-        turn_start_tokens=("<turn>",),
+        turn_start_token="<turn>",
         allow_bare_json=False,
     )
     tok = build_test_tokenizer(
@@ -599,3 +599,43 @@ def test_leaf_parsers_and_composite_require_no_parser_config():
     assert [(c.name, c.arguments) for c in complete.tool_calls] == [
         ("ping", '{"x": 1}')
     ]
+
+
+def test_parser_tokens_resolved_from_model_tokenizer():
+    tok = build_test_tokenizer(
+        special_tokens=(
+            "<unk>",
+            "<pad>",
+            "<|turn_start|>",
+            "<|turn_end|>",
+            "<reason>",
+            "</reason>",
+        ),
+        special_token_map={
+            "unk_token": "<unk>",
+            "pad_token": "<pad>",
+            "eos_token": "<|turn_end|>",
+            "additional_special_tokens": ["<|turn_start|>", "<|turn_end|>"],
+            "think_start_token": "<reason>",
+            "think_end_token": "</reason>",
+        },
+    )
+    prompt = (
+        "<|turn_start|>user\n<reason>old<|turn_end|>\n"
+        "<|turn_start|>assistant\n<reason>\n"
+    )
+    assert prompt_starts_in_thinking(prompt, tokenizer=tok) is True
+    assert (
+        prompt_starts_in_thinking(
+            "<|turn_start|>assistant\n<reason>done</reason>\n", tokenizer=tok
+        )
+        is False
+    )
+
+    parser = OutputParser.from_config(tokenizer=tok)
+    think_stage = parser.stages[0]
+    assert isinstance(think_stage, ThinkTagParser)
+    assert think_stage.open_tag == "<reason>"
+    assert think_stage.close_tag == "</reason>"
+    assert think_stage.open_id is not None
+    assert think_stage.close_id is not None

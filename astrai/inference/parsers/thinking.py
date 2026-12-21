@@ -1,11 +1,12 @@
 """Streaming and offline parsers for separating reasoning blocks."""
 
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 from astrai.config.inference_config import DEFAULT_PARSER_CONFIG, ParserConfig
 from astrai.inference.parsers.base import (
     ParsedDelta,
     StreamParser,
+    resolve_parser_config,
     trailing_prefix_len,
 )
 
@@ -13,14 +14,16 @@ from astrai.inference.parsers.base import (
 def prompt_starts_in_thinking(
     prompt: str,
     config: Optional[ParserConfig] = None,
+    *,
+    tokenizer: Optional[Any] = None,
 ) -> bool:
     """Return True if the last turn of *prompt* has an unclosed opening think token."""
-    cfg = config if config is not None else DEFAULT_PARSER_CONFIG
+    cfg = resolve_parser_config(config, tokenizer)
+    marker = cfg.turn_start_token or "<|im_start|>"
     tail = prompt
-    for marker in cfg.turn_start_tokens:
-        idx = tail.rfind(marker)
-        if idx != -1:
-            tail = tail[idx + len(marker) :]
+    idx = tail.rfind(marker)
+    if idx != -1:
+        tail = tail[idx + len(marker) :]
     last_open = tail.rfind(cfg.think_start_token)
     if last_open == -1:
         return False

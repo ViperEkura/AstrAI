@@ -2,11 +2,12 @@
 
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from astrai.config.inference_config import DEFAULT_PARSER_CONFIG, ParserConfig
+from astrai.config.inference_config import ParserConfig
 from astrai.inference.parsers.base import (
     ParsedDelta,
     StreamParser,
     ToolCallDelta,
+    resolve_parser_config,
     resolve_token_id,
 )
 from astrai.inference.parsers.thinking import ThinkTagParser
@@ -109,7 +110,7 @@ class OutputParser(StreamParser):
         enable_tools: bool = True,
     ) -> "OutputParser":
         """Build a pipeline from :class:`ParserConfig` and optional *tokenizer*."""
-        cfg = config if config is not None else DEFAULT_PARSER_CONFIG
+        cfg = resolve_parser_config(config, tokenizer)
         stages: List[StreamParser] = []
 
         if cfg.reasoning_parser is not None and cfg.reasoning_parser != "none":

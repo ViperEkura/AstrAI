@@ -1,8 +1,10 @@
 """Shared output parser data contracts, abstract base class, and token helpers."""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from typing import Any, List, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass, replace
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from astrai.config.inference_config import DEFAULT_PARSER_CONFIG, ParserConfig
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,68 @@ def resolve_token_id(tokenizer: Optional[Any], token: str) -> Optional[int]:
             if type(tid) is int:
                 return tid
     return None
+
+
+def _tokenizer_special_map(tokenizer: Any) -> Mapping[str, Any]:
+    raw = getattr(tokenizer, "_special_token_map", None)
+    return raw if isinstance(raw, Mapping) else {}
+
+
+def resolve_turn_start_token(tokenizer: Optional[Any]) -> Optional[str]:
+    """Read the turn-start delimiter token from a loaded model's tokenizer."""
+    if tokenizer is None:
+        return None
+    specials = _tokenizer_special_map(tokenizer)
+    for key in ("im_start_token", "turn_start_token"):
+        val = specials.get(key)
+        if isinstance(val, str) and val:
+            return val
+        attr = getattr(tokenizer, key, None)
+        if isinstance(attr, str) and attr:
+            return attr
+
+    excluded = {
+        v
+        for k in ("bos_token", "eos_token", "pad_token", "unk_token")
+        for v in (specials.get(k), getattr(tokenizer, k, None))
+        if isinstance(v, str) and v
+    }
+    additional = specials.get("additional_special_tokens")
+    if not isinstance(additional, (list, tuple)):
+        additional = getattr(tokenizer, "additional_special_tokens", None)
+    if isinstance(additional, (list, tuple)):
+        for tok in additional:
+            if isinstance(tok, str) and tok and tok not in excluded:
+                if "start" in tok.lower():
+                    return tok
+    return None
+
+
+def resolve_parser_config(
+    config: Optional[ParserConfig] = None,
+    tokenizer: Optional[Any] = None,
+) -> ParserConfig:
+    """Fill unset token fields in *config* from a loaded model's tokenizer."""
+    cfg = config if config is not None else DEFAULT_PARSER_CONFIG
+    if tokenizer is None:
+        return cfg
+    specials = _tokenizer_special_map(tokenizer)
+    updates: Dict[str, Any] = {}
+    if cfg.turn_start_token is None:
+        turn_start = resolve_turn_start_token(tokenizer)
+        if turn_start is not None:
+            updates["turn_start_token"] = turn_start
+    for field_name in (
+        "think_start_token",
+        "think_end_token",
+        "tool_call_start_token",
+        "tool_call_end_token",
+    ):
+        if getattr(cfg, field_name) == getattr(DEFAULT_PARSER_CONFIG, field_name):
+            tok_val = specials.get(field_name)
+            if isinstance(tok_val, str) and tok_val:
+                updates[field_name] = tok_val
+    return replace(cfg, **updates) if updates else cfg
 
 
 def trailing_prefix_len(text: str, needle: str) -> int:

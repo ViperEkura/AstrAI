@@ -141,7 +141,9 @@ class OpenAIResponseBuilder(ResponseBuilder):
         self._parser = OutputParser.from_config(
             self._parser_config,
             tokenizer=engine.tokenizer,
-            starts_in_thinking=prompt_starts_in_thinking(prompt, self._parser_config),
+            starts_in_thinking=prompt_starts_in_thinking(
+                prompt, self._parser_config, tokenizer=engine.tokenizer
+            ),
             enable_tools=enable_tools,
         )
 

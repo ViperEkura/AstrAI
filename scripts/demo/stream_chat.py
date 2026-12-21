@@ -264,7 +264,7 @@ def run_turn(
         if rem <= 16:
             on_event("full", ptoks, args.max_seq_len)
             break
-        starts_think = prompt_starts_in_thinking(prompt)
+        starts_think = prompt_starts_in_thinking(prompt, tokenizer=tok)
         dec, pieces = StreamDecoder(tok), []
         output_parser = OutputParser.from_config(
             tokenizer=tok,

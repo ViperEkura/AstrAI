@@ -1,30 +1,34 @@
+from astrai.model.architectures import (
+    AutoRegressiveLM,
+    DecoderBlock,
+    EmbeddingEncoder,
+    TransformerModel,
+    ValueModel,
+)
 from astrai.model.automodel import AutoModel
-from astrai.model.autoregressive_lm import AutoRegressiveLM
-from astrai.model.components.attention import GQA
-from astrai.model.components.decoder_block import DecoderBlock
-from astrai.model.components.linear import Linear
-from astrai.model.components.lora import (
+from astrai.model.layers.attention import GDN, GQA, MLA
+from astrai.model.layers.ffn import MLP, DeepSeekMoE
+from astrai.model.layers.linear import Linear
+from astrai.model.layers.norm import RMSNorm
+from astrai.model.lora import (
     LoRAConfig,
     inject_lora,
     load_lora,
     merge_lora,
     save_lora,
 )
-from astrai.model.components.mlp import MLP, DeepSeekMoE
-from astrai.model.components.norm import RMSNorm
-from astrai.model.encoder import EmbeddingEncoder
-from astrai.model.transformer import TransformerModel
-from astrai.model.value import ValueModel
 
 __all__ = [
-    # Modules
+    # Layers
     "Linear",
     "RMSNorm",
     "MLP",
     "DeepSeekMoE",
     "GQA",
+    "MLA",
+    "GDN",
     "DecoderBlock",
-    # Models
+    # Architectures
     "AutoRegressiveLM",
     "TransformerModel",
     "EmbeddingEncoder",

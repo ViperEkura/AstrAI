@@ -12,9 +12,9 @@ from torch.optim import Optimizer
 
 from astrai.config.train_config import TrainConfig
 from astrai.inference.core.loop import EngineLoop
+from astrai.model.architectures.transformer import init_module_weights
 from astrai.model.automodel import validate_model_state_dict
-from astrai.model.components.lora import LoRALinear, inject_lora
-from astrai.model.transformer import init_module_weights
+from astrai.model.lora import LoRALinear, inject_lora
 from astrai.parallel import (
     BaseExecutor,
     CPState,

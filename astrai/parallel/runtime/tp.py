@@ -5,7 +5,7 @@ sharding with explicit :func:`apply_tensor_parallel` built on PyTorch's native
 :class:`~torch.distributed.tensor.parallel.ColwiseParallel` and
 :class:`~torch.distributed.tensor.parallel.RowwiseParallel` styles.
 
-Because AstrAI's :class:`~astrai.model.components.linear.Linear` subclasses
+Because AstrAI's :class:`~astrai.model.layers.linear.Linear` subclasses
 ``nn.Module`` rather than ``nn.Linear`` (for FP8 and consistent-GEMM dispatch),
 thin subclasses :class:`_LinearColwise` and :class:`_LinearRowwise` invoke
 ``distribute_module`` directly so weights become genuine ``DTensor`` shards
@@ -34,7 +34,7 @@ from torch.distributed.tensor.parallel import (
 )
 
 from astrai.config.train_config import TPConfig
-from astrai.model.components.linear import Linear
+from astrai.model.layers.linear import Linear
 
 logger = logging.getLogger(__name__)
 

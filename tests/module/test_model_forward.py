@@ -6,7 +6,7 @@ from torch import nn
 
 from astrai.config.model_config import ModelConfig
 from astrai.inference.core.request import Request
-from astrai.model.autoregressive_lm import AutoRegressiveLM
+from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
 from astrai.trainer.callbacks.metric_util import collect_moe_diagnostics
 from astrai.trainer.strategy import SEQStrategy, SFTStrategy
 from tests.support.cache import bind_cache, make_cache_and_workspace

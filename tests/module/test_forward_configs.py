@@ -3,8 +3,8 @@ import torch
 from pydantic import ValidationError
 
 from astrai.config.model_config import ModelConfig
-from astrai.model.autoregressive_lm import AutoRegressiveLM
-from astrai.model.components.mlp import MLP, DeepSeekMoE
+from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
+from astrai.model.layers.ffn import MLP, DeepSeekMoE
 from astrai.trainer.callbacks import GradientCheckpointingCallback
 from tests.support.models import TINY_CONFIG
 

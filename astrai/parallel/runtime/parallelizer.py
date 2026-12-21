@@ -18,7 +18,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 )
 
 from astrai.config.train_config import ActivationCheckpointingConfig, TrainConfig
-from astrai.model.components.decoder_block import DecoderBlock
+from astrai.model.architectures.decoder_block import DecoderBlock
 from astrai.parallel.comm.topology import ParallelTopology
 from astrai.parallel.runtime.engine import BaseExecutor
 from astrai.parallel.runtime.pipe.stage import DecoderStage

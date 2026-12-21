@@ -18,7 +18,7 @@ from astrai.inference.types import (
     SamplingParams,
     TokenDelta,
 )
-from astrai.model.autoregressive_lm import AutoRegressiveLM
+from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
 from tests.support.models import make_model, make_rollout_config
 from tests.support.tokenizers import FakeTokenizer
 

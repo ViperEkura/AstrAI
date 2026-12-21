@@ -8,14 +8,14 @@ from torch import Tensor
 
 from astrai.config.model_config import TransformerConfig
 from astrai.extension.rotary import apply_rotary_emb
-from astrai.model.components.attention.common import (
+from astrai.model.kv_cache import KVCache
+from astrai.model.layers.attention.base import (
     AttnFactory,
     BaseAttention,
     scaled_dot_product_attention,
 )
-from astrai.model.components.linear import Linear
-from astrai.model.components.norm import RMSNorm
-from astrai.model.kv_cache import KVCache
+from astrai.model.layers.linear import Linear
+from astrai.model.layers.norm import RMSNorm
 
 
 @AttnFactory.register("gqa")

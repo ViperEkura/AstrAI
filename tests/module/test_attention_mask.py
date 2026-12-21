@@ -2,10 +2,10 @@ import pytest
 import torch
 
 from astrai.config.model_config import ModelConfig
-from astrai.model.autoregressive_lm import AutoRegressiveLM
-from astrai.model.encoder import EmbeddingEncoder
+from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
+from astrai.model.architectures.embedding import EmbeddingEncoder
+from astrai.model.architectures.value import ValueModel
 from astrai.model.masking import prepare_decoder_masks, process_attention_mask
-from astrai.model.value import ValueModel
 from tests.support.models import TINY_CONFIG
 
 

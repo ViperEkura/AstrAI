@@ -6,9 +6,9 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from astrai.model.components.linear import Linear
-from astrai.model.components.norm import RMSNorm
-from astrai.model.components.vision.patch import activation
+from astrai.model.layers.linear import Linear
+from astrai.model.layers.norm import RMSNorm
+from astrai.model.layers.vision.patch import activation
 
 
 class Projector(nn.Module):

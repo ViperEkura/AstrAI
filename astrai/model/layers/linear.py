@@ -11,7 +11,7 @@ from astrai.extension.float8.state import FP8LinearState, fp8_linear
 from astrai.extension.gemm import gemm as _native_gemm
 from astrai.extension.runtime import is_available as _ext_available
 from astrai.extension.runtime import snapshot_op_selection
-from astrai.model.components.initialization import should_initialize
+from astrai.model.layers.initialization import should_initialize
 
 
 class _ConsistentBF16Linear(torch.autograd.Function):

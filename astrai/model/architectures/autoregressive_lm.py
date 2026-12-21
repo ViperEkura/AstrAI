@@ -6,17 +6,17 @@ import torch
 from torch import Tensor
 
 from astrai.config.model_config import ModelConfig
+from astrai.model.architectures.transformer import TransformerModel, init_module_weights
 from astrai.model.automodel import AutoModel, ModelFactory
-from astrai.model.components.linear import LinearCrossEntropyHead
-from astrai.model.components.vision import (
+from astrai.model.kv_cache import KVCache
+from astrai.model.layers.linear import LinearCrossEntropyHead
+from astrai.model.layers.vision import (
     DeepStack,
     Projector,
     VisionTower,
     mrope_positions,
     scatter_visual_embeddings,
 )
-from astrai.model.kv_cache import KVCache
-from astrai.model.transformer import TransformerModel, init_module_weights
 
 
 @ModelFactory.register("autoregressive_lm")

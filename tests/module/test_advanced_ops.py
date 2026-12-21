@@ -17,9 +17,9 @@ from astrai.extension.gated_deltanet import (
     gdn_chunk_varlen as chunk_gated_delta_rule_varlen,
 )
 from astrai.extension.gated_deltanet import recurrent_gated_delta_rule
-from astrai.model.components.attention import GDN, MLA
-from astrai.model.components.rope import RotaryEmbedding
-from astrai.model.components.vision import (
+from astrai.model.layers.attention import GDN, MLA
+from astrai.model.layers.rope import RotaryEmbedding
+from astrai.model.layers.vision import (
     PatchEmbed,
     Projector,
     SpatialMerge,
@@ -397,7 +397,7 @@ def test_yarn_scaling_matches_hf_pair_ramp_and_mscale():
     """YaRN ramp operates on pair indices 0..dim/2-1 and honours mscale/mscale_all_dim."""
     import math
 
-    from astrai.model.components.rope import _inv_freq, _yarn_correction_range
+    from astrai.model.layers.rope import _inv_freq, _yarn_correction_range
 
     dim, base, factor, max_pos = 64, 10000.0, 4.0, 4096
     rope = RotaryEmbedding(
@@ -514,7 +514,7 @@ def _tiny_multimodal_config(**overrides):
 
 def test_multimodal_forward_reaches_the_decoder_through_the_placeholders():
     """The pixels must reach the token stream, and only where causality allows."""
-    from astrai.model.autoregressive_lm import AutoRegressiveLM
+    from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
 
     torch.manual_seed(101)
     model = AutoRegressiveLM(_tiny_multimodal_config()).eval()
@@ -540,7 +540,7 @@ def test_multimodal_forward_reaches_the_decoder_through_the_placeholders():
 
 
 def test_mrope_and_vision_rotary_survive_bfloat16():
-    from astrai.model.autoregressive_lm import AutoRegressiveLM
+    from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
 
     torch.manual_seed(103)
     model = AutoRegressiveLM(_tiny_multimodal_config()).eval()

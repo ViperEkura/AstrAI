@@ -14,14 +14,14 @@ from astrai.extension import (
 )
 from astrai.extension.attention import mla as mla_backend
 from astrai.extension.attention import mla_kvcache_dispatcher, mla_varlen_dispatcher
-from astrai.model.components.attention import MLA
-from astrai.model.components.rope import RotaryEmbedding
 from astrai.model.kv_cache import (
     DecodeKVCache,
     LatentSpec,
     LatentStorage,
     PrefillKVCache,
 )
+from astrai.model.layers.attention import MLA
+from astrai.model.layers.rope import RotaryEmbedding
 from tests.support.capabilities import requires_kernel
 
 skip_no_cuda_attn = requires_kernel("attention")

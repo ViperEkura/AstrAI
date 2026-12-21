@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 
 from astrai.config import ComponentSpec, ModelConfig
-from astrai.model.autoregressive_lm import AutoRegressiveLM
+from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
 from astrai.parallel import NoneExecutor, build_topology
 from astrai.parallel.comm import find_free_port
 from astrai.parallel.runtime.engine import Pipeline1F1BSchedule

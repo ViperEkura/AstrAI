@@ -8,7 +8,7 @@ from torch import Tensor
 from astrai.config.model_config import TransformerConfig
 from astrai.extension.swiglu import swiglu
 from astrai.factory import BaseFactory
-from astrai.model.components.linear import Linear
+from astrai.model.layers.linear import Linear
 
 
 class BaseFFN(nn.Module, ABC):

@@ -294,7 +294,7 @@ def test_oversized_adam_states_balance_without_splitting_muon_matrices():
 
 @pytest.mark.parametrize("name", ["mano_adamw", "nora_nadamw"])
 def test_precision_optimizer_unpacks_composite_optimizers(name):
-    from astrai.model.components.linear import Linear
+    from astrai.model.layers.linear import Linear
     from astrai.optimization.optimizer import OptimizerFactory
 
     model = nn.Sequential(Linear(16, 16), Linear(16, 8))

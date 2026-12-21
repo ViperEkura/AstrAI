@@ -9,12 +9,12 @@ from torch import Tensor
 
 from astrai.config.model_config import TransformerConfig
 from astrai.extension.gated_deltanet import gdn_chunk, gdn_chunk_varlen, gdn_step
-from astrai.model.components.attention.common import AttnFactory, BaseAttention
-from astrai.model.components.conv import Conv1d
-from astrai.model.components.initialization import should_initialize
-from astrai.model.components.linear import Linear
-from astrai.model.components.norm import RMSNorm
 from astrai.model.kv_cache import DecodeKVCache, KVCache, PrefillKVCache
+from astrai.model.layers.attention.base import AttnFactory, BaseAttention
+from astrai.model.layers.attention.conv import Conv1d
+from astrai.model.layers.initialization import should_initialize
+from astrai.model.layers.linear import Linear
+from astrai.model.layers.norm import RMSNorm
 
 
 class GDNState(NamedTuple):

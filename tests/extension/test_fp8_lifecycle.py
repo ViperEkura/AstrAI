@@ -16,7 +16,7 @@ from astrai.extension.float8.autocast import (
 )
 from astrai.extension.float8.state import _TENSOR_STATES, state_for_weight
 from astrai.extension.runtime import is_available
-from astrai.model.components.linear import Linear
+from astrai.model.layers.linear import Linear
 
 skip_no_fp8 = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_available("gemm"),

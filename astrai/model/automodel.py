@@ -5,7 +5,7 @@ AutoModel base class for model loading and saving.
 import logging
 from collections.abc import Collection, Mapping
 from pathlib import Path
-from typing import Any, Union
+from typing import Any, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -13,7 +13,7 @@ import torch.nn as nn
 from astrai.config.inference_config import load_generation_config
 from astrai.config.model_config import ModelConfig
 from astrai.factory import BaseFactory
-from astrai.model.components.initialization import skip_parameter_init
+from astrai.model.layers.initialization import skip_parameter_init
 from astrai.serialization import (
     adapt_config,
     convert_hf_weights,
@@ -66,10 +66,26 @@ class ModelFactory(BaseFactory[nn.Module]):
 class AutoModel(nn.Module):
     """Model base class with loading/saving and generation."""
 
+    ignored_checkpoint_prefixes: Tuple[str, ...] = ()
+
     def __init__(self, config: ModelConfig):
         super().__init__()
         self.config = config
         self.generation_config = {}
+
+    def load_state_dict(
+        self,
+        state_dict: Mapping[str, Any],
+        strict: bool = True,
+        assign: bool = False,
+    ):
+        if self.ignored_checkpoint_prefixes:
+            state_dict = {
+                key: value
+                for key, value in state_dict.items()
+                if not key.startswith(self.ignored_checkpoint_prefixes)
+            }
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     @classmethod
     def from_pretrained(

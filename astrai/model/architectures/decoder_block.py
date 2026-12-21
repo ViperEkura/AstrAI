@@ -4,10 +4,10 @@ import torch.nn as nn
 from torch import Tensor
 
 from astrai.config.model_config import TransformerConfig
-from astrai.model.components.attention import AttnFactory
-from astrai.model.components.mlp import FFNFactory, RouterStats
-from astrai.model.components.norm import RMSNorm
 from astrai.model.kv_cache import KVCache
+from astrai.model.layers.attention import AttnFactory
+from astrai.model.layers.ffn import FFNFactory, RouterStats
+from astrai.model.layers.norm import RMSNorm
 
 
 class DecoderOutput(TypedDict):

@@ -11,7 +11,7 @@ from astrai.extension.gated_deltanet import gdn_step, gdn_step_dispatcher
 from astrai.extension.gated_deltanet import gdn_step as recurrent_gated_delta_rule_step
 from astrai.extension.gated_deltanet import step as backend
 from astrai.extension.gated_deltanet.chunk import _to_heads_fp32, gdn_fwd, l2norm
-from astrai.model.components.attention import GDN
+from astrai.model.layers.attention import GDN
 from tests.support.capabilities import requires_kernel, skip_no_cuda
 from tests.support.models import chunk_local_cumsum_ref, make_gdn_step_inputs
 

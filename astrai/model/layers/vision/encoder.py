@@ -8,9 +8,9 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from astrai.extension import apply_rotary_emb, attention
-from astrai.model.components.linear import Linear
-from astrai.model.components.norm import RMSNorm
-from astrai.model.components.vision.patch import (
+from astrai.model.layers.linear import Linear
+from astrai.model.layers.norm import RMSNorm
+from astrai.model.layers.vision.patch import (
     PatchEmbed,
     SpatialMerge,
     VisionRotaryEmbedding,
@@ -18,7 +18,7 @@ from astrai.model.components.vision.patch import (
 )
 
 
-class MLP(nn.Module):
+class VisionMLP(nn.Module):
     def __init__(self, dim: int, hidden: int, activation_name: str = "gelu"):
         super().__init__()
         self.fc1 = Linear(dim, hidden)
@@ -147,7 +147,7 @@ class VisionBlock(nn.Module):
         self.norm1 = RMSNorm(dim, norm_eps)
         self.attn = VisionAttention(dim, n_heads, norm_eps, window)
         self.norm2 = RMSNorm(dim, norm_eps)
-        self.mlp = MLP(dim, intermediate_size, activation_name)
+        self.mlp = VisionMLP(dim, intermediate_size, activation_name)
 
     def forward(
         self,
@@ -220,7 +220,7 @@ class VisionTower(nn.Module):
 
 
 __all__ = [
-    "MLP",
+    "VisionMLP",
     "VisionAttention",
     "VisionBlock",
     "VisionTower",

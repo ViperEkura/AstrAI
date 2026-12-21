@@ -11,7 +11,7 @@ from torch.distributed.tensor import DTensor
 
 from astrai.extension.cross_entropy import is_available as ce_available
 from astrai.extension.cross_entropy import linear_cross_entropy
-from astrai.model.components.linear import LinearCrossEntropyHead
+from astrai.model.layers.linear import LinearCrossEntropyHead
 from astrai.model.masking import is_packed, make_cu_seqlens, make_doc_boundary_mask
 from astrai.parallel import LossReduction, TokenLoss
 from astrai.torch_utils import unwrap_model

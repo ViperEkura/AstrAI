@@ -5,10 +5,10 @@ from typing import Any, Dict, List, Set
 
 from torch import Tensor, nn
 
-from astrai.model.components.embedding import Embedding
-from astrai.model.components.linear import Linear
-from astrai.model.components.lora import LoRALinear
-from astrai.model.components.norm import RMSNorm
+from astrai.model.layers.embedding import Embedding
+from astrai.model.layers.linear import Linear
+from astrai.model.layers.norm import RMSNorm
+from astrai.model.lora import LoRALinear
 
 
 @dataclass

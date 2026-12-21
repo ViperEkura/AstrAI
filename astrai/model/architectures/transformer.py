@@ -5,14 +5,14 @@ import torch.nn as nn
 from torch import Tensor
 
 from astrai.config.model_config import ModelConfig
-from astrai.model.components.attention import AttnFactory
-from astrai.model.components.decoder_block import DecoderBlock
-from astrai.model.components.embedding import Embedding
-from astrai.model.components.initialization import should_initialize
-from astrai.model.components.norm import RMSNorm
-from astrai.model.components.rope import RotaryEmbedding
-from astrai.model.components.vision import DeepStack
+from astrai.model.architectures.decoder_block import DecoderBlock
 from astrai.model.kv_cache import KVCache
+from astrai.model.layers.attention import AttnFactory
+from astrai.model.layers.embedding import Embedding
+from astrai.model.layers.initialization import should_initialize
+from astrai.model.layers.norm import RMSNorm
+from astrai.model.layers.rope import RotaryEmbedding
+from astrai.model.layers.vision import DeepStack
 from astrai.model.masking import (
     prepare_decoder_masks,
 )

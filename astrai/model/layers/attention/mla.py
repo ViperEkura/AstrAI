@@ -9,19 +9,19 @@ from torch import Tensor
 from astrai.config.model_config import TransformerConfig
 from astrai.extension.attention import flash_mla_with_kvcache, mla_attention
 from astrai.extension.rotary import apply_rotary_emb
-from astrai.model.components.attention.common import (
-    AttnFactory,
-    BaseAttention,
-    scaled_dot_product_attention,
-)
-from astrai.model.components.linear import Linear
-from astrai.model.components.norm import RMSNorm
 from astrai.model.kv_cache import (
     DecodeKVCache,
     KVCache,
     LatentLayerHandle,
     PrefillKVCache,
 )
+from astrai.model.layers.attention.base import (
+    AttnFactory,
+    BaseAttention,
+    scaled_dot_product_attention,
+)
+from astrai.model.layers.linear import Linear
+from astrai.model.layers.norm import RMSNorm
 
 
 def split_kv_b_projection(

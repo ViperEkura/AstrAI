@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from astrai.model.components.initialization import should_initialize
+from astrai.model.layers.initialization import should_initialize
 
 
 class Conv1d(nn.Module):

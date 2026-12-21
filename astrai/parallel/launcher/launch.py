@@ -204,10 +204,26 @@ class LocalStrategy(LaunchStrategy):
                 if ctx.join(timeout=0.2, grace_period=SHUTDOWN_GRACE_SECONDS):
                     break
             _forward_stop_once()
-        except BaseException:
-            logger.warning(
-                "Parent received unexpected exception, terminating children..."
-            )
+        except BaseException as exc:
+            if isinstance(exc, mp.ProcessRaisedException):
+                logger.error(
+                    "Rank %d (pid=%d) raised an exception; terminating sibling ranks...",
+                    exc.error_index,
+                    exc.error_pid,
+                )
+            elif isinstance(exc, mp.ProcessExitedException):
+                logger.error(
+                    "Rank %d (pid=%d) exited abnormally (code=%s, signal=%s); "
+                    "terminating sibling ranks...",
+                    exc.error_index,
+                    exc.error_pid,
+                    exc.exit_code,
+                    exc.signal_name,
+                )
+            else:
+                logger.warning(
+                    "Parent received unexpected exception, terminating children..."
+                )
             for p in ctx.processes:
                 if p.is_alive():
                     p.terminate()

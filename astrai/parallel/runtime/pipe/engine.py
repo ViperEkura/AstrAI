@@ -1,5 +1,6 @@
 """1F1B pipeline execution engine decoupled from Strategy and Executor."""
 
+import logging
 from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
@@ -24,6 +25,9 @@ from astrai.torch_utils import unwrap_model
 
 if TYPE_CHECKING:
     from astrai.parallel.runtime.engine import BaseExecutor
+
+
+logger = logging.getLogger(__name__)
 
 
 class OpKind(Enum):
@@ -371,10 +375,49 @@ class PipelineUpdate:
             if (self.executor is not None and not self._is_fsdp)
             else nullcontext()
         )
+        current_op: Optional[ScheduleOp] = None
         try:
             with loop_ctx:
                 for op in schedule:
+                    current_op = op
                     handlers[op.kind](op)
+        except torch.OutOfMemoryError:
+            in_activations.clear()
+            out_activations.clear()
+            aux_losses.clear()
+            stage_outputs.clear()
+            recv_grads.clear()
+            send_grads.clear()
+            mb_counts.clear()
+            try:
+                self.model.zero_grad(set_to_none=True)
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+            rank = dist.get_rank() if dist.is_initialized() else 0
+            alloc_gib = (
+                torch.cuda.memory_allocated() / (1024**3)
+                if torch.cuda.is_available()
+                else 0.0
+            )
+            reserved_gib = (
+                torch.cuda.memory_reserved() / (1024**3)
+                if torch.cuda.is_available()
+                else 0.0
+            )
+            logger.error(
+                "CUDA OOM in PP 1F1B (rank=%d, pp_stage=%d/%d, op=%s, mb=%s, "
+                "allocated=%.2f GiB, reserved=%.2f GiB)",
+                rank,
+                self.index,
+                self.num_stages,
+                current_op.kind.value if current_op is not None else None,
+                current_op.mb if current_op is not None else None,
+                alloc_gib,
+                reserved_gib,
+            )
+            raise
         finally:
             if self._is_fsdp:
                 _set_fsdp_grad_sync(self.model, True)

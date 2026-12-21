@@ -5,6 +5,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional
 
+import torch
 from torch import nn
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
@@ -102,6 +103,8 @@ class TrainContext:
     epoch_sample_offset: int = field(default=0)
     #: A partially committed multi-update window must never be published.
     checkpoint_safe: bool = field(default=True)
+    #: Unhandled exception captured by TrainSession.__exit__ on crash paths.
+    failed_exception: Optional[BaseException] = field(default=None)
     loss: float = field(default=0.0)
     metrics: Dict[str, float] = field(default_factory=dict)
     metric_history: MetricHistory = field(default_factory=MetricHistory)
@@ -158,6 +161,10 @@ class TrainContext:
         if self.dataset is None:
             raise RuntimeError("Training dataset has not been initialized")
         return len(self.dataset)
+
+    @property
+    def is_oom_failure(self) -> bool:
+        return isinstance(self.failed_exception, torch.OutOfMemoryError)
 
     @property
     def stop_requested(self) -> bool:

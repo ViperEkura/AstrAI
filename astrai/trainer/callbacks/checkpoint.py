@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 from collections.abc import Callable
@@ -46,6 +47,9 @@ def _write_metric_snapshot(snapshot: MetricSnapshot, destination: Path) -> None:
                 shutil.copyfileobj(source, output)
         for record in snapshot.records:
             output.write(record.encode("utf-8"))
+
+
+logger = logging.getLogger(__name__)
 
 
 class CheckpointCallback(TrainCallback):
@@ -175,12 +179,20 @@ class CheckpointCallback(TrainCallback):
         self._save_checkpoint(context)
 
     def on_shutdown(self, context: TrainContext):
+        if context.failed_exception is not None:
+            logger.warning(
+                "Skipping shutdown checkpoint save after %s to avoid cross-rank deadlock",
+                type(context.failed_exception).__name__,
+            )
+            return
         # An interrupted run must always leave a checkpoint behind: on a slow
         # start the signal can arrive before the first optimizer step, where
         # the change-based guard alone would skip the save entirely.
         self._save_pending(context)
 
     def on_train_end(self, context: TrainContext):
+        if context.failed_exception is not None:
+            return
         if (
             context.optimizer_step != self.last_ckpt_step
             or context.consumed_samples != self.last_ckpt_cursor

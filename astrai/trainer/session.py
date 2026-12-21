@@ -5,6 +5,7 @@ import sys
 from collections.abc import Callable
 from typing import Optional
 
+import torch
 import torch.distributed as dist
 
 from astrai.signal_handler import (
@@ -82,8 +83,21 @@ class TrainSession:
             return False
         failed = exc_type is not None
         if failed:
+            context.failed_exception = exc_value
+            if context.is_oom_failure:
+                try:
+                    if context.model is not None:
+                        context.model.zero_grad(set_to_none=True)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            rank = dist.get_rank() if dist.is_initialized() else 0
             logger.error(
-                "Training failed: %s",
+                "Training failed on rank %d (step=%s, epoch=%s): %s",
+                rank,
+                context.optimizer_step,
+                context.epoch,
                 exc_value,
                 exc_info=(exc_type, exc_value, traceback),
             )

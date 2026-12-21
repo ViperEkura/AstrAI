@@ -12,8 +12,8 @@ import torch
 from torch import Tensor
 
 from astrai.config.inference_config import DEFAULT_INFERENCE_CONFIG
+from astrai.inference.cache.view import DecodeKVCache, KVCache, PrefillKVCache
 from astrai.inference.interface import ExecutionRequest
-from astrai.model.kv_cache import DecodeKVCache, KVCache, PrefillKVCache
 
 if TYPE_CHECKING:
     from astrai.inference.cache import BlockPool

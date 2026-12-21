@@ -149,7 +149,10 @@ def test_mla_rejects_a_value_width_the_paged_cache_cannot_hold():
     x = torch.randn(1, 2, 16)
     rotary = RotaryEmbedding(attn.qk_rope_head_dim, 32)
     with pytest.raises(NotImplementedError, match="LatentStorage"):
-        attn(x, rotary(x, torch.arange(2)[None]), kv_cache=object())
+        from astrai.model.forward_context import use_forward_cache
+
+        with use_forward_cache(object()):
+            attn(x, rotary(x, torch.arange(2)[None]))
 
 
 def test_mla_prefill_returns_the_latent_it_caches():
@@ -614,7 +617,8 @@ def test_dynamic_ntk_rope_reverts_after_long_sequence():
 
 
 def test_mla_cached_prefill_honors_attn_mask_with_past_tokens():
-    from astrai.model.kv_cache import LatentSpec, LatentStorage, PrefillKVCache
+    from astrai.inference.cache import LatentSpec, LatentStorage, PrefillKVCache
+    from astrai.model.forward_context import use_forward_cache
 
     torch.manual_seed(107)
     attn = _tiny_mla().eval()
@@ -643,7 +647,8 @@ def test_mla_cached_prefill_honors_attn_mask_with_past_tokens():
         cu_seqlens_q=None,
     )
     with torch.no_grad():
-        attn(prefix, rot_prefix, kv_cache=cache_prefix, is_causal=True)
+        with use_forward_cache(cache_prefix):
+            attn(prefix, rot_prefix, is_causal=True)
 
         # Mask out past key positions 0 and 1 during continuation prefill.
         key_mask = torch.tensor([[False, False, True, True, True, True, True]])
@@ -653,13 +658,8 @@ def test_mla_cached_prefill_honors_attn_mask_with_past_tokens():
             cache_seqlens=torch.tensor([4], dtype=torch.int32),
             cu_seqlens_q=None,
         )
-        masked_cached = attn(
-            suffix,
-            rot_suffix,
-            kv_cache=cache_suffix,
-            attn_mask=key_mask,
-            is_causal=True,
-        )
+        with use_forward_cache(cache_suffix):
+            masked_cached = attn(suffix, rot_suffix, attn_mask=key_mask, is_causal=True)
         # Re-run on fresh cache without mask to verify the mask actually took effect.
         storage_unmasked = LatentStorage(
             size=16,
@@ -668,28 +668,24 @@ def test_mla_cached_prefill_honors_attn_mask_with_past_tokens():
             device=torch.device("cpu"),
             dtype=torch.float32,
         )
-        attn(
-            prefix,
-            rot_prefix,
-            kv_cache=PrefillKVCache(
+        with use_forward_cache(
+            PrefillKVCache(
                 layers=(storage_unmasked.handle(0),),
                 page_table=page_table,
                 cache_seqlens=torch.tensor([0], dtype=torch.int32),
                 cu_seqlens_q=None,
-            ),
-            is_causal=True,
-        )
-        unmasked_cached = attn(
-            suffix,
-            rot_suffix,
-            kv_cache=PrefillKVCache(
+            )
+        ):
+            attn(prefix, rot_prefix, is_causal=True)
+        with use_forward_cache(
+            PrefillKVCache(
                 layers=(storage_unmasked.handle(0),),
                 page_table=page_table,
                 cache_seqlens=torch.tensor([4], dtype=torch.int32),
                 cu_seqlens_q=None,
-            ),
-            is_causal=True,
-        )
+            )
+        ):
+            unmasked_cached = attn(suffix, rot_suffix, is_causal=True)
         ref_full = attn(full, rot_full, attn_mask=key_mask, is_causal=True)
 
     torch.testing.assert_close(masked_cached, ref_full[:, 4:], rtol=1e-5, atol=1e-5)

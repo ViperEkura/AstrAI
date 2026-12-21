@@ -12,14 +12,8 @@ from astrai.config.model_config import (
     MLAConfig,
     ModelConfig,
 )
-from astrai.inference.cache import BlockPool
-from astrai.inference.cache.workspace import InferenceWorkspace
-from astrai.inference.core.cache_manager import CacheManager
-from astrai.inference.core.loop import EngineLoop
-from astrai.inference.core.request import Request
-from astrai.inference.types import EngineConfig, RequestSpec, SamplingParams
-from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
-from astrai.model.kv_cache import (
+from astrai.inference.cache import (
+    BlockPool,
     CacheAllocContext,
     CacheLayout,
     CacheSpec,
@@ -33,6 +27,12 @@ from astrai.model.kv_cache import (
     RecurrentStateStorage,
     cache_layout_from_config,
 )
+from astrai.inference.cache.workspace import InferenceWorkspace
+from astrai.inference.core.cache_manager import CacheManager
+from astrai.inference.core.loop import EngineLoop
+from astrai.inference.core.request import Request
+from astrai.inference.types import EngineConfig, RequestSpec, SamplingParams
+from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
 from tests.support.cache import make_pool_for_layout
 from tests.support.capabilities import skip_no_cuda
 

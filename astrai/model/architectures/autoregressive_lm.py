@@ -8,7 +8,7 @@ from torch import Tensor
 from astrai.config.model_config import ModelConfig
 from astrai.model.architectures.transformer import TransformerModel, init_module_weights
 from astrai.model.automodel import AutoModel, ModelFactory
-from astrai.model.kv_cache import KVCache
+from astrai.model.forward_context import get_forward_cache
 from astrai.model.layers.linear import LinearCrossEntropyHead
 from astrai.model.layers.vision import (
     DeepStack,
@@ -105,7 +105,6 @@ class AutoRegressiveLM(AutoModel):
         self,
         input_ids: Optional[Tensor] = None,
         input_mask: Optional[Tensor] = None,
-        kv_cache: Optional[KVCache] = None,
         position_ids: Optional[Tensor] = None,
         *,
         logits_positions: Optional[Tensor] = None,
@@ -139,7 +138,7 @@ class AutoRegressiveLM(AutoModel):
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("forward needs input_ids or inputs_embeds")
-            if kv_cache is None:
+            if get_forward_cache() is None:
                 if input_ids.ndim != 2:
                     raise ValueError("training input_ids must be [batch, seq_len]")
             elif input_ids.ndim != 1:
@@ -150,7 +149,6 @@ class AutoRegressiveLM(AutoModel):
         output = self.model(
             input_ids,
             input_mask=input_mask,
-            kv_cache=kv_cache,
             position_ids=position_ids,
             logits_positions=logits_positions,
             cu_seqlens=cu_seqlens,

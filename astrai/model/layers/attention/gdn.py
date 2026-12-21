@@ -9,7 +9,7 @@ from torch import Tensor
 
 from astrai.config.model_config import TransformerConfig
 from astrai.extension.gated_deltanet import gdn_chunk, gdn_chunk_varlen, gdn_step
-from astrai.model.kv_cache import DecodeKVCache, KVCache, PrefillKVCache
+from astrai.model.forward_context import ForwardCacheView, get_forward_cache
 from astrai.model.layers.attention.base import AttnFactory, BaseAttention
 from astrai.model.layers.attention.conv import Conv1d
 from astrai.model.layers.initialization import should_initialize
@@ -265,10 +265,10 @@ class GDN(BaseAttention):
         x: Tensor,
         rotary_emb: Optional[Tensor] = None,
         attn_mask: Optional[Tensor] = None,
-        kv_cache: Optional[KVCache] = None,
         is_causal: bool = True,
         cu_seqlens: Optional[Tensor] = None,
     ) -> Tensor:
+        kv_cache = get_forward_cache()
         if kv_cache is not None:
             return self._forward_cached(x, kv_cache)
         if x.ndim != 3:
@@ -420,12 +420,9 @@ class GDN(BaseAttention):
             ),
         )
 
-    def _forward_cached(self, x: Tensor, kv_cache: KVCache) -> Tensor:
+    def _forward_cached(self, x: Tensor, kv_cache: ForwardCacheView) -> Tensor:
         """Execute prefill or decode against slot-indexed recurrent state buffers."""
-        if (
-            not isinstance(kv_cache, (PrefillKVCache, DecodeKVCache))
-            or kv_cache.req_indices is None
-        ):
+        if not isinstance(kv_cache, ForwardCacheView) or kv_cache.req_indices is None:
             raise ValueError(
                 "Gated DeltaNet cached forward requires a KVCache with recurrent state storage and request slot indices"
             )
@@ -434,7 +431,7 @@ class GDN(BaseAttention):
         prev_conv = conv_pool.index_select(0, slots)
         prev_rec = rec_pool.index_select(0, slots)
 
-        if isinstance(kv_cache, DecodeKVCache):
+        if kv_cache.is_decode:
             squeezed = x.ndim == 2
             x_step = x.unsqueeze(1) if squeezed else x
             out, next_state = self.decode_step(

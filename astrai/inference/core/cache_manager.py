@@ -1,8 +1,12 @@
 """Logical cache facade coordinating SlotPool, PagedPageManager, and RecurrentStateManager."""
 
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
-from astrai.inference.cache.managers import PagedPageManager, RecurrentStateManager
+from astrai.inference.cache.managers import (
+    CacheController,
+    PagedPageManager,
+    RecurrentStateManager,
+)
 from astrai.inference.cache.pages import (
     Allocator,
     RadixCache,
@@ -11,8 +15,8 @@ from astrai.inference.cache.pages import (
     SlotPool,
 )
 from astrai.inference.cache.pool import BlockPool
+from astrai.inference.cache.storage import RecurrentStateStorage
 from astrai.inference.core.request import Request
-from astrai.model.kv_cache import RecurrentStateStorage
 
 
 class CacheManager:
@@ -55,6 +59,9 @@ class CacheManager:
                 enable_prefix=pool.prefix_cache_enabled,
                 on_evict=on_evict,
             )
+        self._controllers: Tuple[CacheController, ...] = tuple(
+            c for c in (self._paged, self._recurrent) if c is not None
+        )
 
     @property
     def pool(self) -> BlockPool:

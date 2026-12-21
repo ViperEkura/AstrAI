@@ -1,6 +1,6 @@
 """Explicit logical cache managers composed inside :class:`CacheManager`."""
 
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Protocol, Sequence, Tuple
 
 from astrai.inference.cache.pages import (
     Allocator,
@@ -8,7 +8,15 @@ from astrai.inference.cache.pages import (
     RecurrentSnapshotPool,
     RequestCacheState,
 )
-from astrai.model.kv_cache import RecurrentStateStorage
+from astrai.inference.cache.storage import RecurrentStateStorage
+
+
+class CacheController(Protocol):
+    """Lifecycle hook implemented by each logical cache subsystem."""
+
+    def on_evict(self, page_idxs: Sequence[int]) -> None: ...
+    def clamp_lookup_end(self, end: int) -> int: ...
+    def constrain_prefill(self, prompt_len: int, start: int, count: int) -> int: ...
 
 
 class PagedPageManager:
@@ -142,6 +150,15 @@ class PagedPageManager:
             (n_tokens + self._page_size - 1) // self._page_size
         )
 
+    def on_evict(self, page_idxs: Sequence[int]) -> None:
+        return None
+
+    def clamp_lookup_end(self, end: int) -> int:
+        return end
+
+    def constrain_prefill(self, prompt_len: int, start: int, count: int) -> int:
+        return count
+
     def clear(self) -> int:
         if self.prefix is None or self.allocator is None:
             return 0
@@ -188,6 +205,9 @@ class RecurrentStateManager:
     def save_snapshot(self, page_idx: int, req_slot: int) -> None:
         if self.snapshots is not None:
             self.snapshots.save(page_idx, req_slot, self._storages)
+
+    def on_evict(self, page_idxs: Sequence[int]) -> None:
+        self.discard_snapshots(page_idxs)
 
     def discard_snapshots(self, page_idxs: Sequence[int]) -> int:
         if self.snapshots is None:

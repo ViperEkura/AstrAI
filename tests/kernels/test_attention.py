@@ -1,3 +1,5 @@
+from astrai.model.forward_context import use_forward_cache
+
 """CUDA attention verification: paged KV cache, Torch parity, graph replay, and FP8 KV."""
 
 import pytest
@@ -669,7 +671,8 @@ def test_prefill_with_kv_cache_matches_torch(cuda_model):
     task_cache.alloc([req_t2])[0]
     kv1 = bind_cache(task_cache, ws, [req_t1, req_t2], start_pos=0)
     with torch.inference_mode():
-        out_torch = model(input_ids, kv_cache=kv1, position_ids=position_ids)
+        with use_forward_cache(kv1):
+            out_torch = model(input_ids, position_ids=position_ids)
 
     task_cache.free([req_t1])
     task_cache.free([req_t2])
@@ -680,7 +683,8 @@ def test_prefill_with_kv_cache_matches_torch(cuda_model):
     kv2 = bind_cache(task_cache, ws, [req_t1, req_t2], start_pos=0)
     with op_backend(attention="cuda"):
         with torch.inference_mode():
-            out_cuda = model(input_ids, kv_cache=kv2, position_ids=position_ids)
+            with use_forward_cache(kv2):
+                out_cuda = model(input_ids, position_ids=position_ids)
 
     offset = 0
     for i, p in enumerate(prompt_ids):
@@ -722,22 +726,22 @@ def test_masked_cached_chunk_prefill_matches_torch(cuda_model, mask_len):
         req_t = Request("t", prompt_ids)
         assert task_cache.alloc([req_t])[0]
         with op_backend(attention=backend), torch.inference_mode():
-            model(
-                ids[:3],
-                input_mask=key_mask[:, :3],
-                position_ids=torch.arange(3, device=device),
-                kv_cache=bind_cache(
-                    task_cache, workspace, [req_t], start_pos=0, seq_ends=[3]
-                ),
-            )
-            chunk = model(
-                ids[3:],
-                input_mask=key_mask,
-                position_ids=torch.arange(3, 6, device=device),
-                kv_cache=bind_cache(
-                    task_cache, workspace, [req_t], start_pos=3, seq_ends=[6]
-                ),
-            )
+            with use_forward_cache(
+                bind_cache(task_cache, workspace, [req_t], start_pos=0, seq_ends=[3])
+            ):
+                model(
+                    ids[:3],
+                    input_mask=key_mask[:, :3],
+                    position_ids=torch.arange(3, device=device),
+                )
+            with use_forward_cache(
+                bind_cache(task_cache, workspace, [req_t], start_pos=3, seq_ends=[6])
+            ):
+                chunk = model(
+                    ids[3:],
+                    input_mask=key_mask,
+                    position_ids=torch.arange(3, 6, device=device),
+                )
         return chunk["logits"]
 
     torch_out = run("torch")
@@ -769,7 +773,8 @@ def test_decode_mixed_seq_lens_matches_torch(cuda_model):
     task_cache.alloc([req_t2])[0]
     kv = bind_cache(task_cache, ws, [req_t1, req_t2], start_pos=0)
     with torch.inference_mode():
-        model(input_ids, kv_cache=kv, position_ids=position_ids)
+        with use_forward_cache(kv):
+            model(input_ids, position_ids=position_ids)
 
     # Decode step — seq_lens are 9 and 7 (after extending)
     dec_ids = torch.tensor([99, 98], dtype=torch.long, device=device)
@@ -779,12 +784,14 @@ def test_decode_mixed_seq_lens_matches_torch(cuda_model):
     task_cache.alloc([req_t2], [7])[0]
     kv_t = bind_cache(task_cache, ws, [req_t1, req_t2])
     with torch.inference_mode():
-        out_torch = model(dec_ids, kv_cache=kv_t, position_ids=dec_pos)
+        with use_forward_cache(kv_t):
+            out_torch = model(dec_ids, position_ids=dec_pos)
 
     kv_c = bind_cache(task_cache, ws, [req_t1, req_t2])
     with op_backend(attention="cuda"):
         with torch.inference_mode():
-            out_cuda = model(dec_ids, kv_cache=kv_c, position_ids=dec_pos)
+            with use_forward_cache(kv_c):
+                out_cuda = model(dec_ids, position_ids=dec_pos)
 
     diff = (out_torch["logits"].float() - out_cuda["logits"].float()).abs().max().item()
     assert diff < 0.05, f"Decode diff (mixed seq_lens): {diff}"
@@ -869,11 +876,8 @@ def test_decode_cuda_graph_replay_is_exact(cuda_model):
     position_ids = torch.arange(len(prompt_ids), device=device)
 
     with op_backend(attention="cuda"), torch.inference_mode():
-        model(
-            input_ids,
-            position_ids=position_ids,
-            kv_cache=bind_cache(task_cache, ws, [req_t1], start_pos=0),
-        )
+        with use_forward_cache(bind_cache(task_cache, ws, [req_t1], start_pos=0)):
+            model(input_ids, position_ids=position_ids)
 
         task_cache.alloc([req_t1], [len(prompt_ids) + 1])[0]
         kv_cache = bind_cache(task_cache, ws, [req_t1])
@@ -911,11 +915,11 @@ def test_decode_cuda_graph_replay_is_exact(cuda_model):
         prompt = [32, 31, 30]
         req_other = Request("other", prompt)
         assert task_cache.alloc([req_other])[0]
-        model(
-            torch.tensor(prompt, device=device),
-            position_ids=torch.arange(3, device=device),
-            kv_cache=bind_cache(task_cache, ws, [req_other], start_pos=0),
-        )
+        with use_forward_cache(bind_cache(task_cache, ws, [req_other], start_pos=0)):
+            model(
+                torch.tensor(prompt, device=device),
+                position_ids=torch.arange(3, device=device),
+            )
         for pos in (3, 4):
             assert task_cache.alloc([req_other], [pos + 1])[0]
             bound = bind_cache(task_cache, ws, [req_other])
@@ -1004,19 +1008,13 @@ def test_mla_chunk_and_decode_match_dense():
             cache = bind_cache(
                 manager, workspace, [req_request], start_pos=start, seq_ends=[end]
             )
-            chunks.append(
-                model(ids[start:end], position_ids=pos[start:end], kv_cache=cache)[
-                    "logits"
-                ]
-            )
+            with use_forward_cache(cache):
+                chunks.append(
+                    model(ids[start:end], position_ids=pos[start:end])["logits"]
+                )
         assert manager.alloc([req_request], [6])[0]
-        chunks.append(
-            model(
-                ids[5:],
-                position_ids=pos[5:],
-                kv_cache=bind_cache(manager, workspace, [req_request]),
-            )["logits"]
-        )
+        with use_forward_cache(bind_cache(manager, workspace, [req_request])):
+            chunks.append(model(ids[5:], position_ids=pos[5:])["logits"])
     torch.testing.assert_close(torch.cat(chunks), dense, rtol=0.035, atol=0.035)
 
 

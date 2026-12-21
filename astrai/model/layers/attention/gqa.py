@@ -8,7 +8,6 @@ from torch import Tensor
 
 from astrai.config.model_config import TransformerConfig
 from astrai.extension.rotary import apply_rotary_emb
-from astrai.model.kv_cache import KVCache
 from astrai.model.layers.attention.base import (
     AttnFactory,
     BaseAttention,
@@ -97,7 +96,6 @@ class GQA(BaseAttention):
         x: Tensor,
         rotary_emb: Tensor,
         attn_mask: Tensor = None,
-        kv_cache: Optional[KVCache] = None,
         is_causal: bool = False,
         cu_seqlens: Optional[Tensor] = None,
     ) -> Tensor:
@@ -123,7 +121,6 @@ class GQA(BaseAttention):
             q,
             k,
             v,
-            kv_cache=kv_cache,
             layer_id=self.layer_id,
             mask=attn_mask,
             is_causal=is_causal,

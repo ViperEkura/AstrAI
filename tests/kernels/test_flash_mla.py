@@ -1,3 +1,5 @@
+from astrai.model.forward_context import use_forward_cache
+
 """FlashMLA-aligned training (varlen fwd/bwd) and inference (paged kvcache) tests."""
 
 import pytest
@@ -14,7 +16,7 @@ from astrai.extension import (
 )
 from astrai.extension.attention import mla as mla_backend
 from astrai.extension.attention import mla_kvcache_dispatcher, mla_varlen_dispatcher
-from astrai.model.kv_cache import (
+from astrai.inference.cache import (
     DecodeKVCache,
     LatentSpec,
     LatentStorage,
@@ -436,12 +438,12 @@ def test_mla_multibatch_paged_decode_and_cuda_graph_match_prefill():
             cache_seqlens=torch.zeros(batch, device="cuda", dtype=torch.int32),
             cu_seqlens_q=None,
         )
-        prefill_out = layer(
-            x[:, :prefix_len],
-            rotary(x[:, :prefix_len], positions[:, :prefix_len]),
-            kv_cache=prefill_cache,
-            is_causal=True,
-        )
+        with use_forward_cache(prefill_cache):
+            prefill_out = layer(
+                x[:, :prefix_len],
+                rotary(x[:, :prefix_len], positions[:, :prefix_len]),
+                is_causal=True,
+            )
         torch.testing.assert_close(
             prefill_out, dense[:, :prefix_len], rtol=2e-2, atol=2e-2
         )
@@ -459,7 +461,8 @@ def test_mla_multibatch_paged_decode_and_cuda_graph_match_prefill():
                 ml_part=None,
                 output=None,
             )
-            step_out = layer(step_x, step_rot, kv_cache=dec_cache)
+            with use_forward_cache(dec_cache):
+                step_out = layer(step_x, step_rot)
             torch.testing.assert_close(
                 step_out, dense[:, step : step + 1], rtol=2e-2, atol=2e-2
             )
@@ -479,10 +482,11 @@ def test_mla_multibatch_paged_decode_and_cuda_graph_match_prefill():
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            _ = layer(last_x, last_rot, kv_cache=last_cache)
+            with use_forward_cache(last_cache):
+                _ = layer(last_x, last_rot)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                graph_out = layer(last_x, last_rot, kv_cache=last_cache)
+            with torch.cuda.graph(graph, stream=stream), use_forward_cache(last_cache):
+                graph_out = layer(last_x, last_rot)
             graph.replay()
         torch.cuda.current_stream().wait_stream(stream)
         torch.testing.assert_close(
@@ -694,13 +698,13 @@ def test_mla_decode_masked_qknorm_fp32_and_mixed_dtype():
                 cache_seqlens=torch.zeros(batch, device="cuda", dtype=torch.int32),
                 cu_seqlens_q=None,
             )
-            layer(
-                x[:, :-1],
-                rotary(x[:, :-1], positions[:, :-1]),
-                attn_mask=None if mask_full is None else mask_full[:, :-1],
-                kv_cache=prefill_cache,
-                is_causal=True,
-            )
+            with use_forward_cache(prefill_cache):
+                layer(
+                    x[:, :-1],
+                    rotary(x[:, :-1], positions[:, :-1]),
+                    attn_mask=None if mask_full is None else mask_full[:, :-1],
+                    is_causal=True,
+                )
             dec_cache = DecodeKVCache(
                 layers=(storage.handle(0),),
                 page_table=page_table,
@@ -711,12 +715,12 @@ def test_mla_decode_masked_qknorm_fp32_and_mixed_dtype():
                 ml_part=None,
                 output=None,
             )
-            step_out = layer(
-                x[:, -1:],
-                rotary(x[:, -1:], positions[:, -1:]),
-                attn_mask=mask_step,
-                kv_cache=dec_cache,
-            )
+            with use_forward_cache(dec_cache):
+                step_out = layer(
+                    x[:, -1:],
+                    rotary(x[:, -1:], positions[:, -1:]),
+                    attn_mask=mask_step,
+                )
         tol = 2.5e-2 if dtype == torch.bfloat16 else 1e-4
         torch.testing.assert_close(step_out, dense[:, -1:], rtol=tol, atol=tol)
 

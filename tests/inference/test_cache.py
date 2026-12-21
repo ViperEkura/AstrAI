@@ -5,10 +5,9 @@ import random
 import pytest
 import torch
 
-from astrai.inference.cache import Allocator, RadixCache
+from astrai.inference.cache import Allocator, KVStorage, RadixCache
 from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.request import Request
-from astrai.model.kv_cache import KVStorage
 from tests.support.cache import (
     appended_slots,
     assert_allocator_cache_consistent,

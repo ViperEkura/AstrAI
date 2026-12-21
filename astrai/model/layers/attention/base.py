@@ -9,7 +9,7 @@ from torch import Tensor
 from astrai.config.model_config import TransformerConfig
 from astrai.extension.attention import attention
 from astrai.factory import BaseFactory
-from astrai.model.kv_cache import DecodeKVCache, KVCache
+from astrai.model.forward_context import get_forward_cache
 
 
 def scaled_dot_product_attention(
@@ -17,13 +17,13 @@ def scaled_dot_product_attention(
     k: Tensor,
     v: Tensor,
     *,
-    kv_cache: Optional[KVCache],
     layer_id: int,
     mask: Optional[Tensor],
     is_causal: bool,
     cu_seqlens: Optional[Tensor] = None,
 ) -> Tensor:
-    """Bind the model layer's cache metadata to the tensor-only attention call."""
+    """Bind the active ForwardContext cache metadata to the attention call."""
+    kv_cache = get_forward_cache()
     if kv_cache is None:
         if cu_seqlens is not None:
             shape = q.shape
@@ -39,7 +39,7 @@ def scaled_dot_product_attention(
     shape = q.shape
     k_cache, v_cache = kv_cache.layer(layer_id)
     cu_seqlens_q, workspace = None, (None, None, None)
-    if isinstance(kv_cache, DecodeKVCache):
+    if kv_cache.is_decode:
         workspace = (
             kv_cache.o_part,
             kv_cache.ml_part,

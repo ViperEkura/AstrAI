@@ -5,13 +5,8 @@ from typing import Any, List, Optional, Sequence, Tuple, Type, TypeVar
 import torch
 
 from astrai.inference.cache.pages import RequestCacheState
-from astrai.model.kv_cache import (
-    CacheAllocContext,
-    CacheLayout,
-    CacheStorage,
-    PagedKVSpec,
-    RecurrentStateStorage,
-)
+from astrai.inference.cache.specs import CacheAllocContext, CacheLayout, PagedKVSpec
+from astrai.inference.cache.storage import CacheStorage, RecurrentStateStorage
 
 _StorageT = TypeVar("_StorageT", bound=CacheStorage)
 

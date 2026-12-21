@@ -11,8 +11,8 @@ from astrai.inference.cache.pages import (
     SlotPool,
 )
 from astrai.inference.cache.pool import BlockPool
+from astrai.inference.cache.storage import RecurrentStateStorage
 from astrai.inference.core.request import Request
-from astrai.model.kv_cache import RecurrentStateStorage
 
 
 class CacheManager:

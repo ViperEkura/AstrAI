@@ -17,6 +17,7 @@ from astrai.extension.runtime import (
 
 if TYPE_CHECKING:
     from astrai.inference.cache import BlockPool
+from astrai.inference.cache.specs import cache_layout_from_config
 from astrai.inference.cache.workspace import InferenceWorkspace
 from astrai.inference.interface import ExecutionRequest, SchedulerOutput
 from astrai.inference.worker.batch import (
@@ -37,7 +38,6 @@ from astrai.inference.worker.sampler import (
     sample,
 )
 from astrai.model.automodel import AutoModel
-from astrai.model.kv_cache import cache_layout_from_config
 
 logger = logging.getLogger(__name__)
 

@@ -14,6 +14,7 @@ import torch
 from astrai.config.inference_config import normalize_eos_token_ids
 from astrai.extension.runtime import use_op_selection
 from astrai.inference.cache import BlockPool
+from astrai.inference.cache.specs import cache_layout_from_config
 from astrai.inference.caps import BlockCap
 from astrai.inference.core.request import Request, RequestStatus, validate_prompt_ids
 from astrai.inference.core.scheduler import Scheduler
@@ -29,7 +30,6 @@ from astrai.inference.types import (
 )
 from astrai.inference.worker.model_runner import GPUModelRunner, select_inference_ops
 from astrai.model.automodel import AutoModel
-from astrai.model.kv_cache import cache_layout_from_config
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")

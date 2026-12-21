@@ -49,7 +49,7 @@ class ChatCompletionRequest(BaseModel):
         Dict[Literal["enable_thinking"], Optional[StrictBool]]
     ] = None
     temperature: Optional[float] = Field(default=1.0, ge=0.0, le=2.0)
-    top_p: Optional[float] = Field(default=1.0, ge=0.0, le=1.0)
+    top_p: Optional[float] = Field(default=1.0, gt=0.0, le=1.0)
     top_k: Optional[int] = Field(default=50, ge=1)
     stream: Optional[bool] = False
     stop: Optional[Union[str, List[str]]] = None

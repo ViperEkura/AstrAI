@@ -166,6 +166,7 @@ class ProcessedOutput:
     finish_reason: Optional[str] = None
     # Populated when a text stop sequence matched.
     stop_sequence: Optional[str] = None
+    error_message: Optional[str] = None
 
 
 class OutputProcessor:
@@ -220,6 +221,8 @@ class OutputProcessor:
             if isinstance(event, RequestFinished):
                 self.state.prompt_tokens = event.prompt_tokens
                 self.state.token_ids = list(event.token_ids) or self.state.token_ids
+            else:
+                self.state.error_message = event.message
             self._finish(event.finish_reason)
             # A sampled EOS is not a matched text stop: its ambiguous tail
             # still belongs to the response, just as on length/cancellation.

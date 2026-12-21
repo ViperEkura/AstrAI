@@ -476,6 +476,7 @@ class InferenceEngine:
                                 chunk.prompt_tokens = processor.state.prompt_tokens
                                 chunk.completion_tokens = len(processor.state.token_ids)
                                 chunk.stop_sequence = processor.state.stop_sequence
+                                chunk.error_message = processor.state.error_message
                                 terminal_chunk = chunk
                                 break
                             yield chunk

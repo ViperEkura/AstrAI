@@ -6,7 +6,6 @@ from torch import Tensor
 
 from astrai.config.model_config import ModelConfig
 from astrai.model.architectures.decoder_block import DecoderBlock
-from astrai.model.kv_cache import KVCache
 from astrai.model.layers.attention import AttnFactory
 from astrai.model.layers.embedding import Embedding
 from astrai.model.layers.initialization import should_initialize
@@ -92,7 +91,6 @@ class TransformerModel(nn.Module):
         self,
         input_ids: Optional[Tensor],
         input_mask: Optional[Tensor] = None,
-        kv_cache: Optional[KVCache] = None,
         position_ids: Optional[Tensor] = None,
         *,
         logits_positions: Optional[Tensor] = None,
@@ -129,7 +127,6 @@ class TransformerModel(nn.Module):
                 x,
                 rotary_by_type.get(kind),
                 mask.tensor,
-                kv_cache,
                 mask.is_causal,
                 cu_seqlens=cu_seqlens,
             )

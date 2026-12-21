@@ -4,7 +4,6 @@ import torch.nn as nn
 from torch import Tensor
 
 from astrai.config.model_config import TransformerConfig
-from astrai.model.kv_cache import KVCache
 from astrai.model.layers.attention import AttnFactory
 from astrai.model.layers.ffn import FFNFactory, RouterStats
 from astrai.model.layers.norm import RMSNorm
@@ -43,7 +42,6 @@ class DecoderBlock(nn.Module):
         x: Tensor,
         rotary_emb: Optional[Tensor],
         attention_mask: Optional[Tensor] = None,
-        kv_cache: Optional[KVCache] = None,
         is_causal: bool = False,
         cu_seqlens: Optional[Tensor] = None,
     ) -> DecoderOutput:
@@ -51,7 +49,6 @@ class DecoderBlock(nn.Module):
             self.input_norm(x),
             rotary_emb,
             attention_mask,
-            kv_cache,
             is_causal,
             cu_seqlens=cu_seqlens,
         )

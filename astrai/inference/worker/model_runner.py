@@ -38,6 +38,7 @@ from astrai.inference.worker.sampler import (
     sample,
 )
 from astrai.model.automodel import AutoModel
+from astrai.model.forward_context import use_forward_cache
 
 logger = logging.getLogger(__name__)
 
@@ -141,15 +142,15 @@ class GPUModelRunner:
     def warmup_decode(self, requests: List[ExecutionRequest]) -> None:
         """Warm or capture the graph for an already reserved decode batch."""
         kv = self._workspace.bind(self.pool, requests)
-        self._graph_ctx.forward(
-            self.model,
-            key=(len(requests),),
-            input_ids=self._workspace.fill_input_ids(
-                [r.input_token_id for r in requests]
-            ),
-            kv_cache=kv,
-            position_ids=kv.cache_seqlens,
-        )
+        with use_forward_cache(kv):
+            self._graph_ctx.forward(
+                self.model,
+                key=(len(requests),),
+                input_ids=self._workspace.fill_input_ids(
+                    [r.input_token_id for r in requests]
+                ),
+                position_ids=kv.cache_seqlens,
+            )
 
     def _pack_and_forward(
         self,
@@ -182,11 +183,11 @@ class GPUModelRunner:
             ]
         )
         timer = timed(timer_label, logger) if timer_label is not None else nullcontext()
-        with torch.inference_mode(), timer:
+        kv = self._workspace.bind(self.pool, requests)
+        with torch.inference_mode(), timer, use_forward_cache(kv):
             outputs = self.model(
                 input_ids,
                 position_ids=position_ids,
-                kv_cache=self._workspace.bind(self.pool, requests),
                 logits_positions=logits_positions,
             )
             return outputs["logits"]
@@ -413,19 +414,17 @@ class GPUModelRunner:
                     cap_state.advance(cached.last_tokens)
             self._decode_cache = DecodeSteadyState(task_sig, info, cap_state=cap_state)
 
-            with timer_ctx:
+            with timer_ctx, use_forward_cache(kv_cache):
                 if use_graph:
                     outputs = self._graph_ctx.forward(
                         self.model,
                         key=key,
                         input_ids=input_ids,
-                        kv_cache=kv_cache,
                         position_ids=kv_cache.cache_seqlens,
                     )
                 else:
                     outputs = self.model(
                         input_ids,
-                        kv_cache=kv_cache,
                         position_ids=kv_cache.cache_seqlens,
                     )
                 logits = outputs["logits"]

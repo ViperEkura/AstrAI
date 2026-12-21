@@ -9,11 +9,10 @@ from torch import Tensor
 from astrai.config.model_config import TransformerConfig
 from astrai.extension.attention import flash_mla_with_kvcache, mla_attention
 from astrai.extension.rotary import apply_rotary_emb
-from astrai.model.kv_cache import (
-    DecodeKVCache,
-    KVCache,
-    LatentLayerHandle,
-    PrefillKVCache,
+from astrai.model.forward_context import (
+    ForwardCacheView,
+    LatentHandle,
+    get_forward_cache,
 )
 from astrai.model.layers.attention.base import (
     AttnFactory,
@@ -277,7 +276,7 @@ class MLA(BaseAttention):
         x: Tensor,
         rotary_emb: Tensor,
         attn_mask: Optional[Tensor] = None,
-        kv_cache: Optional[KVCache] = None,
+        has_cache: bool = False,
         is_causal: bool = False,
         cu_seqlens: Optional[Tensor] = None,
     ) -> Tuple[Tensor, Tensor]:
@@ -292,12 +291,11 @@ class MLA(BaseAttention):
         if self.use_qk_norm:
             q, k = self.q_norm(q), self.k_norm(k)
 
-        if kv_cache is not None:
+        if has_cache:
             out = scaled_dot_product_attention(
                 q,
                 k,
                 v,
-                kv_cache=kv_cache,
                 layer_id=self.layer_id,
                 mask=attn_mask,
                 is_causal=is_causal,
@@ -320,7 +318,7 @@ class MLA(BaseAttention):
         self,
         x: Tensor,
         rotary_emb: Tensor,
-        kv_cache: PrefillKVCache,
+        kv_cache: ForwardCacheView,
         attn_mask: Optional[Tensor],
         is_causal: bool,
         cu_seqlens: Optional[Tensor],
@@ -411,7 +409,7 @@ class MLA(BaseAttention):
         self,
         x: Tensor,
         rotary_emb: Tensor,
-        kv_cache: DecodeKVCache,
+        kv_cache: ForwardCacheView,
         attn_mask: Optional[Tensor],
     ) -> Tensor:
         squeezed = x.ndim == 2
@@ -496,26 +494,25 @@ class MLA(BaseAttention):
         x: Tensor,
         rotary_emb: Tensor,
         attn_mask: Optional[Tensor] = None,
-        kv_cache: Optional[KVCache] = None,
         is_causal: bool = False,
         cu_seqlens: Optional[Tensor] = None,
     ) -> Tensor:
-        if isinstance(kv_cache, (PrefillKVCache, DecodeKVCache)) and isinstance(
-            kv_cache.layer(self.layer_id), LatentLayerHandle
+        kv_cache = get_forward_cache()
+        if isinstance(kv_cache, ForwardCacheView) and isinstance(
+            kv_cache.layer(self.layer_id), LatentHandle
         ):
-            if isinstance(kv_cache, DecodeKVCache):
+            if kv_cache.is_decode:
                 return self._forward_decode_cache(x, rotary_emb, kv_cache, attn_mask)
-            if isinstance(kv_cache, PrefillKVCache):
-                return self._forward_prefill_cache(
-                    x, rotary_emb, kv_cache, attn_mask, is_causal, cu_seqlens
-                )
+            return self._forward_prefill_cache(
+                x, rotary_emb, kv_cache, attn_mask, is_causal, cu_seqlens
+            )
         if kv_cache is not None and self.v_head_dim != self.head_dim:
             raise NotImplementedError(
-                "MLA paged latent cache requires LatentStorage on KVCache; "
+                "MLA paged latent cache requires LatentStorage on ForwardContext; "
                 "provide a LatentLayerHandle or call prefill()/decode_step()"
             )
         out, _ = self._materialize(
-            x, rotary_emb, attn_mask, kv_cache, is_causal, cu_seqlens
+            x, rotary_emb, attn_mask, kv_cache is not None, is_causal, cu_seqlens
         )
         return out
 

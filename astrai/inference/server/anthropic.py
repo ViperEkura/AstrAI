@@ -15,6 +15,7 @@ from astrai.inference.server.sse import (
     StopInfo,
     sse_event,
 )
+from astrai.inference.types import SamplingParams
 
 
 class AnthropicMessage(BaseModel):
@@ -87,7 +88,7 @@ def _stop_reason(stop: StopInfo, *, has_tool_calls: bool = False) -> str:
     return "max_tokens" if stop.finish_reason == "length" else "end_turn"
 
 
-class AnthropicResponseBuilder(ResponseBuilder):
+class AnthropicResponseBuilder(ResponseBuilder[MessagesRequest]):
     def __init__(
         self,
         *,
@@ -104,19 +105,25 @@ class AnthropicResponseBuilder(ResponseBuilder):
         self._open_block_kind: Optional[str] = None
         self._open_tool_index: Optional[int] = None
 
+    def build_sampling(self, request: MessagesRequest) -> SamplingParams:
+        return SamplingParams(
+            temperature=1.0 if request.temperature is None else request.temperature,
+            top_p=1.0 if request.top_p is None else request.top_p,
+            top_k=50 if request.top_k is None else request.top_k,
+        )
+
     def prepare(
-        self, request: BaseModel, engine: InferenceEngine
+        self, request: MessagesRequest, engine: InferenceEngine
     ) -> Tuple[str, GenContext, List[str]]:
         messages: List[Dict[str, str]] = []
-        system = getattr(request, "system", None)
-        if system:
-            messages.append({"role": "system", "content": system})
+        if request.system:
+            messages.append({"role": "system", "content": request.system})
         for m in request.messages:
             text = _extract_text(m.content)
             if text:
                 messages.append({"role": m.role, "content": text})
 
-        tools = _normalize_tools(getattr(request, "tools", None))
+        tools = _normalize_tools(request.tools)
         if tools:
             prompt = engine.tokenizer.apply_chat_template(
                 messages, tokenize=False, tools=tools
@@ -124,7 +131,7 @@ class AnthropicResponseBuilder(ResponseBuilder):
         else:
             prompt = engine.tokenizer.apply_chat_template(messages, tokenize=False)
 
-        tool_choice = getattr(request, "tool_choice", None)
+        tool_choice = request.tool_choice
         tool_disabled = (
             isinstance(tool_choice, dict) and tool_choice.get("type") == "none"
         )
@@ -145,7 +152,7 @@ class AnthropicResponseBuilder(ResponseBuilder):
             created=int(time.time()),
             model=request.model,
         )
-        stop_sequences = getattr(request, "stop_sequences", None) or []
+        stop_sequences = list(request.stop_sequences or [])
         return prompt, ctx, stop_sequences
 
     def _close_block(self, events: List[str]) -> None:

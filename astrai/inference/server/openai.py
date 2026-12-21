@@ -16,6 +16,7 @@ from astrai.inference.server.sse import (
     StopInfo,
     sse_event,
 )
+from astrai.inference.types import SamplingParams
 from astrai.tokenize.chat_template import ToolCallValidationError
 
 logger = logging.getLogger(__name__)
@@ -62,35 +63,7 @@ class ChatCompletionRequest(BaseModel):
     tool_choice: Optional[Union[str, Dict[str, Any]]] = "auto"
 
 
-_UNSUPPORTED_PARAMS = (
-    "n",
-    "presence_penalty",
-    "logit_bias",
-    "user",
-)
-
-
-def _resolve_tool_choice(
-    request: BaseModel,
-) -> Union[str, Dict[str, Any]]:
-    tc = getattr(request, "tool_choice", None)
-    if tc is None:
-        return "auto"
-    if isinstance(tc, (str, dict)):
-        return tc
-    return "auto"
-
-
-def _resolve_tools(request: BaseModel) -> Optional[List[Dict[str, Any]]]:
-    raw = getattr(request, "tools", None)
-    if not raw:
-        return None
-    if isinstance(raw, list):
-        return [t.model_dump() if hasattr(t, "model_dump") else t for t in raw]
-    return None
-
-
-class OpenAIResponseBuilder(ResponseBuilder):
+class OpenAIResponseBuilder(ResponseBuilder[ChatCompletionRequest]):
     def __init__(
         self,
         *,
@@ -107,11 +80,21 @@ class OpenAIResponseBuilder(ResponseBuilder):
             tool_call_parser=None,
         )
 
+    def build_sampling(self, request: ChatCompletionRequest) -> SamplingParams:
+        return SamplingParams(
+            temperature=1.0 if request.temperature is None else request.temperature,
+            top_p=1.0 if request.top_p is None else request.top_p,
+            top_k=50 if request.top_k is None else request.top_k,
+            frequency_penalty=(
+                0.0 if request.frequency_penalty is None else request.frequency_penalty
+            ),
+        )
+
     def prepare(
-        self, request: BaseModel, engine: InferenceEngine
+        self, request: ChatCompletionRequest, engine: InferenceEngine
     ) -> Tuple[str, GenContext, List[str]]:
         messages = [m.model_dump(exclude_none=True) for m in request.messages]
-        tools = _resolve_tools(request)
+        tools = [t.model_dump() for t in request.tools] if request.tools else None
         try:
             prompt = engine.tokenizer.apply_chat_template(
                 messages,
@@ -126,10 +109,12 @@ class OpenAIResponseBuilder(ResponseBuilder):
         self._model = request.model
         self._created = int(time.time())
 
-        for param in _UNSUPPORTED_PARAMS:
-            value = getattr(request, param, None)
-            fields = getattr(type(request), "model_fields", {})
-            default = fields[param].default if param in fields else None
+        for param, value, default in (
+            ("n", request.n, 1),
+            ("presence_penalty", request.presence_penalty, 0.0),
+            ("logit_bias", request.logit_bias, None),
+            ("user", request.user, None),
+        ):
             if value is not None and value != default:
                 logger.warning(
                     "ChatCompletionRequest param '%s'=%r is not supported"
@@ -138,7 +123,7 @@ class OpenAIResponseBuilder(ResponseBuilder):
                     value,
                 )
 
-        enable_tools = bool(tools) and _resolve_tool_choice(request) != "none"
+        enable_tools = bool(tools) and request.tool_choice != "none"
         self._parser = ParserManager.create_pipeline(
             engine.tokenizer,
             reasoning_parser=self._reasoning_parser,

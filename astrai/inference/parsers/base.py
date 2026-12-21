@@ -2,7 +2,18 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+    Type,
+    runtime_checkable,
+)
 
 
 @dataclass(frozen=True)
@@ -24,9 +35,16 @@ class ParsedDelta:
     tool_calls: Tuple[ToolCallDelta, ...] = ()
 
 
+@runtime_checkable
+class TokenIdLookup(Protocol):
+    """Minimal tokenizer capability required to map a single token to its ID."""
+
+    def token_to_id(self, token: str) -> Optional[int]: ...
+
+
 def resolve_token_id(tokenizer: Optional[Any], token: str) -> Optional[int]:
-    """Resolve a single token string to its integer ID via ``tokenizer.token_to_id``."""
-    if tokenizer is None or not token or not hasattr(tokenizer, "token_to_id"):
+    """Resolve a single token string to its integer ID via :class:`TokenIdLookup`."""
+    if not token or not isinstance(tokenizer, TokenIdLookup):
         return None
     tid = tokenizer.token_to_id(token)
     return tid if type(tid) is int else None

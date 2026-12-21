@@ -4,7 +4,14 @@ import pytest
 import torch
 
 from astrai.config import ModelConfig
-from astrai.inference.cache import BlockPool
+from astrai.inference.cache import (
+    BlockPool,
+    KVStorage,
+    PagedKVSpec,
+    RecurrentSpec,
+    RecurrentStateStorage,
+    cache_layout_from_config,
+)
 from astrai.inference.cache.workspace import InferenceWorkspace
 from astrai.inference.core.cache_manager import CacheManager
 from astrai.inference.core.loop import EngineLoop
@@ -12,13 +19,7 @@ from astrai.inference.core.request import Request
 from astrai.inference.engine.engine import InferenceEngine
 from astrai.inference.types import EngineConfig, RequestSpec, SamplingParams
 from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
-from astrai.model.kv_cache import (
-    KVStorage,
-    PagedKVSpec,
-    RecurrentSpec,
-    RecurrentStateStorage,
-    cache_layout_from_config,
-)
+from astrai.model.forward_context import use_forward_cache
 from tests.support.cache import assert_allocator_cache_consistent, make_pool_for_layout
 from tests.support.capabilities import skip_no_cuda
 
@@ -120,28 +121,27 @@ def test_stateful_chunked_prefill_and_decode_matches_dense_forward(cfg_fn):
         entries = [req_a.execution("prefill", 0, 4), req_b.execution("prefill", 0, 6)]
         packed_ids = torch.tensor(tokens_a[:4] + tokens_b, dtype=torch.long)
         packed_pos = torch.tensor(list(range(4)) + list(range(6)), dtype=torch.long)
-        logits_1 = model(
-            packed_ids, position_ids=packed_pos, kv_cache=ws.bind(pool, entries)
-        )["logits"]
+        with use_forward_cache(ws.bind(pool, entries)):
+            logits_1 = model(packed_ids, position_ids=packed_pos)["logits"]
         torch.testing.assert_close(logits_1[:4], ref_a[:4], rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(logits_1[4:], ref_b, rtol=1e-4, atol=1e-4)
 
         assert mgr.alloc([req_a], [7]) == [True]
         entries_2 = [req_a.execution("prefill", 4, 3)]
-        logits_2 = model(
-            torch.tensor(tokens_a[4:7], dtype=torch.long),
-            position_ids=torch.tensor([4, 5, 6], dtype=torch.long),
-            kv_cache=ws.bind(pool, entries_2),
-        )["logits"]
+        with use_forward_cache(ws.bind(pool, entries_2)):
+            logits_2 = model(
+                torch.tensor(tokens_a[4:7], dtype=torch.long),
+                position_ids=torch.tensor([4, 5, 6], dtype=torch.long),
+            )["logits"]
         torch.testing.assert_close(logits_2, ref_a[4:7], rtol=1e-4, atol=1e-4)
 
         assert mgr.alloc([req_a, req_b], [8, 7]) == [True, True]
         dec_entries = [req_a.execution("decode", 7, 1), req_b.execution("decode", 6, 1)]
-        dec_logits = model(
-            torch.tensor([tokens_a[7], 15], dtype=torch.long),
-            position_ids=torch.tensor([7, 6], dtype=torch.long),
-            kv_cache=ws.bind(pool, dec_entries),
-        )["logits"]
+        with use_forward_cache(ws.bind(pool, dec_entries)):
+            dec_logits = model(
+                torch.tensor([tokens_a[7], 15], dtype=torch.long),
+                position_ids=torch.tensor([7, 6], dtype=torch.long),
+            )["logits"]
         torch.testing.assert_close(dec_logits[0], ref_a[7], rtol=1e-4, atol=1e-4)
 
         # Free req_a and force exact slot reuse; verify zero state leakage.
@@ -150,11 +150,11 @@ def test_stateful_chunked_prefill_and_decode_matches_dense_forward(cfg_fn):
         req_c = Request("c", tokens_a[:5])
         assert mgr.alloc([req_c], [5]) == [True]
         assert req_c.cache_slot == freed_slot
-        logits_c = model(
-            torch.tensor(tokens_a[:5], dtype=torch.long),
-            position_ids=torch.arange(5, dtype=torch.long),
-            kv_cache=ws.bind(pool, [req_c.execution("prefill", 0, 5)]),
-        )["logits"]
+        with use_forward_cache(ws.bind(pool, [req_c.execution("prefill", 0, 5)])):
+            logits_c = model(
+                torch.tensor(tokens_a[:5], dtype=torch.long),
+                position_ids=torch.arange(5, dtype=torch.long),
+            )["logits"]
         torch.testing.assert_close(logits_c, ref_a[:5], rtol=1e-4, atol=1e-4)
         mgr.free([req_b, req_c])
 

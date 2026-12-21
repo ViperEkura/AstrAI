@@ -63,7 +63,10 @@ def test_gated_deltanet_rejects_cache_without_recurrent_storage():
     config = ModelConfig(**TINY_CONFIG, attn_type="gdn")
     model = AutoRegressiveLM(config)
     with pytest.raises(ValueError, match="recurrent state storage"):
-        model(torch.tensor([1, 2]), kv_cache=object())
+        from astrai.model.forward_context import use_forward_cache
+
+        with use_forward_cache(object()):
+            model(torch.tensor([1, 2]))
 
 
 def test_gated_deltanet_rejects_invalid_configuration():

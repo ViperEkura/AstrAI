@@ -16,6 +16,7 @@ from astrai.inference.engine.engine import InferenceEngine
 from astrai.inference.types import EngineConfig, SamplingParams
 from astrai.inference.worker.graph import CUDAGraphRunner
 from astrai.model import AutoModel, AutoRegressiveLM
+from astrai.model.forward_context import use_forward_cache
 from astrai.serialization import adapt_config
 from astrai.tokenize import AutoTokenizer
 
@@ -163,14 +164,14 @@ class GenerationBenchmark:
                         for r in requests
                     ],
                 )
-                self.model(
-                    token_ids[:, start_pos:end_pos].reshape(-1),
-                    kv_cache=kv_cache,
-                    position_ids=torch.arange(
-                        start_pos, end_pos, dtype=torch.long, device=self.device
-                    ).repeat(batch_size),
-                    skip_lm_head=skip_lm_head,
-                )
+                with use_forward_cache(kv_cache):
+                    self.model(
+                        token_ids[:, start_pos:end_pos].reshape(-1),
+                        position_ids=torch.arange(
+                            start_pos, end_pos, dtype=torch.long, device=self.device
+                        ).repeat(batch_size),
+                        skip_lm_head=skip_lm_head,
+                    )
         torch.cuda.synchronize()
         return requests
 
@@ -190,12 +191,12 @@ class GenerationBenchmark:
         kv_cache = workspace.bind(
             pool, [r.execution("decode", seq_len, 1) for r in requests]
         )
-        with torch.inference_mode(), op_backend(attention=self.backend):
-            self.model(
-                input_ids,
-                kv_cache=kv_cache,
-                position_ids=kv_cache.cache_seqlens,
-            )
+        with (
+            torch.inference_mode(),
+            op_backend(attention=self.backend),
+            use_forward_cache(kv_cache),
+        ):
+            self.model(input_ids, position_ids=kv_cache.cache_seqlens)
 
     def run_prefill_benchmark(
         self,
@@ -226,22 +227,22 @@ class GenerationBenchmark:
         )
 
         for _ in range(3):
-            with torch.inference_mode(), op_backend(attention=self.backend):
-                self.model(
-                    input_ids,
-                    kv_cache=kv_cache,
-                    position_ids=position_ids,
-                )
+            with (
+                torch.inference_mode(),
+                op_backend(attention=self.backend),
+                use_forward_cache(kv_cache),
+            ):
+                self.model(input_ids, position_ids=position_ids)
 
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         for _ in range(num_trials):
-            with torch.inference_mode(), op_backend(attention=self.backend):
-                self.model(
-                    input_ids,
-                    kv_cache=kv_cache,
-                    position_ids=position_ids,
-                )
+            with (
+                torch.inference_mode(),
+                op_backend(attention=self.backend),
+                use_forward_cache(kv_cache),
+            ):
+                self.model(input_ids, position_ids=position_ids)
         torch.cuda.synchronize()
         elapsed = time.perf_counter() - t0
         tokens = batch_size * prompt_length * num_trials
@@ -390,14 +391,17 @@ class GenerationBenchmark:
             kv_cache = workspace.bind(
                 pool, [r.execution("decode", seq_len, 1) for r in requests]
             )
-            with torch.inference_mode(), op_backend(attention=self.backend):
+            with (
+                torch.inference_mode(),
+                op_backend(attention=self.backend),
+                use_forward_cache(kv_cache),
+            ):
                 if start_event is not None:
                     start_event.record()
                 gctx.forward(
                     self.model,
                     key=graph_key,
                     input_ids=input_ids_buf,
-                    kv_cache=kv_cache,
                     position_ids=kv_cache.cache_seqlens,
                 )
                 if end_event is not None:
@@ -468,12 +472,15 @@ class GenerationBenchmark:
                 pool, [r.execution("decode", seq_len, 1) for r in requests]
             )
 
-            with torch.inference_mode(), op_backend(attention=self.backend):
+            with (
+                torch.inference_mode(),
+                op_backend(attention=self.backend),
+                use_forward_cache(kv_cache),
+            ):
                 return gctx.forward(
                     self.model,
                     key=graph_key,
                     input_ids=input_ids_buf,
-                    kv_cache=kv_cache,
                     position_ids=kv_cache.cache_seqlens,
                 )
 

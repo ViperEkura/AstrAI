@@ -1,3 +1,5 @@
+from astrai.model.forward_context import use_forward_cache
+
 """Dense/packed forward boundaries and MoE loss composition."""
 
 import pytest
@@ -57,20 +59,20 @@ def test_model_forward_contract_uses_dense_training_and_packed_inference():
     pool, cache, workspace = make_cache_and_workspace(config, max_batch_size=1)
     req_t = Request("t", [1, 2, 3])
     assert cache.alloc([req_t])[0]
-    packed = model(
-        torch.tensor([1, 2, 3]),
-        position_ids=torch.arange(3),
-        kv_cache=bind_cache(cache, workspace, [req_t], start_pos=0),
-    )
+    with use_forward_cache(bind_cache(cache, workspace, [req_t], start_pos=0)):
+        packed = model(
+            torch.tensor([1, 2, 3]),
+            position_ids=torch.arange(3),
+        )
     assert packed["logits"].shape == (3, config.backbone.vocab_size)
 
     with pytest.raises(ValueError, match="training input_ids"):
         model(torch.tensor([1, 2, 3]))
-    with pytest.raises(ValueError, match="inference input_ids"):
-        model(
-            torch.tensor([[1, 2, 3]]),
-            kv_cache=bind_cache(cache, workspace, [req_t], start_pos=0),
-        )
+    with (
+        use_forward_cache(bind_cache(cache, workspace, [req_t], start_pos=0)),
+        pytest.raises(ValueError, match="inference input_ids"),
+    ):
+        model(torch.tensor([[1, 2, 3]]))
 
 
 def test_cached_prefill_key_mask_matches_dense_attention():
@@ -86,18 +88,14 @@ def test_cached_prefill_key_mask_matches_dense_attention():
 
     with torch.inference_mode():
         dense = model(ids, input_mask=key_mask)["logits"][:, 2:]
-        model(
-            ids[0, :2],
-            input_mask=key_mask[:, :2],
-            position_ids=torch.arange(2),
-            kv_cache=bind_cache(cache, workspace, [req_t], start_pos=0, seq_ends=[2]),
-        )
-        chunk = model(
-            ids[0, 2:],
-            input_mask=key_mask,
-            position_ids=torch.arange(2, 4),
-            kv_cache=bind_cache(cache, workspace, [req_t], start_pos=2),
-        )["logits"]
+        with use_forward_cache(
+            bind_cache(cache, workspace, [req_t], start_pos=0, seq_ends=[2])
+        ):
+            model(ids[0, :2], input_mask=key_mask[:, :2], position_ids=torch.arange(2))
+        with use_forward_cache(bind_cache(cache, workspace, [req_t], start_pos=2)):
+            chunk = model(
+                ids[0, 2:], input_mask=key_mask, position_ids=torch.arange(2, 4)
+            )["logits"]
 
     torch.testing.assert_close(chunk, dense[0])
 
@@ -116,17 +114,17 @@ def test_forward_logits_positions_projects_only_requested_rows():
     input_ids = torch.tensor(sum(prompts, []), dtype=torch.long)
     position_ids = torch.cat([torch.arange(len(p)) for p in prompts])
     with torch.inference_mode():
-        kwargs = dict(
-            position_ids=position_ids,
-            kv_cache=bind_cache(
-                cache,
-                workspace,
-                [requests_by_id["t1"], requests_by_id["t2"]],
-                start_pos=0,
-            ),
+        kv = bind_cache(
+            cache,
+            workspace,
+            [requests_by_id["t1"], requests_by_id["t2"]],
+            start_pos=0,
         )
-        full = model(input_ids, **kwargs)
-        sliced = model(input_ids, logits_positions=last_rows, **kwargs)
+        with use_forward_cache(kv):
+            full = model(input_ids, position_ids=position_ids)
+            sliced = model(
+                input_ids, logits_positions=last_rows, position_ids=position_ids
+            )
 
     assert full["logits"].shape == (5, config.backbone.vocab_size)
     assert sliced["logits"].shape == (2, config.backbone.vocab_size)

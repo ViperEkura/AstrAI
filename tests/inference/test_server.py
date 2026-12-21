@@ -346,3 +346,145 @@ def test_anthropic_thinking_and_tool_use(mock_engine, stream):
         assert payload["content"][1]["text"] == "Checking."
         assert payload["content"][2]["name"] == "get_weather"
         assert payload["content"][2]["input"] == {"city": "BJ"}
+
+
+@pytest.mark.parametrize("protocol", ["openai", "anthropic"])
+@pytest.mark.parametrize(
+    "finish_reason,expected_status",
+    [("aborted", 500), ("rejected", 503)],
+)
+def test_http_non_stream_raises_5xx_on_engine_failure(
+    client, loaded_model, protocol, finish_reason, expected_status
+):
+    async def events():
+        chunk = StreamChunk("", [], False)
+        chunk.finish_reason = finish_reason
+        chunk.error_message = f"engine {finish_reason}"
+        yield chunk
+
+    loaded_model.stream.return_value = events()
+    endpoint = "/v1/chat/completions" if protocol == "openai" else "/v1/messages"
+    response = client.post(
+        endpoint,
+        json={"messages": [{"role": "user", "content": "Hi"}], "stream": False},
+    )
+    assert response.status_code == expected_status
+    assert f"engine {finish_reason}" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("protocol", ["openai", "anthropic"])
+@pytest.mark.parametrize("finish_reason", ["aborted", "rejected"])
+def test_http_stream_emits_error_event_on_engine_failure(
+    client, loaded_model, protocol, finish_reason
+):
+    async def events():
+        chunk = StreamChunk("", [], False)
+        chunk.finish_reason = finish_reason
+        chunk.error_message = "kv failure"
+        yield chunk
+
+    loaded_model.stream.return_value = events()
+    endpoint = "/v1/chat/completions" if protocol == "openai" else "/v1/messages"
+    response = client.post(
+        endpoint,
+        json={"messages": [{"role": "user", "content": "Hi"}], "stream": True},
+    )
+    assert response.status_code == 200
+    payloads = [
+        json.loads(line[6:])
+        for line in response.text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    assert any("error" in p for p in payloads)
+    assert not any(
+        p.get("choices", [{}])[0].get("finish_reason") == "stop" for p in payloads
+    )
+    assert not any(
+        p.get("delta", {}).get("stop_reason") == "end_turn" for p in payloads
+    )
+
+
+def test_openai_tool_stream_emits_single_role_and_real_created(mock_engine):
+    async def events():
+        yield StreamChunk(
+            '{"name": "get_weather", "arguments": {"city": "BJ"}}', [1, 2], False
+        )
+        final = StreamChunk("", [], False)
+        final.finish_reason = "stop"
+        final.prompt_tokens = 4
+        final.completion_tokens = 2
+        yield final
+
+    mock_engine.stream.return_value = events()
+    tool_client = TestClient(create_app(engine=mock_engine, tool_call_parser="json"))
+    response = tool_client.post(
+        "/v1/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "weather?"}],
+            "stream": True,
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "get_weather", "parameters": {}},
+                }
+            ],
+        },
+    )
+    assert response.status_code == 200
+    chunks = [
+        json.loads(line[6:])
+        for line in response.text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    choice_chunks = [c for c in chunks if "choices" in c]
+    role_chunks = [c for c in choice_chunks if "role" in c["choices"][0]["delta"]]
+    assert len(role_chunks) == 1
+    assert all(c["created"] > 0 for c in choice_chunks)
+
+
+def test_anthropic_extracts_all_text_blocks(client, loaded_model):
+    loaded_model.tokenizer = build_test_tokenizer(
+        chat_template="{% for m in messages %}{{ m.content }}{% endfor %}"
+    )
+
+    async def events():
+        final = StreamChunk("ok", [1], False)
+        final.finish_reason = "stop"
+        yield final
+
+    loaded_model.stream.return_value = events()
+    response = client.post(
+        "/v1/messages",
+        json={
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Hello "},
+                        {"type": "image", "source": {}},
+                        {"type": "text", "text": "world"},
+                    ],
+                }
+            ]
+        },
+    )
+    assert response.status_code == 200
+    args, _ = loaded_model.stream.call_args
+    assert args[0] == "Hello world"
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_server_rejects_zero_top_p_before_streaming(
+    client, loaded_model, endpoint, stream
+):
+    response = client.post(
+        endpoint,
+        json={
+            "messages": [{"role": "user", "content": "Hi"}],
+            "top_p": 0.0,
+            "stream": stream,
+        },
+    )
+    assert response.status_code == 422
+    loaded_model.stream.assert_not_called()

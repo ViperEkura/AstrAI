@@ -5,8 +5,8 @@ import pytest
 import torch
 
 from astrai.model import AutoRegressiveLM
-from astrai.model.components.linear import Linear
-from astrai.model.components.lora import LoRALinear, inject_lora
+from astrai.model.layers.linear import Linear
+from astrai.model.lora import LoRALinear, inject_lora
 from astrai.optimization.optimizer import (
     ManoAdamW,
     NAdamW,

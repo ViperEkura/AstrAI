@@ -21,8 +21,8 @@ from astrai.extension.attention.cuda import ROLLOUT_KV_SPLIT_SIZE
 from astrai.extension.cross_entropy import is_available as ce_available
 from astrai.extension.cross_entropy import linear_logprobs
 from astrai.extension.runtime import snapshot_op_selection
-from astrai.model.components.linear import consistent_linear
-from astrai.model.components.mlp import RouterStats
+from astrai.model.layers.ffn import RouterStats
+from astrai.model.layers.linear import consistent_linear
 
 
 class LossOutput(TypedDict):

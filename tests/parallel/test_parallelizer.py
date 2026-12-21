@@ -39,7 +39,7 @@ def test_ac_rejects_short_class_name():
 def test_ac_selective_uses_checkpoint_wrapper_and_isinstance():
     model = make_seeded_gqa_model(torch.device("cpu"))
     cfg = ActivationCheckpointingConfig(
-        mode="selective", targets=["astrai.model.components.mlp:MLP"]
+        mode="selective", targets=["astrai.model.layers.ffn:MLP"]
     )
     apply_activation_checkpointing(model, cfg)
     wrapped = [m for m in model.modules() if isinstance(m, CheckpointWrapper)]

@@ -3,24 +3,25 @@
 from typing import Optional, Tuple
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
+from astrai.config.model_config import TransformerConfig
 from astrai.extension.attention import flash_mla_with_kvcache, mla_attention
 from astrai.extension.rotary import apply_rotary_emb
-from astrai.model.components.attention.common import (
-    AttnFactory,
-    scaled_dot_product_attention,
-)
-from astrai.model.components.linear import Linear
-from astrai.model.components.norm import RMSNorm
 from astrai.model.kv_cache import (
     DecodeKVCache,
     KVCache,
     LatentLayerHandle,
     PrefillKVCache,
 )
+from astrai.model.layers.attention.base import (
+    AttnFactory,
+    BaseAttention,
+    scaled_dot_product_attention,
+)
+from astrai.model.layers.linear import Linear
+from astrai.model.layers.norm import RMSNorm
 
 
 def split_kv_b_projection(
@@ -67,7 +68,7 @@ def _slice_prefill_mask(
 
 
 @AttnFactory.register("mla")
-class MLA(nn.Module):
+class MLA(BaseAttention):
     """Multi-head Latent Attention with optional low-rank query compression.
 
     ``forward`` and ``prefill`` run the materialized multi-head form, while
@@ -143,6 +144,29 @@ class MLA(nn.Module):
             self.k_norm = RMSNorm(self.head_dim, norm_eps)
         if self.use_gated_attention:
             self.gate = Linear(dim, n_heads * self.v_head_dim)
+
+    @classmethod
+    def rotary_dim(cls, config: TransformerConfig) -> Optional[int]:
+        return config.attention.mla.qk_rope_head_dim
+
+    @classmethod
+    def from_config(cls, config: TransformerConfig, layer_id: int) -> "MLA":
+        attention = config.attention
+        mla = attention.mla
+        return cls(
+            dim=config.hidden_size,
+            n_heads=attention.num_heads,
+            kv_lora_rank=mla.kv_lora_rank,
+            qk_nope_head_dim=mla.qk_nope_head_dim,
+            qk_rope_head_dim=mla.qk_rope_head_dim,
+            norm_eps=config.rms_norm_eps,
+            use_qk_norm=attention.qk_norm,
+            use_gated_attention=attention.output_gate,
+            layer_id=layer_id,
+            n_layers=config.num_hidden_layers,
+            v_head_dim=mla.v_head_dim,
+            q_lora_rank=mla.q_lora_rank,
+        )
 
     def _query(self, x: Tensor) -> Tensor:
         proj = (

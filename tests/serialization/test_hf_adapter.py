@@ -17,9 +17,9 @@ from astrai.config import (
 )
 from astrai.config.model_config import ModelConfig
 from astrai.model import AutoModel, AutoRegressiveLM
-from astrai.model.components.attention import GQA
-from astrai.model.components.lora import LoRAConfig
-from astrai.model.components.rope import get_rotary_emb
+from astrai.model.layers.attention import GQA
+from astrai.model.layers.rope import get_rotary_emb
+from astrai.model.lora import LoRAConfig
 from astrai.serialization import (
     Checkpoint,
     adapt_config,
@@ -1103,8 +1103,8 @@ def test_model_validation_rejects_bad_keys_before_mutation():
 
 def test_auto_model_loads_native_embedding_and_value_models(tmp_path):
     from astrai.config import ModelConfig
-    from astrai.model.encoder import EmbeddingEncoder
-    from astrai.model.value import ValueModel
+    from astrai.model.architectures.embedding import EmbeddingEncoder
+    from astrai.model.architectures.value import ValueModel
     from tests.support.models import make_tiny_config
 
     enc_cfg = ModelConfig(

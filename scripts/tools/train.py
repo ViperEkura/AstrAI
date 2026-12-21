@@ -1022,7 +1022,7 @@ def build_train_config(
         scheduler_spec = ComponentSpec(type=schedule_type, params=schedule_params)
 
     grad_ckpt_targets = (
-        ["astrai.model.components.mlp:MLP"] if gradient_checkpointing else []
+        ["astrai.model.layers.ffn:MLP"] if gradient_checkpointing else []
     )
     compile_mode = kwargs.pop("compile_mode", None)
 

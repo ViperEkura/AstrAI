@@ -1,15 +1,15 @@
 """Value (critic) model for actor-critic RL training."""
 
-from typing import Any, Dict, Mapping, Optional
+from typing import Dict, Optional, Tuple
 
 import torch.nn as nn
 from torch import Tensor
 
 from astrai.config.model_config import ModelConfig
+from astrai.model.architectures.transformer import TransformerModel, init_module_weights
 from astrai.model.automodel import AutoModel, ModelFactory
-from astrai.model.components.initialization import should_initialize
-from astrai.model.components.linear import Linear
-from astrai.model.transformer import TransformerModel, init_module_weights
+from astrai.model.layers.initialization import should_initialize
+from astrai.model.layers.linear import Linear
 
 
 @ModelFactory.register("value_model")
@@ -27,6 +27,8 @@ class ValueModel(AutoModel):
     (``tests/trainer/test_ppo_strategy.py`` pins them).
     """
 
+    ignored_checkpoint_prefixes: Tuple[str, ...] = ("lm_head.",)
+
     def __init__(self, config: ModelConfig):
         super().__init__(config)
         self.model = TransformerModel(config)
@@ -37,14 +39,6 @@ class ValueModel(AutoModel):
         if should_initialize():
             nn.init.zeros_(self.value_head.weight)
             nn.init.zeros_(self.value_head.bias)
-
-    def load_state_dict(self, state_dict: Mapping[str, Any], strict=True, assign=False):
-        state_dict = {
-            key: value
-            for key, value in state_dict.items()
-            if not key.startswith("lm_head.")
-        }
-        return super().load_state_dict(state_dict, strict, assign)
 
     def forward(
         self,

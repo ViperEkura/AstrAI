@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from astrai.model.value import ValueModel
+from astrai.model.architectures.value import ValueModel
 from astrai.trainer.strategy import PPOStrategy, compute_gae, rollout_token_logprobs
 from astrai.trainer.strategy import ppo as strategy_module
 from tests.support.models import make_frozen, make_model, make_rollout_config

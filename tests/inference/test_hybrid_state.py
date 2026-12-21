@@ -11,7 +11,7 @@ from astrai.inference.core.loop import EngineLoop
 from astrai.inference.core.request import Request
 from astrai.inference.engine.engine import InferenceEngine
 from astrai.inference.types import EngineConfig, RequestSpec, SamplingParams
-from astrai.model.autoregressive_lm import AutoRegressiveLM
+from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
 from astrai.model.kv_cache import (
     KVStorage,
     PagedKVSpec,

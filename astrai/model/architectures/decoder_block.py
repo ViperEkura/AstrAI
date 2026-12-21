@@ -1,14 +1,13 @@
-from dataclasses import asdict
 from typing import Optional, TypedDict
 
 import torch.nn as nn
 from torch import Tensor
 
 from astrai.config.model_config import TransformerConfig
-from astrai.model.components.attention import AttnFactory
-from astrai.model.components.mlp import FFNFactory, RouterStats
-from astrai.model.components.norm import RMSNorm
 from astrai.model.kv_cache import KVCache
+from astrai.model.layers.attention import AttnFactory
+from astrai.model.layers.ffn import FFNFactory, RouterStats
+from astrai.model.layers.norm import RMSNorm
 
 
 class DecoderOutput(TypedDict):
@@ -29,37 +28,15 @@ class DecoderBlock(nn.Module):
             raise TypeError(
                 f"DecoderBlock requires TransformerConfig, got {type(config).__name__}"
             )
-        cfg = asdict(config)
-        attention_config = config.attention
-        cfg.update(attention_config.module_kwargs())
-        attn_type = attention_type or attention_config.type_for_layer(layer_id)
-        cfg.update(
-            dim=config.hidden_size,
-            dim_ffn=config.intermediate_size,
-            n_layers=config.num_hidden_layers,
-            norm_eps=config.rms_norm_eps,
-            down_init_std=0.02 / (2 * config.num_hidden_layers) ** 0.5,
-        )
+        attn_type = attention_type or config.attention.type_for_layer(layer_id)
         self.attention_type = attn_type
-        self.attention = AttnFactory.create_from_config(
-            attn_type, cfg, layer_id=layer_id
-        )
+        attn_cls = AttnFactory.get_component_class(attn_type)
+        self.attention = attn_cls.from_config(config, layer_id)
         self.input_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        ffn_type = self._resolve_ffn_type(config, layer_id)
-        self.mlp = FFNFactory.create_from_config(ffn_type, cfg)
-
-    @staticmethod
-    def _resolve_ffn_type(config, layer_id: int) -> str:
-        if config.ffn_type != "moe":
-            return config.ffn_type
-        mlp_only = config.mlp_only_layers or []
-        if layer_id in mlp_only:
-            return "mlp"
-        if config.decoder_sparse_step > 1:
-            if (layer_id + 1) % config.decoder_sparse_step != 0:
-                return "mlp"
-        return "moe"
+        ffn_type = config.ffn_type_for_layer(layer_id)
+        ffn_cls = FFNFactory.get_component_class(ffn_type)
+        self.mlp = ffn_cls.from_config(config, layer_id)
 
     def forward(
         self,

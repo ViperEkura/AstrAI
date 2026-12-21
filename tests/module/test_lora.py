@@ -2,8 +2,8 @@ import pytest
 import torch
 
 from astrai.model import AutoRegressiveLM
-from astrai.model.components.linear import Linear
-from astrai.model.components.lora import (
+from astrai.model.layers.linear import Linear
+from astrai.model.lora import (
     LoRALinear,
     _get_lora_count,
     inject_lora,

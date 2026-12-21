@@ -12,8 +12,8 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     checkpoint_wrapper,
 )
 
-from astrai.model.autoregressive_lm import AutoRegressiveLM
-from astrai.model.components.decoder_block import DecoderBlock
+from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
+from astrai.model.architectures.decoder_block import DecoderBlock
 from astrai.model.masking import (
     is_packed,
     make_cu_seqlens,
@@ -59,12 +59,12 @@ class DecoderStage(nn.Module):
         self.total_moe_layers = sum(
             1
             for layer_id in range(len(layers))
-            if DecoderBlock._resolve_ffn_type(lm.config.backbone, layer_id) == "moe"
+            if lm.config.backbone.ffn_type_for_layer(layer_id) == "moe"
         )
         self.local_moe_layers = sum(
             1
             for layer_id in range(begin, end)
-            if DecoderBlock._resolve_ffn_type(lm.config.backbone, layer_id) == "moe"
+            if lm.config.backbone.ffn_type_for_layer(layer_id) == "moe"
         )
         self.moe_aux_scale = (
             self.local_moe_layers / self.total_moe_layers

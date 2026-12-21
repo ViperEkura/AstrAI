@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from astrai.model.autoregressive_lm import AutoRegressiveLM
+from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
 from tests.support.models import TINY_CONFIG, make_tiny_config
 from tests.support.rollout import RandomTokenDataset
 from tests.support.tokenizers import build_test_tokenizer

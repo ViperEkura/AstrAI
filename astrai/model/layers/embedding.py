@@ -5,7 +5,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from astrai.model.components.initialization import should_initialize
+from astrai.model.layers.initialization import should_initialize
 
 
 class Embedding(nn.Module):

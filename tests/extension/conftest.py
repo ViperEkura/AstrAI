@@ -7,7 +7,7 @@ import astrai.extension.runtime as runtime
 from astrai.config.model_config import ModelConfig
 from astrai.extension.gemm import binding as gemm_binding
 from astrai.extension.runtime import is_available
-from astrai.model.autoregressive_lm import AutoRegressiveLM
+from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
 
 
 @pytest.fixture(autouse=True)

@@ -8,7 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from astrai.config.types import LoRAConfig
-from astrai.model.components.linear import Linear
+from astrai.model.layers.linear import Linear
 from astrai.serialization import (
     load_json,
     load_safetensors,

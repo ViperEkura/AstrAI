@@ -1,15 +1,26 @@
+from abc import ABC, abstractmethod
 from typing import Optional, Tuple, TypedDict
 
 import torch
 import torch.nn as nn
 from torch import Tensor
 
+from astrai.config.model_config import TransformerConfig
 from astrai.extension.swiglu import swiglu
 from astrai.factory import BaseFactory
-from astrai.model.components.linear import Linear
+from astrai.model.layers.linear import Linear
 
 
-class FFNFactory(BaseFactory[nn.Module]):
+class BaseFFN(nn.Module, ABC):
+    """Abstract contract for feed-forward layers registered in :class:`FFNFactory`."""
+
+    @classmethod
+    @abstractmethod
+    def from_config(cls, config: TransformerConfig, layer_id: int) -> "BaseFFN":
+        """Construct one layer directly from a typed :class:`TransformerConfig`."""
+
+
+class FFNFactory(BaseFactory[BaseFFN]):
     pass
 
 
@@ -30,12 +41,20 @@ class FFNOutput(TypedDict):
 
 
 @FFNFactory.register("mlp")
-class MLP(nn.Module):
+class MLP(BaseFFN):
     def __init__(self, dim: int, dim_ffn: int, down_init_std: float = 0.02):
         super().__init__()
         self.up = Linear(dim, dim_ffn)
         self.gate = Linear(dim, dim_ffn)
         self.down = Linear(dim_ffn, dim, init_std=down_init_std)
+
+    @classmethod
+    def from_config(cls, config: TransformerConfig, layer_id: int) -> "MLP":
+        return cls(
+            dim=config.hidden_size,
+            dim_ffn=config.intermediate_size,
+            down_init_std=0.02 / (2 * config.num_hidden_layers) ** 0.5,
+        )
 
     def forward(self, x: Tensor) -> FFNOutput:
         gated = swiglu(self.up(x), self.gate(x))
@@ -44,7 +63,7 @@ class MLP(nn.Module):
 
 
 @FFNFactory.register("moe")
-class DeepSeekMoE(nn.Module):
+class DeepSeekMoE(BaseFFN):
     def __init__(
         self,
         dim: int,
@@ -100,6 +119,21 @@ class DeepSeekMoE(nn.Module):
                 MLP(dim, expert_dim_ffn, down_init_std=down_init_std)
                 for _ in range(n_routed_experts)
             ]
+        )
+
+    @classmethod
+    def from_config(cls, config: TransformerConfig, layer_id: int) -> "DeepSeekMoE":
+        return cls(
+            dim=config.hidden_size,
+            dim_ffn=config.intermediate_size,
+            n_routed_experts=config.n_routed_experts,
+            n_shared_experts=config.n_shared_experts,
+            n_activated_experts=config.n_activated_experts,
+            topk_method=config.topk_method,
+            n_layers=config.num_hidden_layers,
+            moe_intermediate_size=config.moe_intermediate_size,
+            shared_expert_intermediate_size=config.shared_expert_intermediate_size,
+            norm_topk_prob=config.norm_topk_prob,
         )
 
     def forward(self, x: Tensor) -> FFNOutput:

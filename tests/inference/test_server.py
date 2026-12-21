@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from astrai.inference import EngineConfig, create_app
 from astrai.inference.engine.tracker import StreamChunk
-from astrai.model.autoregressive_lm import AutoRegressiveLM
+from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
 from astrai.serialization import save_model
 from tests.support.models import make_tiny_config
 from tests.support.tokenizers import CHAT_TEMPLATE, build_test_tokenizer

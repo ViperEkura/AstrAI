@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from astrai.model.components.mlp import RouterStats
+from astrai.model.layers.ffn import RouterStats
 from astrai.parallel.runtime.gradients import parameter_gradient
 
 

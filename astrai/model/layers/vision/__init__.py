@@ -1,18 +1,18 @@
 """Vision-tower components for multimodal decoders."""
 
-from astrai.model.components.vision.connector import (
+from astrai.model.layers.vision.connector import (
     DeepStack,
     Projector,
     mrope_positions,
     scatter_visual_embeddings,
 )
-from astrai.model.components.vision.encoder import (
-    MLP,
+from astrai.model.layers.vision.encoder import (
     VisionAttention,
     VisionBlock,
+    VisionMLP,
     VisionTower,
 )
-from astrai.model.components.vision.patch import (
+from astrai.model.layers.vision.patch import (
     VISION_ACTIVATIONS,
     PatchEmbed,
     SpatialMerge,
@@ -23,8 +23,8 @@ from astrai.model.components.vision.patch import (
 __all__ = [
     "VISION_ACTIVATIONS",
     "DeepStack",
-    "MLP",
     "PatchEmbed",
+    "VisionMLP",
     "Projector",
     "SpatialMerge",
     "VisionAttention",

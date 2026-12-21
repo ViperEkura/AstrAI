@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 
 from astrai.config.model_config import ModelConfig
-from astrai.model.autoregressive_lm import AutoRegressiveLM
+from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
 
 TINY_CONFIG = dict(
     vocab_size=1000,

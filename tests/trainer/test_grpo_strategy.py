@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from astrai.model.autoregressive_lm import AutoRegressiveLM
+from astrai.model.architectures.autoregressive_lm import AutoRegressiveLM
 from astrai.trainer.strategy import GRPOStrategy
 from tests.support.models import make_frozen, make_model
 from tests.support.rollout import (

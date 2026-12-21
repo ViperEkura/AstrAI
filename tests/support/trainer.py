@@ -10,7 +10,7 @@ from astrai.config import (
     ParallelConfig,
     TrainConfig,
 )
-from astrai.model.value import ValueModel
+from astrai.model.architectures.value import ValueModel
 from astrai.trainer.callbacks import CheckpointCallback
 from astrai.trainer.context import TrainContext
 from tests.support.models import TINY_CONFIG

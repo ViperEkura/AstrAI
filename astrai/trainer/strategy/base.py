@@ -15,7 +15,7 @@ from typing import (
 import torch.nn as nn
 from torch import Tensor
 
-from astrai.model.components.mlp import RouterStats
+from astrai.model.layers.ffn import RouterStats
 from astrai.parallel import LossReduction
 from astrai.trainer.callbacks.metric_util import collect_moe_diagnostics
 from astrai.trainer.rollout import RolloutResult

@@ -9,6 +9,7 @@ import pydantic_core
 
 from astrai.inference.parsers.base import (
     ParsedDelta,
+    ParserManager,
     StreamParser,
     ToolCallDelta,
     resolve_token_id,
@@ -212,6 +213,7 @@ def _extract_call_fields(
     return name, "", True
 
 
+@ParserManager.register_tool("json")
 class JsonToolParser(StreamParser):
     """O(1)-buffered JSON tool-call parser supporting tagged and bare JSON calls.
 
@@ -614,6 +616,7 @@ class JsonToolParser(StreamParser):
         )
 
 
+@ParserManager.register_tool("hermes")
 class HermesToolParser(JsonToolParser):
     """Strict ``<tool_call>...</tool_call>`` parser (ignores bare prose JSON)."""
 

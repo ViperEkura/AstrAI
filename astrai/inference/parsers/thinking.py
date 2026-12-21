@@ -5,6 +5,7 @@ from typing import Any, List, Optional, Sequence, Tuple
 
 from astrai.inference.parsers.base import (
     ParsedDelta,
+    ParserManager,
     StreamParser,
     resolve_token_id,
     trailing_prefix_len,
@@ -88,6 +89,12 @@ class BaseThinkingParser(StreamParser):
     def prompt_starts_in_thinking(self, prompt: str) -> bool:
         """Return True if *prompt* ends with a prefilled :attr:`start_token`."""
         return prompt_starts_in_thinking(prompt, start_token=self.start_token)
+
+    def prepare_from_prompt(self, prompt: str) -> None:
+        if not self.starts_in_thinking and self.prompt_starts_in_thinking(prompt):
+            self.starts_in_thinking = True
+            self._state = "think"
+            self._trim_think_lead = True
 
     @property
     def in_reasoning(self) -> bool:
@@ -224,6 +231,7 @@ class BaseThinkingParser(StreamParser):
         return ParsedDelta(reasoning=rc, content=body)
 
 
+@ParserManager.register_reasoning("think")
 class ThinkTagParser(BaseThinkingParser):
     """Reasoning parser for standard ``<think>...</think>`` tags."""
 

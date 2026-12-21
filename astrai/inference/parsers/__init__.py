@@ -1,12 +1,13 @@
 """Model output parsers for reasoning blocks and structured tool calls."""
 
 from astrai.inference.parsers.base import (
+    OutputParser,
     ParsedDelta,
+    ParserManager,
     StreamParser,
     ToolCallDelta,
     resolve_token_id,
 )
-from astrai.inference.parsers.pipeline import OutputParser, ParserManager
 from astrai.inference.parsers.thinking import (
     BaseThinkingParser,
     ThinkTagParser,

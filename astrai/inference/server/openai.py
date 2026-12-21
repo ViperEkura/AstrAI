@@ -9,18 +9,14 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, StrictBool
 
 from astrai.inference.engine.engine import InferenceEngine
+from astrai.inference.parsers import ParsedDelta, ParserManager
 from astrai.inference.server.sse import (
     GenContext,
     ResponseBuilder,
     StopInfo,
     sse_event,
 )
-from astrai.inference.server.thinking_parser import (
-    ThinkingStreamParser,
-    prompt_starts_in_thinking,
-    split_thinking,
-)
-from astrai.inference.server.tool_parser import BaseToolParser, SimpleJsonToolParser
+from astrai.inference.types import SamplingParams
 from astrai.tokenize.chat_template import ToolCallValidationError
 
 logger = logging.getLogger(__name__)
@@ -67,42 +63,38 @@ class ChatCompletionRequest(BaseModel):
     tool_choice: Optional[Union[str, Dict[str, Any]]] = "auto"
 
 
-_UNSUPPORTED_PARAMS = (
-    "n",
-    "presence_penalty",
-    "logit_bias",
-    "user",
-)
+class OpenAIResponseBuilder(ResponseBuilder[ChatCompletionRequest]):
+    def __init__(
+        self,
+        *,
+        reasoning_parser: Optional[str] = None,
+        tool_call_parser: Optional[str] = None,
+    ) -> None:
+        self._reasoning_parser = reasoning_parser
+        self._tool_call_parser = tool_call_parser
+        self._resp_id = ""
+        self._model = ""
+        self._created = 0
+        self._parser = ParserManager.create_pipeline(
+            reasoning_parser=reasoning_parser,
+            tool_call_parser=None,
+        )
 
+    def build_sampling(self, request: ChatCompletionRequest) -> SamplingParams:
+        return SamplingParams(
+            temperature=1.0 if request.temperature is None else request.temperature,
+            top_p=1.0 if request.top_p is None else request.top_p,
+            top_k=50 if request.top_k is None else request.top_k,
+            frequency_penalty=(
+                0.0 if request.frequency_penalty is None else request.frequency_penalty
+            ),
+        )
 
-def _resolve_tool_choice(
-    request: BaseModel,
-) -> Union[str, Dict[str, Any]]:
-    tc = getattr(request, "tool_choice", None)
-    if tc is None:
-        return "auto"
-    if isinstance(tc, str):
-        return tc
-    if isinstance(tc, dict):
-        return tc
-    return "auto"
-
-
-def _resolve_tools(request: BaseModel) -> Optional[List[Dict[str, Any]]]:
-    raw = getattr(request, "tools", None)
-    if not raw:
-        return None
-    if isinstance(raw, list):
-        return [t.model_dump() if hasattr(t, "model_dump") else t for t in raw]
-    return None
-
-
-class OpenAIResponseBuilder(ResponseBuilder):
     def prepare(
-        self, request: BaseModel, engine: InferenceEngine
+        self, request: ChatCompletionRequest, engine: InferenceEngine
     ) -> Tuple[str, GenContext, List[str]]:
         messages = [m.model_dump(exclude_none=True) for m in request.messages]
-        tools = _resolve_tools(request)
+        tools = [t.model_dump() for t in request.tools] if request.tools else None
         try:
             prompt = engine.tokenizer.apply_chat_template(
                 messages,
@@ -115,11 +107,14 @@ class OpenAIResponseBuilder(ResponseBuilder):
 
         self._resp_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         self._model = request.model
+        self._created = int(time.time())
 
-        for param in _UNSUPPORTED_PARAMS:
-            value = getattr(request, param, None)
-            fields = getattr(type(request), "model_fields", {})
-            default = fields[param].default if param in fields else None
+        for param, value, default in (
+            ("n", request.n, 1),
+            ("presence_penalty", request.presence_penalty, 0.0),
+            ("logit_bias", request.logit_bias, None),
+            ("user", request.user, None),
+        ):
             if value is not None and value != default:
                 logger.warning(
                     "ChatCompletionRequest param '%s'=%r is not supported"
@@ -128,20 +123,17 @@ class OpenAIResponseBuilder(ResponseBuilder):
                     value,
                 )
 
-        self._parser: Optional[BaseToolParser] = None
-        if tools:
-            tool_choice = _resolve_tool_choice(request)
-            self._parser = SimpleJsonToolParser(tools=tools, tool_choice=tool_choice)
-        self._starts_in_thinking = prompt_starts_in_thinking(prompt)
-        self._thinking_parser = ThinkingStreamParser(
-            starts_in_thinking=self._starts_in_thinking
+        enable_tools = bool(tools) and request.tool_choice != "none"
+        self._parser = ParserManager.create_pipeline(
+            engine.tokenizer,
+            reasoning_parser=self._reasoning_parser,
+            tool_call_parser=self._tool_call_parser if enable_tools else None,
+            prompt=prompt,
         )
-        self._content_started = False
-        self._body = ""
 
         ctx = GenContext(
             resp_id=self._resp_id,
-            created=int(time.time()),
+            created=self._created,
             model=self._model,
         )
         stop = request.stop
@@ -154,14 +146,15 @@ class OpenAIResponseBuilder(ResponseBuilder):
         self,
         delta: Dict[str, Any],
         *,
-        created: int = 0,
+        created: Optional[int] = None,
         finish_reason: Optional[str] = None,
     ) -> str:
+        ts = self._created if created is None else created
         return sse_event(
             {
                 "id": self._resp_id,
                 "object": "chat.completion.chunk",
-                "created": created,
+                "created": ts,
                 "model": self._model,
                 "choices": [
                     {"index": 0, "delta": delta, "finish_reason": finish_reason}
@@ -180,58 +173,61 @@ class OpenAIResponseBuilder(ResponseBuilder):
     def format_stream_start(self, ctx: GenContext) -> List[str]:
         return [self._chunk({"role": "assistant"}, created=ctx.created)]
 
-    def _emit_parsed_events(
+    def _format_deltas(
         self,
-        parsed_events: List[Tuple[str, str]],
+        deltas: List[ParsedDelta],
         *,
-        created: int = 0,
-        **kwargs,
+        created: Optional[int] = None,
     ) -> List[str]:
-        events: List[str] = []
-        for kind, text in parsed_events:
-            if not text:
-                continue
-            if kind == "reasoning_content":
-                events.append(self._chunk({"reasoning_content": text}, created=created))
-            elif self._parser is not None:
-                self._body += text
-                events.extend(self._format_tool_chunk(**kwargs))
-            else:
-                events.append(self._chunk({"content": text}, created=created))
-        return events
+        chunks: List[str] = []
+        for delta in deltas:
+            if delta.reasoning:
+                chunks.append(
+                    self._chunk({"reasoning_content": delta.reasoning}, created=created)
+                )
+            if delta.content:
+                chunks.append(self._chunk({"content": delta.content}, created=created))
+            for tc in delta.tool_calls:
+                if tc.name is not None:
+                    chunks.append(
+                        self._chunk(
+                            {
+                                "tool_calls": [
+                                    {
+                                        "index": tc.index,
+                                        "id": tc.id,
+                                        "type": "function",
+                                        "function": {"name": tc.name, "arguments": ""},
+                                    }
+                                ]
+                            },
+                            created=created,
+                        )
+                    )
+                if tc.arguments:
+                    chunks.append(
+                        self._chunk(
+                            {
+                                "tool_calls": [
+                                    {
+                                        "index": tc.index,
+                                        "function": {"arguments": tc.arguments},
+                                    }
+                                ]
+                            },
+                            created=created,
+                        )
+                    )
+        return chunks
 
     def format_chunk(self, token: str, **kwargs) -> List[str]:
-        parsed = self._thinking_parser.feed(token)
-        return self._emit_parsed_events(parsed, **kwargs)
-
-    def _format_tool_chunk(self, **kwargs) -> List[str]:
-        deltas = self._parser.feed(
-            self._body,
-            delta_token_ids=kwargs.get("delta_token_ids"),
-        )
-        events: List[str] = []
-        for d in deltas:
-            for key in ("content", "tool_calls"):
-                if key in d:
-                    if not self._content_started:
-                        events.append(self._chunk({"role": "assistant"}))
-                        self._content_started = True
-                    events.append(self._chunk({key: d[key]}))
-                    break
-        return events
+        parsed = self._parser.feed(token, delta_token_ids=kwargs.get("delta_token_ids"))
+        return self._format_deltas(parsed)
 
     def format_stream_end(self, ctx: GenContext, stop: StopInfo) -> List[str]:
-        events: List[str] = self._emit_parsed_events(
-            self._thinking_parser.finalize(), created=ctx.created
-        )
-        if self._parser is not None:
-            for d in self._parser.finalize(self._body):
-                if "content" in d:
-                    events.append(
-                        self._chunk({"content": d["content"]}, created=ctx.created)
-                    )
+        events = self._format_deltas(self._parser.finalize(), created=ctx.created)
         finish_reason = "length" if stop.finish_reason == "length" else "stop"
-        if self._parser is not None and self._parser.has_tool_calls:
+        if self._parser.has_tool_calls:
             finish_reason = "tool_calls"
         return events + [
             self._chunk({}, created=ctx.created, finish_reason=finish_reason),
@@ -241,19 +237,26 @@ class OpenAIResponseBuilder(ResponseBuilder):
     def format_response(
         self, ctx: GenContext, content: str, stop: StopInfo
     ) -> Dict[str, Any]:
-        reasoning_content, final_content = split_thinking(
-            content, starts_in_thinking=self._starts_in_thinking
-        )
-        message: Dict[str, Any] = {"role": "assistant", "content": final_content}
-        if reasoning_content:
-            message["reasoning_content"] = reasoning_content
+        parsed = self._parser.parse_complete(content)
+        message: Dict[str, Any] = {
+            "role": "assistant",
+            "content": (parsed.content or None)
+            if parsed.tool_calls
+            else parsed.content,
+        }
+        if parsed.reasoning:
+            message["reasoning_content"] = parsed.reasoning
         finish_reason = "length" if stop.finish_reason == "length" else "stop"
-        if self._parser is not None:
-            parsed = self._parser.parse_complete(final_content)
-            if parsed and parsed.get("tool_calls"):
-                message["content"] = parsed.get("content")
-                message["tool_calls"] = parsed["tool_calls"]
-                finish_reason = "tool_calls"
+        if parsed.tool_calls:
+            message["tool_calls"] = [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.name, "arguments": tc.arguments},
+                }
+                for tc in parsed.tool_calls
+            ]
+            finish_reason = "tool_calls"
         return {
             "id": self._resp_id,
             "object": "chat.completion",

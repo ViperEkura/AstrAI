@@ -3,14 +3,13 @@
 import asyncio
 import json
 import logging
-import re
 import subprocess
 import time
 from argparse import ArgumentParser, BooleanOptionalAction
 from collections.abc import Callable
 from contextlib import aclosing
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, List, Tuple
 
 try:
     import readline  # noqa: F401
@@ -18,15 +17,10 @@ except ImportError:
     pass
 
 from astrai.inference import EngineConfig, InferenceEngine, SamplingParams
-from astrai.inference.server.thinking_parser import (
-    ThinkingStreamParser,
-    prompt_starts_in_thinking,
-    split_thinking,
-)
+from astrai.inference.parsers import ParsedDelta, ParserManager
 from astrai.tokenize.tokenizer import StreamDecoder
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-TOOL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 DIM, RESET = "\033[90m", "\033[0m"
 ApproveFn = Callable[[str, dict[str, Any]], bool]
 
@@ -110,24 +104,45 @@ def execute_tool(name: str, a: dict[str, Any], *, approve: ApproveFn | None = No
 
 
 def split_output(
-    raw: str, think_on: bool, *, starts_in_thinking: bool = False
-) -> tuple[str, str, list[dict[str, Any]]]:
-    rc, rest = split_thinking(raw, starts_in_thinking=starts_in_thinking)
+    raw: str,
+    think_on: bool,
+    *,
+    starts_in_thinking: bool = False,
+    tools_on: bool = True,
+    tokenizer: Any = None,
+) -> Tuple[str, str, List[Dict[str, Any]]]:
+    tool_parser_name = "json" if tools_on else None
+    parser = ParserManager.create_pipeline(
+        tokenizer,
+        reasoning_parser="think",
+        tool_call_parser=tool_parser_name,
+        starts_in_thinking=starts_in_thinking,
+    )
+    parsed = parser.parse_complete(raw)
+    rc, content = parsed.reasoning, parsed.content
     if not rc and think_on and "</think>" in raw:
-        rc, rest = raw.split("</think>", 1)
-        rc, rest = rc.strip(), rest.lstrip("\n")
-    calls = []
-    for i, m in enumerate(TOOL_RE.finditer(rest), 1):
+        parser_prefilled = ParserManager.create_pipeline(
+            tokenizer,
+            reasoning_parser="think",
+            tool_call_parser=tool_parser_name,
+            starts_in_thinking=True,
+        )
+        parsed = parser_prefilled.parse_complete(raw)
+        rc, content = parsed.reasoning, parsed.content
+    calls: List[Dict[str, Any]] = []
+    for tc in parsed.tool_calls:
         try:
-            obj = json.loads(m.group(1))
-            a = obj.get("arguments", {})
-            a = json.loads(a) if isinstance(a, str) else a
-            if isinstance(obj, dict) and obj.get("name"):
-                fn = {"name": obj["name"], "arguments": a}
-                calls.append({"id": f"call_{i}", "type": "function", "function": fn})
-        except (json.JSONDecodeError, TypeError, ValueError):
-            continue
-    return rc, TOOL_RE.sub("", rest).strip(), calls
+            parsed_args = json.loads(tc.arguments) if tc.arguments else {}
+        except ValueError:
+            parsed_args = {}
+        calls.append(
+            {
+                "id": tc.id,
+                "type": "function",
+                "function": {"name": tc.name, "arguments": parsed_args},
+            }
+        )
+    return rc, content.strip(), calls
 
 
 class TerminalUI:
@@ -248,38 +263,36 @@ def run_turn(
         if rem <= 16:
             on_event("full", ptoks, args.max_seq_len)
             break
-        starts_think = prompt_starts_in_thinking(prompt)
         dec, pieces = StreamDecoder(tok), []
-        think_parser = ThinkingStreamParser(starts_in_thinking=starts_think)
+        output_parser = ParserManager.create_pipeline(
+            tok,
+            reasoning_parser="think",
+            tool_call_parser="json" if st["tools_on"] else None,
+            prompt=prompt,
+        )
+        starts_think = output_parser.in_reasoning
         in_think_ui = starts_think
-        in_tool = False
         on_event("step", starts_think)
 
-        def _dispatch(ev_kind: str, text: str) -> None:
-            nonlocal in_think_ui, in_tool
-            if not text:
-                return
-            if ev_kind == "reasoning_content":
+        def _dispatch(delta: ParsedDelta) -> None:
+            nonlocal in_think_ui
+            if delta.reasoning:
                 if not in_think_ui:
                     on_event("step", True)
                     in_think_ui = True
-                on_event("think", text)
-                return
-            if in_think_ui:
-                on_event("think_end")
-                in_think_ui = False
-            if text == "<tool_call>":
-                in_tool = True
-            elif text == "</tool_call>":
-                in_tool = False
-            elif not in_tool:
-                on_event("text", text)
+                on_event("think", delta.reasoning)
+            if delta.content or delta.tool_calls:
+                if in_think_ui:
+                    on_event("think_end")
+                    in_think_ui = False
+                if delta.content:
+                    on_event("text", delta.content)
 
         def on_token(tid: int, _d=dec, _p=pieces) -> None:
             piece = smap[tid] if tid in smap else _d.push(tid)
             _p.append(piece)
-            for ev_kind, text in think_parser.feed(piece):
-                _dispatch(ev_kind, text)
+            for ev in output_parser.feed(piece, delta_token_ids=[tid]):
+                _dispatch(ev)
 
         n_gen, ttft_ms, tps = stream_tokens(
             engine,
@@ -290,11 +303,15 @@ def run_turn(
             ensure_token_closure=True,
             thinking_budget=st["budget"] if st["think_on"] else None,
         )
-        for ev_kind, text in think_parser.finalize():
-            _dispatch(ev_kind, text)
+        for ev in output_parser.finalize():
+            _dispatch(ev)
         on_event("step_end", in_think_ui)
         rc, content, calls = split_output(
-            "".join(pieces), st["think_on"], starts_in_thinking=starts_think
+            "".join(pieces),
+            st["think_on"],
+            starts_in_thinking=starts_think,
+            tools_on=st["tools_on"],
+            tokenizer=tok,
         )
         msg: dict[str, Any] = {"role": "assistant", "content": content}
         if rc:

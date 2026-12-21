@@ -7,7 +7,17 @@ protocol-specific formatting to a ResponseBuilder.
 import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
+from typing import (
+    Any,
+    AsyncGenerator,
+    Dict,
+    Generic,
+    List,
+    Optional,
+    Tuple,
+    TypeVar,
+    Union,
+)
 
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -46,7 +56,10 @@ class StopInfo:
     finish_reason: Optional[str] = None
 
 
-class ResponseBuilder(ABC):
+ReqT = TypeVar("ReqT", bound=BaseModel)
+
+
+class ResponseBuilder(ABC, Generic[ReqT]):
     """Interface for protocol-specific response formatting.
 
     A new protocol requires one concrete builder implementing 5 methods.
@@ -54,9 +67,13 @@ class ResponseBuilder(ABC):
 
     @abstractmethod
     def prepare(
-        self, request: BaseModel, engine: InferenceEngine
+        self, request: ReqT, engine: InferenceEngine
     ) -> Tuple[str, GenContext, List[str]]:
         """Return (prompt, ctx, stop_sequences) for a generation request."""
+
+    @abstractmethod
+    def build_sampling(self, request: ReqT) -> SamplingParams:
+        """Extract typed :class:`SamplingParams` from the protocol request."""
 
     @abstractmethod
     def format_stream_start(self, ctx: GenContext) -> List[str]:
@@ -82,7 +99,7 @@ class ResponseBuilder(ABC):
         """JSON response body for non-streaming mode."""
 
 
-class ProtocolHandler:
+class ProtocolHandler(Generic[ReqT]):
     """Orchestrates the generation loop, delegates formatting to a builder.
 
     Usage::
@@ -92,7 +109,7 @@ class ProtocolHandler:
     """
 
     def __init__(
-        self, request: BaseModel, engine: InferenceEngine, builder: ResponseBuilder
+        self, request: ReqT, engine: InferenceEngine, builder: ResponseBuilder[ReqT]
     ):
         self.request = request
         self.engine = engine
@@ -102,14 +119,7 @@ class ProtocolHandler:
         prompt, ctx, stop_sequences = self.builder.prepare(self.request, self.engine)
         ctx.prompt_tokens = len(self.engine.tokenizer.encode(prompt))
 
-        sampling = SamplingParams(
-            temperature=(
-                1.0 if self.request.temperature is None else self.request.temperature
-            ),
-            top_p=1.0 if self.request.top_p is None else self.request.top_p,
-            top_k=50 if self.request.top_k is None else self.request.top_k,
-            frequency_penalty=getattr(self.request, "frequency_penalty", 0.0),
-        )
+        sampling = self.builder.build_sampling(self.request)
         agen = self.engine.stream(
             prompt,
             sampling=sampling,

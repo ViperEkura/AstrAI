@@ -1,14 +1,10 @@
-"""Inference API: protocol handler, stop checker, tool parsers, and FastAPI server.
+"""Inference API: protocol handler, response builders, and FastAPI server factory."""
 
-``app`` is no longer a module-level global. Use :func:`get_app` to access the
-lazy singleton FastAPI instance.
-"""
-
-from astrai.inference.server.app import get_app, run_server
+from astrai.inference.server.app import create_app, run_server
 from astrai.inference.server.sse import ProtocolHandler
 
 __all__ = [
     "ProtocolHandler",
-    "get_app",
+    "create_app",
     "run_server",
 ]

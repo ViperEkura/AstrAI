@@ -5,8 +5,9 @@ from pathlib import Path
 
 import pytest
 import torch
+from fastapi.testclient import TestClient
 
-from astrai.inference import EngineConfig, InferenceEngine, get_app
+from astrai.inference import EngineConfig, create_app
 from astrai.inference.engine.tracker import StreamChunk
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.serialization import save_model
@@ -15,8 +16,8 @@ from tests.support.tokenizers import CHAT_TEMPLATE, build_test_tokenizer
 
 
 @pytest.mark.parametrize("loaded", [False, True])
-def test_health_reports_model_availability(client, mock_engine, loaded):
-    get_app().state.engine = mock_engine if loaded else None
+def test_health_reports_model_availability(app, client, mock_engine, loaded):
+    app.state.engine = mock_engine if loaded else None
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json() == {"status": "ok", "model_loaded": loaded}
@@ -154,8 +155,8 @@ def test_chat_does_not_relabel_internal_value_errors(client, loaded_model):
     loaded_model.stream.assert_not_called()
 
 
-def test_chat_completions_real_engine(tmp_path, client):
-    """POST /v1/chat/completions with a real tiny model and tokenizer."""
+def test_chat_completions_real_engine(tmp_path):
+    """POST /v1/chat/completions with a real tiny model loaded via app lifespan."""
     cfg = make_tiny_config(vocab_size=256)
     model = AutoRegressiveLM(cfg).eval()
     save_model(cfg.to_dict(), model.state_dict(), str(tmp_path))
@@ -163,18 +164,17 @@ def test_chat_completions_real_engine(tmp_path, client):
     tokenizer = build_test_tokenizer(vocab_size=256, chat_template=CHAT_TEMPLATE)
     tokenizer.save_pretrained(str(tmp_path))
 
-    engine = InferenceEngine.from_path(
-        Path(tmp_path),
-        config=EngineConfig(
+    app = create_app(
+        param_path=Path(tmp_path),
+        engine_config=EngineConfig(
             device="cpu",
             dtype=torch.float32,
             max_batch_size=1,
             max_seq_len=64,
         ),
     )
-    try:
-        get_app().state.engine = engine
-        response = client.post(
+    with TestClient(app) as real_client:
+        response = real_client.post(
             "/v1/chat/completions",
             json={
                 "messages": [{"role": "user", "content": "Hello"}],
@@ -188,9 +188,51 @@ def test_chat_completions_real_engine(tmp_path, client):
         content = data["choices"][0]["message"]["content"]
         assert isinstance(content, str)
         assert data["usage"]["completion_tokens"] > 0
-    finally:
-        engine.shutdown()
-        get_app().state.engine = None
+    assert app.state.engine is None
+
+
+def test_create_app_isolates_instances_and_external_engine_ownership(mock_engine):
+    app_a = create_app(
+        engine=mock_engine,
+        reasoning_parser="think",
+        tool_call_parser="hermes",
+    )
+    app_b = create_app()
+    assert app_a is not app_b
+    assert app_a.state.reasoning_parser == "think"
+    assert app_a.state.tool_call_parser == "hermes"
+    assert app_b.state.reasoning_parser is None
+    assert app_b.state.tool_call_parser is None
+
+    with TestClient(app_a) as client_a, TestClient(app_b) as client_b:
+        assert client_a.get("/health").json() == {"status": "ok", "model_loaded": True}
+        assert client_b.get("/health").json() == {"status": "ok", "model_loaded": False}
+
+    # Caller-injected engine must not be shut down by app lifespan.
+    mock_engine.shutdown.assert_not_called()
+
+    with pytest.raises(ValueError, match="not both"):
+        create_app(engine=mock_engine, param_path=Path("/tmp/model"))
+    with pytest.raises(ValueError, match="Unknown reasoning parser"):
+        create_app(reasoning_parser="missing")
+
+
+def test_default_server_app_passes_through_pretrained_text_without_parsing(mock_engine):
+    async def events():
+        final = StreamChunk("<think>literal</think> answer", [1, 2], False)
+        final.finish_reason = "stop"
+        yield final
+
+    mock_engine.stream.return_value = events()
+    pretrained_client = TestClient(create_app(engine=mock_engine))
+    response = pretrained_client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "Hi"}], "stream": False},
+    )
+    assert response.status_code == 200
+    msg = response.json()["choices"][0]["message"]
+    assert "reasoning_content" not in msg
+    assert msg["content"] == "<think>literal</think> answer"
 
 
 def test_chat_thinking_option_reaches_template(client, loaded_model):
@@ -213,3 +255,94 @@ def test_chat_thinking_option_reaches_template(client, loaded_model):
         assert response.status_code == 200
         args, kwargs = loaded_model.stream.call_args
         assert (args[0] if args else kwargs["prompt"]) == expected
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_anthropic_thinking_and_tool_use(mock_engine, stream):
+    client = TestClient(
+        create_app(
+            engine=mock_engine,
+            reasoning_parser="think",
+            tool_call_parser="json",
+        )
+    )
+    loaded_model = mock_engine
+
+    async def events():
+        yield StreamChunk("<think>\nplan", [1, 2], False)
+        yield StreamChunk("\n</think>\nChecking. ", [3, 4], False)
+        yield StreamChunk(
+            '<tool_call>{"name": "get_weather", "arguments": {"city": "BJ"}}</tool_call>',
+            [5, 6],
+            False,
+        )
+        final = StreamChunk("", [], False)
+        final.finish_reason = "stop"
+        final.prompt_tokens = 6
+        final.completion_tokens = 6
+        yield final
+
+    loaded_model.stream.return_value = events()
+    response = client.post(
+        "/v1/messages",
+        json={
+            "messages": [{"role": "user", "content": "Weather?"}],
+            "stream": stream,
+            "tools": [
+                {
+                    "name": "get_weather",
+                    "description": "Get city weather",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                }
+            ],
+        },
+    )
+    assert response.status_code == 200
+    if stream:
+        payloads = [
+            json.loads(line[6:])
+            for line in response.text.splitlines()
+            if line.startswith("data: ") and line != "data: [DONE]"
+        ]
+        starts = [
+            p["content_block"] for p in payloads if p["type"] == "content_block_start"
+        ]
+        assert [b["type"] for b in starts] == ["thinking", "text", "tool_use"]
+        assert starts[2]["name"] == "get_weather"
+        thinking = "".join(
+            p["delta"]["thinking"]
+            for p in payloads
+            if p["type"] == "content_block_delta"
+            and p["delta"]["type"] == "thinking_delta"
+        )
+        text = "".join(
+            p["delta"]["text"]
+            for p in payloads
+            if p["type"] == "content_block_delta" and p["delta"]["type"] == "text_delta"
+        )
+        raw_input = "".join(
+            p["delta"]["partial_json"]
+            for p in payloads
+            if p["type"] == "content_block_delta"
+            and p["delta"]["type"] == "input_json_delta"
+        )
+        assert thinking.strip() == "plan"
+        assert text == "Checking. "
+        assert json.loads(raw_input) == {"city": "BJ"}
+        msg_delta = [p for p in payloads if p["type"] == "message_delta"][-1]
+        assert msg_delta["delta"]["stop_reason"] == "tool_use"
+    else:
+        payload = response.json()
+        assert payload["stop_reason"] == "tool_use"
+        assert [b["type"] for b in payload["content"]] == [
+            "thinking",
+            "text",
+            "tool_use",
+        ]
+        assert payload["content"][0]["thinking"] == "plan"
+        assert payload["content"][1]["text"] == "Checking."
+        assert payload["content"][2]["name"] == "get_weather"
+        assert payload["content"][2]["input"] == {"city": "BJ"}

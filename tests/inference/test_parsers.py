@@ -1,25 +1,21 @@
-"""Tests for config-driven streaming and offline output parsers."""
+"""Tests for vLLM-style streaming and offline model output parsers."""
 
 import json
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 import pytest
 
 from astrai.inference.parsers import (
-    REASONING_PARSERS,
-    TOOL_PARSERS,
+    BaseThinkingParser,
+    HermesToolParser,
     JsonToolParser,
     OutputParser,
     ParsedDelta,
-    ParserConfig,
+    ParserManager,
     StreamParser,
     ThinkTagParser,
-    list_reasoning_parsers,
-    list_tool_parsers,
     prompt_starts_in_thinking,
-    register_reasoning_parser,
-    register_tool_parser,
     split_thinking,
 )
 from astrai.inference.server.openai import OpenAIResponseBuilder
@@ -31,13 +27,8 @@ def _collect_thinking(
     pieces: Sequence[str],
     *,
     starts_in_thinking: bool = False,
-    config: Optional[ParserConfig] = None,
 ) -> Tuple[str, str]:
-    parser = ThinkTagParser(
-        open_tag=config.think_start_token if config is not None else "<think>",
-        close_tag=config.think_end_token if config is not None else "</think>",
-        starts_in_thinking=starts_in_thinking,
-    )
+    parser = ThinkTagParser(starts_in_thinking=starts_in_thinking)
     rc: List[str] = []
     body: List[str] = []
     for piece in pieces:
@@ -110,16 +101,17 @@ def test_prefilled_prompt_starts_in_thinking():
     assert body == "Hello!"
 
 
+def test_prompt_starts_in_thinking_ignores_history_and_closed_blocks():
+    assert prompt_starts_in_thinking("user: explain <think>\nassistant:\n") is False
+    assert prompt_starts_in_thinking("assistant:\n<think>\n\n</think>\n") is False
+    assert prompt_starts_in_thinking("assistant:\n<think>\n") is True
+
+
 def test_plain_content_and_false_prefix():
     pieces = ["<", "div", ">hello</div>"]
     rc, body = _collect_thinking(pieces, starts_in_thinking=False)
     assert rc == ""
     assert body == "<div>hello</div>"
-
-
-def test_closed_empty_think_in_prompt():
-    prompt = "<|im_start|>assistant\n<think>\n\n</think>\n"
-    assert prompt_starts_in_thinking(prompt) is False
 
 
 def test_split_thinking_offline():
@@ -133,15 +125,20 @@ def test_split_thinking_offline():
     assert body2 == "answer"
 
 
-def test_custom_parser_config_tags_and_tokenizer_token_ids():
-    cfg = ParserConfig(
-        think_start_token="<thought>",
-        think_end_token="</thought>",
-        tool_call_start_token="<call>",
-        tool_call_end_token="</call>",
-        turn_start_token="<turn>",
-        allow_bare_json=False,
-    )
+def test_custom_thinking_and_tool_subclasses_resolve_tokenizer_ids():
+    class ThoughtParser(BaseThinkingParser):
+        @property
+        def start_token(self) -> str:
+            return "<thought>"
+
+        @property
+        def end_token(self) -> str:
+            return "</thought>"
+
+    class CustomCallParser(HermesToolParser):
+        tool_call_start_token = "<call>"
+        tool_call_end_token = "</call>"
+
     tok = build_test_tokenizer(
         special_tokens=(
             "<unk>",
@@ -152,37 +149,27 @@ def test_custom_parser_config_tags_and_tokenizer_token_ids():
             "</call>",
         )
     )
-    assert (
-        prompt_starts_in_thinking("<turn>user\nhi\n<turn>assistant\n<thought>\n", cfg)
-        is True
-    )
-    assert (
-        prompt_starts_in_thinking("<turn>assistant\n<thought>done</thought>\n", cfg)
-        is False
-    )
+    think_stage = ThoughtParser(tok, prompt="assistant:\n<thought>\n")
+    tool_stage = CustomCallParser(tok)
+    assert think_stage.in_reasoning is True
+    assert think_stage.start_token_id is not None
+    assert think_stage.end_token_id is not None
+    assert think_stage.is_reasoning_end([1, think_stage.end_token_id]) is True
+    assert think_stage.is_reasoning_end([1, 2]) is False
+    assert tool_stage.tool_call_start_token_id is not None
+    assert tool_stage.tool_call_end_token_id is not None
 
-    parser = OutputParser.from_config(cfg, tokenizer=tok, starts_in_thinking=False)
-    assert isinstance(parser, StreamParser)
-    assert len(parser.stages) == 2
-    think_stage, tool_stage = parser.stages
-    assert isinstance(think_stage, ThinkTagParser)
-    assert isinstance(tool_stage, JsonToolParser)
-    think_open_id = think_stage.open_id
-    think_close_id = think_stage.close_id
-    tool_open_id = tool_stage.open_id
-    tool_close_id = tool_stage.close_id
-    assert None not in (think_open_id, think_close_id, tool_open_id, tool_close_id)
-
+    pipe = OutputParser([ThoughtParser(tok), CustomCallParser(tok)], tokenizer=tok)
     deltas: List[ParsedDelta] = []
-    deltas.extend(parser.feed("", delta_token_ids=[think_open_id]))
-    deltas.extend(parser.feed("plan step"))
-    deltas.extend(parser.feed("", delta_token_ids=[think_close_id]))
-    deltas.extend(parser.feed("Calling. "))
-    deltas.extend(parser.feed("", delta_token_ids=[tool_open_id]))
-    deltas.extend(parser.feed('{"name": "ping", "arguments": {"n": 1}}'))
-    deltas.extend(parser.feed("", delta_token_ids=[tool_close_id]))
-    deltas.extend(parser.feed(" Done."))
-    deltas.extend(parser.finalize())
+    deltas.extend(pipe.feed("", delta_token_ids=[think_stage.start_token_id]))
+    deltas.extend(pipe.feed("plan step"))
+    deltas.extend(pipe.feed("", delta_token_ids=[think_stage.end_token_id]))
+    deltas.extend(pipe.feed("Calling. "))
+    deltas.extend(pipe.feed("", delta_token_ids=[tool_stage.tool_call_start_token_id]))
+    deltas.extend(pipe.feed('{"name": "ping", "arguments": {"n": 1}}'))
+    deltas.extend(pipe.feed("", delta_token_ids=[tool_stage.tool_call_end_token_id]))
+    deltas.extend(pipe.feed(" Done."))
+    deltas.extend(pipe.finalize())
 
     assert "".join(d.reasoning for d in deltas) == "plan step"
     assert "".join(d.content for d in deltas) == "Calling.  Done."
@@ -191,12 +178,37 @@ def test_custom_parser_config_tags_and_tokenizer_token_ids():
     assert "".join(tc.arguments for tc in tcs) == '{"n": 1}'
 
 
+def test_pretrained_tokenizer_without_special_tags_works_cleanly():
+    # Pretrained / base model tokenizer has no <think> or <tool_call> tokens.
+    base_tok = build_test_tokenizer(special_tokens=("<unk>", "<pad>"))
+
+    # Default pipeline (both disabled): zero-overhead passthrough.
+    noop_pipe = ParserManager.create_pipeline(base_tok)
+    assert noop_pipe.stages == ()
+    assert noop_pipe.feed("<think>raw</think>") == [
+        ParsedDelta(content="<think>raw</think>")
+    ]
+    assert noop_pipe.parse_complete("<think>raw</think>") == ParsedDelta(
+        content="<think>raw</think>"
+    )
+
+    # Explicitly enabling parsers on a base tokenizer does not crash; falls back to text.
+    enabled_pipe = ParserManager.create_pipeline(
+        base_tok, reasoning_parser="think", tool_call_parser="json"
+    )
+    think_stage, tool_stage = enabled_pipe.stages
+    assert isinstance(think_stage, ThinkTagParser)
+    assert isinstance(tool_stage, JsonToolParser)
+    assert think_stage.start_token_id is None
+    assert tool_stage.tool_call_start_token_id is None
+    assert enabled_pipe.feed("plain text") == [ParsedDelta(content="plain text")]
+
+
 def test_openai_builder_separates_reasoning():
-    b = OpenAIResponseBuilder()
+    b = OpenAIResponseBuilder(reasoning_parser="think", tool_call_parser=None)
     b._resp_id = "chatcmpl-test"
     b._model = "astrai"
     b._created = 1
-    b._parser = OutputParser.from_config(starts_in_thinking=False, enable_tools=False)
 
     ctx = GenContext(resp_id="chatcmpl-test", created=1, model="astrai")
     stop = StopInfo(finish_reason="stop")
@@ -501,8 +513,9 @@ def test_streaming_string_arguments_preserve_content_escapes_and_surrogates():
 
 
 def test_hermes_mode_ignores_bare_json_in_prose():
-    cfg = ParserConfig(tool_parser="hermes")
-    parser = OutputParser.from_config(cfg)
+    parser = ParserManager.create_pipeline(
+        reasoning_parser="think", tool_call_parser="hermes"
+    )
     text = (
         'Plain json {"name": "not_tagged", "arguments": {"x": 1}} '
         '<tool_call>{"name": "real", "arguments": {"y": 2}}</tool_call>'
@@ -515,20 +528,17 @@ def test_hermes_mode_ignores_bare_json_in_prose():
     assert "".join(tc.arguments for tc in tcs) == '{"y": 2}'
 
 
-def test_output_parser_end_to_end_and_custom_registration():
-    assert "think" in list_reasoning_parsers()
-    assert "json" in list_tool_parsers()
-    assert "hermes" in list_tool_parsers()
+def test_parser_manager_registration_and_validation():
+    assert "think" in ParserManager.list_reasoning_parsers()
+    assert "json" in ParserManager.list_tool_parsers()
+    assert "hermes" in ParserManager.list_tool_parsers()
 
     with pytest.raises(ValueError, match="Unknown reasoning parser"):
-        OutputParser.from_config(ParserConfig(reasoning_parser="missing"))
+        ParserManager.create_pipeline(reasoning_parser="missing")
     with pytest.raises(ValueError, match="Unknown tool parser"):
-        OutputParser.from_config(ParserConfig(tool_parser="missing"))
+        ParserManager.create_pipeline(tool_call_parser="missing")
 
     class DummyReasoning(StreamParser):
-        def __init__(self, **_kwargs) -> None:
-            pass
-
         def feed(self, text: str, delta_token_ids=None) -> List[ParsedDelta]:
             return [ParsedDelta(reasoning=text)] if text else []
 
@@ -539,9 +549,6 @@ def test_output_parser_end_to_end_and_custom_registration():
             return ParsedDelta(reasoning=text)
 
     class DummyTool(StreamParser):
-        def __init__(self, **_kwargs) -> None:
-            pass
-
         def feed(self, text: str, delta_token_ids=None) -> List[ParsedDelta]:
             return [ParsedDelta(content=text)] if text else []
 
@@ -552,21 +559,24 @@ def test_output_parser_end_to_end_and_custom_registration():
             return ParsedDelta(content=text)
 
     try:
-        register_reasoning_parser("custom_r")(DummyReasoning)
-        register_tool_parser("custom_t")(DummyTool)
-        pipe = OutputParser.from_config(
-            ParserConfig(reasoning_parser="custom_r", tool_parser="custom_t")
+        ParserManager.register_reasoning("custom_r")(DummyReasoning)
+        ParserManager.register_tool("custom_t")(DummyTool)
+        pipe = ParserManager.create_pipeline(
+            reasoning_parser="custom_r", tool_call_parser="custom_t"
         )
         assert pipe.feed("hi") == [ParsedDelta(reasoning="hi")]
-        msg = pipe.parse_complete("hi")
-        assert msg == ParsedDelta(reasoning="hi", content="", tool_calls=())
+        assert pipe.parse_complete("hi") == ParsedDelta(
+            reasoning="hi", content="", tool_calls=()
+        )
     finally:
-        REASONING_PARSERS.pop("custom_r", None)
-        TOOL_PARSERS.pop("custom_t", None)
+        ParserManager.reasoning_parsers.pop("custom_r", None)
+        ParserManager.tool_parsers.pop("custom_t", None)
 
 
 def test_streaming_output_parser_scales_linearly():
-    pipe = OutputParser.from_config(ParserConfig())
+    pipe = ParserManager.create_pipeline(
+        reasoning_parser="think", tool_call_parser="json"
+    )
     t0 = time.perf_counter()
     pipe.feed("<think>\n")
     for _ in range(500):
@@ -580,62 +590,3 @@ def test_streaming_output_parser_scales_linearly():
     elapsed = time.perf_counter() - t0
     assert pipe.has_tool_calls
     assert elapsed < 0.5, f"Streaming parser regressed to O(N^2): {elapsed:.3f}s"
-
-
-def test_leaf_parsers_and_composite_require_no_parser_config():
-    think = ThinkTagParser(open_tag="<thought>", close_tag="</thought>")
-    tool = JsonToolParser(open_tag="<call>", close_tag="</call>", allow_bare_json=False)
-    pipe = OutputParser([think, tool])
-
-    raw = (
-        '<thought>step</thought>Hi <call>{"name": "ping", "arguments": {"x": 1}}</call>'
-    )
-    assert think.parse_complete("<thought>step</thought>Hi") == ParsedDelta(
-        reasoning="step", content="Hi"
-    )
-    complete = pipe.parse_complete(raw)
-    assert complete.reasoning == "step"
-    assert complete.content == "Hi"
-    assert [(c.name, c.arguments) for c in complete.tool_calls] == [
-        ("ping", '{"x": 1}')
-    ]
-
-
-def test_parser_tokens_resolved_from_model_tokenizer():
-    tok = build_test_tokenizer(
-        special_tokens=(
-            "<unk>",
-            "<pad>",
-            "<|turn_start|>",
-            "<|turn_end|>",
-            "<reason>",
-            "</reason>",
-        ),
-        special_token_map={
-            "unk_token": "<unk>",
-            "pad_token": "<pad>",
-            "eos_token": "<|turn_end|>",
-            "additional_special_tokens": ["<|turn_start|>", "<|turn_end|>"],
-            "think_start_token": "<reason>",
-            "think_end_token": "</reason>",
-        },
-    )
-    prompt = (
-        "<|turn_start|>user\n<reason>old<|turn_end|>\n"
-        "<|turn_start|>assistant\n<reason>\n"
-    )
-    assert prompt_starts_in_thinking(prompt, tokenizer=tok) is True
-    assert (
-        prompt_starts_in_thinking(
-            "<|turn_start|>assistant\n<reason>done</reason>\n", tokenizer=tok
-        )
-        is False
-    )
-
-    parser = OutputParser.from_config(tokenizer=tok)
-    think_stage = parser.stages[0]
-    assert isinstance(think_stage, ThinkTagParser)
-    assert think_stage.open_tag == "<reason>"
-    assert think_stage.close_tag == "</reason>"
-    assert think_stage.open_id is not None
-    assert think_stage.close_id is not None

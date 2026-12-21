@@ -10,7 +10,8 @@ from astrai.inference.engine.engine import InferenceEngine
 from astrai.inference.parsers import (
     OutputParser,
     ParsedDelta,
-    ParserConfig,
+    ParserManager,
+    StreamParser,
     ToolCallDelta,
 )
 from astrai.inference.server import create_app, run_server
@@ -29,9 +30,10 @@ __all__ = [
     "LogitCap",
     "OutputParser",
     "ParsedDelta",
-    "ParserConfig",
+    "ParserManager",
     "RequestSpec",
     "SamplingParams",
+    "StreamParser",
     "ToolCallDelta",
     "create_app",
     "run_server",

@@ -17,11 +17,7 @@ except ImportError:
     pass
 
 from astrai.inference import EngineConfig, InferenceEngine, SamplingParams
-from astrai.inference.parsers import (
-    OutputParser,
-    ParsedDelta,
-    prompt_starts_in_thinking,
-)
+from astrai.inference.parsers import ParsedDelta, ParserManager
 from astrai.tokenize.tokenizer import StreamDecoder
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -115,18 +111,21 @@ def split_output(
     tools_on: bool = True,
     tokenizer: Any = None,
 ) -> Tuple[str, str, List[Dict[str, Any]]]:
-    parser = OutputParser.from_config(
-        tokenizer=tokenizer,
+    tool_parser_name = "json" if tools_on else None
+    parser = ParserManager.create_pipeline(
+        tokenizer,
+        reasoning_parser="think",
+        tool_call_parser=tool_parser_name,
         starts_in_thinking=starts_in_thinking,
-        enable_tools=tools_on,
     )
     parsed = parser.parse_complete(raw)
     rc, content = parsed.reasoning, parsed.content
     if not rc and think_on and "</think>" in raw:
-        parser_prefilled = OutputParser.from_config(
-            tokenizer=tokenizer,
+        parser_prefilled = ParserManager.create_pipeline(
+            tokenizer,
+            reasoning_parser="think",
+            tool_call_parser=tool_parser_name,
             starts_in_thinking=True,
-            enable_tools=tools_on,
         )
         parsed = parser_prefilled.parse_complete(raw)
         rc, content = parsed.reasoning, parsed.content
@@ -264,13 +263,14 @@ def run_turn(
         if rem <= 16:
             on_event("full", ptoks, args.max_seq_len)
             break
-        starts_think = prompt_starts_in_thinking(prompt, tokenizer=tok)
         dec, pieces = StreamDecoder(tok), []
-        output_parser = OutputParser.from_config(
-            tokenizer=tok,
-            starts_in_thinking=starts_think,
-            enable_tools=st["tools_on"],
+        output_parser = ParserManager.create_pipeline(
+            tok,
+            reasoning_parser="think",
+            tool_call_parser="json" if st["tools_on"] else None,
+            prompt=prompt,
         )
+        starts_think = output_parser.in_reasoning
         in_think_ui = starts_think
         on_event("step", starts_think)
 

@@ -8,13 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from pydantic import BaseModel, Field
 
 from astrai.inference.engine.engine import InferenceEngine
-from astrai.inference.parsers import (
-    DEFAULT_PARSER_CONFIG,
-    OutputParser,
-    ParsedDelta,
-    ParserConfig,
-    prompt_starts_in_thinking,
-)
+from astrai.inference.parsers import ParsedDelta, ParserManager
 from astrai.inference.server.sse import (
     GenContext,
     ResponseBuilder,
@@ -94,11 +88,18 @@ def _stop_reason(stop: StopInfo, *, has_tool_calls: bool = False) -> str:
 
 
 class AnthropicResponseBuilder(ResponseBuilder):
-    def __init__(self, parser_config: Optional[ParserConfig] = None) -> None:
-        self._parser_config = (
-            parser_config if parser_config is not None else DEFAULT_PARSER_CONFIG
+    def __init__(
+        self,
+        *,
+        reasoning_parser: Optional[str] = None,
+        tool_call_parser: Optional[str] = None,
+    ) -> None:
+        self._reasoning_parser = reasoning_parser
+        self._tool_call_parser = tool_call_parser
+        self._parser = ParserManager.create_pipeline(
+            reasoning_parser=reasoning_parser,
+            tool_call_parser=None,
         )
-        self._parser = OutputParser.from_config(self._parser_config, enable_tools=False)
         self._block_index = -1
         self._open_block_kind: Optional[str] = None
         self._open_tool_index: Optional[int] = None
@@ -129,13 +130,11 @@ class AnthropicResponseBuilder(ResponseBuilder):
         )
         enable_tools = bool(tools) and not tool_disabled
 
-        self._parser = OutputParser.from_config(
-            self._parser_config,
-            tokenizer=engine.tokenizer,
-            starts_in_thinking=prompt_starts_in_thinking(
-                prompt, self._parser_config, tokenizer=engine.tokenizer
-            ),
-            enable_tools=enable_tools,
+        self._parser = ParserManager.create_pipeline(
+            engine.tokenizer,
+            reasoning_parser=self._reasoning_parser,
+            tool_call_parser=self._tool_call_parser if enable_tools else None,
+            prompt=prompt,
         )
         self._block_index = -1
         self._open_block_kind = None

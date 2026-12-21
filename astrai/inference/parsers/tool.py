@@ -11,6 +11,7 @@ from astrai.inference.parsers.base import (
     ParsedDelta,
     StreamParser,
     ToolCallDelta,
+    resolve_token_id,
     trailing_prefix_len,
 )
 
@@ -214,26 +215,23 @@ def _extract_call_fields(
 class JsonToolParser(StreamParser):
     """O(1)-buffered JSON tool-call parser supporting tagged and bare JSON calls.
 
-    - ``allow_bare_json=True`` (``"json"``): parses both ``<tool_call>{...}</tool_call>``
-      and bare ``{"name": "...", "arguments": ...}`` objects.
-    - ``allow_bare_json=False`` (``"hermes"``): parses ``<tool_call>{...}</tool_call>``
-      blocks only, passing bare prose braces through without buffering.
+    Subclasses can override :attr:`tool_call_start_token`,
+    :attr:`tool_call_end_token`, and :attr:`allow_bare_json` to match a
+    specific model family.
     """
 
-    def __init__(
-        self,
-        *,
-        open_tag: str = "<tool_call>",
-        close_tag: str = "</tool_call>",
-        open_id: Optional[int] = None,
-        close_id: Optional[int] = None,
-        allow_bare_json: bool = True,
-    ) -> None:
-        self.open_tag = open_tag
-        self.close_tag = close_tag
-        self.open_id = open_id
-        self.close_id = close_id
-        self.allow_bare_json = allow_bare_json
+    tool_call_start_token: str = "<tool_call>"
+    tool_call_end_token: str = "</tool_call>"
+    allow_bare_json: bool = True
+
+    def __init__(self, tokenizer: Optional[Any] = None) -> None:
+        super().__init__(tokenizer)
+        self.tool_call_start_token_id = resolve_token_id(
+            tokenizer, self.tool_call_start_token
+        )
+        self.tool_call_end_token_id = resolve_token_id(
+            tokenizer, self.tool_call_end_token
+        )
 
         self._state = "plain"
         self._plain_buf = ""
@@ -313,8 +311,8 @@ class JsonToolParser(StreamParser):
         for tid in delta_token_ids:
             if (
                 self._state == "plain"
-                and self.open_id is not None
-                and tid == self.open_id
+                and self.tool_call_start_token_id is not None
+                and tid == self.tool_call_start_token_id
             ):
                 if self._plain_buf:
                     self._emit_content(self._plain_buf, events)
@@ -323,8 +321,8 @@ class JsonToolParser(StreamParser):
                 self._state = "tag_open"
             elif (
                 self._state == "tag_close"
-                and self.close_id is not None
-                and tid == self.close_id
+                and self.tool_call_end_token_id is not None
+                and tid == self.tool_call_end_token_id
             ):
                 self._close_buf = ""
                 self._state = "plain"
@@ -348,7 +346,11 @@ class JsonToolParser(StreamParser):
                 self._plain_buf += pending
                 pending = ""
 
-                tag_idx = self._plain_buf.find(self.open_tag) if self.open_tag else -1
+                tag_idx = (
+                    self._plain_buf.find(self.tool_call_start_token)
+                    if self.tool_call_start_token
+                    else -1
+                )
                 brace_idx = self._plain_buf.find("{") if self.allow_bare_json else -1
 
                 trigger_tag = tag_idx != -1 and (brace_idx == -1 or tag_idx < brace_idx)
@@ -356,10 +358,12 @@ class JsonToolParser(StreamParser):
 
                 if trigger_tag:
                     self._emit_content(self._plain_buf[:tag_idx], events)
-                    pending = self._plain_buf[tag_idx + len(self.open_tag) :]
+                    pending = self._plain_buf[
+                        tag_idx + len(self.tool_call_start_token) :
+                    ]
                     self._plain_buf = ""
                     self._reset_current_call()
-                    self._raw_prefix = self.open_tag
+                    self._raw_prefix = self.tool_call_start_token
                     self._state = "tag_open"
                     continue
 
@@ -372,8 +376,8 @@ class JsonToolParser(StreamParser):
                     continue
 
                 keep = (
-                    trailing_prefix_len(self._plain_buf, self.open_tag)
-                    if self.open_tag
+                    trailing_prefix_len(self._plain_buf, self.tool_call_start_token)
+                    if self.tool_call_start_token
                     else 0
                 )
                 emit_len = len(self._plain_buf) - keep
@@ -438,12 +442,16 @@ class JsonToolParser(StreamParser):
                 stripped = self._close_buf.lstrip()
                 if not stripped:
                     break
-                if self.close_tag and stripped.startswith(self.close_tag):
-                    pending = stripped[len(self.close_tag) :]
+                if self.tool_call_end_token and stripped.startswith(
+                    self.tool_call_end_token
+                ):
+                    pending = stripped[len(self.tool_call_end_token) :]
                     self._close_buf = ""
                     self._state = "plain"
                     continue
-                if self.close_tag and self.close_tag.startswith(stripped):
+                if self.tool_call_end_token and self.tool_call_end_token.startswith(
+                    stripped
+                ):
                     break
                 pending = self._close_buf
                 self._close_buf = ""
@@ -521,7 +529,11 @@ class JsonToolParser(StreamParser):
         n = len(text)
 
         while pos < n:
-            tag_idx = text.find(self.open_tag, pos) if self.open_tag else -1
+            tag_idx = (
+                text.find(self.tool_call_start_token, pos)
+                if self.tool_call_start_token
+                else -1
+            )
             brace_idx = text.find("{", pos) if self.allow_bare_json else -1
 
             if tag_idx == -1 and brace_idx == -1:
@@ -531,7 +543,7 @@ class JsonToolParser(StreamParser):
 
             use_tag = tag_idx != -1 and (brace_idx == -1 or tag_idx < brace_idx)
             if use_tag:
-                after_open = tag_idx + len(self.open_tag)
+                after_open = tag_idx + len(self.tool_call_start_token)
                 json_start = after_open
                 while json_start < n and text[json_start].isspace():
                     json_start += 1
@@ -555,9 +567,13 @@ class JsonToolParser(StreamParser):
                             end_pos = json_end
                             tail = text[json_end:]
                             stripped = tail.lstrip()
-                            if self.close_tag and stripped.startswith(self.close_tag):
+                            if self.tool_call_end_token and stripped.startswith(
+                                self.tool_call_end_token
+                            ):
                                 end_pos += (
-                                    len(tail) - len(stripped) + len(self.close_tag)
+                                    len(tail)
+                                    - len(stripped)
+                                    + len(self.tool_call_end_token)
                                 )
                             pos = end_pos
                             continue
@@ -596,3 +612,9 @@ class JsonToolParser(StreamParser):
             content="".join(content_parts).strip(),
             tool_calls=tuple(calls),
         )
+
+
+class HermesToolParser(JsonToolParser):
+    """Strict ``<tool_call>...</tool_call>`` parser (ignores bare prose JSON)."""
+
+    allow_bare_json: bool = False

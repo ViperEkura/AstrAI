@@ -14,7 +14,7 @@ import uvicorn
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 
 from astrai.inference.engine.engine import InferenceEngine
-from astrai.inference.parsers import DEFAULT_PARSER_CONFIG, ParserConfig
+from astrai.inference.parsers import ParserManager
 from astrai.inference.server.anthropic import (
     AnthropicResponseBuilder,
     MessagesRequest,
@@ -38,10 +38,6 @@ def _get_engine(request: Request) -> InferenceEngine:
     return engine
 
 
-def _get_parser_config(request: Request) -> ParserConfig:
-    return request.app.state.parser_config
-
-
 @router.get("/health")
 async def health(request: Request):
     return {
@@ -57,24 +53,34 @@ async def get_stats(engine: InferenceEngine = Depends(_get_engine)):
 
 @router.post("/v1/chat/completions")
 async def chat_completion(
-    request: ChatCompletionRequest,
+    body: ChatCompletionRequest,
+    request: Request,
     engine: InferenceEngine = Depends(_get_engine),
-    parser_config: ParserConfig = Depends(_get_parser_config),
 ):
     handler = ProtocolHandler(
-        request, engine, OpenAIResponseBuilder(parser_config=parser_config)
+        body,
+        engine,
+        OpenAIResponseBuilder(
+            reasoning_parser=request.app.state.reasoning_parser,
+            tool_call_parser=request.app.state.tool_call_parser,
+        ),
     )
     return await handler.handle()
 
 
 @router.post("/v1/messages")
 async def create_message(
-    request: MessagesRequest,
+    body: MessagesRequest,
+    request: Request,
     engine: InferenceEngine = Depends(_get_engine),
-    parser_config: ParserConfig = Depends(_get_parser_config),
 ):
     handler = ProtocolHandler(
-        request, engine, AnthropicResponseBuilder(parser_config=parser_config)
+        body,
+        engine,
+        AnthropicResponseBuilder(
+            reasoning_parser=request.app.state.reasoning_parser,
+            tool_call_parser=request.app.state.tool_call_parser,
+        ),
     )
     return await handler.handle()
 
@@ -84,16 +90,24 @@ def create_app(
     engine: Optional[InferenceEngine] = None,
     param_path: Optional[Union[str, Path]] = None,
     engine_config: Optional[EngineConfig] = None,
-    parser_config: Optional[ParserConfig] = None,
+    reasoning_parser: Optional[str] = None,
+    tool_call_parser: Optional[str] = None,
 ) -> FastAPI:
     """Create a FastAPI server instance with explicit dependency ownership.
 
+    - ``reasoning_parser`` and ``tool_call_parser`` default to ``None`` (vLLM
+      convention: pretrained/base models pass text through with zero overhead;
+      enable explicitly for reasoning/tool-calling checkpoints).
     - Passing ``engine`` injects a caller-owned engine (not shut down by lifespan).
     - Passing ``param_path`` lets lifespan load and shut down the engine.
-    - Passing neither creates an unloaded app (e.g. for unit tests or delayed wiring).
     """
     if engine is not None and param_path is not None:
         raise ValueError("Pass either 'engine' or 'param_path', not both")
+
+    rp_name, tp_name = ParserManager.validate_names(
+        reasoning_parser=reasoning_parser,
+        tool_call_parser=tool_call_parser,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -122,9 +136,8 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.engine = engine
-    app.state.parser_config = (
-        parser_config if parser_config is not None else DEFAULT_PARSER_CONFIG
-    )
+    app.state.reasoning_parser = rp_name
+    app.state.tool_call_parser = tp_name
     app.include_router(router)
     return app
 
@@ -135,12 +148,14 @@ def run_server(
     port: int = 8000,
     reload: bool = False,
     engine_config: Optional[EngineConfig] = None,
-    parser_config: Optional[ParserConfig] = None,
+    reasoning_parser: Optional[str] = None,
+    tool_call_parser: Optional[str] = None,
 ) -> None:
     app = create_app(
         param_path=param_path,
         engine_config=engine_config,
-        parser_config=parser_config,
+        reasoning_parser=reasoning_parser,
+        tool_call_parser=tool_call_parser,
     )
     uvicorn.run(
         app,

@@ -9,13 +9,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, StrictBool
 
 from astrai.inference.engine.engine import InferenceEngine
-from astrai.inference.parsers import (
-    DEFAULT_PARSER_CONFIG,
-    OutputParser,
-    ParsedDelta,
-    ParserConfig,
-    prompt_starts_in_thinking,
-)
+from astrai.inference.parsers import ParsedDelta, ParserManager
 from astrai.inference.server.sse import (
     GenContext,
     ResponseBuilder,
@@ -97,14 +91,21 @@ def _resolve_tools(request: BaseModel) -> Optional[List[Dict[str, Any]]]:
 
 
 class OpenAIResponseBuilder(ResponseBuilder):
-    def __init__(self, parser_config: Optional[ParserConfig] = None) -> None:
-        self._parser_config = (
-            parser_config if parser_config is not None else DEFAULT_PARSER_CONFIG
-        )
+    def __init__(
+        self,
+        *,
+        reasoning_parser: Optional[str] = None,
+        tool_call_parser: Optional[str] = None,
+    ) -> None:
+        self._reasoning_parser = reasoning_parser
+        self._tool_call_parser = tool_call_parser
         self._resp_id = ""
         self._model = ""
         self._created = 0
-        self._parser = OutputParser.from_config(self._parser_config, enable_tools=False)
+        self._parser = ParserManager.create_pipeline(
+            reasoning_parser=reasoning_parser,
+            tool_call_parser=None,
+        )
 
     def prepare(
         self, request: BaseModel, engine: InferenceEngine
@@ -138,13 +139,11 @@ class OpenAIResponseBuilder(ResponseBuilder):
                 )
 
         enable_tools = bool(tools) and _resolve_tool_choice(request) != "none"
-        self._parser = OutputParser.from_config(
-            self._parser_config,
-            tokenizer=engine.tokenizer,
-            starts_in_thinking=prompt_starts_in_thinking(
-                prompt, self._parser_config, tokenizer=engine.tokenizer
-            ),
-            enable_tools=enable_tools,
+        self._parser = ParserManager.create_pipeline(
+            engine.tokenizer,
+            reasoning_parser=self._reasoning_parser,
+            tool_call_parser=self._tool_call_parser if enable_tools else None,
+            prompt=prompt,
         )
 
         ctx = GenContext(

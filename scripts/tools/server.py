@@ -11,7 +11,7 @@ from astrai.config.cli import (
     apply_specs,
     merge_yaml_into_kwargs,
 )
-from astrai.inference import EngineConfig, run_server
+from astrai.inference import EngineConfig, ParserManager, run_server
 from astrai.logging import setup_logging
 
 _DTYPES = ["bfloat16", "float16", "float32"]
@@ -24,6 +24,8 @@ _SERVER_KEYS = (
     "dtype",
     "max_batch_size",
     "max_seq_len",
+    "reasoning_parser",
+    "tool_call_parser",
 )
 
 
@@ -90,6 +92,22 @@ _SPECS = [
         default=None,
         help="Maximum sequence length (KV cache size + prompt truncation). "
         "Uses model config if not set.",
+    ),
+    OptSpec(
+        "reasoning_parser",
+        "Parsing",
+        type=str,
+        default=None,
+        help="Reasoning parser name (e.g. think) or none to disable. "
+        "Defaults to disabled for pretrained/base models.",
+    ),
+    OptSpec(
+        "tool_call_parser",
+        "Parsing",
+        type=str,
+        default=None,
+        help="Tool-call parser name (e.g. json, hermes) or none to disable. "
+        "Defaults to disabled for pretrained/base models.",
     ),
 ]
 
@@ -161,6 +179,14 @@ def server_command(ctx, config_path, **kwargs):
         f"Model: {kwargs['param_path']}  |  "
         f"Device: {kwargs['device']}  |  Dtype: {kwargs['dtype']}"
     )
+    try:
+        reasoning_parser, tool_call_parser = ParserManager.validate_names(
+            reasoning_parser=kwargs.get("reasoning_parser"),
+            tool_call_parser=kwargs.get("tool_call_parser"),
+        )
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from None
+
     run_server(
         param_path=Path(kwargs["param_path"]),
         host=kwargs["host"],
@@ -172,6 +198,8 @@ def server_command(ctx, config_path, **kwargs):
             max_batch_size=kwargs["max_batch_size"],
             max_seq_len=kwargs["max_seq_len"],
         ),
+        reasoning_parser=reasoning_parser,
+        tool_call_parser=tool_call_parser,
     )
 
 

@@ -1,93 +1,12 @@
-"""Composite output parser pipeline and lightweight parser registries."""
+"""Composite output parser pipeline and vLLM-style ParserManager registry."""
 
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
 
-from astrai.config.inference_config import ParserConfig
-from astrai.inference.parsers.base import (
-    ParsedDelta,
-    StreamParser,
-    ToolCallDelta,
-    resolve_parser_config,
-    resolve_token_id,
-)
-from astrai.inference.parsers.thinking import ThinkTagParser
-from astrai.inference.parsers.tool import JsonToolParser
+from astrai.inference.parsers.base import ParsedDelta, StreamParser, ToolCallDelta
+from astrai.inference.parsers.thinking import BaseThinkingParser, ThinkTagParser
+from astrai.inference.parsers.tool import HermesToolParser, JsonToolParser
 
-ParserFactory = Callable[..., StreamParser]
-
-REASONING_PARSERS: Dict[str, ParserFactory] = {}
-TOOL_PARSERS: Dict[str, ParserFactory] = {}
-
-
-def register_reasoning_parser(
-    name: str,
-) -> Callable[[ParserFactory], ParserFactory]:
-    """Register a reasoning parser factory under *name*."""
-
-    def decorator(factory: ParserFactory) -> ParserFactory:
-        REASONING_PARSERS[name] = factory
-        return factory
-
-    return decorator
-
-
-def register_tool_parser(name: str) -> Callable[[ParserFactory], ParserFactory]:
-    """Register a tool parser factory under *name*."""
-
-    def decorator(factory: ParserFactory) -> ParserFactory:
-        TOOL_PARSERS[name] = factory
-        return factory
-
-    return decorator
-
-
-def list_reasoning_parsers() -> Tuple[str, ...]:
-    """Return registered reasoning parser names in sorted order."""
-    return tuple(sorted(REASONING_PARSERS))
-
-
-def list_tool_parsers() -> Tuple[str, ...]:
-    """Return registered tool parser names in sorted order."""
-    return tuple(sorted(TOOL_PARSERS))
-
-
-def _build_think_parser(
-    *,
-    config: ParserConfig,
-    tokenizer: Optional[Any] = None,
-    starts_in_thinking: bool = False,
-) -> ThinkTagParser:
-    return ThinkTagParser(
-        open_tag=config.think_start_token,
-        close_tag=config.think_end_token,
-        open_id=resolve_token_id(tokenizer, config.think_start_token),
-        close_id=resolve_token_id(tokenizer, config.think_end_token),
-        starts_in_thinking=starts_in_thinking,
-    )
-
-
-def _build_json_tool_parser(
-    *,
-    config: ParserConfig,
-    tokenizer: Optional[Any] = None,
-    allow_bare_json: Optional[bool] = None,
-) -> JsonToolParser:
-    return JsonToolParser(
-        open_tag=config.tool_call_start_token,
-        close_tag=config.tool_call_end_token,
-        open_id=resolve_token_id(tokenizer, config.tool_call_start_token),
-        close_id=resolve_token_id(tokenizer, config.tool_call_end_token),
-        allow_bare_json=(
-            config.allow_bare_json if allow_bare_json is None else allow_bare_json
-        ),
-    )
-
-
-register_reasoning_parser("think")(_build_think_parser)
-register_tool_parser("json")(_build_json_tool_parser)
-register_tool_parser("hermes")(
-    lambda **kwargs: _build_json_tool_parser(allow_bare_json=False, **kwargs)
-)
+ParserType = Type[StreamParser]
 
 
 class OutputParser(StreamParser):
@@ -97,50 +16,14 @@ class OutputParser(StreamParser):
     ``reasoning`` and ``tool_calls`` pass straight through.
     """
 
-    def __init__(self, stages: Sequence[StreamParser] = ()) -> None:
-        self.stages: Tuple[StreamParser, ...] = tuple(stages)
-
-    @classmethod
-    def from_config(
-        cls,
-        config: Optional[ParserConfig] = None,
+    def __init__(
+        self,
+        stages: Sequence[StreamParser] = (),
         *,
         tokenizer: Optional[Any] = None,
-        starts_in_thinking: bool = False,
-        enable_tools: bool = True,
-    ) -> "OutputParser":
-        """Build a pipeline from :class:`ParserConfig` and optional *tokenizer*."""
-        cfg = resolve_parser_config(config, tokenizer)
-        stages: List[StreamParser] = []
-
-        if cfg.reasoning_parser is not None and cfg.reasoning_parser != "none":
-            if cfg.reasoning_parser not in REASONING_PARSERS:
-                raise ValueError(
-                    f"Unknown reasoning parser {cfg.reasoning_parser!r}; "
-                    f"registered: {list_reasoning_parsers()}"
-                )
-            stages.append(
-                REASONING_PARSERS[cfg.reasoning_parser](
-                    config=cfg,
-                    tokenizer=tokenizer,
-                    starts_in_thinking=starts_in_thinking,
-                )
-            )
-
-        if enable_tools and cfg.tool_parser is not None and cfg.tool_parser != "none":
-            if cfg.tool_parser not in TOOL_PARSERS:
-                raise ValueError(
-                    f"Unknown tool parser {cfg.tool_parser!r}; "
-                    f"registered: {list_tool_parsers()}"
-                )
-            stages.append(
-                TOOL_PARSERS[cfg.tool_parser](
-                    config=cfg,
-                    tokenizer=tokenizer,
-                )
-            )
-
-        return cls(stages)
+    ) -> None:
+        super().__init__(tokenizer)
+        self.stages: Tuple[StreamParser, ...] = tuple(stages)
 
     @property
     def in_reasoning(self) -> bool:
@@ -149,6 +32,9 @@ class OutputParser(StreamParser):
     @property
     def has_tool_calls(self) -> bool:
         return any(stage.has_tool_calls for stage in self.stages)
+
+    def is_reasoning_end(self, token_ids: Sequence[int]) -> bool:
+        return any(stage.is_reasoning_end(token_ids) for stage in self.stages)
 
     def feed(
         self,
@@ -215,3 +101,114 @@ class OutputParser(StreamParser):
             content=body,
             tool_calls=tuple(tool_calls),
         )
+
+
+class ParserManager:
+    """Registry and factory for reasoning and tool-call parsers (vLLM style)."""
+
+    reasoning_parsers: Dict[str, ParserType] = {}
+    tool_parsers: Dict[str, ParserType] = {}
+
+    @classmethod
+    def register_reasoning(cls, name: str) -> Callable[[ParserType], ParserType]:
+        """Register a reasoning parser class under *name*."""
+
+        def decorator(parser_cls: ParserType) -> ParserType:
+            cls.reasoning_parsers[name] = parser_cls
+            return parser_cls
+
+        return decorator
+
+    @classmethod
+    def register_tool(cls, name: str) -> Callable[[ParserType], ParserType]:
+        """Register a tool parser class under *name*."""
+
+        def decorator(parser_cls: ParserType) -> ParserType:
+            cls.tool_parsers[name] = parser_cls
+            return parser_cls
+
+        return decorator
+
+    @classmethod
+    def list_reasoning_parsers(cls) -> Tuple[str, ...]:
+        return tuple(sorted(cls.reasoning_parsers))
+
+    @classmethod
+    def list_tool_parsers(cls) -> Tuple[str, ...]:
+        return tuple(sorted(cls.tool_parsers))
+
+    @classmethod
+    def get_reasoning_parser(cls, name: str) -> ParserType:
+        if name not in cls.reasoning_parsers:
+            raise ValueError(
+                f"Unknown reasoning parser {name!r}; "
+                f"registered: {cls.list_reasoning_parsers()}"
+            )
+        return cls.reasoning_parsers[name]
+
+    @classmethod
+    def get_tool_parser(cls, name: str) -> ParserType:
+        if name not in cls.tool_parsers:
+            raise ValueError(
+                f"Unknown tool parser {name!r}; registered: {cls.list_tool_parsers()}"
+            )
+        return cls.tool_parsers[name]
+
+    @classmethod
+    def normalize_name(cls, name: Optional[str]) -> Optional[str]:
+        if name is None or name == "" or name == "none":
+            return None
+        return name
+
+    @classmethod
+    def validate_names(
+        cls,
+        *,
+        reasoning_parser: Optional[str] = None,
+        tool_call_parser: Optional[str] = None,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        rp = cls.normalize_name(reasoning_parser)
+        tp = cls.normalize_name(tool_call_parser)
+        if rp is not None:
+            cls.get_reasoning_parser(rp)
+        if tp is not None:
+            cls.get_tool_parser(tp)
+        return rp, tp
+
+    @classmethod
+    def create_pipeline(
+        cls,
+        tokenizer: Optional[Any] = None,
+        *,
+        reasoning_parser: Optional[str] = None,
+        tool_call_parser: Optional[str] = None,
+        prompt: Optional[str] = None,
+        starts_in_thinking: bool = False,
+    ) -> OutputParser:
+        """Build an :class:`OutputParser` pipeline from parser names and *tokenizer*."""
+        rp_name, tp_name = cls.validate_names(
+            reasoning_parser=reasoning_parser,
+            tool_call_parser=tool_call_parser,
+        )
+        stages: List[StreamParser] = []
+        if rp_name is not None:
+            rp_cls = cls.get_reasoning_parser(rp_name)
+            if issubclass(rp_cls, BaseThinkingParser):
+                stages.append(
+                    rp_cls(
+                        tokenizer,
+                        starts_in_thinking=starts_in_thinking,
+                        prompt=prompt,
+                    )
+                )
+            else:
+                stages.append(rp_cls(tokenizer))
+        if tp_name is not None:
+            tp_cls = cls.get_tool_parser(tp_name)
+            stages.append(tp_cls(tokenizer))
+        return OutputParser(stages, tokenizer=tokenizer)
+
+
+ParserManager.register_reasoning("think")(ThinkTagParser)
+ParserManager.register_tool("json")(JsonToolParser)
+ParserManager.register_tool("hermes")(HermesToolParser)

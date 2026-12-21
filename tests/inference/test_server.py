@@ -7,7 +7,7 @@ import pytest
 import torch
 from fastapi.testclient import TestClient
 
-from astrai.inference import EngineConfig, ParserConfig, create_app
+from astrai.inference import EngineConfig, create_app
 from astrai.inference.engine.tracker import StreamChunk
 from astrai.model.autoregressive_lm import AutoRegressiveLM
 from astrai.serialization import save_model
@@ -193,12 +193,16 @@ def test_chat_completions_real_engine(tmp_path):
 
 def test_create_app_isolates_instances_and_external_engine_ownership(mock_engine):
     app_a = create_app(
-        engine=mock_engine, parser_config=ParserConfig(tool_parser="hermes")
+        engine=mock_engine,
+        reasoning_parser="think",
+        tool_call_parser="hermes",
     )
     app_b = create_app()
     assert app_a is not app_b
-    assert app_a.state.parser_config.tool_parser == "hermes"
-    assert app_b.state.parser_config.tool_parser == "json"
+    assert app_a.state.reasoning_parser == "think"
+    assert app_a.state.tool_call_parser == "hermes"
+    assert app_b.state.reasoning_parser is None
+    assert app_b.state.tool_call_parser is None
 
     with TestClient(app_a) as client_a, TestClient(app_b) as client_b:
         assert client_a.get("/health").json() == {"status": "ok", "model_loaded": True}
@@ -209,6 +213,26 @@ def test_create_app_isolates_instances_and_external_engine_ownership(mock_engine
 
     with pytest.raises(ValueError, match="not both"):
         create_app(engine=mock_engine, param_path=Path("/tmp/model"))
+    with pytest.raises(ValueError, match="Unknown reasoning parser"):
+        create_app(reasoning_parser="missing")
+
+
+def test_default_server_app_passes_through_pretrained_text_without_parsing(mock_engine):
+    async def events():
+        final = StreamChunk("<think>literal</think> answer", [1, 2], False)
+        final.finish_reason = "stop"
+        yield final
+
+    mock_engine.stream.return_value = events()
+    pretrained_client = TestClient(create_app(engine=mock_engine))
+    response = pretrained_client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "Hi"}], "stream": False},
+    )
+    assert response.status_code == 200
+    msg = response.json()["choices"][0]["message"]
+    assert "reasoning_content" not in msg
+    assert msg["content"] == "<think>literal</think> answer"
 
 
 def test_chat_thinking_option_reaches_template(client, loaded_model):
@@ -234,7 +258,16 @@ def test_chat_thinking_option_reaches_template(client, loaded_model):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_anthropic_thinking_and_tool_use(client, loaded_model, stream):
+def test_anthropic_thinking_and_tool_use(mock_engine, stream):
+    client = TestClient(
+        create_app(
+            engine=mock_engine,
+            reasoning_parser="think",
+            tool_call_parser="json",
+        )
+    )
+    loaded_model = mock_engine
+
     async def events():
         yield StreamChunk("<think>\nplan", [1, 2], False)
         yield StreamChunk("\n</think>\nChecking. ", [3, 4], False)

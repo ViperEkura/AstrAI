@@ -16,7 +16,6 @@ from astrai.inference.types import (
     OutputEventSink,
     RequestError,
     RequestFinished,
-    map_finish_reason,
 )
 
 
@@ -173,6 +172,7 @@ class StreamChunk:
     prompt_tokens: int = field(default=0, init=False)
     completion_tokens: int = field(default=0, init=False)
     stop_sequence: Optional[str] = field(default=None, init=False)
+    error_message: Optional[str] = field(default=None, init=False)
 
     @property
     def is_final(self) -> bool:

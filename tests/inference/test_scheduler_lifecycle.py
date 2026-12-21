@@ -585,3 +585,118 @@ def test_cancel_drains_on_next_tick_without_lock_starvation():
     finally:
         resume.set()
         core.stop()
+
+
+def test_rep_window_zero_does_not_penalize_prompt_tokens(cpu_device):
+    loop, _, _ = make_real_scheduler(cpu_device)
+    prompt = [10, 20, 30, 40]
+    try:
+        base = loop.run(
+            [
+                RequestSpec(
+                    prompt,
+                    max_tokens=1,
+                    sampling=SamplingParams(temperature=0.0, frequency_penalty=0.0),
+                )
+            ]
+        )[0].token_ids
+        zero_window = loop.run(
+            [
+                RequestSpec(
+                    prompt,
+                    max_tokens=1,
+                    sampling=SamplingParams(
+                        temperature=0.0, frequency_penalty=100.0, rep_window=0
+                    ),
+                )
+            ]
+        )[0].token_ids
+        assert zero_window == base
+    finally:
+        loop.stop()
+
+
+def test_execute_requests_skips_drain_after_failed_fence(cpu_device):
+    loop, _, _ = make_real_scheduler(cpu_device)
+    try:
+        with (
+            patch.object(
+                loop.model_runner,
+                "execute_model",
+                side_effect=RuntimeError("original cuda fault"),
+            ),
+            patch.object(
+                loop.model_runner,
+                "synchronize",
+                side_effect=RuntimeError("fence failed"),
+            ),
+            patch.object(
+                loop,
+                "drain",
+                side_effect=AssertionError("drain must not run after failed fence"),
+            ) as drain_mock,
+        ):
+            # Allow exclusive() initial drain only before _execute_requests runs.
+            calls = 0
+
+            def gated_drain(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls > 1:
+                    raise AssertionError("drain must not run after failed fence")
+
+            drain_mock.side_effect = gated_drain
+            with pytest.raises(RuntimeError, match="fence failed"):
+                loop.run([RequestSpec([10, 20], max_tokens=2)])
+    finally:
+        loop._shutdown_failed = False
+        loop.stop()
+
+
+def test_truncated_prompt_reserves_headroom_for_positive_max_tokens():
+    from astrai.inference.core.request import validate_prompt_ids
+
+    ids, limit, err = validate_prompt_ids(
+        list(range(1, 33)), max_seq_len=16, truncate=True, max_tokens=4
+    )
+    assert err is None
+    assert len(ids) == 12
+    assert ids == list(range(21, 33))
+    assert limit == 4
+
+
+@pytest.mark.cuda
+def test_engine_loop_runs_cleanly_on_non_zero_cuda_device():
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        pytest.skip("requires at least 2 CUDA devices")
+    device = torch.device("cuda:1")
+    torch.cuda.set_device(0)
+    cfg = make_rollout_config(max_position_embeddings=64)
+    model = AutoRegressiveLM(cfg).to(device=device, dtype=torch.bfloat16).eval()
+    loop = EngineLoop(
+        model=model,
+        config=EngineConfig(
+            max_batch_size=2,
+            max_seq_len=64,
+            device=device,
+            dtype=torch.bfloat16,
+            enable_cuda_graph=False,
+        ),
+    )
+    try:
+        assert loop.model_runner._result_ring._copy_stream.device == device
+        loop.start()
+        rids = loop.submit(
+            [
+                RequestSpec(
+                    (1, 2, 3), max_tokens=3, sampling=SamplingParams(temperature=0.0)
+                )
+            ]
+        ).result(timeout=10)
+        assert len(rids) == 1
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and loop.get_stats()["in_flight_tasks"] > 0:
+            time.sleep(0.01)
+        assert loop.get_stats()["in_flight_tasks"] == 0
+    finally:
+        loop.stop()

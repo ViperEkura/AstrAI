@@ -31,7 +31,7 @@ class MessagesRequest(BaseModel):
     messages: List[AnthropicMessage]
     system: Optional[str] = None
     temperature: Optional[float] = Field(default=1.0, ge=0.0, le=2.0)
-    top_p: Optional[float] = Field(default=1.0, ge=0.0, le=1.0)
+    top_p: Optional[float] = Field(default=1.0, gt=0.0, le=1.0)
     top_k: Optional[int] = Field(default=50, ge=1)
     stream: Optional[bool] = False
     stop_sequences: Optional[List[str]] = None
@@ -292,6 +292,24 @@ class AnthropicResponseBuilder(ResponseBuilder[MessagesRequest]):
         )
         events.append(sse_event({"type": "message_stop"}, event="message_stop"))
         return events
+
+    def format_stream_error(self, ctx: GenContext, stop: StopInfo) -> List[str]:
+        error_type = (
+            "overloaded_error" if stop.finish_reason == "rejected" else "api_error"
+        )
+        return [
+            sse_event(
+                {
+                    "type": "error",
+                    "error": {
+                        "type": error_type,
+                        "message": stop.error_message
+                        or f"Generation {stop.finish_reason}",
+                    },
+                },
+                event="error",
+            )
+        ]
 
     def format_response(
         self, ctx: GenContext, content: str, stop: StopInfo

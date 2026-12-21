@@ -19,6 +19,7 @@ from typing import (
     Union,
 )
 
+from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -54,6 +55,11 @@ class StopInfo:
 
     matched: Optional[str] = None
     finish_reason: Optional[str] = None
+    error_message: Optional[str] = None
+
+    @property
+    def is_error(self) -> bool:
+        return self.finish_reason in ("aborted", "rejected")
 
 
 ReqT = TypeVar("ReqT", bound=BaseModel)
@@ -92,6 +98,21 @@ class ResponseBuilder(ABC, Generic[ReqT]):
     def format_stream_end(self, ctx: GenContext, stop: StopInfo) -> List[str]:
         """SSE events that close the stream."""
 
+    def format_stream_error(self, ctx: GenContext, stop: StopInfo) -> List[str]:
+        """SSE events reporting an engine-side abort or rejection mid-stream."""
+        return [
+            sse_event(
+                {
+                    "error": {
+                        "message": stop.error_message
+                        or f"Generation {stop.finish_reason}",
+                        "type": "server_error",
+                        "code": stop.finish_reason,
+                    }
+                }
+            )
+        ]
+
     @abstractmethod
     def format_response(
         self, ctx: GenContext, content: str, stop: StopInfo
@@ -117,9 +138,20 @@ class ProtocolHandler(Generic[ReqT]):
 
     async def handle(self) -> Union[StreamingResponse, Dict[str, Any]]:
         prompt, ctx, stop_sequences = self.builder.prepare(self.request, self.engine)
-        ctx.prompt_tokens = len(self.engine.tokenizer.encode(prompt))
+        encoded = self.engine.tokenizer.encode(prompt)
+        if encoded and isinstance(encoded[0], list):
+            encoded = encoded[0]
+        ctx.prompt_tokens = len(encoded)
+        if isinstance(encoded, (list, tuple)) and ctx.prompt_tokens == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Prompt encoded to zero tokens",
+            )
 
-        sampling = self.builder.build_sampling(self.request)
+        try:
+            sampling = self.builder.build_sampling(self.request)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         agen = self.engine.stream(
             prompt,
             sampling=sampling,
@@ -162,12 +194,18 @@ class ProtocolHandler(Generic[ReqT]):
                 stop = StopInfo(
                     matched=final.stop_sequence,
                     finish_reason=final.finish_reason,
+                    error_message=final.error_message,
                 )
                 ctx.prompt_tokens = final.prompt_tokens
                 ctx.completion_tokens = final.completion_tokens
             else:
                 stop = StopInfo()
-            for event in self.builder.format_stream_end(ctx, stop):
+            terminal_events = (
+                self.builder.format_stream_error(ctx, stop)
+                if stop.is_error
+                else self.builder.format_stream_end(ctx, stop)
+            )
+            for event in terminal_events:
                 yield event
             yield "data: [DONE]\n\n"
 
@@ -197,6 +235,7 @@ class ProtocolHandler(Generic[ReqT]):
             StopInfo(
                 matched=final.stop_sequence,
                 finish_reason=final.finish_reason,
+                error_message=final.error_message,
             )
             if final is not None
             else StopInfo()
@@ -204,4 +243,10 @@ class ProtocolHandler(Generic[ReqT]):
         if final is not None:
             ctx.prompt_tokens = final.prompt_tokens
             ctx.completion_tokens = final.completion_tokens
+        if stop.is_error:
+            status_code = 503 if stop.finish_reason == "rejected" else 500
+            raise HTTPException(
+                status_code=status_code,
+                detail=stop.error_message or f"Generation {stop.finish_reason}",
+            )
         return self.builder.format_response(ctx, "".join(parts), stop)

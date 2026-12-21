@@ -3,13 +3,14 @@
 from typing import Optional
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
+from astrai.config.model_config import TransformerConfig
 from astrai.extension.rotary import apply_rotary_emb
 from astrai.model.components.attention.common import (
     AttnFactory,
+    BaseAttention,
     scaled_dot_product_attention,
 )
 from astrai.model.components.linear import Linear
@@ -18,7 +19,7 @@ from astrai.model.kv_cache import KVCache
 
 
 @AttnFactory.register("gqa")
-class GQA(nn.Module):
+class GQA(BaseAttention):
     def __init__(
         self,
         dim: int,
@@ -62,6 +63,31 @@ class GQA(nn.Module):
 
         if self.use_gated_attention:
             self.gate = Linear(dim, n_heads * self.head_dim)
+
+    @classmethod
+    def rotary_dim(cls, config: TransformerConfig) -> Optional[int]:
+        attention = config.attention
+        return (
+            attention.gqa.rotary_dim
+            or attention.gqa.head_dim
+            or config.hidden_size // attention.num_heads
+        )
+
+    @classmethod
+    def from_config(cls, config: TransformerConfig, layer_id: int) -> "GQA":
+        attention = config.attention
+        return cls(
+            dim=config.hidden_size,
+            n_heads=attention.num_heads,
+            n_kv_heads=attention.num_kv_heads,
+            use_qk_norm=attention.qk_norm,
+            norm_eps=config.rms_norm_eps,
+            use_gated_attention=attention.output_gate,
+            layer_id=layer_id,
+            n_layers=config.num_hidden_layers,
+            head_dim=attention.gqa.head_dim,
+            rotary_dim=attention.gqa.rotary_dim,
+        )
 
     def _split_heads(self, x: Tensor, n_heads) -> Tensor:
         return x.reshape(*x.shape[:-1], n_heads, self.head_dim)

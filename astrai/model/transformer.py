@@ -5,6 +5,7 @@ import torch.nn as nn
 from torch import Tensor
 
 from astrai.config.model_config import ModelConfig
+from astrai.model.components.attention import AttnFactory
 from astrai.model.components.decoder_block import DecoderBlock
 from astrai.model.components.embedding import Embedding
 from astrai.model.components.initialization import should_initialize
@@ -49,14 +50,10 @@ class TransformerModel(nn.Module):
             for layer_id in range(config.num_hidden_layers)
         )
         rope_dims = {}
-        if "gqa" in self.layer_types:
-            rope_dims["gqa"] = (
-                attention.gqa.rotary_dim
-                or attention.gqa.head_dim
-                or config.hidden_size // attention.num_heads
-            )
-        if "mla" in self.layer_types:
-            rope_dims["mla"] = attention.mla.qk_rope_head_dim
+        for kind in dict.fromkeys(self.layer_types):
+            dim = AttnFactory.get_component_class(kind).rotary_dim(config)
+            if dim is not None:
+                rope_dims[kind] = dim
         rope_base = config.rope_theta if config.rope_theta is not None else 10000
         self.rotary_embeddings = nn.ModuleDict(
             {

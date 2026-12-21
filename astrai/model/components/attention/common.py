@@ -1,10 +1,12 @@
 """Shared attention factory and KV-cache binding helper."""
 
+from abc import ABC, abstractmethod
 from typing import Optional
 
 import torch.nn as nn
 from torch import Tensor
 
+from astrai.config.model_config import TransformerConfig
 from astrai.extension.attention import attention
 from astrai.factory import BaseFactory
 from astrai.model.kv_cache import DecodeKVCache, KVCache
@@ -64,8 +66,22 @@ def scaled_dot_product_attention(
     return out.view(shape) if out.ndim != len(shape) else out
 
 
-class AttnFactory(BaseFactory[nn.Module]):
+class BaseAttention(nn.Module, ABC):
+    """Abstract contract for attention layers registered in :class:`AttnFactory`."""
+
+    @classmethod
+    def rotary_dim(cls, config: TransformerConfig) -> Optional[int]:
+        """Return the RoPE dimension required by this attention type, or None."""
+        return None
+
+    @classmethod
+    @abstractmethod
+    def from_config(cls, config: TransformerConfig, layer_id: int) -> "BaseAttention":
+        """Construct one layer directly from a typed :class:`TransformerConfig`."""
+
+
+class AttnFactory(BaseFactory[BaseAttention]):
     pass
 
 
-__all__ = ["AttnFactory", "scaled_dot_product_attention"]
+__all__ = ["AttnFactory", "BaseAttention", "scaled_dot_product_attention"]

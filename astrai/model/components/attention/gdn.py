@@ -7,8 +7,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
+from astrai.config.model_config import TransformerConfig
 from astrai.extension.gated_deltanet import gdn_chunk, gdn_chunk_varlen, gdn_step
-from astrai.model.components.attention.common import AttnFactory
+from astrai.model.components.attention.common import AttnFactory, BaseAttention
 from astrai.model.components.conv import Conv1d
 from astrai.model.components.initialization import should_initialize
 from astrai.model.components.linear import Linear
@@ -33,7 +34,7 @@ class GDNState(NamedTuple):
 
 
 @AttnFactory.register("gdn")
-class GDN(nn.Module):
+class GDN(BaseAttention):
     """Gated DeltaNet layer: chunked training forward plus recurrent inference.
 
     Training (:meth:`forward` without cache) runs the chunked operator, whose
@@ -114,6 +115,23 @@ class GDN(nn.Module):
         with torch.no_grad():
             self.A_log.uniform_(1e-3, 16.0).log_()
             self.dt_bias.fill_(1.0)
+
+    @classmethod
+    def from_config(cls, config: TransformerConfig, layer_id: int) -> "GDN":
+        attention = config.attention
+        gdn = attention.gdn
+        return cls(
+            dim=config.hidden_size,
+            n_heads=attention.num_heads,
+            gdn_num_key_heads=gdn.num_key_heads,
+            gdn_num_value_heads=gdn.num_value_heads,
+            gdn_key_head_dim=gdn.key_head_dim,
+            gdn_value_head_dim=gdn.value_head_dim,
+            gdn_conv_kernel_size=gdn.conv_kernel_size,
+            norm_eps=config.rms_norm_eps,
+            n_layers=config.num_hidden_layers,
+            layer_id=layer_id,
+        )
 
     def _mix_qkv(self, x: Tensor) -> Tensor:
         """Concatenated q/k/v projections feeding the local convolution."""

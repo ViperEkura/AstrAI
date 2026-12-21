@@ -280,6 +280,17 @@ class TransformerConfig(BaseConfig):
     mlp_only_layers: Optional[List[int]] = None
     moe_aux_loss_coef: float = 0.01
 
+    def ffn_type_for_layer(self, layer_id: int) -> str:
+        """Return the FFN type (``"mlp"`` or ``"moe"``) for *layer_id*."""
+        if self.ffn_type != "moe":
+            return self.ffn_type
+        if self.mlp_only_layers and layer_id in self.mlp_only_layers:
+            return "mlp"
+        if self.decoder_sparse_step > 1:
+            if (layer_id + 1) % self.decoder_sparse_step != 0:
+                return "mlp"
+        return "moe"
+
     def to_dict(self) -> Dict[str, Any]:
         """Serialize active backbone settings, omitting unset fields."""
         result = asdict(

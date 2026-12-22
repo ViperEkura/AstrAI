@@ -1,13 +1,20 @@
 """Tests for pipeline parallelism, 1F1B scheduling, checkpoint gathering, and decoupled execution."""
 
+import json
+import subprocess
+import sys
 from copy import deepcopy
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+import yaml
+from safetensors.torch import load_file
 from torch.distributed.device_mesh import init_device_mesh
+from torch.utils._pytree import tree_flatten
 
 from astrai.config import ComponentSpec, ModelConfig
 from astrai.model.autoregressive_lm import AutoRegressiveLM
@@ -53,10 +60,7 @@ def _compare(rank, device_type):
     ref_opt = build_optimizer_component(spec, reference)
     stage = DecoderStage(deepcopy(reference), [0, 2, 3], rank % 2, checkpoint_layers=1)
     update = PipelineUpdate(stage, mesh, 1, 8, 2)
-    sharded = ComponentSpec(type="muon_adamw", params={"lr": 2e-4, "shard_state": True})
-    opt = build_optimizer_component(
-        sharded, stage, process_group=mesh["dp"].get_group()
-    )
+    opt = build_optimizer_component(spec, stage)
     stage_strategy = SEQStrategy(stage, str(device))
     schedule = Pipeline1F1BSchedule(
         NoneExecutor(grad_accum_steps=2),
@@ -126,15 +130,6 @@ def test_pipeline_matches_full_model(tmp_path, device_type):
     ["cpu", pytest.param("cuda", marks=[pytest.mark.cuda, requires_nccl(4)])],
 )
 def test_train_cli_resumes_pipeline_window(tmp_path, device_type):
-    import json
-    import subprocess
-    import sys
-
-    import numpy as np
-    import yaml
-    from safetensors.torch import load_file
-    from torch.utils._pytree import tree_flatten
-
     cfg = ModelConfig.from_dict(
         dict(
             vocab_size=64,

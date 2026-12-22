@@ -187,12 +187,18 @@ def configure_rollout(
         return
 
     batch_capacity = group_size * max(1, cfg.batch_per_device)
+    engine_dtype = (
+        resolve_dtype(cfg.precision.compute_dtype)
+        if cfg.precision.compute_dtype is not None
+        else None
+    )
     train_backend = ColocatedBackend(
         engine_core_cls(
             model=inference_model,
             config=EngineConfig(
                 max_batch_size=batch_capacity,
                 max_seq_len=max_seq_len,
+                dtype=engine_dtype,
                 policy_version=policy_version,
             ),
         )

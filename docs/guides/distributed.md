@@ -80,16 +80,12 @@ No wrapping. The model runs as-is on a single device. Trainer accumulates
 microbatch gradients and calls the real optimizer and scheduler at each planned
 update boundary. Checkpoint saving is a plain `state_dict()` call.
 
-### DDPExecutor
+### DDPExecutor (FSDP2 / `replicate`)
 
-Each rank holds a full model replica. The default BF16 compute / FP32-gradient
-path accumulates and asynchronously all-reduces persistent main-gradient buckets.
-With native gradients, the executor uses PyTorch DistributedDataParallel.
-See [gradient accumulation](../developer/trainer/configuration.md#gradient-accumulation)
-for the supported layouts.
-
-Non-final microbatches suppress synchronization; the final backward synchronizes
-the accumulated gradients through the selected path.
+Uses PyTorch's FSDP2 `replicate` API. Each rank holds a replicated copy of the model in
+`master_dtype`, with optional `MixedPrecisionPolicy` for `compute_dtype` forward/backward
+and `CPUOffloadPolicy(pin_memory=True)` when `parallel.dp.cpu_offload: true`.
+Non-final microbatches suppress gradient synchronization via `set_requires_gradient_sync(False)`.
 
 ### FSDPExecutor (FSDP2 / `fully_shard`)
 
@@ -98,11 +94,9 @@ are also wrapped. `executor_kwargs.layerwise: false` keeps coarse child wrapping
 Parameters become `DTensor`s distributed across ranks. No `FlatParameter`, original parameter names are preserved.
 
 Key differences from DDP:
-- **Lower memory**: parameters are sharded, not replicated.
-- **Custom grad norm**: PyTorch `get_total_norm` produces the distributed norm from DTensor gradients;
-the executor materializes that scalar without a second manual all-reduce.
-- **Collective checkpoint ops**: `unshard()` and `full_tensor()` are collective — all ranks must call them even though only rank-0 saves. The executor handles this via `dist.barrier()` in `checkpoint_context`.
-- **Root skipped**: the executor wraps layers and children, but not the root model due to an `ABC + Generic[T]` MRO incompatibility.
+- **Lower memory**: parameters are sharded, not replicated, and both DDP and FSDP support `parallel.dp.cpu_offload: true` (`CPUOffloadPolicy`).
+- **Unified grad norm**: `astrai.parallel.sharding.global_grad_norm` handles plain tensors, 1D/2D+ DTensors, and CPU-offloaded DTensors transparently.
+- **Collective checkpoint ops**: weights and optimizer states are stream-gathered per tensor onto CPU in `checkpoint_context` without materializing the full model on GPU.
 
 ## Context Parallelism
 

@@ -20,25 +20,24 @@ class LoRAConfig:
 
 @plain_dataclass(frozen=True)
 class PrecisionConfig:
-    """Explicit compute, accumulation, persistent-state and export formats."""
+    """Compute, master/state storage, and checkpoint export dtypes."""
 
     compute_dtype: Optional[str] = None
-    gradient_dtype: str = "float32"
     master_dtype: str = "float32"
-    optimizer_state_dtype: str = "float32"
     export_dtype: Optional[str] = None
 
     def __post_init__(self) -> None:
         supported = {"float32", "bfloat16"}
-        for name in ("compute_dtype", "master_dtype", "optimizer_state_dtype"):
-            value = getattr(self, name)
-            if (
-                name != "compute_dtype" or value is not None
-            ) and value not in supported:
-                raise ValueError(f"precision.{name} must be float32 or bfloat16")
-        if self.gradient_dtype not in supported | {"model"}:
+        if self.compute_dtype is not None and self.compute_dtype not in supported:
             raise ValueError(
-                "precision.gradient_dtype must be float32, bfloat16 or model"
+                "precision.compute_dtype must be float32, bfloat16 or None"
+            )
+        if self.master_dtype not in supported:
+            raise ValueError("precision.master_dtype must be float32 or bfloat16")
+        if self.compute_dtype == "float32" and self.master_dtype == "bfloat16":
+            raise ValueError(
+                "precision.compute_dtype='float32' cannot combine with "
+                "precision.master_dtype='bfloat16'"
             )
         if self.export_dtype not in supported | {"float16", None}:
             raise ValueError(

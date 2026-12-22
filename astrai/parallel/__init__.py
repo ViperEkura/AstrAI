@@ -25,7 +25,7 @@ from astrai.parallel.runtime import (
     strip_compile_prefix,
     validate_parallel_plan,
 )
-from astrai.parallel.tensor_ops import (
+from astrai.parallel.sharding import (
     full_tensor,
     global_grad_norm,
     local_view,

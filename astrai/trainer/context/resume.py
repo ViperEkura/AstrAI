@@ -177,12 +177,7 @@ class ResumeLoader:
         """Adopt the checkpoint's epoch and data cursor, refusing stale layouts."""
         saved_precision = checkpoint.meta.get("precision")
         if saved_precision is not None:
-            for name in (
-                "compute_dtype",
-                "gradient_dtype",
-                "master_dtype",
-                "optimizer_state_dtype",
-            ):
+            for name in ("compute_dtype", "master_dtype"):
                 if saved_precision[name] != getattr(self.config.precision, name):
                     raise ValueError(f"Cannot resume: precision.{name} changed")
         saved_tail_policy = checkpoint.meta.get("epoch_tail_policy", "drop")

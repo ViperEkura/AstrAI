@@ -78,6 +78,7 @@ class DPConfig(BaseConfig):
     mode: str = "none"
     size: int = 1
     reshard_after_forward: bool = False
+    cpu_offload: bool = False
 
     @field_validator("size")
     def _validate_size(cls, v: int) -> int:
@@ -506,7 +507,7 @@ class TrainConfig(BaseConfig):
     def _validate_online_strategy(self) -> "TrainConfig":
         if "grad_accum_dtype" in self.executor_kwargs:
             raise ValueError(
-                "Set precision.gradient_dtype instead of executor_kwargs.grad_accum_dtype"
+                "Set precision.master_dtype instead of executor_kwargs.grad_accum_dtype"
             )
         capabilities = STRATEGY_CAPABILITIES[self.strategy]
         if self.strategy_kwargs.get("group_size", 4) < capabilities.min_group_size:

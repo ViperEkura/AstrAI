@@ -10,7 +10,7 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
 
 from astrai.model.components.mlp import RouterStats
 from astrai.parallel.runtime.gradients import parameter_gradient
-from astrai.parallel.tensor_ops import global_grad_norm, local_view
+from astrai.parallel.sharding import global_grad_norm, local_view
 
 
 def grad_norm(
@@ -253,9 +253,19 @@ class GradSNRTracker:
             )
             samples[left:right] = values.float()
         for (_, mesh, shard_dims), buf in sharded_partials.items():
+            reduced = buf
+            if reduced.device.type != mesh.device_type:
+                mesh_dev = (
+                    torch.device("cuda", torch.cuda.current_device())
+                    if mesh.device_type == "cuda"
+                    else torch.device(mesh.device_type)
+                )
+                reduced = reduced.to(mesh_dev)
             for dim in shard_dims:
-                dist.all_reduce(buf, op=dist.ReduceOp.SUM, group=mesh.get_group(dim))
-            samples.add_(buf)
+                dist.all_reduce(
+                    reduced, op=dist.ReduceOp.SUM, group=mesh.get_group(dim)
+                )
+            samples.add_(reduced.to(samples.device))
         return samples
 
     def _snr(self, first, second, observations) -> Optional[float]:

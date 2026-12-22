@@ -237,14 +237,13 @@ See the [rollout example](training.md#configuring-asynchronous-rollout-from-the-
 
 | Parameter | CLI default | Description |
 | --- | --- | --- |
-| `--compute_dtype` | `bfloat16` | Computation dtype |
-| `--gradient_dtype` | `float32` | Accumulated gradients; `model` uses native gradients |
-| `--master_dtype` | `float32` | Persistent optimizer master weights |
-| `--optimizer_state_dtype` | `float32` | Optimizer moment storage |
-| `--export_dtype` | native compute dtype | Exported weights, independently of full-resume state |
+| `--compute_dtype` | `bfloat16` | Forward/backward computation dtype (`bfloat16`, `float32`) |
+| `--master_dtype` | `float32` | Master weight, gradient reduction, and optimizer state dtype (`float32`, `bfloat16`) |
+| `--export_dtype` | native compute dtype | Exported `model.safetensors` dtype (`bfloat16`, `float32`, `float16`) |
+| `--dp_cpu_offload` | `false` | Offload DDP/FSDP parameters, gradients, and optimizer states to pinned CPU memory |
 
-These override fields in the top-level YAML `precision` section.
-For layout restrictions and CPU state placement, see
+These override fields in the top-level YAML `precision` and `parallel.dp` sections.
+For layout details and CPU offload behavior, see
 [precision configuration](../developer/trainer/configuration.md#optimizer-precision).
 For launch examples, see [training](training.md) and [distributed training](distributed.md).
 

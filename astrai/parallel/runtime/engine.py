@@ -34,7 +34,7 @@ from astrai.parallel.runtime.gradients import (
 )
 from astrai.parallel.runtime.pipe.engine import PipelineUpdate
 from astrai.parallel.runtime.pipe.stage import gather_pp_checkpoint
-from astrai.parallel.tensor_ops import local_view
+from astrai.parallel.sharding import gather_optimizer_state_dict, local_view
 from astrai.torch_utils import resolve_dtype, unwrap_model
 
 logger = logging.getLogger(__name__)
@@ -162,9 +162,17 @@ def broadcast_state_dict(
                 for key, shape, dtype, source_device in metadata
             }
 
-    # Broadcast each tensor in-place.
+    # Broadcast each tensor in-place, staging CPU tensors through CUDA on NCCL.
+    use_cuda_staging = dist.get_backend() == "nccl"
     for tensor in state_dict.values():
-        dist.broadcast(tensor, src=src)
+        if use_cuda_staging and tensor.device.type != "cuda":
+            buf = tensor.to(device=torch.device("cuda", torch.cuda.current_device()))
+            dist.broadcast(buf, src=src)
+            if rank != src:
+                tensor.copy_(buf)
+            del buf
+        else:
+            dist.broadcast(tensor, src=src)
 
     return state_dict
 
@@ -173,8 +181,8 @@ class BaseExecutor:
     def __init__(self, grad_accum_steps: int = 1, grad_accum_dtype: str = "float32"):
         self.grad_accum_steps = max(grad_accum_steps, 1)
         self._sync_gradients = True
-        if grad_accum_dtype not in ("float32", "bfloat16", "model"):
-            raise ValueError("grad_accum_dtype must be float32, bfloat16 or model")
+        if grad_accum_dtype not in ("float32", "model"):
+            raise ValueError("grad_accum_dtype must be float32 or model")
         self.grad_accum_dtype = grad_accum_dtype
         self._grad_accumulator = None
         self.topology: Optional[Any] = None
@@ -252,9 +260,9 @@ class BaseExecutor:
         if dp_size <= 1:
             return 1.0
         if self._grad_accumulator is not None:
-            buffers = [b.buffer for b in self._grad_accumulator.buckets]
             works = [
-                dist.all_reduce(buf, group=dp_group, async_op=True) for buf in buffers
+                dist.all_reduce(buf, group=dp_group, async_op=True)
+                for buf in self._grad_accumulator.buffers
             ]
             for work in works:
                 work.wait()
@@ -272,19 +280,13 @@ class BaseExecutor:
         return 1.0
 
     def _uses_main_gradients(self, model: nn.Module) -> bool:
-        return self.grad_accum_dtype != "model" and any(
-            p.requires_grad and p.dtype != resolve_dtype(self.grad_accum_dtype)
-            for p in model.parameters()
+        return self.grad_accum_dtype == "float32" and any(
+            p.requires_grad and p.dtype != torch.float32 for p in model.parameters()
         )
 
-    def _prepare_gradients(self, model: nn.Module, bucket_cap_mb: float = 25) -> None:
+    def _prepare_gradients(self, model: nn.Module) -> None:
         if self._uses_main_gradients(model):
-            self._grad_accumulator = MainGradientAccumulator(
-                model,
-                lambda: self.sync_gradients,
-                bucket_cap_mb,
-                dtype=resolve_dtype(self.grad_accum_dtype),
-            )
+            self._grad_accumulator = MainGradientAccumulator(model, dtype=torch.float32)
 
     def rollout_capabilities(self) -> RolloutCapabilities:
         """Describe whether an in-process rollout may share this model."""
@@ -313,11 +315,7 @@ class BaseExecutor:
                 yield
 
     def backward(self, loss: torch.Tensor):
-        if self._grad_accumulator is not None:
-            self._grad_accumulator.begin_backward()
         loss.backward()
-        if self._grad_accumulator is not None:
-            self._grad_accumulator.finish_backward()
 
     def model_state_dict(self, model: nn.Module):
         """The checkpoint payload of *model*, without the compile prefix."""
@@ -351,14 +349,33 @@ class BaseExecutor:
             for component in dict.fromkeys((optimizer, *extra_optimizers)):
                 if isinstance(component, CheckpointContextOptimizer):
                     stack.enter_context(component.checkpoint_context())
+
+            gathered_opt = None
+            if optimizer is not None and not isinstance(
+                optimizer, CheckpointContextOptimizer
+            ):
+                opt_params = [
+                    p
+                    for group in getattr(optimizer, "param_groups", ())
+                    for p in group["params"]
+                ]
+                if any(local_view(p) is not p for p in opt_params):
+                    full_opt = gather_optimizer_state_dict(optimizer)
+                    if self.writes_checkpoints:
+                        gathered_opt = full_opt
+                    else:
+                        del full_opt
+
             # Compile wraps the parallel module; gather its original public keys.
             model = unwrap_model(model)
             state_dict = self._gather_state_dict(model)
-            weight_extras = {}
+            weight_extras: Dict[str, Any] = {}
+            if gathered_opt is not None:
+                weight_extras["optimizer"] = gathered_opt
             if state_dict is not None and export_dtype is not None:
                 masters = {}
                 if isinstance(optimizer, MasterWeightOptimizer):
-                    module = self.model_for_inference(model)
+                    module = getattr(model, "module", model)
                     named_parameters = strip_compile_prefix(
                         dict(module.named_parameters(remove_duplicate=False))
                     )
@@ -575,6 +592,13 @@ class GradAccumSchedule:
                     on_microbatch_end()
 
         device = next(model.parameters()).device
+        if (
+            self.topology is not None
+            and dist.is_initialized()
+            and dist.get_backend(self.topology.dp_group) == "nccl"
+            and device.type != "cuda"
+        ):
+            device = torch.device("cuda", torch.cuda.current_device())
         totals = torch.tensor(
             [local_count, local_loss, *local_metrics.values()],
             dtype=torch.float64,

@@ -9,6 +9,7 @@ import torch.distributed as dist
 from torch import nn
 
 from astrai.parallel import strip_compile_prefix
+from astrai.parallel.sharding import local_view
 
 
 class NCCLWeightChannel:
@@ -24,12 +25,24 @@ class NCCLWeightChannel:
         model: nn.Module,
         policy_version: int,
         expected_layout: Optional[List[Tuple[str, Tuple[int, ...], str]]] = None,
+        wire_dtype: Optional[torch.dtype] = None,
     ):
-        state = strip_compile_prefix(dict(model.state_dict(keep_vars=True)))
+        state = {
+            name: local_view(tensor)
+            for name, tensor in strip_compile_prefix(
+                dict(model.state_dict(keep_vars=True))
+            ).items()
+        }
         if not state:
             raise ValueError("NCCL rollout requires a nonempty model state")
+
+        def _wire_dtype(tensor: torch.Tensor) -> torch.dtype:
+            if wire_dtype is not None and tensor.is_floating_point():
+                return wire_dtype
+            return tensor.dtype
+
         self.layout = [
-            (name, tuple(tensor.shape), str(tensor.dtype).split(".")[-1])
+            (name, tuple(tensor.shape), str(_wire_dtype(tensor)).split(".")[-1])
             for name, tensor in state.items()
         ]
         if expected_layout is not None:
@@ -46,6 +59,7 @@ class NCCLWeightChannel:
                     )
             self.layout = expected_layout
         self._tensors = [state[name] for name, _, _ in self.layout]
+        self._wire_dtypes = [getattr(torch, dtype) for _, _, dtype in self.layout]
         devices = {tensor.device for tensor in self._tensors}
         if len(devices) != 1 or next(iter(devices)).type != "cuda":
             raise ValueError("NCCL rollout state must reside on one CUDA device")
@@ -99,11 +113,13 @@ class NCCLWeightChannel:
         started = perf_counter()
         pending = []
         with torch.no_grad(), torch.cuda.device(self.device):
-            for tensor in self._tensors:
+            for tensor, target_dtype in zip(self._tensors, self._wire_dtypes):
                 if tensor.numel() == 0:
                     continue
                 wire = tensor.detach()
-                if not wire.is_contiguous():
+                if self._rank == 0 and wire.dtype != target_dtype:
+                    wire = wire.to(dtype=target_dtype).contiguous()
+                elif not wire.is_contiguous():
                     wire = (
                         wire.contiguous()
                         if self._rank == 0

@@ -527,6 +527,13 @@ _SPECS = [
         default="fsdp",
         help="Data-parallel gradient-sync strategy (none/ddp/fsdp).",
     ),
+    OptSpec(
+        "dp_cpu_offload",
+        "Distributed",
+        type=bool,
+        default=False,
+        help="Offload DP/FSDP parameters, gradients and optimizer states to CPU.",
+    ),
     OptSpec("backend", "Distributed", choices=_BACKENDS, help="Distributed backend."),
     OptSpec(
         "process_group_timeout",
@@ -613,9 +620,7 @@ _SPECS = [
 
 _PRECISION_FIELDS = (
     "compute_dtype",
-    "gradient_dtype",
     "master_dtype",
-    "optimizer_state_dtype",
     "export_dtype",
 )
 _SPECS.extend(
@@ -624,8 +629,7 @@ _SPECS.extend(
         "Precision",
         default=None,
         choices=["float32", "bfloat16"]
-        + (["float16"] if name == "export_dtype" else [])
-        + (["model"] if name == "gradient_dtype" else []),
+        + (["float16"] if name == "export_dtype" else []),
         help=f"Set precision.{name}.",
     )
     for name in _PRECISION_FIELDS
@@ -732,6 +736,7 @@ def train_command(ctx, config_path, dry_run, metrics, **kwargs):
             flat_map = {
                 "dp_size": p_cfg.dp.size,
                 "dp_mode": p_cfg.dp.mode,
+                "dp_cpu_offload": p_cfg.dp.cpu_offload,
                 "pp_size": p_cfg.pp.size,
                 "pp_split_points": list(p_cfg.pp.split_points),
                 "cp_size": p_cfg.cp.size,
@@ -950,11 +955,6 @@ def build_train_config(
         critic_model_fn = partial(create_value_model, config, precision.compute_dtype)
 
     executor_kwargs = {}
-    if dp_mode == "ddp":
-        executor_kwargs.update(
-            gradient_as_bucket_view=True,
-            forward_sync_buffers=False,
-        )
 
     model_raw = kwargs.pop("model_spec", None)
     optimizer_raw = kwargs.pop("optimizer_spec", None)
@@ -1084,8 +1084,11 @@ def build_train_config(
     dp_kwargs = {}
     if parallel_base is not None:
         dp_kwargs["reshard_after_forward"] = parallel_base.dp.reshard_after_forward
+        dp_kwargs["cpu_offload"] = parallel_base.dp.cpu_offload
     dp_kwargs["size"] = kwargs.pop("dp_size", 1)
     dp_kwargs["mode"] = kwargs.pop("dp_mode", "none")
+    if "dp_cpu_offload" in kwargs:
+        dp_kwargs["cpu_offload"] = kwargs.pop("dp_cpu_offload")
     pp_cfg = PPConfig(
         size=kwargs.pop("pp_size", 1),
         split_points=list(kwargs.pop("pp_split_points", ())),

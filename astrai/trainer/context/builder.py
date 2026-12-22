@@ -30,6 +30,7 @@ from astrai.parallel import (
     strip_compile_prefix,
     validate_parallel_plan,
 )
+from astrai.parallel.runtime.dp import build_fsdp_mp_policy
 from astrai.parallel.runtime.engine import build_step_schedule, supports_main_grad
 from astrai.parallel.runtime.gradients import MainGradientAccumulator
 from astrai.tokenize import AutoTokenizer
@@ -84,20 +85,23 @@ class TrainContextBuilder:
         self._resume: bool = False
         self._topology: Optional[ParallelTopology] = None
 
+    def _uses_fsdp2_mp(self) -> bool:
+        """Whether FSDP2 (``fully_shard`` / ``replicate``) owns mixed precision."""
+        return get_world_size() > 1 and self.config.parallel.dp.mode in ("ddp", "fsdp")
+
     def _instantiate_model(self, model_config: Dict) -> nn.Module:
-        return build_model_component(
-            self.config.model, self.config.precision.compute_dtype, model_config
+        dtype = (
+            self.config.precision.master_dtype
+            if self._uses_fsdp2_mp()
+            else self.config.precision.compute_dtype
         )
+        return build_model_component(self.config.model, dtype, model_config)
 
     def _instantiate_optimizer(self, model: nn.Module):
         return build_optimizer_component(
             self.config.optimizer,
             model,
             self.config.precision,
-            process_group=self.config.executor_kwargs.get(
-                "process_group",
-                self._topology.dp_group if self._topology is not None else None,
-            ),
         )
 
     def _instantiate_scheduler(self, optimizer, dataset_len: int):
@@ -119,7 +123,7 @@ class TrainContextBuilder:
             and get_world_size() != self.config.parallel.nprocs
         ):
             raise ValueError("async_round world_size must match configured nprocs")
-        # Resolve the (dp, cp, tp) rank layout before anything consumes it.
+        # Resolve the (pp, dp, cp, tp) rank layout before anything consumes it.
         self._topology = build_topology(
             cp_size=self.config.parallel.cp.size,
             tp_size=self.config.parallel.tp.size,
@@ -166,21 +170,29 @@ class TrainContextBuilder:
     def _create_executor(self) -> BaseExecutor:
         cfg = self.config
         kwargs = dict(cfg.executor_kwargs)
-        if cfg.parallel.dp.mode in ("none", "ddp"):
-            kwargs["grad_accum_dtype"] = cfg.precision.gradient_dtype
-        elif cfg.precision.gradient_dtype not in ("float32", "model"):
-            raise NotImplementedError("Configurable gradient storage requires none/DDP")
+        if self._uses_fsdp2_mp():
+            mp_policy = build_fsdp_mp_policy(
+                cfg.precision.compute_dtype, cfg.precision.master_dtype
+            )
+            if mp_policy is not None:
+                kwargs.setdefault("mp_policy", mp_policy)
+            kwargs.setdefault("cpu_offload", cfg.parallel.dp.cpu_offload)
+        elif cfg.parallel.dp.mode == "none":
+            kwargs["grad_accum_dtype"] = (
+                "float32" if cfg.precision.master_dtype == "float32" else "model"
+            )
         if cfg.parallel.dp.mode == "fsdp":
             kwargs.setdefault(
                 "reshard_after_forward", cfg.parallel.dp.reshard_after_forward
             )
-        if self._topology is not None and self._topology.mesh is not None:
+        if (
+            self._topology is not None
+            and self._topology.mesh is not None
+            and cfg.parallel.dp.mode in ("ddp", "fsdp")
+        ):
             # Restrict DP+CP gradient sync & checkpoint domain to the contiguous
             # dp_cp sub-mesh so TP weight shards and distinct PP stages never mix.
-            if cfg.parallel.dp.mode == "ddp":
-                kwargs.setdefault("process_group", self._topology.dp_cp_group)
-            elif cfg.parallel.dp.mode == "fsdp":
-                kwargs.setdefault("mesh", self._topology.dp_cp_mesh)
+            kwargs.setdefault("mesh", self._topology.dp_cp_mesh)
         executor = ExecutorFactory.create(
             cfg.parallel.dp.mode,
             grad_accum_steps=cfg.grad_accum_steps,
@@ -533,16 +545,11 @@ class TrainContextBuilder:
         critic = critic.to(device)
         if cfg.precision.compute_dtype is not None:
             critic = critic.to(dtype=resolve_dtype(cfg.precision.compute_dtype))
-        if cfg.precision.gradient_dtype != "model":
-            gradient_dtype = resolve_dtype(cfg.precision.gradient_dtype)
-            if any(
-                p.requires_grad and p.dtype != gradient_dtype
-                for p in critic.parameters()
-            ):
-                accumulator = MainGradientAccumulator(
-                    critic, lambda: False, dtype=gradient_dtype
-                )
-                context.on_shutdown("critic_gradients", accumulator.close)
+        if cfg.precision.master_dtype == "float32" and any(
+            p.requires_grad and p.dtype != torch.float32 for p in critic.parameters()
+        ):
+            accumulator = MainGradientAccumulator(critic, dtype=torch.float32)
+            context.on_shutdown("critic_gradients", accumulator.close)
         if context.dp_size > 1 and dist.is_initialized():
             # The value head is freshly initialized on each rank. Start every
             # replica from rank zero's head before reducing its gradients.

@@ -36,6 +36,7 @@ from typing import (
 
 from astrai.config.train_config import CheckpointConfig, TrainConfig
 from astrai.extension.float8 import autocast
+from astrai.parallel.sharding import local_view, slice_optimizer_state_dict
 from astrai.trainer.components import load_optimizer_state_dict
 
 logger = logging.getLogger(__name__)
@@ -70,7 +71,18 @@ def _fp8_restore(_context: Any, sd: Dict) -> None:
 
 
 def _optimizer_snapshot(context: Any) -> Optional[Dict]:
-    return context.optimizer.state_dict() if context.optimizer is not None else None
+    if context.optimizer is None:
+        return None
+    # Unwrapped DTensor optimizers are gathered collectively inside
+    # executor.checkpoint_context() and delivered via weight_extras["optimizer"].
+    params = [
+        p
+        for group in getattr(context.optimizer, "param_groups", ())
+        for p in group["params"]
+    ]
+    if any(local_view(p) is not p for p in params):
+        return None
+    return context.optimizer.state_dict()
 
 
 def _optimizer_restore(context: Any, state: Dict) -> None:
@@ -91,6 +103,13 @@ def _optimizer_restore(context: Any, state: Dict) -> None:
         raise ValueError(
             "Loading an unpartitioned optimizer into PP requires load_state_dict.optimizer=false"
         )
+    params = [
+        p
+        for group in getattr(context.optimizer, "param_groups", ())
+        for p in group["params"]
+    ]
+    if any(local_view(p) is not p for p in params):
+        state = slice_optimizer_state_dict(context.optimizer, state)
     if full_resume:
         context.optimizer.load_state_dict(state)
     else:

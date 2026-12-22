@@ -19,7 +19,7 @@ from astrai.parallel.runtime.gradients import (
     parameter_gradient,
 )
 from astrai.parallel.runtime.pipe.stage import DecoderStage
-from astrai.parallel.runtime.tp import to_local_tensor
+from astrai.parallel.sharding import local_view
 from astrai.torch_utils import unwrap_model
 
 if TYPE_CHECKING:
@@ -169,6 +169,8 @@ class PipelineUpdate:
         self.local_batch = batch_size * microbatches
         self.hidden_size = self.stage.model.config.hidden_size
         self.device = next(module.parameters()).device
+        if mesh.device_type == "cuda" and self.device.type != "cuda":
+            self.device = torch.device("cuda", torch.cuda.current_device())
         self.moe_aux_loss_coef = moe_aux_loss_coef
         self.p2p = P2PCommunicator(self.pp, self.index, self.num_stages, self.device)
         self._is_fsdp = _is_fsdp_wrapped(module)
@@ -178,11 +180,11 @@ class PipelineUpdate:
             self.gradients = executor._grad_accumulator
         else:
             # Standalone unit-test mode (no external executor supplied).
-            self.gradients = MainGradientAccumulator(
-                self.stage, synchronize=lambda: False
-            )
+            self.gradients = MainGradientAccumulator(self.stage)
 
     def _activation_dtype(self) -> torch.dtype:
+        if self.executor is not None and self.executor.compute_dtype is not None:
+            return self.executor.compute_dtype
         if torch.is_autocast_enabled(self.device.type):
             return torch.get_autocast_dtype(self.device.type)
         return next(self.model.parameters()).dtype
@@ -293,8 +295,6 @@ class PipelineUpdate:
             is_last_bwd = bwd_completed == num_mb - 1
             if self._is_fsdp:
                 _set_fsdp_grad_sync(self.model, is_last_bwd)
-            if self.gradients is not None:
-                self.gradients.begin_backward()
             if self.last:
                 output = stage_outputs.pop(mb_idx)
                 count = mb_counts[mb_idx]
@@ -326,8 +326,6 @@ class PipelineUpdate:
                         [hidden, aux_term],
                         [grad_out, torch.ones_like(aux_term)],
                     )
-            if self.gradients is not None:
-                self.gradients.finish_backward()
             bwd_completed += 1
 
             inp = in_activations.pop(mb_idx, None)
@@ -365,10 +363,9 @@ class PipelineUpdate:
             OpKind.SEND_GRAD: _send_grad,
         }
 
-        # For DDP/GradientDataParallel, hold no_sync() across the interleaved
-        # 1F1B loop (because DDP captures sync flags at forward time) and do a
-        # single explicit DP reduction afterwards. For FSDP2, _backward flips
-        # requires_gradient_sync on the final backward op.
+        # For FSDP2 / replicate, _backward enables requires_gradient_sync on
+        # the final backward op. Non-FSDP executors hold no_sync() across 1F1B
+        # and synchronize explicitly afterwards.
         loop_ctx = (
             self.executor.accumulate_explicit(self.model, sync=False)
             if (self.executor is not None and not self._is_fsdp)
@@ -396,10 +393,9 @@ class PipelineUpdate:
         if self.executor is not None:
             dp_factor = self.executor.sync_gradients_now(self.model, dp_group=self.dp)
         elif self.gradients is not None and dp_size > 1:
-            buffers = [bucket.buffer for bucket in self.gradients.buckets]
             works = [
                 dist.all_reduce(buffer, group=self.dp, async_op=True)
-                for buffer in buffers
+                for buffer in self.gradients.buffers
             ]
             for work in works:
                 work.wait()
@@ -411,7 +407,7 @@ class PipelineUpdate:
         if tied is not None:
             tied_grad = parameter_gradient(tied)
             if tied_grad is not None:
-                self.p2p.sum_tied_gradient(to_local_tensor(tied_grad))
+                self.p2p.sum_tied_gradient(local_view(tied_grad))
 
         if self.last:
             metric_names = list(local_metrics.keys())
@@ -445,7 +441,7 @@ class PipelineUpdate:
         if self.executor is not None:
             self.executor.scale_gradients(self.model, scale)
         elif self.gradients is not None:
-            torch._foreach_mul_([b.buffer for b in self.gradients.buckets], scale)
+            torch._foreach_mul_(self.gradients.buffers, scale)
 
         if needs_moe_counts:
             non_last_aux = torch.tensor(
@@ -553,7 +549,7 @@ class PipelineUpdate:
     def clip_grad_norm(self, max_norm: float) -> Tensor:
         """Clip gradients using the global norm summed across all PP stages."""
         if self.gradients is not None:
-            buffers = [b.buffer for b in self.gradients.buckets]
+            buffers = self.gradients.buffers
             squared = (
                 torch.stack(torch._foreach_norm(buffers, dtype=torch.float32))
                 .square()

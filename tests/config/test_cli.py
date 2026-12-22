@@ -306,6 +306,19 @@ def test_cli_rejects_unknown_top_level_yaml_sections(tmp_path, section):
     assert f"Unknown top-level config sections: {section}" in result.output
 
 
+def test_cli_rejects_non_string_top_level_yaml_key(tmp_path):
+    """A YAML key like `123:` loads as an int; it must still land on UsageError."""
+    yaml = tmp_path / "train.yaml"
+    yaml.write_text("123:\n  value: 1\ntraining:\n  max_lr: 1e-4\n", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        train_module.train_command, ["--config", str(yaml), "--dry-run"]
+    )
+    assert result.exit_code == 2, result.output
+    assert "Unknown top-level config sections: 123" in result.output
+    assert "TypeError" not in repr(result.exception)
+
+
 def test_cli_wires_dpo_nll_weight_and_save_reference_model(training_configs, tmp_path):
     make_rollout_config(max_position_embeddings=8).to_file(tmp_path / "config.json")
     data_file = tmp_path / "pairs.jsonl"

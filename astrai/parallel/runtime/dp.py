@@ -146,11 +146,16 @@ class _FSDP2Executor(BaseExecutor):
             )
             return model
 
+        mesh = self._mesh
+        if mesh is None and dist.is_initialized() and dist.get_backend() == "gloo":
+            from torch.distributed.device_mesh import DeviceMesh
+
+            mesh = DeviceMesh("cpu", list(range(get_world_size())))
         offload_policy = (
             CPUOffloadPolicy(pin_memory=True) if self._cpu_offload else None
         )
         raw = dict(
-            mesh=self._mesh,
+            mesh=mesh,
             mp_policy=self._mp_policy,
             offload_policy=offload_policy,
             **self._extra_wrap_kwargs(),

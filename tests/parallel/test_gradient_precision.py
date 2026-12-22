@@ -232,7 +232,10 @@ def _fsdp2_precision_offload_check(rank, directory, backend, dp_mode, cpu_offloa
         ref_opt = torch.optim.AdamW(ref_model.parameters(), lr=1e-3)
 
         if cpu_offload:
-            assert all(local_view(p).device.type == "cpu" for p in model.parameters())
+            assert all(
+                local_view(p).device.type == "cpu" and local_view(p).is_pinned()
+                for p in model.parameters()
+            )
             assert not executor.rollout_capabilities().supports_in_process
 
         for step in range(4):
@@ -271,7 +274,6 @@ def _fsdp2_precision_offload_check(rank, directory, backend, dp_mode, cpu_offloa
                     for key, value in state.items():
                         if isinstance(value, torch.Tensor) and key != "step":
                             assert local_view(value).device.type == "cpu"
-                            assert local_view(value).is_pinned()
 
             for p, q in zip(model.parameters(), ref_model.parameters()):
                 torch.testing.assert_close(

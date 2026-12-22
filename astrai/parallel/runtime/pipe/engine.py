@@ -441,7 +441,7 @@ class PipelineUpdate:
         if self.executor is not None:
             self.executor.scale_gradients(self.model, scale)
         elif self.gradients is not None:
-            torch._foreach_mul_([b.buffer for b in self.gradients.buckets], scale)
+            torch._foreach_mul_(self.gradients.buffers, scale)
 
         if needs_moe_counts:
             non_last_aux = torch.tensor(
@@ -549,7 +549,7 @@ class PipelineUpdate:
     def clip_grad_norm(self, max_norm: float) -> Tensor:
         """Clip gradients using the global norm summed across all PP stages."""
         if self.gradients is not None:
-            buffers = [b.buffer for b in self.gradients.buckets]
+            buffers = self.gradients.buffers
             squared = (
                 torch.stack(torch._foreach_norm(buffers, dtype=torch.float32))
                 .square()

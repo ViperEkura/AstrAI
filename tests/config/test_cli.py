@@ -340,7 +340,6 @@ def test_cli_wires_dp_cpu_offload_and_simplified_precision(training_configs, tmp
             "--dp_size",
             "2",
             "--dp_cpu_offload",
-            "true",
             "--compute_dtype",
             "bfloat16",
             "--master_dtype",

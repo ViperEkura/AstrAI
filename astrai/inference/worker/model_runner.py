@@ -119,9 +119,14 @@ class GPUModelRunner:
         self._config = config
         max_q_heads = config.backbone.attention.num_heads
         head_dim = layout.head_dim
+        from torch.distributed.fsdp import FSDPModule
+
+        self._is_fsdp2 = any(isinstance(m, FSDPModule) for m in model.modules())
         graph_device = torch.device(self.device).type == "cuda"
-        self._graph_supported = graph_device and layout.supports_cuda_graph(
-            config, self.dtype
+        self._graph_supported = (
+            graph_device
+            and not self._is_fsdp2
+            and layout.supports_cuda_graph(config, self.dtype)
         )
         self._workspace = InferenceWorkspace(
             max_batch_size=pool.max_batch_size,
@@ -133,6 +138,15 @@ class GPUModelRunner:
 
         self._graph_ctx = CUDAGraphRunner()
         self._graph_ctx.set_enabled(enable_cuda_graph and self._graph_supported)
+
+    def _forward_context(self):
+        if self._is_fsdp2:
+            return torch.no_grad()
+        return (
+            nullcontext()
+            if torch.is_inference_mode_enabled()
+            else torch.inference_mode()
+        )
 
     @property
     def cuda_graph_enabled(self) -> bool:
@@ -182,7 +196,7 @@ class GPUModelRunner:
             ]
         )
         timer = timed(timer_label, logger) if timer_label is not None else nullcontext()
-        with torch.inference_mode(), timer:
+        with self._forward_context(), timer:
             outputs = self.model(
                 input_ids,
                 position_ids=position_ids,
@@ -386,11 +400,7 @@ class GPUModelRunner:
             and self._layout.supports_cuda_graph(self._config, self.dtype)
         )
         key = (b,)
-        inf_ctx = (
-            nullcontext()
-            if torch.is_inference_mode_enabled()
-            else torch.inference_mode()
-        )
+        inf_ctx = self._forward_context()
         timer_ctx = (
             timed(f"execute_decode forward b={b}", logger)
             if logger.isEnabledFor(logging.DEBUG)

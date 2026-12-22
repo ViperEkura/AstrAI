@@ -126,11 +126,9 @@ def test_builder_loads_selected_state_dicts(tmp_path, monkeypatch, flags, resume
             not torch.equal(value, checkpoint.state_dict[name])
             for name, value in context.model.state_dict().items()
         )
-    states = context.optimizer.state_dict()["optimizer"]["state"]
+    states = context.optimizer.state_dict()["state"]
     if options["optimizer"]:
-        saved_states = list(
-            checkpoint.extra["optimizer"]["optimizer"]["state"].values()
-        )
+        saved_states = list(checkpoint.extra["optimizer"]["state"].values())
         current_states = list(states.values())
         assert len(current_states) == len(saved_states)
         for current, saved in zip(current_states, saved_states, strict=True):
@@ -160,7 +158,7 @@ def test_weights_only_checkpoint_starts_with_fresh_optimizer(tmp_path, monkeypat
     _save_checkpoint(tmp_path, with_optimizer=False)
     monkeypatch.setenv("LOCAL_DEVICE", "cpu")
     context = TrainContextBuilder(_config()).with_param_path(str(tmp_path)).build()
-    assert not context.optimizer.state_dict()["optimizer"]["state"]
+    assert not context.optimizer.state_dict()["state"]
     assert context.consumed_samples == 0
 
 
@@ -184,8 +182,8 @@ def test_changing_optimizer_requires_explicit_reset(tmp_path, monkeypatch):
         .with_param_path(str(tmp_path))
         .build()
     )
-    assert isinstance(context.optimizer.optimizer, torch.optim.SGD)
-    assert not context.optimizer.state_dict()["optimizer"]["state"]
+    assert isinstance(context.optimizer, torch.optim.SGD)
+    assert not context.optimizer.state_dict()["state"]
 
 
 def test_unknown_state_dict_component_is_rejected():

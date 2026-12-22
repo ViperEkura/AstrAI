@@ -37,8 +37,16 @@ def full_tensor(
     *,
     device: Optional[Union[torch.device, str]] = None,
     copy: bool = False,
+    template: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Materialize a logical full tensor (one tensor at a time, avoiding GPU OOM)."""
+    if (
+        not isinstance(tensor, DTensor)
+        and isinstance(template, DTensor)
+        and tensor.ndim > 0
+    ):
+        local_on_dev = tensor.detach().to(device=template.to_local().device, copy=False)
+        tensor = wrap_like(local_on_dev, template)
     if isinstance(tensor, DTensor):
         gathered = tensor.full_tensor()
         if device is not None or copy:

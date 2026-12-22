@@ -11,10 +11,8 @@ from torch import nn
 
 from astrai.config import ComponentSpec, PrecisionConfig, TrainConfig
 from astrai.optimization.optimizer import MuonAdamW
-from astrai.optimization.optimizer.precision import (
-    PrecisionOptimizer,
-    _parameter_owners,
-)
+from astrai.optimization.optimizer.offload import partition_group_buckets
+from astrai.optimization.optimizer.precision import PrecisionOptimizer
 from astrai.trainer.components import (
     build_optimizer_component,
     load_optimizer_state_dict,
@@ -225,7 +223,7 @@ def test_master_state_dict_preserves_aliases_and_filters_unmanaged_parameters():
     )
 
 
-def test_native_fp32_factory_reuses_compute_parameters_and_keeps_state_protocol():
+def test_native_fp32_factory_returns_unwrapped_optimizer():
     model = nn.Linear(2, 1)
     reference = copy.deepcopy(model)
     actual = build_optimizer_component(
@@ -233,8 +231,9 @@ def test_native_fp32_factory_reuses_compute_parameters_and_keeps_state_protocol(
         model,
     )
     expected = torch.optim.SGD(reference.parameters(), lr=0.1, momentum=0.9)
-    assert isinstance(actual, PrecisionOptimizer)
-    assert all(p is q for p, q in zip(model.parameters(), actual._master_params))
+    assert isinstance(actual, torch.optim.SGD) and not isinstance(
+        actual, PrecisionOptimizer
+    )
     for _ in range(3):
         model(torch.ones(2)).sum().backward()
         reference(torch.ones(2)).sum().backward()
@@ -270,26 +269,47 @@ def test_precision_roundtrip():
     assert TrainConfig(**payload).precision == policy
 
 
-def test_oversized_adam_states_balance_without_splitting_muon_matrices():
-    model = nn.Module()
-    model.matrix = nn.ParameterList(
-        [nn.Parameter(torch.empty(128, 128, device="meta")) for _ in range(8)]
+def test_deterministic_bucket_partitioning_and_multi_bucket_mano():
+    from astrai.optimization.optimizer import Mano
+
+    torch.manual_seed(13)
+    params_ref = [
+        nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16)) for _ in range(4)
+    ]
+    params_bkt = [nn.Parameter(p.detach().clone()) for p in params_ref]
+
+    opt_ref = PrecisionOptimizer(
+        Mano(params_ref, lr=1e-3),
+        master_dtype=torch.float32,
+        state_dtype=torch.bfloat16,
+        bucket_cap_mb=64.0,
     )
-    model.embed = nn.Embedding(512, 128, device="meta")
-    model.lm_head = nn.Linear(128, 512, bias=False, device="meta")
-    optimizer = MuonAdamW(model)
-    owners = _parameter_owners(
-        (optimizer.muon, optimizer.adamw), 8, torch.float32, torch.float32
+    opt_bkt = PrecisionOptimizer(
+        Mano(params_bkt, lr=1e-3),
+        master_dtype=torch.float32,
+        state_dtype=torch.bfloat16,
+        bucket_cap_mb=1e-6,
     )
-    assert owners[model.embed.weight] is None and owners[model.lm_head.weight] is None
-    loads = [0] * 8
-    for p in model.parameters():
-        if owners[p] is None:
-            for rank in range(8):
-                loads[rank] += p.numel() // 8 * 12
-        else:
-            loads[owners[p]] += p.numel() * 8
-    assert loads == [327680] * 8
+    buckets = partition_group_buckets(
+        opt_bkt.optimizer,
+        opt_bkt.param_groups[0],
+        opt_bkt.param_groups[0]["params"],
+        bucket_cap_bytes=1,
+    )
+    assert [len(b) for b in buckets] == [1, 1, 1, 1]
+
+    for step in range(4):
+        for p_ref, p_bkt in zip(params_ref, params_bkt):
+            g = (torch.randn(16, 16) * 0.1).bfloat16()
+            p_ref.grad = g.clone()
+            p_bkt.grad = g.clone()
+        opt_ref.step()
+        opt_bkt.step()
+        assert opt_bkt.param_groups[0]["steps"] == step + 1
+        for p_ref, p_bkt in zip(params_ref, params_bkt):
+            torch.testing.assert_close(p_bkt, p_ref, atol=0, rtol=0)
+        opt_ref.zero_grad()
+        opt_bkt.zero_grad()
 
 
 @pytest.mark.parametrize("name", ["mano_adamw", "nora_nadamw"])

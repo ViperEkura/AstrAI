@@ -426,7 +426,9 @@ def _dtensor_precision_check(rank, directory, backend, cpu_offload):
         )
         for step in range(4):
             torch.manual_seed(200 + step)
-            grad = torch.randn(16, 16, device=device, dtype=torch.float32) * 0.1
+            grad = (torch.randn(16, 16, device=device, dtype=torch.float32) * 0.1).to(
+                master_dtype
+            )
             ref_param.grad = grad.clone()
             sharded_param.grad = distribute_tensor(grad.clone(), mesh, [Shard(0)])
             actual.step()

@@ -39,13 +39,27 @@ def test_topology_decomposition(monkeypatch):
     with pytest.raises(ValueError, match="divisible"):
         ParallelTopology(world_size=3, tp_size=2)
 
-    # Verify (dp, pp, cp, tp) ordering: TP is contiguous (stride 1), then CP, PP, DP.
+    # Verify (pp, dp, cp, tp) ordering: TP is contiguous (stride 1), then CP, DP, PP.
     seen_mesh = {}
+
+    class _FakeSubMesh:
+        def __init__(self, name):
+            self.name = name
+
+        def _flatten(self, flat_name):
+            return _FakeSubMesh(flat_name)
+
+        def get_group(self, name=None):
+            return f"group:{name or self.name}"
 
     class _FakeMesh:
         def __init__(self, shape, names):
             self.shape = shape
             self.names = names
+
+        def __getitem__(self, key):
+            label = "_".join(key) if isinstance(key, tuple) else str(key)
+            return _FakeSubMesh(label)
 
         def get_group(self, name):
             return f"group:{name}"
@@ -64,14 +78,17 @@ def test_topology_decomposition(monkeypatch):
         monkeypatch.setattr(dist, "get_rank", lambda r=r: r)
         topo = ParallelTopology(world_size=16, pp_size=2, cp_size=2, tp_size=2)
         assert topo.dp_size == 2
+        assert topo.dp_cp_size == 4
         assert topo.tp_group == "group:tp" and topo.pp_group == "group:pp"
-        coords.append((topo.dp_rank, topo.pp_rank, topo.cp_rank, topo.tp_rank))
-    assert seen_mesh == {"shape": (2, 2, 2, 2), "names": ("dp", "pp", "cp", "tp")}
+        assert topo.dp_cp_group == "group:dp_cp"
+        assert topo.is_global_writer is (r == 0)
+        coords.append((topo.pp_rank, topo.dp_rank, topo.cp_rank, topo.tp_rank))
+    assert seen_mesh == {"shape": (2, 2, 2, 2), "names": ("pp", "dp", "cp", "tp")}
     assert coords[0] == (0, 0, 0, 0)
     assert coords[1] == (0, 0, 0, 1)  # TP contiguous (stride 1)
     assert coords[2] == (0, 0, 1, 0)  # CP stride 2
-    assert coords[4] == (0, 1, 0, 0)  # PP stride 4
-    assert coords[8] == (1, 0, 0, 0)  # DP stride 8
+    assert coords[4] == (0, 1, 0, 0)  # DP stride 4
+    assert coords[8] == (1, 0, 0, 0)  # PP stride 8
 
 
 def test_cp_strategy_requires_token_mean():

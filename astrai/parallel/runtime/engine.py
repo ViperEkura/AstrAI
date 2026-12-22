@@ -335,9 +335,9 @@ class BaseExecutor:
             return True
         if self.topology is not None:
             return (
-                self.topology.dp_rank == 0
-                and self.topology.cp_rank == 0
-                and self.topology.tp_rank == 0
+                getattr(self.topology, "dp_rank", 0) == 0
+                and getattr(self.topology, "cp_rank", 0) == 0
+                and getattr(self.topology, "tp_rank", 0) == 0
             )
         return dist.get_rank(self.checkpoint_group) == 0
 
@@ -680,7 +680,7 @@ class Pipeline1F1BSchedule:
                 moe_aux_loss_coef=self.moe_aux_loss_coef,
                 cp=self.cp,
                 sequence_parallel=self.sequence_parallel,
-                tp_size=self.topology.tp_size,
+                tp_size=getattr(self.topology, "tp_size", 1),
             )
         return self._pipeline
 

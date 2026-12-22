@@ -121,3 +121,103 @@ def _pp2_fsdp2_worker():
 @requires_nccl(4)
 def test_pp2_fsdp2_matches_single_device():
     spawn_parallel_fn(_pp2_fsdp2_worker, world_size=4)
+
+
+def test_build_fsdp_mp_policy_maps_precision_config():
+    from astrai.parallel.runtime.dp import build_fsdp_mp_policy
+
+    mp = build_fsdp_mp_policy("bfloat16", "float32")
+    assert mp.param_dtype == torch.bfloat16
+    assert mp.reduce_dtype == torch.float32
+
+    mp_model = build_fsdp_mp_policy("bfloat16", "model")
+    assert mp_model.param_dtype == torch.bfloat16
+    assert mp_model.reduce_dtype == torch.bfloat16
+
+
+def test_validate_parallel_plan_allows_dense_4d_and_guards_variants():
+    from astrai.config import CPConfig, TPConfig
+    from astrai.parallel.runtime.parallelizer import validate_parallel_plan
+
+    dense_4d = create_train_config(
+        dataset=type("_D", (), {"__len__": lambda self: 8, "length": 8})(),
+        test_dir="unused",
+        device="cuda",
+        parallel=ParallelConfig(
+            dp=DPConfig(mode="fsdp", size=2),
+            pp=PPConfig(size=2),
+            cp=CPConfig(size=2),
+            tp=TPConfig(size=2),
+        ),
+    )
+    validate_parallel_plan(
+        dense_4d,
+        {"backbone": {"ffn_type": "mlp", "attention": {"type": "gqa"}}},
+    )
+
+    with pytest.raises(NotImplementedError, match="mla"):
+        validate_parallel_plan(
+            dense_4d,
+            {"backbone": {"ffn_type": "mlp", "attention": {"type": "mla"}}},
+        )
+
+    with pytest.raises(NotImplementedError, match="vision"):
+        validate_parallel_plan(
+            dense_4d,
+            {
+                "backbone": {
+                    "ffn_type": "mlp",
+                    "attention": {"type": "gqa"},
+                    "vision": {"hidden_size": 64},
+                }
+            },
+        )
+
+
+def test_sp_excludes_attention_qk_norms():
+    from astrai.model.components.norm import RMSNorm
+    from astrai.parallel.runtime.tp import _is_residual_rmsnorm
+
+    norm = RMSNorm(16, 1e-5)
+    assert _is_residual_rmsnorm("model.layers.0.input_norm", norm)
+    assert _is_residual_rmsnorm("model.layers.0.post_attention_norm", norm)
+    assert _is_residual_rmsnorm("model.norm", norm)
+    assert not _is_residual_rmsnorm("model.layers.0.attention.q_norm", norm)
+    assert not _is_residual_rmsnorm("model.layers.0.attention.k_norm", norm)
+
+
+def _mano_nora_2d_worker():
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Shard, distribute_tensor
+
+    from astrai.optimization.optimizer import Mano, Nora
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    mesh = init_device_mesh("cuda", (2, 2), mesh_dim_names=("dp", "tp"))
+    for opt_cls in (Mano, Nora):
+        for placements in ([Shard(0), Shard(1)], [Shard(0), Shard(0)]):
+            torch.manual_seed(91)
+            ref = torch.nn.Parameter(torch.randn(8, 12, device=device))
+            sharded = torch.nn.Parameter(
+                distribute_tensor(ref.detach().clone(), mesh, placements)
+            )
+            opt_ref = opt_cls([ref], lr=1e-2)
+            opt_got = opt_cls([sharded], lr=1e-2)
+            for step in range(4):
+                g = torch.randn(8, 12, device=device) * (0.1 * (step + 1))
+                ref.grad = g.clone()
+                sharded.grad = distribute_tensor(g.clone(), mesh, placements)
+                opt_ref.step()
+                opt_got.step()
+                torch.testing.assert_close(
+                    sharded.full_tensor(), ref, rtol=1e-4, atol=1e-5
+                )
+                opt_ref.zero_grad()
+                opt_got.zero_grad()
+
+
+@pytest.mark.distributed
+@pytest.mark.cuda
+@requires_nccl(4)
+def test_mano_and_nora_2d_dtensor_matches_single_device():
+    spawn_parallel_fn(_mano_nora_2d_worker, world_size=4)

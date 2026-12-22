@@ -28,12 +28,15 @@ from torch.distributed.tensor import (
 )
 from torch.distributed.tensor.parallel import (
     ColwiseParallel,
+    PrepareModuleInput,
+    PrepareModuleOutput,
     RowwiseParallel,
     SequenceParallel,
     parallelize_module,
 )
 
 from astrai.config.train_config import TPConfig
+from astrai.model.components.embedding import Embedding
 from astrai.model.components.linear import Linear
 
 logger = logging.getLogger(__name__)
@@ -48,6 +51,11 @@ DEFAULT_TP_PLAN: Dict[str, str] = {
     "*.mlp.up": "colwise",
     "*.mlp.gate": "colwise",
     "*.mlp.down": "rowwise",
+}
+
+#: Optional projections present on some GQA variants (e.g. gated attention).
+OPTIONAL_TP_PLAN: Dict[str, str] = {
+    "*.attention.gate": "colwise",
 }
 
 _SPLIT_STYLES = ("colwise", "rowwise")
@@ -104,6 +112,45 @@ class _LinearRowwise(RowwiseParallel):
         )
 
 
+class _EmbeddingRowwise(RowwiseParallel):
+    """RowwiseParallel supporting AstrAI's custom ``Embedding(nn.Module)``."""
+
+    def _apply(self, module: nn.Module, device_mesh: DeviceMesh) -> nn.Module:
+        if not isinstance(module, (Embedding, nn.Embedding)):
+            raise NotImplementedError(
+                f"_EmbeddingRowwise supports Embedding/nn.Embedding, got {type(module).__name__}"
+            )
+        return distribute_module(
+            module,
+            device_mesh,
+            self._partition_embedding_fn,
+            partial(
+                self._prepare_input_fn,
+                self.input_layouts,
+                self.desired_input_layouts,
+            ),
+            partial(
+                self._prepare_output_fn,
+                self.output_layouts,
+                self.use_local_output,
+            ),
+        )
+
+
+def _is_residual_rmsnorm(name: str, module: nn.Module) -> bool:
+    """Return True for residual-stream RMSNorms eligible for SequenceParallel.
+
+    Attention-internal Q/K norms operate on head-sharded full-sequence tensors
+    and must stay outside SequenceParallel.
+    """
+    if type(module).__name__ != "RMSNorm":
+        return False
+    leaf = name.rsplit(".", 1)[-1]
+    if leaf in ("q_norm", "k_norm") or ".attention." in name:
+        return False
+    return True
+
+
 def _rescale_attention_heads(
     model: nn.Module, resolved: Dict[str, str], tp_size: int
 ) -> None:
@@ -149,8 +196,10 @@ def apply_tensor_parallel(
 
     cfg = config or TPConfig(size=tp_size)
     resolved = plan if plan is not None else DEFAULT_TP_PLAN
+    optional = {} if plan is not None else OPTIONAL_TP_PLAN
+    combined = {**resolved, **optional}
     bad_styles = {
-        key: style for key, style in resolved.items() if style not in _SPLIT_STYLES
+        key: style for key, style in combined.items() if style not in _SPLIT_STYLES
     }
     if bad_styles:
         raise ValueError(
@@ -166,13 +215,14 @@ def apply_tensor_parallel(
     for name, module in model.named_modules():
         if isinstance(module, (Linear, nn.Linear)):
             matched_pattern = next(
-                (pattern for pattern in resolved if fnmatch.fnmatch(name, pattern)),
+                (pattern for pattern in combined if fnmatch.fnmatch(name, pattern)),
                 None,
             )
             if matched_pattern is None:
                 continue
-            hits[matched_pattern] += 1
-            style = resolved[matched_pattern]
+            if matched_pattern in hits:
+                hits[matched_pattern] += 1
+            style = combined[matched_pattern]
             if style == "colwise":
                 parallel_plan[name] = _LinearColwise(input_layouts=col_in)
             else:
@@ -190,22 +240,55 @@ def apply_tensor_parallel(
             f"available Linear keys include {available[:8]}"
         )
 
+    tied = bool(
+        getattr(
+            model,
+            "tie_word_embeddings",
+            getattr(getattr(model, "config", None), "lm", None)
+            and model.config.lm.tie_word_embeddings,
+        )
+    )
+    embed_module = getattr(getattr(model, "model", None), "embed_tokens", None)
+    has_real_embed = isinstance(embed_module, (Embedding, nn.Embedding))
+    has_lm_head = hasattr(model, "lm_head") and isinstance(
+        getattr(model, "lm_head", None), (Linear, nn.Linear)
+    )
+
     if sp:
         for name, module in model.named_modules():
-            if type(module).__name__ == "RMSNorm":
+            if _is_residual_rmsnorm(name, module):
                 parallel_plan[name] = SequenceParallel()
+        if has_real_embed and not (cfg.loss_parallel and tied):
+            parallel_plan["model.embed_tokens"] = PrepareModuleOutput(
+                output_layouts=Replicate(),
+                desired_output_layouts=Shard(1),
+                use_local_output=True,
+            )
 
-    if cfg.loss_parallel and hasattr(model, "lm_head"):
-        parallel_plan["lm_head"] = _LinearColwise(
-            input_layouts=col_in,
-            output_layouts=Shard(-1),
-            use_local_output=False,
+    if cfg.loss_parallel:
+        if has_real_embed and tied:
+            parallel_plan["model.embed_tokens"] = _EmbeddingRowwise(
+                input_layouts=Replicate(),
+                output_layouts=row_out,
+                use_local_output=True,
+            )
+        if has_lm_head:
+            parallel_plan["lm_head"] = _LinearColwise(
+                input_layouts=col_in,
+                output_layouts=Shard(-1),
+                use_local_output=False,
+            )
+    elif sp and has_lm_head:
+        parallel_plan["lm_head"] = PrepareModuleInput(
+            input_layouts=(Shard(1),),
+            desired_input_layouts=(Replicate(),),
+            use_local_output=True,
         )
 
     # parallelize_module applies each style's distribute_module hook (broadcasting
     # from TP rank 0 and sharding into DTensors automatically).
     parallelize_module(model, tp_mesh, parallel_plan)
-    _rescale_attention_heads(model, resolved, tp_size)
+    _rescale_attention_heads(model, combined, tp_size)
 
     logger.info(
         "tensor parallelism (DTensor): sharded %d modules over tp_size=%d "
@@ -225,6 +308,7 @@ def to_local_tensor(tensor):
 
 __all__ = [
     "DEFAULT_TP_PLAN",
+    "OPTIONAL_TP_PLAN",
     "apply_tensor_parallel",
     "to_local_tensor",
 ]

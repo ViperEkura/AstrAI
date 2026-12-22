@@ -140,7 +140,17 @@ def _is_fsdp_wrapped(model: nn.Module) -> bool:
 
 
 class PipelineUpdate:
-    """Execute an instruction-driven 1F1B step using an explicit Strategy and Executor."""
+    """Execute an instruction-driven 1F1B step using an explicit Strategy and Executor.
+
+    Supports full 4D ``(pp, dp, cp, tp)`` topologies:
+    - Data + context gradient reduction runs over the contiguous ``dp_cp`` group.
+    - When ``cp`` (:class:`CPState`) is supplied, every stage shards microbatch
+      sequences and activates ring-attention SDPA during forward passes.
+    - When TP ``sequence_parallel=True``, inter-stage activations remain
+      sequence-sharded (``S_local // tp_size``).
+    - Under FSDP2 / ``replicate`` with ``MixedPrecisionPolicy``, P2P activation
+      dtypes match ``mp_policy.param_dtype`` rather than master weight dtype.
+    """
 
     def __init__(
         self,
@@ -153,12 +163,23 @@ class PipelineUpdate:
         executor: Optional["BaseExecutor"] = None,
         gradients: Optional[MainGradientAccumulator] = None,
         moe_aux_loss_coef: float = 0.01,
+        cp: Optional[Any] = None,
+        sequence_parallel: bool = False,
+        tp_size: int = 1,
     ):
         self.model = module
         self.stage = unwrap_stage(module)
         self.executor = executor
         self.dp = mesh["dp"].get_group()
         self.pp = mesh["pp"].get_group()
+        if "cp" in getattr(mesh, "mesh_dim_names", ()):
+            self.dp_cp = mesh[("dp", "cp")]._flatten("dp_cp").get_group()
+        else:
+            self.dp_cp = self.dp
+        self.cp = cp
+        self.cp_size = cp.size if cp is not None else 1
+        self.sequence_parallel = bool(sequence_parallel)
+        self.tp_size = max(int(tp_size), 1)
         self.index = dist.get_rank(self.pp)
         self.num_stages = dist.get_world_size(self.pp)
         self.last = self.index == self.num_stages - 1
@@ -185,10 +206,21 @@ class PipelineUpdate:
     def _activation_dtype(self) -> torch.dtype:
         if torch.is_autocast_enabled(self.device.type):
             return torch.get_autocast_dtype(self.device.type)
+        mp_policy = getattr(self.executor, "_mp_policy", None)
+        if (
+            mp_policy is not None
+            and getattr(mp_policy, "param_dtype", None) is not None
+        ):
+            return mp_policy.param_dtype
         return next(self.model.parameters()).dtype
 
     def _activation_shape(self, batch: Dict[str, Any]) -> Tuple[int, ...]:
-        return (*_batch_prefix_shape(batch), self.hidden_size)
+        bsz, seq = _batch_prefix_shape(batch)
+        if self.cp_size > 1:
+            seq //= self.cp_size
+        if self.sequence_parallel and self.tp_size > 1:
+            seq //= self.tp_size
+        return (bsz, seq, self.hidden_size)
 
     def _prepare_chunks(
         self, chunks: Sequence[Tuple[Dict[str, Any], int]]
@@ -249,7 +281,12 @@ class PipelineUpdate:
             injected = None if self.first else in_activations[op.mb]
             if self.last:
                 with self.stage.pipeline_context(inputs_embeds=injected):
-                    output = reduce_microbatch_output(strategy, mb_batch, real_count)
+                    if self.cp is not None:
+                        output = self.cp.evaluate_token_mean(strategy, mb_batch)
+                    else:
+                        output = reduce_microbatch_output(
+                            strategy, mb_batch, real_count
+                        )
                 stage_outputs[op.mb] = output
                 mb_counts[op.mb] = float(output["normalizer"]) if real_count else 0.0
                 return
@@ -257,15 +294,42 @@ class PipelineUpdate:
             # hooks fire on every stage; DecoderStage.forward returns stage_out
             # when not is_last without raising exceptions.
             fwd_kwargs: Dict[str, Any] = {}
+            cp_buffers: List[Tensor] = []
+            cp_dims: List[int] = []
             if self.first:
-                fwd_kwargs["input_ids"] = mb_batch["input_ids"].to(self.device)
+                input_ids = mb_batch["input_ids"].to(self.device)
+                fwd_kwargs["input_ids"] = input_ids
+                cp_buffers.append(input_ids)
+                cp_dims.append(1)
             else:
                 fwd_kwargs["inputs_embeds"] = injected
             if "input_mask" in mb_batch and mb_batch["input_mask"] is not None:
                 fwd_kwargs["input_mask"] = mb_batch["input_mask"].to(self.device)
             if "position_ids" in mb_batch and mb_batch["position_ids"] is not None:
-                fwd_kwargs["position_ids"] = mb_batch["position_ids"].to(self.device)
-            stage_out = self.model(**fwd_kwargs)
+                pos_ids = mb_batch["position_ids"].to(self.device)
+                fwd_kwargs["position_ids"] = pos_ids
+                cp_buffers.append(pos_ids)
+                cp_dims.append(1)
+            elif self.cp is not None:
+                # Synthesize full position_ids so CP sharding assigns each rank
+                # its true sequence positions before RoPE.
+                bsz, seq = _batch_prefix_shape(mb_batch)
+                pos_ids = (
+                    torch.arange(seq, device=self.device)
+                    .unsqueeze(0)
+                    .expand(bsz, -1)
+                    .contiguous()
+                )
+                fwd_kwargs["position_ids"] = pos_ids
+                cp_buffers.append(pos_ids)
+                cp_dims.append(1)
+            cp_ctx = (
+                self.cp.shard(cp_buffers, cp_dims)
+                if self.cp is not None
+                else nullcontext()
+            )
+            with cp_ctx:
+                stage_out = self.model(**fwd_kwargs)
             out_activations[op.mb] = stage_out["hidden_states"]
             aux_losses[op.mb] = stage_out.get("aux_loss")
 
@@ -300,7 +364,10 @@ class PipelineUpdate:
                 count = mb_counts[mb_idx]
                 (output["loss"] * count).backward()
                 local_count += count
-                local_loss += float(output["loss"].detach().item()) * count
+                reported_loss = float(output["loss"].detach().item())
+                if self.cp_size > 1:
+                    reported_loss = output["metrics"]["task_loss"]
+                local_loss += reported_loss * count
                 for name, value in output["metrics"].items():
                     local_metrics[name] = local_metrics.get(name, 0.0) + value * count
             else:
@@ -367,8 +434,8 @@ class PipelineUpdate:
 
         # For DDP/GradientDataParallel, hold no_sync() across the interleaved
         # 1F1B loop (because DDP captures sync flags at forward time) and do a
-        # single explicit DP reduction afterwards. For FSDP2, _backward flips
-        # requires_gradient_sync on the final backward op.
+        # single explicit DP/CP reduction afterwards. For FSDP2 / replicate,
+        # _backward flips requires_gradient_sync on the final backward op.
         loop_ctx = (
             self.executor.accumulate_explicit(self.model, sync=False)
             if (self.executor is not None and not self._is_fsdp)
@@ -393,12 +460,15 @@ class PipelineUpdate:
                 raise RuntimeError("a pipeline parameter did not receive a gradient")
 
         dp_size = dist.get_world_size(self.dp)
+        dp_cp_size = dist.get_world_size(self.dp_cp)
         if self.executor is not None:
-            dp_factor = self.executor.sync_gradients_now(self.model, dp_group=self.dp)
-        elif self.gradients is not None and dp_size > 1:
+            dp_factor = self.executor.sync_gradients_now(
+                self.model, dp_group=self.dp_cp
+            )
+        elif self.gradients is not None and dp_cp_size > 1:
             buffers = [bucket.buffer for bucket in self.gradients.buckets]
             works = [
-                dist.all_reduce(buffer, group=self.dp, async_op=True)
+                dist.all_reduce(buffer, group=self.dp_cp, async_op=True)
                 for buffer in buffers
             ]
             for work in works:
@@ -441,7 +511,11 @@ class PipelineUpdate:
         denominator = float(summary[0].item())
         loss_val = float(summary[1].item())
 
-        scale = dp_factor / denominator
+        # CPState.mean_loss pre-scales local_loss by cp_size, so dividing by
+        # cp_size here yields the exact global mean for both averaging backends
+        # (FSDP2/replicate: dp_factor = dp_size * cp_size -> dp_size / denom)
+        # and summing backends (dp_factor = 1 -> 1 / (cp_size * denom)).
+        scale = (dp_factor / self.cp_size) / denominator
         if self.executor is not None:
             self.executor.scale_gradients(self.model, scale)
         elif self.gradients is not None:
@@ -481,18 +555,46 @@ class PipelineUpdate:
         local_aux = 0.0
         if self.last:
             with self.stage.pipeline_context(inputs_embeds=injected):
-                loss = strategy(batch)["loss"]
+                if self.cp is not None:
+                    loss = self.cp.evaluate_token_mean(strategy, batch)["loss"]
+                else:
+                    loss = strategy(batch)["loss"]
         else:
             fwd_kwargs: Dict[str, Any] = {}
+            cp_buffers: List[Tensor] = []
+            cp_dims: List[int] = []
             if self.first:
-                fwd_kwargs["input_ids"] = batch["input_ids"].to(self.device)
+                input_ids = batch["input_ids"].to(self.device)
+                fwd_kwargs["input_ids"] = input_ids
+                cp_buffers.append(input_ids)
+                cp_dims.append(1)
             else:
                 fwd_kwargs["inputs_embeds"] = injected
             if "input_mask" in batch and batch["input_mask"] is not None:
                 fwd_kwargs["input_mask"] = batch["input_mask"].to(self.device)
             if "position_ids" in batch and batch["position_ids"] is not None:
-                fwd_kwargs["position_ids"] = batch["position_ids"].to(self.device)
-            stage_out = self.model(**fwd_kwargs)
+                pos_ids = batch["position_ids"].to(self.device)
+                fwd_kwargs["position_ids"] = pos_ids
+                cp_buffers.append(pos_ids)
+                cp_dims.append(1)
+            elif self.cp is not None:
+                bsz, seq = _batch_prefix_shape(batch)
+                pos_ids = (
+                    torch.arange(seq, device=self.device)
+                    .unsqueeze(0)
+                    .expand(bsz, -1)
+                    .contiguous()
+                )
+                fwd_kwargs["position_ids"] = pos_ids
+                cp_buffers.append(pos_ids)
+                cp_dims.append(1)
+            cp_ctx = (
+                self.cp.shard(cp_buffers, cp_dims)
+                if self.cp is not None
+                else nullcontext()
+            )
+            with cp_ctx:
+                stage_out = self.model(**fwd_kwargs)
             self.p2p.send_forward(stage_out["hidden_states"])
             stage_aux = stage_out.get("aux_loss")
             if (

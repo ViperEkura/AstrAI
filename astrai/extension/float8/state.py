@@ -480,6 +480,17 @@ def fp8_linear(
     ``train`` decides whether amax rings advance; by default only grad-mode
     calls that need a gradient do, so recompute / eval passes are read-only.
     """
+    from torch.distributed.tensor import DTensor
+
+    if (
+        isinstance(x, DTensor)
+        or isinstance(weight, DTensor)
+        or isinstance(bias, DTensor)
+    ):
+        raise NotImplementedError(
+            "FP8 linear does not support DTensor (FSDP2/TP) operands yet; "
+            "disable fp8_autocast or use BF16/FP32 compute precision"
+        )
     if not _can_use_fp8(x, weight, bias):
         return _ORIG_F_LINEAR(x, weight, bias)
     if state is None:

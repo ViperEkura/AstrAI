@@ -70,10 +70,33 @@ def _fp8_restore(_context: Any, sd: Dict) -> None:
 
 
 def _optimizer_snapshot(context: Any) -> Optional[Dict]:
-    return context.optimizer.state_dict() if context.optimizer is not None else None
+    if context.optimizer is None:
+        return None
+    from torch.distributed.tensor import DTensor
+
+    from astrai.parallel.runtime.engine import CheckpointContextOptimizer
+
+    # Unwrapped DTensor optimizers are gathered collectively inside
+    # executor.checkpoint_context() and supplied via weight_extras["optimizer"].
+    if not isinstance(context.optimizer, CheckpointContextOptimizer):
+        params = [
+            p
+            for group in getattr(context.optimizer, "param_groups", ())
+            for p in group["params"]
+        ]
+        if any(isinstance(p, DTensor) for p in params):
+            return None
+    return context.optimizer.state_dict()
 
 
 def _optimizer_restore(context: Any, state: Dict) -> None:
+    from torch.distributed.tensor import DTensor
+
+    from astrai.optimization.optimizer.precision import (
+        PrecisionOptimizer,
+        slice_dtensor_optimizer_state_dict,
+    )
+
     # A full resume keeps the saved parameter-group options (betas, weight
     # decay); a partial one keeps the configured ones and only reuses the
     # moments, which is what load_optimizer_state_dict exists for.
@@ -91,6 +114,14 @@ def _optimizer_restore(context: Any, state: Dict) -> None:
         raise ValueError(
             "Loading an unpartitioned optimizer into PP requires load_state_dict.optimizer=false"
         )
+    if not isinstance(context.optimizer, PrecisionOptimizer):
+        params = [
+            p
+            for group in getattr(context.optimizer, "param_groups", ())
+            for p in group["params"]
+        ]
+        if any(isinstance(p, DTensor) for p in params):
+            state = slice_dtensor_optimizer_state_dict(context.optimizer, state)
     if full_resume:
         context.optimizer.load_state_dict(state)
     else:

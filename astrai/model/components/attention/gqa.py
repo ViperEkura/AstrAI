@@ -103,7 +103,7 @@ class GQA(nn.Module):
             is_causal=is_causal,
             cu_seqlens=cu_seqlens,
         )
-        sdqa_out = sdqa_out.reshape(*x.shape[:-1], self.n_heads * self.head_dim)
+        sdqa_out = sdqa_out.reshape(*q.shape[:-2], self.n_heads * self.head_dim)
 
         if self.use_gated_attention:
             sdqa_out = sdqa_out * F.sigmoid(self.gate(x))

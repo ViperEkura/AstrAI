@@ -1,176 +1,198 @@
-"""Composable update precision and configurable persistent optimizer storage."""
+"""Composable FP32 update precision with unified DTensor and bucketed staging support."""
 
 from contextlib import contextmanager
-from typing import Dict, Iterable, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import torch
-import torch.distributed as dist
 from torch import nn
 from torch.distributed.tensor import DTensor
-from torch.optim import SGD, AdamW, Optimizer
+from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+from torch.optim import Optimizer
 
 from astrai.optimization.optimizer.composite import CompositeOptimizer
-from astrai.optimization.optimizer.muon.sharded_update import ShardedMuon
 from astrai.optimization.optimizer.offload import (
-    CPUStateOffload,
-    cast_state,
+    DEFAULT_BUCKET_CAP_MB,
+    BucketedStagingEngine,
     restore_state_precision,
+    to_local_view,
+    wrap_like_dtensor,
 )
-from astrai.parallel.comm import gather_tensor_tree
 from astrai.parallel.runtime.gradients import parameter_gradient
 from astrai.torch_utils import resolve_dtype
 
 
-def _parameter_owners(optimizers, world_size, master_dtype, state_dtype):
-    master_bytes = torch.empty((), dtype=master_dtype).element_size()
-    state_bytes = torch.empty((), dtype=state_dtype).element_size()
-    costs, splittable = {}, set()
-    for child in optimizers:
-        for group in child.param_groups:
-            moments = (
-                2 + int(group.get("amsgrad", False))
-                if isinstance(child, AdamW)
-                else int(bool(group["momentum"]))
-                if isinstance(child, SGD)
-                else 1
+def _gather_tensor_to_cpu(
+    tensor: torch.Tensor,
+    template: Optional[DTensor] = None,
+) -> torch.Tensor:
+    """Collectively gather a DTensor (or its offloaded local shard) onto CPU."""
+    if isinstance(tensor, DTensor):
+        full = tensor.full_tensor()
+        cpu = full.detach().to(device="cpu", copy=True)
+        del full
+        return cpu
+    if template is not None and tensor.ndim > 0:
+        dev = to_local_view(template).device
+        local_on_dev = tensor.detach().to(device=dev, copy=False)
+        dt = wrap_like_dtensor(local_on_dev, template)
+        full = dt.full_tensor()
+        cpu = full.detach().to(device="cpu", copy=True)
+        del full, dt, local_on_dev
+        return cpu
+    return tensor.detach().to(device="cpu", copy=True)
+
+
+def _slice_full_tensor_for_dtensor(
+    full_tensor: torch.Tensor,
+    template: DTensor,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    pin_memory: bool = False,
+) -> torch.Tensor:
+    """Slice a logical full CPU tensor to match *template*'s local shard."""
+    local_shape, global_offset = compute_local_shape_and_global_offset(
+        template.shape, template.device_mesh, template.placements
+    )
+    slices = tuple(
+        slice(offset, offset + length)
+        for offset, length in zip(global_offset, local_shape)
+    )
+    sliced = full_tensor[slices].to(device=device, dtype=dtype, copy=True)
+    if pin_memory and device.type == "cpu" and not sliced.is_pinned():
+        sliced = sliced.pin_memory()
+    return sliced
+
+
+def gather_dtensor_optimizer_state_dict(
+    optimizer: Optimizer,
+    *,
+    templates: Optional[Dict[nn.Parameter, Optional[DTensor]]] = None,
+) -> Dict[str, Any]:
+    """Stream-gather an optimizer's state_dict to logical full CPU tensors.
+
+    Works for both plain and ``CompositeOptimizer`` instances, as well as
+    offloaded local shards when *templates* maps each optimizer param to its
+    corresponding model ``DTensor``.
+    """
+    if isinstance(optimizer, CompositeOptimizer):
+        return {
+            name: (
+                gather_dtensor_optimizer_state_dict(sub, templates=templates)
+                if sub is not None
+                else None
             )
-            for parameter in group["params"]:
-                costs[parameter] = parameter.numel() * (
-                    master_bytes + moments * state_bytes
-                )
-                if (
-                    isinstance(child, AdamW)
-                    and parameter.is_contiguous()
-                    and parameter.numel() >= world_size
-                ):
-                    splittable.add(parameter)
-    target = sum(costs.values()) / world_size
-    owners = {p: None for p in splittable if costs[p] > target}
-    # Oversized AdamW tensors use equal element ranges; other tensors stay whole.
-    loads = [
-        sum(
-            costs[p]
-            * (
-                _shard_range(p, rank, world_size)[1]
-                - _shard_range(p, rank, world_size)[0]
-            )
-            // p.numel()
-            for p in owners
+            for name, sub in optimizer._sub_optimizers.items()
+        }
+
+    saved = optimizer.state_dict()
+    params_by_index: Dict[int, nn.Parameter] = {}
+    for saved_group, live_group in zip(saved["param_groups"], optimizer.param_groups):
+        for idx, param in zip(saved_group["params"], live_group["params"]):
+            params_by_index[idx] = param
+
+    gathered_state: Dict[int, Dict[str, Any]] = {}
+    for idx, state in saved["state"].items():
+        param = params_by_index.get(idx)
+        template = (
+            templates.get(param)
+            if templates is not None and param is not None
+            else (param if isinstance(param, DTensor) else None)
         )
-        for rank in range(world_size)
-    ]
-    for parameter in sorted(costs, key=costs.__getitem__, reverse=True):
-        if parameter in owners:
-            continue
-        owner = min(range(world_size), key=loads.__getitem__)
-        owners[parameter] = owner
-        loads[owner] += costs[parameter]
-    return owners
+        entry: Dict[str, Any] = {}
+        for name, value in state.items():
+            if isinstance(value, torch.Tensor):
+                if value.ndim > 0 and name != "step":
+                    entry[name] = _gather_tensor_to_cpu(value, template)
+                else:
+                    entry[name] = value.detach().to(device="cpu", copy=True)
+            else:
+                entry[name] = value
+        gathered_state[idx] = entry
+    return {**saved, "state": gathered_state}
 
 
-def _shard_range(parameter, rank, world_size):
-    size = parameter.numel()
-    return size * rank // world_size, size * (rank + 1) // world_size
+def slice_dtensor_optimizer_state_dict(
+    optimizer: Optimizer,
+    saved: Dict[str, Any],
+    *,
+    templates: Optional[Dict[nn.Parameter, Optional[DTensor]]] = None,
+    target_device: Optional[torch.device] = None,
+    pin_memory: bool = False,
+) -> Dict[str, Any]:
+    """Slice logical full CPU tensors in *saved* into local shards matching *optimizer*."""
+    if isinstance(optimizer, CompositeOptimizer):
+        return {
+            name: (
+                slice_dtensor_optimizer_state_dict(
+                    sub,
+                    saved[name],
+                    templates=templates,
+                    target_device=target_device,
+                    pin_memory=pin_memory,
+                )
+                if sub is not None and saved.get(name) is not None
+                else saved.get(name)
+            )
+            for name, sub in optimizer._sub_optimizers.items()
+        }
 
+    params_by_index: Dict[int, nn.Parameter] = {}
+    for saved_group, live_group in zip(saved["param_groups"], optimizer.param_groups):
+        for idx, param in zip(saved_group["params"], live_group["params"]):
+            params_by_index[idx] = param
 
-def _merge_parameter_tensor(destination, key, value, parameter, ranges):
-    if parameter not in ranges:
-        destination[key] = value
-        return
-    start, end = ranges[parameter]
-    if key not in destination:
-        destination[key] = value.new_empty(parameter.shape)
-    destination[key].view(-1)[start:end].copy_(value.view(-1))
-
-
-def _merge_optimizer_state(destination, source, model_groups, ranges):
-    if "state" not in source:
-        active = [name for name, value in source.items() if value is not None]
-        for name, groups in zip(active, model_groups):
-            _merge_optimizer_state(destination[name], source[name], groups, ranges)
-        return
-    parameters = [p for group in model_groups for p in group]
-    for index, state in source["state"].items():
-        current = destination["state"].setdefault(index, {})
+    sliced_state: Dict[int, Dict[str, Any]] = {}
+    for idx, state in saved["state"].items():
+        param = params_by_index.get(idx)
+        template = (
+            templates.get(param)
+            if templates is not None and param is not None
+            else (param if isinstance(param, DTensor) else None)
+        )
+        entry: Dict[str, Any] = {}
         for name, value in state.items():
             if isinstance(value, torch.Tensor) and value.ndim > 0 and name != "step":
-                _merge_parameter_tensor(current, name, value, parameters[index], ranges)
+                if template is not None:
+                    dev = (
+                        target_device
+                        if target_device is not None
+                        else to_local_view(param).device
+                    )
+                    local_slice = _slice_full_tensor_for_dtensor(
+                        value,
+                        template,
+                        device=dev,
+                        dtype=value.dtype,
+                        pin_memory=pin_memory,
+                    )
+                    entry[name] = (
+                        local_slice
+                        if dev.type == "cpu"
+                        else wrap_like_dtensor(local_slice, template)
+                    )
+                else:
+                    entry[name] = value
             else:
-                current[name] = value
-
-
-def _global_optimizer_state(optimizer, model_groups, masters):
-    """Serialize stable full-parameter IDs without changing live groups."""
-    saved = optimizer.state_dict()
-    indices = {
-        model: index
-        for index, model in enumerate(
-            model for models in model_groups for model in models
-        )
-    }
-    master_indices = {
-        master: indices[model] for model, master in masters.items() if model in indices
-    }
-    remap = {
-        index: master_indices[master]
-        for saved_group, live_group in zip(
-            saved["param_groups"], optimizer.param_groups
-        )
-        for index, master in zip(saved_group["params"], live_group["params"])
-    }
-    return {
-        **saved,
-        "state": {remap[index]: value for index, value in saved["state"].items()},
-        "param_groups": [
-            {**group, "params": [indices[model] for model in models]}
-            for group, models in zip(saved["param_groups"], model_groups)
-        ],
-    }
-
-
-def _local_optimizer_state(saved, model_groups, owners, rank, ranges):
-    groups = []
-    selected = set()
-    if len(saved["param_groups"]) != len(model_groups):
-        raise ValueError("Checkpoint optimizer groups do not match the model")
-    for group, models in zip(saved["param_groups"], model_groups):
-        if len(group["params"]) != len(models):
-            raise ValueError("Checkpoint optimizer groups do not match the model")
-        indices = [
-            index
-            for index, parameter in zip(group["params"], models)
-            if owners[parameter] in (None, rank)
-        ]
-        selected.update(indices)
-        groups.append({**group, "params": indices})
-    parameters = [p for models in model_groups for p in models]
-    states = {}
-    for index, state in saved["state"].items():
-        if index not in selected:
-            continue
-        parameter = parameters[index]
-        states[index] = {
-            name: value.detach().view(-1)[slice(*ranges[parameter])].clone()
-            if parameter in ranges
-            and isinstance(value, torch.Tensor)
-            and value.ndim > 0
-            and name != "step"
-            else value
-            for name, value in state.items()
-        }
-    return {**saved, "state": states, "param_groups": groups}
+                entry[name] = value
+        sliced_state[idx] = entry
+    return {**saved, "state": sliced_state}
 
 
 class PrecisionOptimizer(Optimizer):
-    """Compute updates in FP32 and persist the configured storage formats.
+    """Compute updates in FP32 and persist configured master/state formats.
 
-    This owns update precision only. Gradients arrive after model-side
-    accumulation/reduction; casting them here cannot recover lost precision.
-    CPU offload stores masters and optimizer state in host memory between
-    steps. Pinned host state uses a bounded upload/compute/return pipeline.
-    Each step completes host copies before returning; forward/backward do
-    not overlap with optimizer mutation. State sharding slices oversized AdamW
-    parameters and assigns whole Muon matrices, then synchronizes compute weights.
+    Unifies plain (replicated none/DDP) and ``DTensor`` (FSDP2 / ``replicate`` /
+    TP / 4D) parameters under one bounded-memory bucketed staging engine:
+
+    - **Fast resident FP32 path**: when ``cpu_offload=False`` and
+      ``master_dtype == state_dtype == float32`` with FP32 model parameters,
+      masters alias the model parameters directly with zero staging copies.
+    - **Bucketed low-precision / CPU offload path**: when persistent masters or
+      moments use BF16, or ``cpu_offload=True``, updates execute in deterministic
+      byte-bounded GPU FP32 buckets, eliminating full-model FP32 memory spikes
+      while preserving ``fused=True`` and batched matrix-optimizer kernels across
+      all built-in optimizers (AdamW, NAdamW, SGD, Muon, Mano, Nora).
     """
 
     supports_main_grad = True
@@ -183,27 +205,31 @@ class PrecisionOptimizer(Optimizer):
         state_dtype: torch.dtype = torch.float32,
         shard_state: bool = False,
         process_group=None,
+        bucket_cap_mb: float = DEFAULT_BUCKET_CAP_MB,
     ):
-        if not isinstance(shard_state, bool):
-            raise ValueError("shard_state must be a boolean")
+        if shard_state:
+            raise ValueError(
+                "PrecisionOptimizer(shard_state=True) has been removed; use "
+                "parallel.dp.mode='fsdp' for sharded parameters, gradients, and states"
+            )
         if master_dtype not in (torch.float32, torch.bfloat16) or state_dtype not in (
             torch.float32,
             torch.bfloat16,
         ):
             raise ValueError("Master/state storage supports float32 and bfloat16")
+
         self.master_dtype = master_dtype
         self.state_dtype = state_dtype
+        self.cpu_offload = bool(cpu_offload)
+        self.process_group = process_group
+
         groups = optimizer.param_groups
         parameters = [p for group in groups for p in group["params"]]
-        if any(isinstance(p, DTensor) for p in parameters):
-            raise NotImplementedError(
-                "FP32 master weights for DTensor/FSDP/TP parameters are not "
-                "validated yet; use FP32 model parameters"
-            )
         if any(p.dtype not in (torch.float32, torch.bfloat16) for p in parameters):
             raise ValueError(
                 "PrecisionOptimizer supports FP32 and BF16 compute parameters"
             )
+
         self._optimizers = (
             optimizer.sub_optimizers
             if isinstance(optimizer, CompositeOptimizer)
@@ -211,84 +237,30 @@ class PrecisionOptimizer(Optimizer):
         )
         if any(child.state for child in self._optimizers):
             raise ValueError("Wrap the optimizer before its first update")
-        if (
-            cpu_offload
-            and any(p.is_cuda for p in parameters)
-            and any(
-                not isinstance(child, (AdamW, SGD, ShardedMuon))
-                for child in self._optimizers
-            )
-        ):
-            raise NotImplementedError(
-                "CPU state offload supports AdamW, SGD and Muon optimizers"
-            )
-        self._all_model_params = parameters
-        self._model_groups = [
-            [list(group["params"]) for group in child.param_groups]
-            for child in self._optimizers
-        ]
-        self._owners = None
-        self._model_shards = {}
-        self._checkpoint_state = None
-        self.process_group = process_group
-        if shard_state and dist.is_initialized():
-            self.process_group = (
-                process_group if process_group is not None else dist.group.WORLD
-            )
-            if dist.get_rank(self.process_group) < 0:
-                raise ValueError("Optimizer rank must belong to its process group")
-        if (
-            shard_state
-            and dist.is_initialized()
-            and dist.get_world_size(self.process_group) > 1
-        ):
-            if any(
-                not isinstance(child, (AdamW, SGD, ShardedMuon))
-                for child in self._optimizers
-            ):
-                raise NotImplementedError("State sharding supports AdamW, SGD and Muon")
-            if len({parameter.device for parameter in parameters}) != 1:
-                raise ValueError("Sharded optimizer parameters must share one device")
-            self._owners = _parameter_owners(
-                self._optimizers,
-                dist.get_world_size(self.process_group),
-                master_dtype,
-                state_dtype,
-            )
-            rank = dist.get_rank(self.process_group)
-            world_size = dist.get_world_size(self.process_group)
-            for parameter, owner in self._owners.items():
-                if owner is None:
-                    start, end = _shard_range(parameter, rank, world_size)
-                    self._model_shards[parameter] = nn.Parameter(
-                        parameter.detach().view(-1)[start:end],
-                        requires_grad=parameter.requires_grad,
-                    )
-            parameters = [
-                parameter
-                for parameter in parameters
-                if self._owners[parameter] in (None, rank)
-            ]
-            for group in groups:
-                group["params"] = [
-                    parameter
-                    for parameter in group["params"]
-                    if self._owners[parameter] in (None, rank)
-                ]
-        super().__init__(groups, optimizer.defaults)
-        self.optimizer = optimizer
-        self._model_params = parameters
-        self._model_views = [self._model_shards.get(p, p) for p in parameters]
-        stage_on_gpu = cpu_offload and any(p.is_cuda for p in parameters)
-        if stage_on_gpu and len({p.device for p in parameters}) != 1:
+
+        self._has_dtensor = any(isinstance(p, DTensor) for p in parameters)
+        self._model_params = list(parameters)
+        self._all_model_params = self._model_params
+        self._checkpoint_state: Optional[Dict[str, Any]] = None
+
+        stage_on_gpu = self.cpu_offload and any(
+            to_local_view(p).is_cuda for p in parameters
+        )
+        if stage_on_gpu and len({to_local_view(p).device for p in parameters}) != 1:
             raise ValueError("CPU state offload requires one CUDA model device")
-        self._master_params = []
-        for model in self._model_views:
-            if not cpu_offload and model.dtype == master_dtype == torch.float32:
+
+        self._master_params: List[nn.Parameter] = []
+        for model in self._model_params:
+            local_model = to_local_view(model)
+            if not self.cpu_offload and model.dtype == master_dtype:
+                # Reuse the parameter directly as persistent master (works for
+                # both FP32 resident and FSDP2 BF16-master parameters with zero
+                # extra weight copy).
                 self._master_params.append(model)
                 continue
-            value = model.detach().to(
-                device="cpu" if cpu_offload else model.device,
+
+            value = local_model.detach().to(
+                device="cpu" if self.cpu_offload else local_model.device,
                 dtype=master_dtype,
                 copy=True,
             )
@@ -296,50 +268,70 @@ class PrecisionOptimizer(Optimizer):
                 value = value.pin_memory()
             if master_dtype == torch.bfloat16 and model.dtype == torch.float32:
                 with torch.no_grad():
-                    model.copy_(value)
+                    local_model.copy_(value)
+            if not self.cpu_offload and isinstance(model, DTensor):
+                value = wrap_like_dtensor(value, model)
             self._master_params.append(
                 nn.Parameter(value, requires_grad=model.requires_grad)
             )
+
         masters = dict(zip(self._model_params, self._master_params))
         # Composite optimizers share these group objects with their children.
         for group in groups:
             group["params"] = [masters.get(p, p) for p in group["params"]]
+
+        super().__init__(groups, optimizer.defaults)
+        self.optimizer = optimizer
         self.param_groups = optimizer.param_groups
         self.state = optimizer.state
 
-        self._offload = (
-            CPUStateOffload(
-                self._model_views, self._master_params, self._optimizers, state_dtype
+        self._master_templates: Dict[nn.Parameter, Optional[DTensor]] = {
+            master: model if isinstance(model, DTensor) else None
+            for model, master in zip(self._model_params, self._master_params)
+        }
+        self._needs_staging = (
+            self.cpu_offload
+            or self.master_dtype != torch.float32
+            or self.state_dtype != torch.float32
+        )
+        self._staging: Optional[BucketedStagingEngine] = (
+            BucketedStagingEngine(
+                self._model_params,
+                self._master_params,
+                self._optimizers,
+                master_dtype=self.master_dtype,
+                state_dtype=self.state_dtype,
+                cpu_offload=self.cpu_offload,
+                bucket_cap_mb=bucket_cap_mb,
             )
-            if stage_on_gpu
+            if self._needs_staging
             else None
         )
-        self._convert_state = (
-            state_dtype != torch.float32 or master_dtype != torch.float32
-        )
-        if (
-            self._owners is not None
-            and master_dtype == torch.bfloat16
-            and any(
-                parameter.dtype == torch.float32 for parameter in self._all_model_params
-            )
-        ):
-            self._publish_models()
 
     def master_state_dict(
         self, named_parameters: Iterable[Tuple[str, nn.Parameter]]
     ) -> Dict[str, torch.Tensor]:
         """Expose managed master views under the caller's canonical parameter names."""
-        if self._owners is not None:
-            if self._checkpoint_state is None:
-                raise RuntimeError(
-                    "Enter optimizer.checkpoint_context() on every rank before exporting sharded masters"
+        if self._has_dtensor:
+            if self._checkpoint_state is not None:
+                masters = dict(
+                    zip(self._model_params, self._checkpoint_state["master_params"])
                 )
-            masters = dict(
-                zip(self._all_model_params, self._checkpoint_state["master_params"])
-            )
-        else:
+                return {
+                    name: masters[parameter].detach()
+                    for name, parameter in named_parameters
+                    if parameter in masters
+                }
             masters = dict(zip(self._model_params, self._master_params))
+            return {
+                name: _gather_tensor_to_cpu(
+                    masters[parameter],
+                    parameter if isinstance(parameter, DTensor) else None,
+                )
+                for name, parameter in named_parameters
+                if parameter in masters
+            }
+        masters = dict(zip(self._model_params, self._master_params))
         return {
             name: masters[parameter].detach()
             for name, parameter in named_parameters
@@ -353,70 +345,41 @@ class PrecisionOptimizer(Optimizer):
             with torch.enable_grad():
                 loss = closure()
         self._checkpoint_state = None
-        for model, view in self._model_shards.items():
-            gradient = parameter_gradient(model)
-            view.grad = None
-            start, end = _shard_range(
-                model,
-                dist.get_rank(self.process_group),
-                dist.get_world_size(self.process_group),
-            )
-            view.main_grad = (
-                None if gradient is None else gradient.reshape(-1)[start:end]
-            )
-        result = (
-            self._offload.step() if self._offload is not None else self._step_resident()
-        )
-        self._publish_models()
+        if self._staging is not None:
+            self._staging.step()
+            return loss
+        result = self._step_fast_fp32()
         return loss if closure is not None else result
 
     @torch.no_grad()
-    def _step_resident(self):
-        if not self._convert_state:
-            for model, master in zip(self._model_views, self._master_params):
-                gradient = parameter_gradient(model)
-                master.grad = None if gradient is None else gradient.detach().float()
-            result = self.optimizer.step()
-            for model, master in zip(self._model_views, self._master_params):
-                if model is not master:
-                    model.copy_(master)
-            return result
-
-        stored = [master.data for master in self._master_params]
-        try:
-            for model, master, value in zip(
-                self._model_views, self._master_params, stored
-            ):
-                gradient = parameter_gradient(model)
-                master.data = value.float()
-                master.grad = None if gradient is None else gradient.detach().float()
-            for child in self._optimizers:
-                for master in child.state:
-                    if master.grad is not None:
-                        child.state[master] = cast_state(
-                            child.state[master], torch.float32
-                        )
-            result = self.optimizer.step()
-            for model, master, value in zip(
-                self._model_views, self._master_params, stored
-            ):
-                if value.data_ptr() != master.data_ptr():
-                    value.copy_(master)
-                # Publish from persistent storage, including its quantization.
-                model.copy_(value)
-            restore_state_precision(self._optimizers, self.state_dtype)
-            return result
-        finally:
-            for master, value in zip(self._master_params, stored):
-                if master.dtype != value.dtype:
-                    master.grad = None
-                master.data = value
+    def _step_fast_fp32(self):
+        """Zero-overhead FP32 resident update when masters & states are already FP32."""
+        for model, master in zip(self._model_params, self._master_params):
+            gradient = parameter_gradient(model)
+            if gradient is None:
+                master.grad = None
+            elif isinstance(gradient, DTensor):
+                if gradient.dtype == torch.float32:
+                    master.grad = gradient.detach()
+                else:
+                    master.grad = wrap_like_dtensor(
+                        gradient.to_local().detach().float(), gradient
+                    )
+            else:
+                master.grad = (
+                    gradient.detach()
+                    if gradient.dtype == torch.float32
+                    else gradient.detach().float()
+                )
+        result = self.optimizer.step()
+        for model, master in zip(self._model_params, self._master_params):
+            if model is not master:
+                to_local_view(model.data).copy_(to_local_view(master.data))
+        return result
 
     def zero_grad(self, set_to_none: bool = True):
         self.optimizer.zero_grad(set_to_none=set_to_none)
-        for view in self._model_shards.values():
-            view.main_grad = None
-        for parameter in self._all_model_params:
+        for parameter in self._model_params:
             if getattr(parameter, "main_grad", None) is not None:
                 if set_to_none:
                     parameter.main_grad = None
@@ -432,130 +395,38 @@ class PrecisionOptimizer(Optimizer):
                         parameter.grad.requires_grad_(False)
                     parameter.grad.zero_()
 
-    @torch.no_grad()
-    def _publish_models(self):
-        if self._owners is None:
-            return
-        pending = []
-        world_size = dist.get_world_size(self.process_group)
-        for parameter in self._all_model_params:
-            owner = self._owners[parameter]
-            if owner is not None:
-                pending.append(
-                    dist.broadcast(
-                        parameter.detach(),
-                        src=dist.get_global_rank(self.process_group, owner),
-                        group=self.process_group,
-                        async_op=True,
-                    )
-                )
-                continue
-            flat = parameter.detach().view(-1)
-            if parameter.numel() % world_size:
-                # Uneven tails use in-place slices rather than a full padded buffer.
-                for source in range(world_size):
-                    start, end = _shard_range(parameter, source, world_size)
-                    if start < end:
-                        pending.append(
-                            dist.broadcast(
-                                flat[start:end],
-                                src=dist.get_global_rank(self.process_group, source),
-                                group=self.process_group,
-                                async_op=True,
-                            )
-                        )
-            else:
-                pending.append(
-                    dist.all_gather_single(
-                        flat,
-                        self._model_shards[parameter].detach(),
-                        group=self.process_group,
-                        async_op=True,
-                    )
-                )
-        for work in pending:
-            work.wait()
-
     @contextmanager
     def checkpoint_context(self):
-        """All ranks assemble the existing full checkpoint format on rank zero."""
-        if self._owners is None:
+        """Collectively stream-gather DTensor masters & moments onto CPU."""
+        if not self._has_dtensor:
             yield
             return
-        masters = dict(zip(self._model_params, self._master_params))
-        states = [
-            _global_optimizer_state(child, groups, masters)
-            for child, groups in zip(self._optimizers, self._model_groups)
+        full_masters = [
+            _gather_tensor_to_cpu(master, self._master_templates[master])
+            for master in self._master_params
         ]
-        composite = isinstance(self.optimizer, CompositeOptimizer)
-        if composite:
-            active_states = dict(zip(self.optimizer.active_sub_optimizer_names, states))
-            local_opt = {
-                name: active_states.get(name) for name in self.optimizer._sub_optimizers
-            }
-        else:
-            local_opt = states[0]
-        local = {
-            "optimizer": local_opt,
-            "master_params": {
-                index: masters[parameter].detach()
-                for index, parameter in enumerate(self._all_model_params)
-                if parameter in masters
-            },
+        full_optimizer = gather_dtensor_optimizer_state_dict(
+            self.optimizer, templates=self._master_templates
+        )
+        self._checkpoint_state = {
+            "optimizer": full_optimizer,
+            "master_params": full_masters,
             "precision": {
                 "master_dtype": str(self.master_dtype).removeprefix("torch."),
                 "optimizer_state_dtype": str(self.state_dtype).removeprefix("torch."),
             },
         }
-        full = None
-        groups = self._model_groups if composite else self._model_groups[0]
-        world_size = dist.get_world_size(self.process_group)
-        for source in range(world_size):
-            part = gather_tensor_tree(
-                local, source, self._all_model_params[0].device, self.process_group
-            )
-            if dist.get_rank(self.process_group) != 0:
-                continue
-            if full is None:
-                empty = (
-                    {
-                        name: ({**state, "state": {}} if state is not None else None)
-                        for name, state in part["optimizer"].items()
-                    }
-                    if composite
-                    else {**part["optimizer"], "state": {}}
-                )
-                full = {**part, "optimizer": empty, "master_params": {}}
-            ranges = {
-                p: _shard_range(p, source, world_size) for p in self._model_shards
-            }
-            for index, value in part["master_params"].items():
-                _merge_parameter_tensor(
-                    full["master_params"],
-                    index,
-                    value,
-                    self._all_model_params[index],
-                    ranges,
-                )
-            _merge_optimizer_state(full["optimizer"], part["optimizer"], groups, ranges)
-        if full is not None:
-            full["master_params"] = [
-                full["master_params"][index]
-                for index in range(len(self._all_model_params))
-            ]
-        self._checkpoint_state = full
         try:
             yield
         finally:
             self._checkpoint_state = None
 
-    def state_dict(self) -> Dict:
-        if self._owners is not None:
-            if self._checkpoint_state is None:
-                raise RuntimeError(
-                    "Enter optimizer.checkpoint_context() on every rank before saving sharded state"
-                )
-            return self._checkpoint_state
+    def state_dict(self) -> Dict[str, Any]:
+        if self._has_dtensor:
+            if self._checkpoint_state is not None:
+                return self._checkpoint_state
+            with self.checkpoint_context():
+                return self._checkpoint_state
         return {
             "optimizer": self.optimizer.state_dict(),
             "master_params": [p.detach() for p in self._master_params],
@@ -566,7 +437,7 @@ class PrecisionOptimizer(Optimizer):
         }
 
     @torch.no_grad()
-    def load_state_dict(self, state_dict: Dict):
+    def load_state_dict(self, state_dict: Dict[str, Any]):
         if "master_params" not in state_dict or "optimizer" not in state_dict:
             raise ValueError(
                 "Checkpoint has no master weights. Start a new run from "
@@ -582,62 +453,57 @@ class PrecisionOptimizer(Optimizer):
         saved_dtype = state_dict["precision"]["master_dtype"]
         if saved_dtype not in ("float32", "bfloat16"):
             raise ValueError("Checkpoint master precision is unsupported")
-        if len(saved) != len(self._all_model_params) or any(
+        if len(saved) != len(self._model_params) or any(
             value.dtype != resolve_dtype(saved_dtype) or value.shape != model.shape
-            for value, model in zip(saved, self._all_model_params)
+            for value, model in zip(saved, self._model_params)
         ):
             raise ValueError("Checkpoint master weights do not match the model")
+
         optimizer_state = state_dict["optimizer"]
-        if self._owners is not None:
-            rank = dist.get_rank(self.process_group)
-            ranges = {
-                p: _shard_range(p, rank, dist.get_world_size(self.process_group))
-                for p in self._model_shards
-            }
-            if isinstance(self.optimizer, CompositeOptimizer):
-                active_groups = dict(
-                    zip(self.optimizer.active_sub_optimizer_names, self._model_groups)
-                )
-                optimizer_state = {
-                    name: (
-                        _local_optimizer_state(
-                            optimizer_state[name],
-                            active_groups[name],
-                            self._owners,
-                            rank,
-                            ranges,
-                        )
-                        if name in active_groups
-                        else None
-                    )
-                    for name in self.optimizer._sub_optimizers
-                }
-            else:
-                optimizer_state = _local_optimizer_state(
-                    optimizer_state, self._model_groups[0], self._owners, rank, ranges
-                )
-            saved = [
-                value.view(-1)[slice(*ranges[model])] if model in ranges else value
-                for model, value in zip(self._all_model_params, saved)
-                if self._owners[model] in (None, rank)
-            ]
+        if self._has_dtensor:
+            optimizer_state = slice_dtensor_optimizer_state_dict(
+                self.optimizer,
+                optimizer_state,
+                templates=self._master_templates,
+                target_device=torch.device("cpu") if self.cpu_offload else None,
+                pin_memory=self.cpu_offload
+                and any(to_local_view(p).is_cuda for p in self._model_params),
+            )
+
         self._checkpoint_state = None
         # Native loaders cast moments to parameter dtype. Present FP32 update
         # parameters while loading to avoid rounding FP32 state via BF16 masters.
         stored = [master.data for master in self._master_params]
         try:
             for master, value in zip(self._master_params, stored):
-                master.data = value.float()
+                if isinstance(value, DTensor):
+                    master.data = wrap_like_dtensor(value.to_local().float(), value)
+                else:
+                    master.data = value.float()
             self.optimizer.load_state_dict(optimizer_state)
         finally:
             for master, value in zip(self._master_params, stored):
                 master.data = value
+
         restore_state_precision(self._optimizers, self.state_dtype)
-        if self._offload is not None:
-            self._offload.pin_state()
+        if self._staging is not None:
+            self._staging.pin_state()
         self.param_groups = self.optimizer.param_groups
         self.state = self.optimizer.state
-        for model, master, value in zip(self._model_views, self._master_params, saved):
-            master.copy_(value)
-            model.copy_(master)
-        self._publish_models()
+
+        for model, master, value in zip(self._model_params, self._master_params, saved):
+            template = self._master_templates[master]
+            master_local = to_local_view(master.data)
+            if template is not None:
+                local_val = _slice_full_tensor_for_dtensor(
+                    value,
+                    template,
+                    device=master_local.device,
+                    dtype=master_local.dtype,
+                    pin_memory=False,
+                )
+                master_local.copy_(local_val)
+            else:
+                master_local.copy_(value)
+            if model is not master:
+                to_local_view(model.data).copy_(master_local)

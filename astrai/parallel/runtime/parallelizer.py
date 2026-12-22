@@ -97,6 +97,92 @@ def apply_activation_checkpointing(
     return module
 
 
+def _clean_param_key(name: str) -> str:
+    return name.removeprefix("_orig_mod.").replace("._checkpoint_wrapped_module", "")
+
+
+@torch.no_grad()
+def load_sharded_state_dict(
+    model: nn.Module,
+    state_dict: Mapping[str, torch.Tensor],
+    *,
+    device: torch.device,
+    strict: bool = True,
+    allowed_missing: Optional[set[str]] = None,
+) -> None:
+    """Stream CPU full tensors into local (possibly 2D+ DTensor) shards without GPU OOM.
+
+    Slices each DTensor parameter on CPU via ``compute_local_shape_and_global_offset``
+    before copying only the rank-local slice onto *device*. Works uniformly for
+    plain tensors, 1D FSDP/TP DTensors, and multi-dimensional 4D DTensors.
+    """
+    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+
+    allowed = allowed_missing or set()
+    tie_embed = bool(getattr(model, "tie_word_embeddings", False))
+    is_last = bool(getattr(model, "is_last", False))
+    seen_keys: set[str] = set()
+    missing: list[str] = []
+
+    for raw_name, param in model.named_parameters(remove_duplicate=False):
+        key = _clean_param_key(raw_name)
+        src = state_dict.get(key)
+        if (
+            src is None
+            and tie_embed
+            and is_last
+            and key == "lm_head.weight"
+            and "model.embed_tokens.weight" in state_dict
+        ):
+            src = state_dict["model.embed_tokens.weight"]
+        if src is None:
+            if key not in allowed:
+                missing.append(key)
+            continue
+        seen_keys.add(key)
+        if isinstance(param, DTensor):
+            local_shape, global_offset = compute_local_shape_and_global_offset(
+                param.shape, param.device_mesh, param.placements
+            )
+            slices = tuple(
+                slice(offset, offset + length)
+                for offset, length in zip(global_offset, local_shape)
+            )
+            local_src = src[slices].to(device=device, dtype=param.dtype, copy=False)
+            local_dst = param.to_local()
+            if local_dst.numel() > 0:
+                local_dst.copy_(local_src)
+        else:
+            param.copy_(src.to(device=device, dtype=param.dtype, copy=False))
+
+    for raw_name, buf in model.named_buffers():
+        key = _clean_param_key(raw_name)
+        src = state_dict.get(key)
+        if src is None:
+            continue
+        seen_keys.add(key)
+        if isinstance(buf, DTensor):
+            local_shape, global_offset = compute_local_shape_and_global_offset(
+                buf.shape, buf.device_mesh, buf.placements
+            )
+            slices = tuple(
+                slice(offset, offset + length)
+                for offset, length in zip(global_offset, local_shape)
+            )
+            local_src = src[slices].to(device=device, dtype=buf.dtype, copy=False)
+            local_dst = buf.to_local()
+            if local_dst.numel() > 0:
+                local_dst.copy_(local_src)
+        else:
+            buf.copy_(src.to(device=device, dtype=buf.dtype, copy=False))
+
+    if strict and missing:
+        raise RuntimeError(
+            f"Sharded model state dict mismatch: missing={sorted(missing)}"
+        )
+
+
 def parallelize_model(
     model_fn: Callable[[], nn.Module],
     config: TrainConfig,
@@ -108,7 +194,12 @@ def parallelize_model(
     before_shard: Optional[Callable[[nn.Module], nn.Module]] = None,
     load_state_fn: Optional[Callable[[nn.Module], None]] = None,
 ) -> Tuple[nn.Module, Optional[List[int]]]:
-    """Build and parallelize *model* in the canonical TorchTitan order."""
+    """Build and parallelize *model* in the canonical TorchTitan order.
+
+    When ``use_meta=True``, sharding (PP -> TP/SP -> AC -> DP/FSDP2) runs on
+    meta tensors *before* ``to_empty(device)`` so each rank only ever allocates
+    memory for its own 4D shard.
+    """
     with torch.device("meta") if use_meta else nullcontext():
         model = model_fn()
 
@@ -141,57 +232,79 @@ def parallelize_model(
     )
 
     if use_meta:
+        model = executor.wrap_model(model)
         model = model.to_empty(device=device)
         if load_state_fn is not None:
             load_state_fn(model)
-    elif is_pp:
+        return model, pp_boundaries
+
+    if is_pp:
         model = model.to(device)
-    else:
-        if (
-            next(model.parameters(), None) is not None
-            and next(model.parameters()).device != device
-        ):
-            model = model.to(device)
+    elif (
+        next(model.parameters(), None) is not None
+        and next(model.parameters()).device != device
+    ):
+        model = model.to(device)
 
     model = executor.wrap_model(model)
     return model, pp_boundaries
+
+
+def _backbone_config(model_config: Mapping[str, Any]) -> Mapping[str, Any]:
+    return model_config.get("backbone") or model_config
+
+
+def _has_unsupported_4d_attention(backbone: Mapping[str, Any]) -> Optional[str]:
+    attention = backbone.get("attention")
+    if isinstance(attention, Mapping):
+        attn_type = str(attention.get("type", "gqa"))
+        if attn_type in ("mla", "gdn"):
+            return attn_type
+        layer_types = attention.get("layer_types") or ()
+        for kind in layer_types:
+            if str(kind) in ("mla", "gdn"):
+                return str(kind)
+    return None
 
 
 def validate_parallel_plan(
     config: TrainConfig,
     model_config: Optional[Mapping[str, Any]] = None,
 ) -> None:
-    """Validate that the requested parallelism combination is currently supported."""
+    """Validate that the requested 4D parallelism combination is supported."""
     p = config.parallel
 
     if p.dp.size > 1 and p.dp.mode == "none":
         raise ValueError("dp.size > 1 requires dp.mode to be 'ddp' or 'fsdp'")
 
-    if config.optimizer.params.get("shard_state", False) and (
-        p.cp.size > 1 or p.tp.size > 1 or p.dp.mode == "fsdp"
-    ):
-        raise NotImplementedError(
-            "Optimizer state ownership requires replicated none/DDP parameters"
+    if config.optimizer.params.get("shard_state", False):
+        raise ValueError(
+            "optimizer.params.shard_state has been removed; use parallel.dp.mode='fsdp' "
+            "for sharded parameters, gradients, and optimizer states"
         )
 
     if p.tp.size > 1:
-        if p.cp.size > 1:
-            raise NotImplementedError(
-                "cp.size > 1 combined with tp.size > 1 is not verified yet: "
-                "the ring-attention patch and head-sharded projections "
-                "interact on the SDPA inputs"
-            )
         if config.lora is not None:
             raise NotImplementedError(
                 "tp.size > 1 does not support LoRA yet: the LoRALinear "
                 "wrapper bypasses the sharded Linear forward"
             )
         if model_config is not None:
-            backbone = model_config.get("backbone") or model_config
+            backbone = _backbone_config(model_config)
             if str(backbone.get("ffn_type", "mlp")) == "moe":
                 raise NotImplementedError(
                     "tp.size > 1 does not support MoE yet: expert dispatch and "
                     "the per-token aux loss assume full-feature router inputs"
+                )
+            unsupported_attn = _has_unsupported_4d_attention(backbone)
+            if unsupported_attn is not None:
+                raise NotImplementedError(
+                    f"tp.size > 1 currently supports standard Dense GQA backbones only; "
+                    f"attention type {unsupported_attn!r} is not supported yet"
+                )
+            if backbone.get("vision") is not None:
+                raise NotImplementedError(
+                    "tp.size > 1 does not support multimodal vision towers yet"
                 )
     else:
         if p.tp.sequence_parallel or p.tp.loss_parallel:
@@ -199,9 +312,22 @@ def validate_parallel_plan(
                 "tp.sequence_parallel and tp.loss_parallel require tp.size > 1"
             )
 
+    if p.cp.size > 1 and model_config is not None:
+        backbone = _backbone_config(model_config)
+        unsupported_attn = _has_unsupported_4d_attention(backbone)
+        if unsupported_attn is not None:
+            raise NotImplementedError(
+                f"cp.size > 1 currently supports standard Dense GQA backbones only; "
+                f"attention type {unsupported_attn!r} is not supported yet"
+            )
+        if backbone.get("vision") is not None:
+            raise NotImplementedError(
+                "cp.size > 1 does not support multimodal vision towers yet"
+            )
+
     if p.pp.size > 1:
-        if config.strategy not in ("seq", "sft") or p.cp.size != 1 or p.tp.size != 1:
-            raise ValueError("pipeline training supports SEQ/SFT with CP=TP=1")
+        if config.strategy not in ("seq", "sft"):
+            raise ValueError("pipeline training supports SEQ/SFT strategies")
         if config.compile_mode or "grad_snr" in config.metrics:
             raise ValueError(
                 "pipeline training currently requires eager execution without grad_snr"

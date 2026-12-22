@@ -324,30 +324,75 @@ class BaseExecutor:
 
     @property
     def writes_checkpoints(self) -> bool:
-        """Whether this rank owns the published checkpoint payload."""
-        return not self.use_distributed or dist.get_rank(self.checkpoint_group) == 0
+        """Whether this rank owns the published checkpoint payload for its stage.
+
+        For ``pp_size == 1`` this is true on the unique global rank 0
+        ``(dp=0, cp=0, tp=0)``. For ``pp_size > 1`` it is true on each stage's
+        ``(dp=0, cp=0, tp=0)`` leader so ``gather_pp_checkpoint`` can stream all
+        stages onto global rank 0 ``(pp=0)`` without TP/CP writer races.
+        """
+        if not self.use_distributed:
+            return True
+        if self.topology is not None:
+            return (
+                self.topology.dp_rank == 0
+                and self.topology.cp_rank == 0
+                and self.topology.tp_rank == 0
+            )
+        return dist.get_rank(self.checkpoint_group) == 0
 
     @contextmanager
     def _local_checkpoint_context(
         self, model: nn.Module, *, optimizer, export_dtype, extra_optimizers=()
     ):
+        from torch.distributed.tensor import DTensor
+
+        from astrai.optimization.optimizer.precision import (
+            gather_dtensor_optimizer_state_dict,
+        )
+
         if self.use_distributed:
             dist.barrier(group=self.checkpoint_group)
         with contextlib.ExitStack() as stack:
             for component in dict.fromkeys((optimizer, *extra_optimizers)):
                 if isinstance(component, CheckpointContextOptimizer):
                     stack.enter_context(component.checkpoint_context())
+
+            # Collectively stream-gather unwrapped native DTensor optimizers
+            # (the zero-overhead FSDP2 FP32 fast path) across all ranks before
+            # only writing ranks emit checkpoint files.
+            gathered_opt_state = None
+            if optimizer is not None and not isinstance(
+                optimizer, CheckpointContextOptimizer
+            ):
+                opt_params = [
+                    p
+                    for group in getattr(optimizer, "param_groups", ())
+                    for p in group["params"]
+                ]
+                if any(isinstance(p, DTensor) for p in opt_params):
+                    full_opt = gather_dtensor_optimizer_state_dict(optimizer)
+                    if self.writes_checkpoints:
+                        gathered_opt_state = full_opt
+                    else:
+                        del full_opt
+
             # Compile wraps the parallel module; gather its original public keys.
             model = unwrap_model(model)
             state_dict = self._gather_state_dict(model)
-            weight_extras = {}
+            weight_extras: Dict[str, Any] = {}
+            if gathered_opt_state is not None:
+                weight_extras["optimizer"] = gathered_opt_state
             if state_dict is not None and export_dtype is not None:
                 masters = {}
                 if isinstance(optimizer, MasterWeightOptimizer):
-                    module = self.model_for_inference(model)
-                    named_parameters = strip_compile_prefix(
-                        dict(module.named_parameters(remove_duplicate=False))
-                    )
+                    inner = getattr(model, "module", model)
+                    named_parameters = {
+                        k.removeprefix(_COMPILE_PREFIX).replace(
+                            "._checkpoint_wrapped_module", ""
+                        ): v
+                        for k, v in inner.named_parameters(remove_duplicate=False)
+                    }
                     masters = optimizer.master_state_dict(named_parameters.items())
                 weight_extras["training_model"] = {
                     name: value.detach().to(device="cpu", copy=True)
@@ -602,7 +647,7 @@ class GradAccumSchedule:
 
 
 class Pipeline1F1BSchedule:
-    """1F1B pipeline schedule delegating DP sync to the shared :class:`BaseExecutor`."""
+    """1F1B pipeline schedule delegating DP/CP sync to the shared :class:`BaseExecutor`."""
 
     def __init__(
         self,
@@ -611,12 +656,16 @@ class Pipeline1F1BSchedule:
         batch_per_device: int = 1,
         grad_accum_steps: int = 1,
         *,
+        cp: Optional[CPState] = None,
+        sequence_parallel: bool = False,
         moe_aux_loss_coef: float = 0.01,
     ):
         self.executor = executor
         self.topology = topology
         self.batch_per_device = batch_per_device
         self.grad_accum_steps = grad_accum_steps
+        self.cp = cp
+        self.sequence_parallel = bool(sequence_parallel)
         self.moe_aux_loss_coef = moe_aux_loss_coef
         self._pipeline: Optional[Any] = None
 
@@ -629,6 +678,9 @@ class Pipeline1F1BSchedule:
                 microbatches=self.grad_accum_steps,
                 executor=self.executor,
                 moe_aux_loss_coef=self.moe_aux_loss_coef,
+                cp=self.cp,
+                sequence_parallel=self.sequence_parallel,
+                tp_size=self.topology.tp_size,
             )
         return self._pipeline
 
@@ -664,6 +716,7 @@ def build_step_schedule(
     batch_per_device: int = 1,
     grad_accum_steps: int = 1,
     cp: Optional[CPState] = None,
+    sequence_parallel: bool = False,
     moe_aux_loss_coef: float = 0.01,
 ) -> StepSchedule:
     """Select the step schedule matching *topology* (1F1B for PP, GradAccum otherwise)."""
@@ -673,6 +726,8 @@ def build_step_schedule(
             topology,
             batch_per_device=batch_per_device,
             grad_accum_steps=grad_accum_steps,
+            cp=cp,
+            sequence_parallel=sequence_parallel,
             moe_aux_loss_coef=moe_aux_loss_coef,
         )
     return GradAccumSchedule(executor, topology=topology, cp=cp)

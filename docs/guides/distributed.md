@@ -54,25 +54,22 @@ python scripts/tools/train.py \
     --param_path ./params \
     --data_root_path ./dataset \
     --dp_mode=fsdp \
-    --compute_dtype=float32 \
+    --compute_dtype=bfloat16 \
+    --master_dtype=float32 \
     --dp_size=4 \
     --batch_per_device=4 \
     --grad_accum_steps=8
 ```
 
-`--dp_mode` defaults to `fsdp`, but precision must match the layout.
-The current master-weight wrapper does not support DTensor parameters.
-Use FP32 compute parameters for FSDP as above; default BF16 compute with FP32
-masters is intended for replicated none/DDP execution. See
-[precision restrictions](../developer/trainer/configuration.md#optimizer-precision).
+`--dp_mode` defaults to `fsdp`, and `PrecisionConfig` now drives FSDP2 / DTensor `MixedPrecisionPolicy` natively: sharded parameters persist in `master_dtype`, all-gather into `compute_dtype` for forward/backward Tensor Core compute, and reduce-scatter in `gradient_dtype`. Low-precision persistent masters/states (`master_dtype=bfloat16` / `optimizer_state_dtype=bfloat16`) and `cpu_offload: true` are handled via the unified bucketed FP32 staging engine across both FSDP2/DTensor and DDP/none paths. See [precision configuration](../developer/trainer/configuration.md#optimizer-precision).
 
 ## DP Modes
 
 | Mode | `--dp_mode` | Param Layout | Memory | When to Use |
 |------|-------------------|--------------|--------|-------------|
-| Single GPU | `none` | Full, replicated | Highest | Small models, DPO/GRPO, debugging |
-| DDP | `ddp` | Full, replicated | High | Most multi-GPU training |
-| FSDP | `fsdp` | Sharded (DTensor) | Lowest | Large models that don't fit in single GPU |
+| Single GPU | `none` | Full, replicated | Highest | Small models, debugging |
+| DDP | `ddp` | Full, replicated (uses `replicate` on `dp_cp` when `tp_size > 1`) | High | Small/medium multi-GPU training, online RL |
+| FSDP | `fsdp` | Sharded (`DTensor` on `dp_cp`) | Lowest | Large models & full 4D training |
 
 ### NoneExecutor
 
@@ -82,31 +79,37 @@ update boundary. Checkpoint saving is a plain `state_dict()` call.
 
 ### DDPExecutor
 
-Each rank holds a full model replica. The default BF16 compute / FP32-gradient
-path accumulates and asynchronously all-reduces persistent main-gradient buckets.
-With native gradients, the executor uses PyTorch DistributedDataParallel.
-See [gradient accumulation](../developer/trainer/configuration.md#gradient-accumulation)
-for the supported layouts.
+Each rank holds a full model replica. When `tp_size == 1`, the BF16 compute /
+FP32-gradient path accumulates and asynchronously all-reduces persistent
+main-gradient buckets (`GradientDataParallel`), while native gradients use PyTorch
+`DistributedDataParallel`. When `tp_size > 1`, `DDPExecutor` automatically routes
+through PyTorch native `replicate(mesh=dp_cp_mesh, mp_policy=...)` so DDP shares
+the same DTensor mixed-precision pipeline as FSDP2 across 4D topologies.
 
 Non-final microbatches suppress synchronization; the final backward synchronizes
 the accumulated gradients through the selected path.
 
 ### FSDPExecutor (FSDP2 / `fully_shard`)
 
-Uses PyTorch's FSDP2 per-module API (`torch.distributed.fsdp.fully_shard`). By default, decoder layers are sharded before their parent; direct children
-are also wrapped. `executor_kwargs.layerwise: false` keeps coarse child wrapping.
-Parameters become `DTensor`s distributed across ranks. No `FlatParameter`, original parameter names are preserved.
+Uses PyTorch's FSDP2 per-module API (`torch.distributed.fsdp.fully_shard`) over
+the contiguous flattened `dp_cp` sub-mesh. By default, decoder layers (both
+`nn.ModuleList` and `DecoderStage`'s `nn.Sequential` under PP) are sharded before
+their parent to overlap all-gathers with compute. Parameters become `DTensor`s
+distributed across ranks with original FQNs preserved.
 
-Key differences from DDP:
-- **Lower memory**: parameters are sharded, not replicated.
-- **Custom grad norm**: PyTorch `get_total_norm` produces the distributed norm from DTensor gradients;
-the executor materializes that scalar without a second manual all-reduce.
-- **Collective checkpoint ops**: `unshard()` and `full_tensor()` are collective — all ranks must call them even though only rank-0 saves. The executor handles this via `dist.barrier()` in `checkpoint_context`.
-- **Root skipped**: the executor wraps layers and children, but not the root model due to an `ABC + Generic[T]` MRO incompatibility.
+Key properties:
+- **Meta-init before materialization**: multi-GPU FSDP/TP/PP runs construct and
+  shard on the `meta` device before calling `to_empty(device)` and streaming
+  per-shard weights from CPU, so each GPU only allocates memory for its local shard.
+- **Native `MixedPrecisionPolicy`**: `compute_dtype` maps to `param_dtype` and
+  `gradient_dtype` maps to `reduce_dtype`; intermediate gradient-accumulation
+  microbatches reuse native FSDP2 `no_sync` (`set_requires_gradient_sync(False)`).
+- **Streaming CPU checkpoints**: parameters and DTensor optimizer states are
+  gathered one tensor at a time onto CPU without materializing the full model on GPU.
 
 ## Context Parallelism
 
-Context parallelism (`--cp_size`) shards the **sequence** dimension across a group of contiguous ranks — orthogonal to DDP/FSDP, which shard the batch and the parameters. It targets long-context pretraining where activation memory scales with `batch × seq_len` and a single rank cannot hold the window.
+Context parallelism (`--cp_size`) shards the **sequence** dimension across a group of contiguous ranks — orthogonal to DP, PP, and TP. It targets long-context pretraining where activation memory scales with `batch × seq_len` and a single rank cannot hold the window.
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1
@@ -115,7 +118,8 @@ ASTR_OPS=attention=torch python scripts/tools/train.py \
     --train_type=seq \
     --param_path ./params \
     --data_root_path ./dataset/cached \
-    --dp_mode=ddp \
+    --dp_mode=fsdp \
+    --compute_dtype=bfloat16 \
     --dp_size=1 \
     --cp_size=2 \
     --window_size=32768 \
@@ -125,22 +129,20 @@ ASTR_OPS=attention=torch python scripts/tools/train.py \
 
 How it works:
 
-- The world decomposes as `dp × pp × cp × tp` (`astrai/parallel/comm/topology.py`); cp requires `tp_size == 1` for now. Ranks in one cp group consume the **same** batches — the data sampler shards over dp groups only — and each rank holds a contiguous slice of every sequence.
-- All per-token computation (norms, projections, MLP, RoPE) runs locally on plain tensors. Only attention crosses ranks: the training forward routes through torch SDPA, which `torch.distributed.tensor.experimental.context_parallel` replaces with ring attention inside the loss computation (`astrai/parallel/runtime/cp.py`). The custom CUDA attention kernels and FlashAttention do not participate and CP fails loudly if they are active — `set_op("attention", "torch_native")`.
-- Strategies stay CP-oblivious: seq/sft implement the token-mean two-phase protocol (`forward_tokens` + `reduce_loss` in `_CEStrategy`), and `CPState.evaluate_token_mean` drives them inside `GradAccumSchedule` — it shards the batch buffers between the phases and rescales the local reduction to the global mean (`CPState.mean_loss`: the true mean for logging, the cp-scaled loss for backward so DDP/FSDP's averaged gradient reduce reproduces the single-device gradient).
-- Weights, optimizer state, and checkpoints are untouched — CP shards activations only.
+- The 4D mesh is ordered `("pp", "dp", "cp", "tp")` (`astrai/parallel/comm/topology.py`), keeping `dp` and `cp` adjacent so `dp_cp = flatten(dp, cp)` is always contiguous for FSDP2 / `replicate` across all 4D combinations (`PP × DP × CP × TP`).
+- All per-token computation (norms, projections, MLP, RoPE) runs locally on plain tensors. Only attention crosses ranks: the training forward routes through torch SDPA, which `torch.distributed.tensor.experimental.context_parallel` replaces with ring attention inside the loss computation (`astrai/parallel/runtime/cp.py`).
+- Weights, optimizer state, and checkpoints are untouched — CP shards activations only (and participates in `dp_cp` FSDP2 sharding/reduction).
 
 Constraints (enforced with explicit errors at launch):
 
-- `--train_type` of `seq` or `sft` — i.e. strategies declaring a token-mean loss reduction (`LossReduction.TOKEN_MEAN`); sequence-level strategies are refused at launch. SFT requires one document per row (no packing): the doc-boundary attention mask cannot ride the ring attention kernels, so `SFTStrategy.shard_spec` rejects packed batches. RL strategies (dpo/grpo/online_*) additionally need cross-shard logprob handling plus a context-parallel rollout path and stay unsupported.
-- `--dp_mode` must be `ddp` or `fsdp` (unsynchronized cp peers would hold gradients of different slices).
-- Requires a flash/cuDNN SDPA kernel — train in bf16. The mem-efficient kernel's logsumexp layout breaks the ring's partial-attention merge, so `CPState.shard` restricts SDPA to flash/cuDNN and rejects others.
-- MoE is not supported yet (the load-balance aux loss would be computed per sequence slice).
-- Head-tail causal load balancing is disabled (`_cp_options.enable_load_balance = False`): with contiguous chunks, later ranks do more cross-chunk attention work, but the math is exact. The balanced path produced incorrect losses when it was evaluated and is revisited when upstream fixes land.
+- `--train_type` of `seq` or `sft` (`LossReduction.TOKEN_MEAN`). SFT requires one document per row (no packing).
+- `--dp_mode` must be `ddp` or `fsdp`.
+- Requires a flash/cuDNN SDPA kernel (`compute_dtype=bfloat16`).
+- Supports Dense GQA backbones; MoE, MLA, GDN, and multimodal vision towers are rejected explicitly.
 
 ## Tensor Parallelism
 
-Tensor parallelism (`--tp_size`) shards the **feature** dimension across a group of contiguous ranks — model parallelism inside a layer, orthogonal to DDP/FSDP (batch and parameters) and CP (sequence). It targets the case where a single layer's projections dominate activation or weight memory.
+Tensor parallelism (`--tp_size`) shards the **feature** dimension across a group of contiguous intra-node ranks — orthogonal to DP, PP, and CP.
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1
@@ -149,7 +151,8 @@ python scripts/tools/train.py \
     --param_path ./params \
     --data_root_path ./dataset/cached \
     --dp_mode=fsdp \
-    --compute_dtype=float32 \
+    --compute_dtype=bfloat16 \
+    --master_dtype=float32 \
     --dp_size=1 \
     --tp_size=2 \
     --batch_per_device=4 \
@@ -158,16 +161,15 @@ python scripts/tools/train.py \
 
 How it works:
 
-- `astrai/parallel/runtime/tp.py` shards the one operator that carries weights: `Linear`. A plan maps module keys (fnmatch patterns over `named_modules()`) to split styles — `colwise` chunks the weight along dim 0 (attention q/k/v over heads, MLP up/gate over ffn channels; each rank computes its own output features, no communication) and `rowwise` chunks along dim 1 (attention o_proj, MLP down; each rank computes a partial sum, one all-reduce ends the forward).
-- Everything between a colwise and a rowwise projection is per-feature elementwise (RoPE per head, SiLU per channel, norms over the fully reduced hidden), so the model code between the two ends of a shard never observes the split. The `lm_head` and the embedding stay replicated.
-- Communication rides megatron-style autograd functions: rowwise all-reduces on forward and passes gradients through; colwise passes the forward and all-reduces gradients on backward.
-- Every rank evaluates the **full** loss (the hidden state is whole at each rowwise boundary), so a rank's gradient on its own shard is already the exact single-device gradient — no loss rescaling. DDP/FSDP gradient sync is forced onto the dp group: tp peers hold different shards, and a world-group default would all-reduce unrelated shards together.
-- Sharding happens after the full weights load and before the executor wraps and builds the optimizer (`context/builder.py`); the shard is final, never restored. A tp=2 test pins forward logits/loss and gradients exactly against the single-device run.
+- `astrai/parallel/runtime/tp.py` shards `Linear` projections via DTensor `ColwiseParallel` (`q_proj`, `k_proj`, `v_proj`, optional `attention.gate`, `mlp.up`, `mlp.gate`) and `RowwiseParallel` (`o_proj`, `mlp.down`).
+- `tp.sequence_parallel: true` shards residual-stream `RMSNorm`s (`input_norm`, `post_attention_norm`, final `model.norm`) while leaving head-sharded `q_norm`/`k_norm` untouched, and aligns `embed_tokens`/`lm_head` boundaries (including PP inter-stage activation shapes).
+- `tp.loss_parallel: true` shards `lm_head` along vocab dim (and `embed_tokens` via rowwise vocab parallel when `tie_word_embeddings=true`).
+- All built-in optimizers (`AdamW`, `NAdamW`, `SGD`, `ShardedMuon`, `Mano`, `Nora`) natively support 2D+ `(dp_cp, tp)` DTensors.
 
 Constraints (enforced with explicit errors at launch):
 
-- `--tp_size > 1` cannot be combined with `--cp_size > 1` — the ring-attention patch and head-sharded projections interact on the SDPA inputs and the combination is unverified.
-- MoE is refused (expert dispatch and the per-token aux loss assume full-feature router inputs), and so is LoRA (the `LoRALinear` wrapper bypasses the sharded `Linear` forward).
+- Supports Dense GQA backbones across any 4D `(pp, dp, cp, tp)` combination.
+- MoE, LoRA, MLA, GDN, and multimodal vision towers are rejected explicitly when `tp_size > 1`.
 
 ## Pipeline Parallelism
 

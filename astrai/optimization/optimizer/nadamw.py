@@ -1,8 +1,9 @@
-"""Nesterov AdamW scalar optimizer."""
+"""Nesterov AdamW scalar optimizer (plain & 1D/2D+ DTensor)."""
 
 from typing import Tuple
 
 import torch
+from torch.distributed.tensor import DTensor
 from torch.optim import Optimizer
 
 
@@ -60,13 +61,44 @@ class NAdamW(Optimizer):
                     state["v"] = torch.zeros_like(param)
 
                 state["step"] += 1
+                bias_correction1 = 1 - beta1 ** state["step"]
+                bias_correction2 = 1 - beta2 ** state["step"]
+
+                if isinstance(param, DTensor):
+                    local_p = param.to_local()
+                    if local_p.numel() == 0:
+                        continue
+                    local_g = grad.to_local() if isinstance(grad, DTensor) else grad
+                    local_m = (
+                        state["m"].to_local()
+                        if isinstance(state["m"], DTensor)
+                        else state["m"]
+                    )
+                    local_v = (
+                        state["v"].to_local()
+                        if isinstance(state["v"], DTensor)
+                        else state["v"]
+                    )
+                    local_m.mul_(beta1).add_(local_g, alpha=1 - beta1)
+                    local_v.mul_(beta2).addcmul_(local_g, local_g, value=1 - beta2)
+                    nesterov_moment = (
+                        beta1 * local_m + (1 - beta1) * local_g
+                    ) / bias_correction1
+                    corrected_v = local_v / bias_correction2
+                    if weight_decay != 0:
+                        local_p.mul_(1 - lr * weight_decay)
+                    local_p.addcdiv_(
+                        nesterov_moment,
+                        corrected_v.sqrt().add_(eps),
+                        value=-lr,
+                    )
+                    continue
+
                 first_moment = state["m"]
                 second_moment = state["v"]
                 first_moment.mul_(beta1).add_(grad, alpha=1 - beta1)
                 second_moment.mul_(beta2).addcmul_(grad, grad, value=1 - beta2)
 
-                bias_correction1 = 1 - beta1 ** state["step"]
-                bias_correction2 = 1 - beta2 ** state["step"]
                 nesterov_moment = (
                     beta1 * first_moment + (1 - beta1) * grad
                 ) / bias_correction1

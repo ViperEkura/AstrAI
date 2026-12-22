@@ -1,11 +1,13 @@
-"""Muon updates for local and sharded matrix parameters."""
+"""Muon updates for local and multi-dimensional sharded matrix parameters."""
 
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
+import torch.distributed as dist
 from torch import Tensor, optim
-from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
+from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 from torch.optim._muon import (
     _adjust_lr,
     _zeropower_via_newtonschulz,
@@ -143,13 +145,81 @@ def _single_tensor_muon_reuse_buffers(
 
 
 def _validate_sharded_matrix(param: DTensor) -> None:
-    if param.ndim != 2 or param.device_mesh.ndim != 1 or len(param.placements) != 1:
-        raise ValueError("sharded Muon requires a 2D logical matrix on a 1D mesh")
-    placement = param.placements[0]
-    if not isinstance(placement, (Shard, Replicate)) or (
-        isinstance(placement, Shard) and placement.dim not in (0, 1)
-    ):
-        raise ValueError("sharded Muon supports only Shard(0), Shard(1) or Replicate")
+    if param.ndim != 2:
+        raise ValueError("sharded Muon requires a 2D logical matrix")
+    if param.device_mesh.ndim < 1 or len(param.placements) != param.device_mesh.ndim:
+        raise ValueError("sharded Muon requires placements matching device_mesh.ndim")
+    for placement in param.placements:
+        if not isinstance(placement, (Shard, Replicate)) or (
+            isinstance(placement, Shard) and placement.dim not in (0, 1)
+        ):
+            raise ValueError(
+                "sharded Muon supports only Shard(0), Shard(1) or Replicate placements"
+            )
+
+
+def _run_newton_schulz(
+    full: Tensor,
+    group: Mapping,
+    backend: str,
+    *,
+    reuse_ns_buffers: bool = False,
+) -> Tensor:
+    coefficients = group["ns_coefficients"]
+    steps = group["ns_steps"]
+    eps = group["eps"]
+    if backend == "auto" or reuse_ns_buffers:
+        return newton_schulz(full, coefficients, steps, eps, backend=backend)
+    if full.ndim == 2:
+        return _zeropower_via_newtonschulz(full, coefficients, steps, eps)
+    return torch.stack(
+        [
+            _zeropower_via_newtonschulz(item, coefficients, steps, eps)
+            for item in full.unbind(0)
+        ]
+    )
+
+
+def _flat_mesh_group(mesh) -> Tuple[Optional[dist.ProcessGroup], int, int]:
+    """Return ``(group, local_rank, group_size)`` spanning all dims of *mesh*."""
+    if mesh.ndim == 1:
+        size = mesh.size()
+        if size <= 1:
+            return None, 0, 1
+        return mesh.get_group(), mesh.get_local_rank(), size
+    flat_mesh = mesh._flatten()
+    size = flat_mesh.size()
+    if size <= 1:
+        return None, 0, 1
+    return flat_mesh.get_group(), flat_mesh.get_local_rank(), size
+
+
+def _apply_ortho_to_chunk(
+    chunk: List[MatrixTriple],
+    ortho: Tensor,
+    lr: float,
+    weight_decay: float,
+    adjust_lr_fn: Optional[str],
+) -> None:
+    """Slice global orthogonalized matrix(es) back into each rank's local DTensor shard."""
+    matrices = ortho.unbind(0) if len(chunk) > 1 else (ortho,)
+    for (param, _, _), full_update in zip(chunk, matrices):
+        local_param = param.to_local()
+        if local_param.numel() == 0:
+            continue
+        local_shape, global_offset = compute_local_shape_and_global_offset(
+            param.shape, param.device_mesh, param.placements
+        )
+        slices = tuple(
+            slice(offset, offset + length)
+            for offset, length in zip(global_offset, local_shape)
+        )
+        local_update = full_update[slices].to(
+            device=local_param.device, dtype=local_param.dtype
+        )
+        adjusted_lr = _adjust_lr(lr, adjust_lr_fn, param.shape)
+        local_param.mul_(1 - lr * weight_decay)
+        local_param.add_(local_update, alpha=-adjusted_lr)
 
 
 def step_sharded_muon(
@@ -159,49 +229,112 @@ def step_sharded_muon(
     *,
     reuse_ns_buffers: bool = False,
 ) -> None:
-    """Apply gathered Newton-Schulz updates and restore parameter shards."""
+    """Apply distributed owner-sharded Newton-Schulz updates to 1D/2D+ matrix DTensors.
+
+    Matrices sharing a ``DeviceMesh`` are grouped into parallel rounds of up to
+    ``mesh_world_size`` chunks. Within each round, each rank gathers and owns
+    at most one chunk, runs Newton-Schulz concurrently across all ranks (scaling
+    NS compute by ``1 / mesh_world_size``), and broadcasts orthogonalized results
+    so every rank slices its local shard in place.
+    """
     lr = group["lr"].item() if isinstance(group["lr"], Tensor) else group["lr"]
+    weight_decay = group["weight_decay"]
     momentum = group["momentum"]
     nesterov = group["nesterov"]
+    adjust_lr_fn = group["adjust_lr_fn"]
+
+    # Group chunks by their DeviceMesh so each mesh executes owner-sharded rounds.
+    by_mesh: Dict[int, Tuple[Any, List[List[MatrixTriple]]]] = {}
     for chunk in chunks:
-        updates = []
-        for _, grad, buf in chunk:
-            buf.lerp_(grad, 1 - momentum)
-            updates.append(grad.lerp(buf, momentum) if nesterov else buf)
-        packed = torch.stack(updates) if len(updates) > 1 else updates[0]
-        full = packed.full_tensor()
-        if not nesterov and full.dtype == torch.bfloat16:
-            # ``newton_schulz`` normalizes a bf16 matrix in place, and a gather
-            # over a one-rank mesh can hand back the shard itself. Without a
-            # Nesterov blend the update *is* the momentum buffer, so it gets a
-            # copy: torch's step leaves the raw momentum in the state.
-            full = full.clone()
-        coefficients = group["ns_coefficients"]
-        steps = group["ns_steps"]
-        eps = group["eps"]
-        if backend == "auto" or reuse_ns_buffers:
-            ortho = newton_schulz(full, coefficients, steps, eps, backend=backend)
-        elif full.ndim == 2:
-            ortho = _zeropower_via_newtonschulz(full, coefficients, steps, eps)
-        else:
-            ortho = torch.stack(
-                [
-                    _zeropower_via_newtonschulz(item, coefficients, steps, eps)
-                    for item in full.unbind(0)
-                ]
-            )
-        sharded = distribute_tensor(
-            ortho, packed.device_mesh, packed.placements, src_data_rank=None
-        )
-        results = torch.unbind(sharded, dim=0) if len(updates) > 1 else (sharded,)
-        for (param, _, _), update in zip(chunk, results):
-            adjusted_lr = _adjust_lr(lr, group["adjust_lr_fn"], param.shape)
-            param.mul_(1 - lr * group["weight_decay"])
-            param.add_(update, alpha=-adjusted_lr)
+        mesh = chunk[0][0].device_mesh
+        by_mesh.setdefault(id(mesh), (mesh, []))[1].append(chunk)
+
+    for mesh, mesh_chunks in by_mesh.values():
+        flat_group, group_rank, group_size = _flat_mesh_group(mesh)
+        if flat_group is None or group_size <= 1:
+            for chunk in mesh_chunks:
+                updates = []
+                for _, grad, buf in chunk:
+                    buf.lerp_(grad, 1 - momentum)
+                    updates.append(grad.lerp(buf, momentum) if nesterov else buf)
+                packed = torch.stack(updates) if len(updates) > 1 else updates[0]
+                full = packed.full_tensor()
+                if not nesterov and full.dtype == torch.bfloat16:
+                    full = full.clone()
+                ortho = _run_newton_schulz(
+                    full, group, backend, reuse_ns_buffers=reuse_ns_buffers
+                )
+                _apply_ortho_to_chunk(chunk, ortho, lr, weight_decay, adjust_lr_fn)
+            continue
+
+        # Process chunks in parallel rounds of up to `group_size` owners.
+        for round_start in range(0, len(mesh_chunks), group_size):
+            round_chunks = mesh_chunks[round_start : round_start + group_size]
+            my_full: Optional[Tensor] = None
+            chunk_specs: List[
+                Tuple[List[MatrixTriple], Tuple[int, ...], torch.dtype, torch.device]
+            ] = []
+
+            # Step 1: Update local momentum and materialize full matrices only on owners.
+            for owner, chunk in enumerate(round_chunks):
+                updates = []
+                for _, grad, buf in chunk:
+                    buf.lerp_(grad, 1 - momentum)
+                    updates.append(grad.lerp(buf, momentum) if nesterov else buf)
+                packed = torch.stack(updates) if len(updates) > 1 else updates[0]
+                full = packed.full_tensor()
+                shape = tuple(full.shape)
+                dtype = full.dtype
+                device = full.device
+                chunk_specs.append((chunk, shape, dtype, device))
+                if group_rank == owner:
+                    if not nesterov and full.dtype == torch.bfloat16:
+                        full = full.clone()
+                    my_full = full
+                else:
+                    del full
+
+            # Step 2: All active owners run Newton-Schulz concurrently.
+            my_ortho: Optional[Tensor] = None
+            if my_full is not None:
+                my_ortho = _run_newton_schulz(
+                    my_full, group, backend, reuse_ns_buffers=reuse_ns_buffers
+                ).contiguous()
+                del my_full
+
+            # Step 3: Broadcast each owner's orthogonalized result and slice locally.
+            for owner, (chunk, shape, _in_dtype, device) in enumerate(chunk_specs):
+                src_global = dist.get_global_rank(flat_group, owner)
+                # Newton-Schulz outputs bfloat16 when using the CUDA/torch NS path;
+                # agree on exact output dtype via the owner's tensor or standard bf16/fp32.
+                if group_rank == owner:
+                    assert my_ortho is not None
+                    out_dtype = my_ortho.dtype
+                    dtype_code = torch.tensor(
+                        [0 if out_dtype == torch.bfloat16 else 1],
+                        dtype=torch.int8,
+                        device=device,
+                    )
+                else:
+                    dtype_code = torch.empty(1, dtype=torch.int8, device=device)
+                dist.broadcast(dtype_code, src=src_global, group=flat_group)
+                out_dtype = (
+                    torch.bfloat16 if int(dtype_code.item()) == 0 else torch.float32
+                )
+                buf_tensor = (
+                    my_ortho
+                    if group_rank == owner
+                    else torch.empty(shape, dtype=out_dtype, device=device)
+                )
+                dist.broadcast(buf_tensor, src=src_global, group=flat_group)
+                _apply_ortho_to_chunk(chunk, buf_tensor, lr, weight_decay, adjust_lr_fn)
+                if group_rank != owner:
+                    del buf_tensor
+            my_ortho = None
 
 
 class ShardedMuon(optim.Muon):
-    """Muon that gathers matrix DTensors for global Newton-Schulz matmuls."""
+    """Muon supporting plain tensors and 1D/2D+ matrix DTensors with owner-sharded NS."""
 
     def __init__(
         self,

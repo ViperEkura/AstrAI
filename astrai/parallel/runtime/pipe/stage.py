@@ -250,7 +250,12 @@ def gather_pp_checkpoint(
     merged: Dict[str, Any] = {}
     training: Dict[str, Any] = {}
     stages: List[Any] = []
-    local = (weights, extras.get("training_model", {}), optimizer.state_dict())
+    opt_state = (
+        extras["optimizer"]
+        if "optimizer" in extras
+        else (optimizer.state_dict() if optimizer is not None else None)
+    )
+    local = (weights, extras.get("training_model", {}), opt_state)
     for source in range(topology.pp_size):
         part = gather_tensor_tree(local, source, staging_device, writers)
         if topology.pp_rank == 0:

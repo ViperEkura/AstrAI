@@ -84,9 +84,23 @@ class TrainContextBuilder:
         self._resume: bool = False
         self._topology: Optional[ParallelTopology] = None
 
+    def _uses_fsdp2_mp(self) -> bool:
+        """Whether FSDP2 / DTensor replicate owns compute/reduce mixed precision."""
+        cfg = self.config
+        if get_world_size() <= 1:
+            return False
+        if cfg.parallel.dp.mode == "fsdp":
+            return True
+        return cfg.parallel.dp.mode == "ddp" and cfg.parallel.tp.size > 1
+
+    def _model_param_dtype(self) -> Optional[str]:
+        if self._uses_fsdp2_mp():
+            return self.config.precision.master_dtype
+        return self.config.precision.compute_dtype
+
     def _instantiate_model(self, model_config: Dict) -> nn.Module:
         return build_model_component(
-            self.config.model, self.config.precision.compute_dtype, model_config
+            self.config.model, self._model_param_dtype(), model_config
         )
 
     def _instantiate_optimizer(self, model: nn.Module):
@@ -119,7 +133,7 @@ class TrainContextBuilder:
             and get_world_size() != self.config.parallel.nprocs
         ):
             raise ValueError("async_round world_size must match configured nprocs")
-        # Resolve the (dp, cp, tp) rank layout before anything consumes it.
+        # Resolve the (pp, dp, cp, tp) rank layout before anything consumes it.
         self._topology = build_topology(
             cp_size=self.config.parallel.cp.size,
             tp_size=self.config.parallel.tp.size,
@@ -164,27 +178,39 @@ class TrainContextBuilder:
             raise
 
     def _create_executor(self) -> BaseExecutor:
+        from astrai.parallel.runtime.dp import build_fsdp_mp_policy
+
         cfg = self.config
         kwargs = dict(cfg.executor_kwargs)
-        if cfg.parallel.dp.mode in ("none", "ddp"):
+        uses_fsdp2_mp = self._uses_fsdp2_mp()
+        if uses_fsdp2_mp:
+            kwargs.setdefault(
+                "mp_policy",
+                build_fsdp_mp_policy(
+                    cfg.precision.compute_dtype,
+                    cfg.precision.gradient_dtype,
+                ),
+            )
+        elif cfg.parallel.dp.mode in ("none", "ddp"):
             kwargs["grad_accum_dtype"] = cfg.precision.gradient_dtype
-        elif cfg.precision.gradient_dtype not in ("float32", "model"):
-            raise NotImplementedError("Configurable gradient storage requires none/DDP")
+
         if cfg.parallel.dp.mode == "fsdp":
             kwargs.setdefault(
                 "reshard_after_forward", cfg.parallel.dp.reshard_after_forward
             )
-        if self._topology is not None and (
-            self._topology.tp_size > 1 or self._topology.pp_size > 1
-        ):
-            # Restrict DP gradient sync & checkpoint domain to the dp dimension
-            # so TP weight shards and distinct PP stages never mix.
-            if cfg.parallel.dp.mode == "ddp":
-                kwargs.setdefault("process_group", self._topology.dp_group)
-            elif cfg.parallel.dp.mode == "fsdp" and self._topology.mesh is not None:
-                kwargs.setdefault("mesh", self._topology.mesh["dp"])
+
+        if self._topology is not None and self._topology.mesh is not None:
+            # Restrict DP gradient sync to the contiguous dp_cp domain so TP
+            # shards and PP stages never mix while CP peers still reduce together.
+            if cfg.parallel.dp.mode == "fsdp":
+                kwargs.setdefault("mesh", self._topology.dp_cp_mesh)
+            elif cfg.parallel.dp.mode == "ddp":
+                if self._topology.tp_size > 1:
+                    kwargs.setdefault("device_mesh", self._topology.dp_cp_mesh)
+                else:
+                    kwargs.setdefault("process_group", self._topology.dp_cp_group)
             elif cfg.parallel.dp.mode == "none":
-                kwargs.setdefault("checkpoint_group", self._topology.dp_group)
+                kwargs.setdefault("checkpoint_group", self._topology.dp_cp_group)
         return ExecutorFactory.create(
             cfg.parallel.dp.mode,
             grad_accum_steps=cfg.grad_accum_steps,
@@ -230,30 +256,35 @@ class TrainContextBuilder:
     def _prepare_model(
         self, context: TrainContext, executor: BaseExecutor, state: PreloadedState
     ) -> None:
+        from astrai.parallel.runtime.parallelizer import load_sharded_state_dict
+
         cfg = self.config
         device = get_current_device()
-        use_meta_pp = cfg.parallel.pp.size > 1 and cfg.lora is None
+        use_meta = (
+            cfg.lora is None
+            and get_world_size() > 1
+            and (
+                cfg.parallel.pp.size > 1
+                or cfg.parallel.dp.mode == "fsdp"
+                or cfg.parallel.tp.size > 1
+            )
+        )
+        allowed_missing_ref: set[str] = set()
 
-        def _load_or_init_stage(stage: nn.Module) -> None:
+        def _load_or_init_sharded(sharded_model: nn.Module) -> None:
             if state.state_dict is None:
-                stage.apply(init_module_weights)
+                sharded_model.apply(init_module_weights)
                 return
-            stage_keys = set(stage.state_dict())
-            local_sd = {k: v for k, v in state.state_dict.items() if k in stage_keys}
-            if (
-                getattr(stage, "tie_word_embeddings", False)
-                and getattr(stage, "is_last", False)
-                and "lm_head.weight" in stage_keys
-                and "lm_head.weight" not in local_sd
-                and "model.embed_tokens.weight" in state.state_dict
-            ):
-                local_sd["lm_head.weight"] = state.state_dict[
-                    "model.embed_tokens.weight"
-                ]
-            stage.load_state_dict(local_sd, strict=True)
+            load_sharded_state_dict(
+                sharded_model,
+                state.state_dict,
+                device=torch.device(device),
+                strict=not allowed_missing_ref,
+                allowed_missing=allowed_missing_ref,
+            )
 
         def _before_shard(model: nn.Module) -> nn.Module:
-            if not use_meta_pp and cfg.parallel.pp.size == 1:
+            if not use_meta and cfg.parallel.pp.size == 1:
                 model = model.to(device=device)
             if cfg.lora is not None:
                 inject_lora(
@@ -269,10 +300,11 @@ class TrainContextBuilder:
                     if isinstance(module, LoRALinear) and not self._resume
                     for parameter in ("lora_A", "lora_B")
                 }
+                allowed_missing_ref.update(allowed_missing)
                 validate_model_state_dict(
                     model, state.state_dict, allowed_missing_keys=allowed_missing
                 )
-                if not use_meta_pp:
+                if not use_meta:
                     result = model.load_state_dict(
                         state.state_dict, strict=not allowed_missing
                     )
@@ -293,10 +325,10 @@ class TrainContextBuilder:
             cfg,
             self._topology,
             executor,
-            device,
-            use_meta=use_meta_pp,
+            torch.device(device),
+            use_meta=use_meta,
             before_shard=_before_shard,
-            load_state_fn=_load_or_init_stage,
+            load_state_fn=_load_or_init_sharded,
         )
         executor.configure_execution(topology=self._topology, boundaries=pp_boundaries)
         if cfg.compile_mode is not None:
@@ -417,6 +449,7 @@ class TrainContextBuilder:
                 batch_per_device=cfg.batch_per_device,
                 grad_accum_steps=cfg.grad_accum_steps,
                 cp=cp_state,
+                sequence_parallel=cfg.parallel.tp.sequence_parallel,
                 moe_aux_loss_coef=float(
                     kwargs.get("moe_aux_loss_coef", cfg.moe_aux_loss_coef)
                 ),
@@ -544,12 +577,10 @@ class TrainContextBuilder:
         if context.dp_size > 1 and dist.is_initialized():
             # The value head is freshly initialized on each rank. Start every
             # replica from rank zero's head before reducing its gradients.
-            source = (
-                context.topology.cp_rank * context.topology.tp_size
-                + context.topology.tp_rank
-            )
+            dp_group = context.topology.dp_group
+            source = dist.get_global_rank(dp_group, 0) if dp_group is not None else 0
             for tensor in critic.state_dict().values():
-                dist.broadcast(tensor, src=source, group=context.topology.dp_group)
+                dist.broadcast(tensor, src=source, group=dp_group)
         critic.train()
 
         optimizer_factory = (

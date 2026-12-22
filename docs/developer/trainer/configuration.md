@@ -65,29 +65,17 @@ matching compute, gradient, master and state precision; export precision may
 change. A warm start reads the exported model weights.
 
 Set `optimizer.params.cpu_offload: true` to store masters and optimizer state
-on CPU between steps. For a CUDA model, each parameter and its state are moved
-to GPU, updated there using the GPU gradient, and copied back to CPU; the BF16
-compute weights are refreshed on GPU. There is no CPU optimizer computation.
-Persistent masters and state are pinned CPU tensors. Upload, GPU updates and
-return copies run in separate CUDA streams, with at most two parameters staged
-at once. A staging budget limits their combined master/state storage to a
-quarter of device memory or half the available allocator headroom; one complete
-parameter is always the minimum working set. Muon still updates complete
-matrices. Device buffers remain alive until their consumer streams finish.
-
-The pipeline drains completion events before step returns, so CPU checkpoints
-can be saved immediately. It removes the repeated CPU-to-pinned staging copies
-and the per-transfer stream synchronization. Loading state restores pinned
-storage. The full CPU optimizer state is page-locked, rather than keeping only
-one pinned scratch buffer. Place offload workers and their host memory on the
-GPU-local NUMA node when measuring or launching a CPU-offloaded run.
-
-CPU state storage is disabled by default and supports AdamW, SGD and
-MuonAdamW/ShardedMuon with unsharded parameters. Other optimizers are rejected
-because repeated per-parameter steps may change their semantics. Without state sharding, each DDP rank retains its own CPU state. Staging limits
-cross-parameter batching and does not overlap optimizer mutation with
-forward/backward. GPU space must still fit the largest parameter, gradient,
-state and compute scratch.
+on pinned CPU memory between steps. For CUDA models (both plain replicated and
+FSDP2/TP `DTensor` local shards), `BucketedStagingEngine` deterministically
+packs parameters into byte-bounded buckets (`bucket_cap_mb=128` by default),
+overlaps H2D upload, batched/fused GPU FP32 updates, and D2H writeback across
+CUDA streams with double-buffered slots, and drains all completion events before
+`step()` returns. Because entire buckets run in one optimizer call (while
+preserving group-level step counters such as `Mano`'s alternating axis),
+`AdamW(fused=True)`, `NAdamW`, `SGD`, `ShardedMuon` (`ns_batch_size`), `Mano`,
+and `Nora` all work with `cpu_offload=true` and low-precision persistent storage
+(`master_dtype=bfloat16` / `optimizer_state_dtype=bfloat16`) without full-model
+FP32 peak memory spikes.
 
 Optimizer checkpoints contain both the inner optimizer state and selected-format masters;
 restoring copies the masters back to the compute weights. CPU and GPU placement
@@ -97,86 +85,36 @@ Reconstructing masters from rounded BF16 weights cannot recover previous updates
 
 ### Gradient accumulation
 
-BF16 training with the none/DDP executors defaults to persistent FP32 main
-gradients. Each backward contribution is copied or added into a parameter view
-of a contiguous FP32 bucket, and the ordinary BF16 gradient is released.
-Optimizer updates, global-objective normalization, clipping and gradient
-metrics all consume the main gradient. FP32-only models keep native autograd
-accumulation. This policy improves accumulation across backward calls; it does
-not turn individual BF16 backward operators into FP32 computations.
+BF16 training with the none/DDP (`tp_size=1`) executors defaults to persistent
+FP32 main gradients (`MainGradientAccumulator`). Each backward contribution is
+copied or added into a parameter view of a contiguous FP32 bucket, and the
+ordinary BF16 gradient is released.
 
-Distributed BF16 training uses the same FP32 storage for accumulation and
-asynchronous all-reduce, without additional BF16 DDP reducer buckets or per-step
-packing. Buckets launch in deterministic reverse-parameter order as gradients
-become ready during the synchronized backward. Earlier no_sync contributions
-remain local. Parameters absent from the final microbatch still contribute if
-they were used earlier in the accumulation window. The reduced gradient is
-averaged over the configured process group before trainer normalization.
-
-Set precision.gradient_dtype to model for native autograd/DDP accumulation,
-or bfloat16 for explicit BF16 gradient storage. The default is float32. Set
-find_unused_parameters=True for conditional distributed models: gradient
-presence is then agreed across ranks, and globally unused parameters retain
-None gradients so weight decay and momentum do not update them. The main-gradient path
-supports dense replicated BF16/FP32 parameters, not DTensor/FSDP/TP, sparse
-gradients, delayed DDP reduction or native DDP mixed_precision/device_mesh.
-DDP gradient_as_bucket_view and static_graph hints need no separate buffers or
-hook-learning phase with this path.
-
-Custom runtime optimizers must declare supports_main_grad=True and consume
-parameter_gradient/main_grad. An unaware optimizer is rejected before training,
-rather than silently seeing empty BF16 gradients.
-
-Optimizer zero_grad clears main-gradient presence (or zeros existing gradients
-for set_to_none=False), while retaining reusable bucket storage. Checkpoints
-remain update-boundary snapshots: save masters and optimizer state, not partial
-gradient accumulation. FP32 master checkpoint and legacy-reset rules above
-still apply.
+Under FSDP2 (`dp.mode=fsdp`) and DTensor `replicate` (`dp.mode=ddp` with
+`tp_size > 1`), `PrecisionConfig` maps directly to PyTorch's native
+`MixedPrecisionPolicy(param_dtype=compute_dtype, reduce_dtype=gradient_dtype)`:
+sharded parameters remain in `master_dtype`, all-gather into `compute_dtype` for
+forward/backward, and reduce-scatter in `reduce_dtype`. Intermediate
+gradient-accumulation microbatches reuse native FSDP2 `no_sync`
+(`set_requires_gradient_sync(False)`), accumulating locally in `compute_dtype`
+and reducing in `reduce_dtype` on the synchronized microbatch.
 
 ### Distributed optimizer state
 
-Set optimizer.params.shard_state to true with cpu_offload false to keep
-masters and moments on their owning GPUs. Assignment balances state bytes
-using the configured master and moment dtypes. Contiguous AdamW parameters
-larger than the per-rank target are split into element ranges; smaller
-parameters and complete Muon matrices are assigned to individual ranks.
-Every rank still accumulates and reduces full FP32 gradients. Each owner
-updates its local master/state and compute-weight slice. Equal slices are
-all-gathered in place; uneven tails use slice broadcasts without a full
-padding buffer. Ownership, synchronization and checkpoint gathering use the
-supplied data-parallel group; independent groups never exchange weights.
+Sharding of parameters, gradients, and optimizer states is unified under
+`parallel.dp.mode: fsdp` (FSDP2 over the contiguous `dp_cp` sub-mesh). The
+legacy `optimizer.params.shard_state` flag has been removed and raises a clear
+migration error directing users to `parallel.dp.mode='fsdp'`.
 
-```yaml
-optimizer:
-  type: muon_adamw
-  params:
-    lr: 8.0e-5
-    use_ns_kernels: true
-    ns_batch_size: 4
-    shard_state: true
-    cpu_offload: false
-```
+All built-in optimizers natively support 1D and 2D+ `DTensor` shards:
+- `AdamW`, `NAdamW`, `SGD` update local shards directly with zero communication.
+- `ShardedMuon` supports arbitrary 1D/2D+ `DeviceMesh` layouts and assigns
+  matrix chunks across mesh ranks in parallel rounds so Newton-Schulz compute
+  scales by `1 / mesh_world_size`.
+- `Mano` and `Nora` reduce partial norms/dot-products via lightweight vector
+  `all_reduce` over any sharded dimension (`Shard(0)` or `Shard(1)`) without
+  gathering full matrices.
 
-Ownership is opt-in and supports replicated parameters with SGD, AdamW and
-Muon. It does not add DTensor/FSDP/TP support or change the precision policy.
-CPU offload can also be combined with ownership. All ranks must participate
-in step and load_state_dict, with the same already-reduced gradients.
-
-The executor enters checkpoint contexts for the policy optimizer and all
-declared strategy optimizers, including the PPO critic, collectively before
-the writer snapshots extras. The optimizer
-gathers masters and moments to group rank zero as CPU tensors, streaming tensor
-payloads without staging the complete checkpoint on one GPU. The writer then
-uses the existing full optimizer checkpoint format. Split masters and moments
-are reassembled under their original parameter IDs; loading slices them for
-the current layout. Temporary consolidated state is released on context exit. Direct distributed optimizer callers must
-enter that context on every rank before calling state_dict or exporting named
-masters on rank zero. An unsharded optimizer can load the resulting checkpoint;
-a sharded optimizer selects the state for its current owners when loading.
-
-Dense training optimizers use the same explicit precision-state format with
-ownership enabled or disabled. Pure FP32 resident updates reuse compute
-parameters as masters, without allocating another weight copy. Changing
-ownership or CPU placement therefore keeps the full-resume state protocol
-unchanged. Native DTensor/FSDP optimizer handling remains separate; ownership
-is rejected for CP/TP/FSDP training until those layouts are supported.
+Checkpoints remain single-directory (`model.safetensors` + `optimizer.pt`), with
+FSDP2/TP/PP weights and DTensor optimizer states streamed one tensor at a time
+onto CPU and sliced back into local shards on load without full-GPU staging.

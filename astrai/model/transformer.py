@@ -109,6 +109,12 @@ class TransformerModel(nn.Module):
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("forward needs input_ids or inputs_embeds")
+            if position_ids is None and input_ids.ndim == 2:
+                position_ids = (
+                    torch.arange(input_ids.size(1), device=input_ids.device)
+                    .unsqueeze(0)
+                    .expand(input_ids.size(0), -1)
+                )
             x = self.embed_tokens(input_ids)
         else:
             # A multimodal front end has already scattered visual features into

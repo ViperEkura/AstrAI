@@ -84,7 +84,11 @@ def build_optimizer_component(
 ):
     params = dict(spec.params)
     cpu_offload = params.pop("cpu_offload", False)
-    shard_state = params.pop("shard_state", False)
+    if params.pop("shard_state", False):
+        raise ValueError(
+            "optimizer.params.shard_state has been removed; use parallel.dp.mode='fsdp' "
+            "for sharded parameters, gradients, and optimizer states"
+        )
     if OptimizerFactory.is_registered(spec.type):
         optimizer = OptimizerFactory.create(spec.type, model, **params)
     else:
@@ -100,20 +104,20 @@ def build_optimizer_component(
     master_dtype = resolve_dtype(policy.master_dtype)
     state_dtype = resolve_dtype(policy.optimizer_state_dtype)
     parameters = [p for group in optimizer.param_groups for p in group["params"]]
-    if (
-        not any(isinstance(p, DTensor) for p in parameters)
+    has_dtensor = any(isinstance(p, DTensor) for p in parameters)
+    needs_wrapper = (
+        not has_dtensor
         or cpu_offload
-        or shard_state
         or master_dtype != torch.float32
         or state_dtype != torch.float32
         or any(p.dtype != master_dtype or hasattr(p, "main_grad") for p in parameters)
-    ):
+    )
+    if needs_wrapper:
         optimizer = PrecisionOptimizer(
             optimizer,
             cpu_offload=cpu_offload,
             master_dtype=master_dtype,
             state_dtype=state_dtype,
-            shard_state=shard_state,
             process_group=process_group,
         )
     return optimizer

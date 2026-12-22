@@ -563,12 +563,10 @@ class TrainContextBuilder:
         if context.dp_size > 1 and dist.is_initialized():
             # The value head is freshly initialized on each rank. Start every
             # replica from rank zero's head before reducing its gradients.
-            source = (
-                context.topology.cp_rank * context.topology.tp_size
-                + context.topology.tp_rank
-            )
+            dp_group = context.topology.dp_group
+            source = dist.get_global_rank(dp_group, 0) if dp_group is not None else 0
             for tensor in critic.state_dict().values():
-                dist.broadcast(tensor, src=source, group=context.topology.dp_group)
+                dist.broadcast(tensor, src=source, group=dp_group)
         critic.train()
 
         optimizer_factory = (

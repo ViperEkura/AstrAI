@@ -74,14 +74,15 @@ def _apply_fsdp2_wrapping(
 def _stream_state_dict(
     model: nn.Module, writes_checkpoints: bool
 ) -> Optional[dict[str, Any]]:
-    """Stream-gather parameters onto CPU one tensor at a time without GPU OOM."""
+    """Stream-gather parameters one tensor at a time without GPU OOM."""
     result = {}
     for k, v in model.state_dict().items():
-        clean = k.removeprefix(_COMPILE_PREFIX)
-        gathered = full_tensor(v, device="cpu", copy=True)
         if writes_checkpoints:
-            result[clean] = gathered
+            result[k.removeprefix(_COMPILE_PREFIX)] = full_tensor(
+                v, device="cpu", copy=True
+            )
         else:
+            gathered = full_tensor(v)
             del gathered
     return result if writes_checkpoints else None
 

@@ -39,13 +39,17 @@ def test_tensor_ops_plain_tensors():
 
 
 def _worker_dtensor_ops_and_metrics(rank):
+    import torch.distributed as dist
+
     mesh = init_device_mesh("cpu", (2,))
     torch.manual_seed(19)
 
-    w_full = torch.randn(8, 6, dtype=torch.float32)
+    # Odd dim0 (9 across 2 ranks -> 5 and 4 rows) exercises uneven FSDP/TP shards.
+    w_full = torch.randn(9, 6, dtype=torch.float32)
     b_full = torch.randn(6, dtype=torch.float32)
+    expected_rows = 5 if rank == 0 else 4
     w_dt = distribute_tensor(w_full.clone(), mesh, [Shard(0)])
-    assert local_view(w_dt).shape == (4, 6)
+    assert local_view(w_dt).shape == (expected_rows, 6)
 
     # wrap_like + full_tensor roundtrip
     doubled = wrap_like(local_view(w_dt) * 2.0, w_dt)
@@ -56,7 +60,7 @@ def _worker_dtensor_ops_and_metrics(rank):
 
     # slice_into_local (raw and wrapped)
     local_raw = slice_into_local(w_full, w_dt, dtype=torch.bfloat16, wrap=False)
-    assert not isinstance(local_raw, DTensor) and local_raw.shape == (4, 6)
+    assert not isinstance(local_raw, DTensor) and local_raw.shape == (expected_rows, 6)
     torch.testing.assert_close(local_raw, local_view(w_dt).bfloat16(), atol=0, rtol=0)
     local_wrapped = slice_into_local(w_full, w_dt, dtype=torch.float32, wrap=True)
     assert isinstance(local_wrapped, DTensor)
@@ -67,7 +71,11 @@ def _worker_dtensor_ops_and_metrics(rank):
     model.weight = nn.Parameter(w_dt)
     model.bias = nn.Parameter(b_full.clone())
 
-    g_w_full = torch.randn(8, 6, dtype=torch.float32)
+    ref_model = nn.Module()
+    ref_model.weight = nn.Parameter(w_full.clone())
+    ref_model.bias = nn.Parameter(b_full.clone())
+
+    g_w_full = torch.randn(9, 6, dtype=torch.float32)
     g_b_full = torch.randn(6, dtype=torch.float32)
     expected_w_norm = float(g_w_full.norm(2).item())
     expected_b_norm = float(g_b_full.norm(2).item())
@@ -94,19 +102,39 @@ def _worker_dtensor_ops_and_metrics(rank):
     post_clip = grad_norm(model)
     assert post_clip == pytest.approx(min(expected_total, 1.0), rel=1e-4)
 
-    # GradSNRTracker samples local shard coordinates cleanly and survives save/load
+    # GradSNRTracker matches single-device reference in global coordinates and
+    # survives rank-0 checkpoint broadcast across uneven shards.
     tracker = GradSNRTracker(beta=0.5, max_samples=16)
+    ref_tracker = GradSNRTracker(beta=0.5, max_samples=16)
     for step in range(1, 5):
-        model.weight.grad = distribute_tensor(
-            g_w_full * (1.0 + 0.1 * step), mesh, [Shard(0)]
-        )
-        model.bias.grad = g_b_full * (1.0 + 0.1 * step)
+        gw = g_w_full * (1.0 + 0.1 * step)
+        gb = g_b_full * (1.0 + 0.1 * step)
+        model.weight.grad = distribute_tensor(gw.clone(), mesh, [Shard(0)])
+        model.bias.grad = gb.clone()
+        ref_model.weight.grad = gw.clone()
+        ref_model.bias.grad = gb.clone()
         tracker.stage(model, step_span=1)
         tracker.commit(step)
+        ref_tracker.stage(ref_model, step_span=1)
+        ref_tracker.commit(step)
     assert tracker.snr is not None
+    assert tracker.snr == pytest.approx(ref_tracker.snr, rel=1e-5)
+
+    state_box = [tracker.state_dict() if rank == 0 else None]
+    dist.broadcast_object_list(state_box, src=0)
     restored = GradSNRTracker(beta=0.5, max_samples=16)
-    restored.load_state_dict(tracker.state_dict())
-    assert restored.snr == pytest.approx(tracker.snr, rel=1e-6)
+    restored.load_state_dict(state_box[0])
+    assert restored.snr == pytest.approx(ref_tracker.snr, rel=1e-5)
+    # Next step after resume on uneven shard must match single-device continuation
+    model.weight.grad = distribute_tensor(g_w_full * 1.5, mesh, [Shard(0)])
+    model.bias.grad = g_b_full * 1.5
+    ref_model.weight.grad = g_w_full * 1.5
+    ref_model.bias.grad = g_b_full * 1.5
+    restored.stage(model, step_span=1)
+    restored.commit(5)
+    ref_tracker.stage(ref_model, step_span=1)
+    ref_tracker.commit(5)
+    assert restored.snr == pytest.approx(ref_tracker.snr, rel=1e-5)
 
 
 def test_dtensor_ops_and_metrics_distributed(tmp_path):

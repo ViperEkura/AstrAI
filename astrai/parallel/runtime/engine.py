@@ -608,15 +608,7 @@ class GradAccumSchedule:
         denominator = float(totals[0].item())
         if denominator <= 0:
             raise RuntimeError("global update contains no valid training targets")
-        if isinstance(self.executor, NoneExecutor) and cp_size > 1:
-            self.executor.sync_gradients_now(
-                model,
-                dp_group=self.topology.cp_group if self.topology is not None else None,
-            )
-            grad_scale = 1.0 / (cp_size * denominator)
-        else:
-            grad_scale = dp_size / denominator
-        self.executor.scale_gradients(model, grad_scale)
+        self.executor.scale_gradients(model, dp_size / denominator)
         critic = getattr(strategy, "critic", None)
         if critic is not None:
             for parameter in critic.parameters():

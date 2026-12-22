@@ -42,7 +42,11 @@ def build_fsdp_mp_policy(
     )
     if param_dtype is None and reduce_dtype is None:
         return None
-    return MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=reduce_dtype)
+    return MixedPrecisionPolicy(
+        param_dtype=param_dtype,
+        reduce_dtype=reduce_dtype,
+        cast_forward_inputs=False,
+    )
 
 
 def _apply_fsdp2_wrapping(

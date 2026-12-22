@@ -183,6 +183,8 @@ class PipelineUpdate:
             )
 
     def _activation_dtype(self) -> torch.dtype:
+        if self.executor is not None and self.executor.compute_dtype is not None:
+            return self.executor.compute_dtype
         if torch.is_autocast_enabled(self.device.type):
             return torch.get_autocast_dtype(self.device.type)
         return next(self.model.parameters()).dtype

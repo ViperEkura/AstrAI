@@ -202,3 +202,90 @@ def test_strategy_hierarchy_keeps_cp_hooks_off_base_and_rl():
     expected = {"seq", "sft", "dpo", "online_dpo", "grpo", "online_grpo", "online_ppo"}
     for name in expected:
         assert StrategyFactory.get_component_class(name) is not None
+
+
+def test_dpo_strategy_nll_weight_and_reward_telemetry():
+    import pytest
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    from astrai.trainer.strategy import DPOStrategy
+
+    class TinyLM(nn.Module):
+        def __init__(self, vocab: int = 16, hidden: int = 8):
+            super().__init__()
+            self.emb = nn.Embedding(vocab, hidden)
+            self.proj = nn.Linear(hidden, vocab)
+
+        def forward(self, input_ids, attn_mask=None):
+            return {"logits": self.proj(self.emb(input_ids))}
+
+    torch.manual_seed(0)
+    model = TinyLM()
+    ref = TinyLM()
+    ref.load_state_dict(model.state_dict())
+    ref.requires_grad_(False)
+
+    batch = {
+        "chosen": torch.tensor([[1, 2, 3, 4, 5], [2, 3, 4, 5, 0]]),
+        "rejected": torch.tensor([[1, 2, 6, 7, 0], [2, 3, 8, 9, 10]]),
+        "chosen_mask": torch.tensor(
+            [[False, False, True, True, True], [False, False, True, True, False]]
+        ),
+        "rejected_mask": torch.tensor(
+            [[False, False, True, True, False], [False, False, True, True, True]]
+        ),
+    }
+
+    with pytest.raises(ValueError, match="non-negative"):
+        DPOStrategy(model, "cpu", ref_model=ref, nll_weight=-0.1)
+
+    base = DPOStrategy(model, "cpu", ref_model=ref, beta=0.1, nll_weight=0.0)
+    base_out = base.compute_loss_output(batch)
+    assert "nll_loss" not in base_out["metrics"]
+    for key in ("chosen_rewards", "rejected_rewards", "reward_margin", "dpo_acc"):
+        assert key in base_out["metrics"]
+    assert math.isclose(base_out["metrics"]["reward_margin"], 0.0, abs_tol=1e-6)
+    assert math.isclose(
+        base_out["loss"].item(),
+        base_out["metrics"]["dpo_loss"],
+        rel_tol=1e-5,
+        abs_tol=1e-5,
+    )
+
+    # Perturb policy weights so rewards and margin are non-zero.
+    with torch.no_grad():
+        model.proj.weight.add_(0.1)
+
+    for reduction in ("sum", "mean"):
+        rpo = DPOStrategy(
+            model, "cpu", ref_model=ref, beta=0.1, reduction=reduction, nll_weight=0.5
+        )
+        out = rpo.compute_loss_output(batch)
+        assert "nll_loss" in out["metrics"]
+        assert 0.0 <= out["metrics"]["dpo_acc"] <= 1.0
+        assert math.isclose(
+            out["metrics"]["reward_margin"],
+            out["metrics"]["chosen_rewards"] - out["metrics"]["rejected_rewards"],
+            rel_tol=1e-5,
+            abs_tol=1e-5,
+        )
+
+        logits = model(batch["chosen"][:, :-1])["logits"]
+        per_tok = F.cross_entropy(
+            logits.reshape(-1, logits.size(-1)),
+            batch["chosen"][:, 1:].reshape(-1),
+            reduction="none",
+        ).view_as(batch["chosen"][:, 1:])
+        mask = batch["chosen_mask"][:, 1:].float()
+        expected_nll = ((per_tok * mask).sum(dim=-1) / mask.sum(dim=-1)).mean()
+
+        assert math.isclose(
+            out["metrics"]["nll_loss"], expected_nll.item(), rel_tol=1e-5, abs_tol=1e-5
+        )
+        assert math.isclose(
+            out["loss"].item(),
+            out["metrics"]["dpo_loss"] + 0.5 * expected_nll.item(),
+            rel_tol=1e-5,
+            abs_tol=1e-5,
+        )

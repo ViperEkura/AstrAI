@@ -293,3 +293,36 @@ def test_dry_run_and_execution_share_config_validation(tmp_path, monkeypatch, dr
     )
     assert result.exit_code == 2
     assert "grad_accum_steps" in result.output
+
+
+@pytest.mark.parametrize("section", ["lora", "checkpoint"])
+def test_cli_rejects_unknown_top_level_yaml_sections(tmp_path, section):
+    yaml = tmp_path / "train.yaml"
+    yaml.write_text(f"{section}:\n  r: 16\n")
+    result = CliRunner().invoke(
+        train_module.train_command, ["--config", str(yaml), "--dry-run"]
+    )
+    assert result.exit_code == 2
+    assert f"Unknown top-level config sections: {section}" in result.output
+
+
+def test_cli_wires_dpo_nll_weight_and_save_reference_model(training_configs, tmp_path):
+    make_rollout_config(max_position_embeddings=8).to_file(tmp_path / "config.json")
+    data_file = tmp_path / "pairs.jsonl"
+    data_file.write_text("{}\n", encoding="utf-8")
+    yaml = tmp_path / "dpo.yaml"
+    yaml.write_text(
+        f"model:\n  param_path: {tmp_path}\n"
+        f"data:\n  train_type: dpo\n  data_root_path: {data_file}\n"
+        "training:\n  dpo_beta: 0.2\n  dpo_nll_weight: 0.75\n  dp_mode: none\n"
+        "ckpt:\n  save_reference_model: false\n  allow_reference_reanchor: true\n",
+        encoding="utf-8",
+    )
+    result = CliRunner().invoke(train_module.train_command, ["--config", str(yaml)])
+    assert result.exit_code == 0, (result.output, result.exception)
+    cfg = training_configs[-1]
+    assert cfg.strategy == "dpo"
+    assert cfg.strategy_kwargs["beta"] == 0.2
+    assert cfg.strategy_kwargs["nll_weight"] == 0.75
+    assert cfg.checkpoint.save_reference_model is False
+    assert cfg.checkpoint.allow_reference_reanchor is True

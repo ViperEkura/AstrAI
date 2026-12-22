@@ -254,6 +254,13 @@ _SPECS = [
         help="Token chunk size for CUDA linear cross-entropy.",
     ),
     OptSpec("dpo_beta", "Algorithm", type=float, default=0.1, help="DPO beta."),
+    OptSpec(
+        "dpo_nll_weight",
+        "Algorithm",
+        type=float,
+        default=0.0,
+        help="Auxiliary NLL (SFT) loss weight on chosen responses for DPO (RPO).",
+    ),
     OptSpec("group_size", "Algorithm", type=int, default=4, help="GRPO group size."),
     OptSpec(
         "grpo_clip_eps",
@@ -469,6 +476,16 @@ _SPECS = [
     OptSpec("start_epoch", "Checkpoint", help="Start epoch."),
     OptSpec("start_samples", "Checkpoint", help="Start samples (per rank)."),
     OptSpec(
+        "save_reference_model",
+        "Checkpoint",
+        help="Save strategy reference model weights in checkpoints.",
+    ),
+    OptSpec(
+        "allow_reference_reanchor",
+        "Checkpoint",
+        help="Allow re-anchoring reference model when resuming without saved reference weights.",
+    ),
+    OptSpec(
         "dp_size",
         "Distributed",
         help="Data-parallel replicas; total processes = dp_size x cp_size x tp_size x pp_size.",
@@ -633,6 +650,22 @@ def train_command(ctx, config_path, dry_run, metrics, **kwargs):
     explicit_keys: set[str] = set()
     if config_path:
         raw_config = load_yaml_config(config_path)
+        allowed_sections = {
+            *DEFAULT_YAML_SECTIONS,
+            "launcher",
+            "activation_checkpointing",
+            "callbacks",
+            "precision",
+            "optimizer",
+            "scheduler",
+            "dataset",
+        }
+        unknown_sections = sorted(set(raw_config) - allowed_sections)
+        if unknown_sections:
+            raise click.UsageError(
+                f"Unknown top-level config sections: {', '.join(unknown_sections)} "
+                f"(valid sections: {', '.join(sorted(allowed_sections))})"
+            )
         for sec in ("launcher", "parallel", "activation_checkpointing"):
             if sec in raw_config and raw_config[sec] is not None:
                 if not isinstance(raw_config[sec], dict):
@@ -868,6 +901,7 @@ def build_train_config(
 
     strategy_kwargs = {
         "beta": kwargs.pop("dpo_beta"),
+        "nll_weight": kwargs.pop("dpo_nll_weight"),
         "label_smoothing": kwargs.pop("label_smoothing"),
         "clip_eps": kwargs.pop("grpo_clip_eps"),
         "clip_eps_low": kwargs.pop("grpo_clip_eps_low"),

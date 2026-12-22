@@ -1,4 +1,4 @@
-"""Single-device FP32-master precision wrapper and DTensor optimizer state re-exports."""
+"""Single-device FP32-master precision wrapper for BF16 compute models."""
 
 from typing import Any, Dict, Iterable, List, Tuple
 
@@ -8,19 +8,9 @@ from torch.optim import Optimizer
 
 from astrai.optimization.optimizer.composite import CompositeOptimizer
 from astrai.parallel.runtime.gradients import parameter_gradient
-from astrai.parallel.tensor_ops import (
-    gather_optimizer_state_dict,
-    local_view,
-    slice_optimizer_state_dict,
-    transform_optimizer_state_dict,
-)
+from astrai.parallel.tensor_ops import local_view
 
-__all__ = [
-    "PrecisionOptimizer",
-    "gather_optimizer_state_dict",
-    "slice_optimizer_state_dict",
-    "transform_optimizer_state_dict",
-]
+__all__ = ["PrecisionOptimizer"]
 
 
 class PrecisionOptimizer(Optimizer):

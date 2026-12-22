@@ -19,7 +19,7 @@ from astrai.parallel.runtime.gradients import (
     parameter_gradient,
 )
 from astrai.parallel.runtime.pipe.stage import DecoderStage
-from astrai.parallel.runtime.tp import to_local_tensor
+from astrai.parallel.tensor_ops import local_view
 from astrai.torch_utils import unwrap_model
 
 if TYPE_CHECKING:
@@ -407,7 +407,7 @@ class PipelineUpdate:
         if tied is not None:
             tied_grad = parameter_gradient(tied)
             if tied_grad is not None:
-                self.p2p.sum_tied_gradient(to_local_tensor(tied_grad))
+                self.p2p.sum_tied_gradient(local_view(tied_grad))
 
         if self.last:
             metric_names = list(local_metrics.keys())

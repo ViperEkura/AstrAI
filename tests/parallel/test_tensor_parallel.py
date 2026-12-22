@@ -15,7 +15,8 @@ import torch
 import torch.distributed as dist
 
 from astrai.parallel import ParallelTopology, spawn_parallel_fn
-from astrai.parallel.runtime.tp import apply_tensor_parallel, to_local_tensor
+from astrai.parallel.runtime.tp import apply_tensor_parallel
+from astrai.parallel.tensor_ops import local_view
 from tests.support.capabilities import skip_no_multi_device
 from tests.support.models import make_seeded_gqa_model
 
@@ -91,10 +92,10 @@ def _tp_equivalence_worker():
         shard_key = next((k for k in _SHARD_DIMS if param_base.endswith(k)), None)
         if shard_key is None:
             torch.testing.assert_close(
-                to_local_tensor(param.grad), ref_grad, rtol=1e-5, atol=1e-6
+                local_view(param.grad), ref_grad, rtol=1e-5, atol=1e-6
             )
         else:
-            local = to_local_tensor(param.grad)
+            local = local_view(param.grad)
             expected = ref_grad.chunk(2, dim=_SHARD_DIMS[shard_key])[topology.tp_rank]
             torch.testing.assert_close(local, expected, rtol=1e-4, atol=1e-5)
 

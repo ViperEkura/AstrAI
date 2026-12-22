@@ -13,10 +13,7 @@ import torch.multiprocessing as mp
 from torch import nn
 
 from astrai.config import ComponentSpec, DPConfig, ParallelConfig, PrecisionConfig
-from astrai.optimization.optimizer.precision import (
-    PrecisionOptimizer,
-    slice_optimizer_state_dict,
-)
+from astrai.optimization.optimizer.precision import PrecisionOptimizer
 from astrai.parallel import (
     DDPExecutor,
     FSDPExecutor,
@@ -27,7 +24,12 @@ from astrai.parallel import (
 from astrai.parallel.comm import find_free_port
 from astrai.parallel.runtime.dp import build_fsdp_mp_policy
 from astrai.parallel.runtime.gradients import parameter_gradient
-from astrai.parallel.tensor_ops import full_tensor, local_view, slice_into_local
+from astrai.parallel.tensor_ops import (
+    full_tensor,
+    local_view,
+    slice_into_local,
+    slice_optimizer_state_dict,
+)
 from astrai.trainer.callbacks import GradientClippingCallback, MetricCallback
 from astrai.trainer.callbacks.metric_util import GradSNRTracker, grad_norm
 from astrai.trainer.components import build_optimizer_component

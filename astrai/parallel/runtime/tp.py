@@ -34,7 +34,6 @@ from torch.distributed.tensor.parallel import (
 
 from astrai.config.train_config import TPConfig
 from astrai.model.components.linear import Linear
-from astrai.parallel.tensor_ops import local_view as to_local_tensor
 
 logger = logging.getLogger(__name__)
 
@@ -221,5 +220,4 @@ def apply_tensor_parallel(
 __all__ = [
     "DEFAULT_TP_PLAN",
     "apply_tensor_parallel",
-    "to_local_tensor",
 ]

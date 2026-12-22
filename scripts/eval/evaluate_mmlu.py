@@ -17,6 +17,7 @@ from astrai.evaluation import (
     EvaluationResult,
     Metric,
     check_output,
+    format_chat_prompt,
     load_jsonl,
     loglikelihood_batched,
     packed_sequence_logits,
@@ -183,6 +184,8 @@ def apply_chat(
     n_shot: int,
     dev_data: Optional[List[Dict]],
     subject: str = "",
+    *,
+    enable_thinking: Optional[bool] = None,
 ) -> str:
     """Wrap raw MMLU prompt in the model's chat template format.
 
@@ -197,6 +200,10 @@ def apply_chat(
             messages.append({"role": "user", "content": q})
             messages.append({"role": "assistant", "content": item["answer"]})
     messages.append({"role": "user", "content": raw_prompt})
+    if enable_thinking is not None:
+        return format_chat_prompt(
+            tokenizer, messages, enable_thinking=enable_thinking
+        )
     return tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True
     )
@@ -282,6 +289,7 @@ def evaluate_subject(
     details: Optional[List[Dict]] = None,
     prompt_format: str = "raw",
     max_seq_len: Optional[int] = None,
+    enable_thinking: Optional[bool] = None,
 ) -> Tuple[float, int, int]:
     rng = random.Random(seed) if seed >= 0 else None
     correct = 0
@@ -314,7 +322,12 @@ def evaluate_subject(
             else:
                 raw_prompt = build_prompt(permuted["question"], permuted, subject)
                 context = apply_chat(
-                    tokenizer, raw_prompt, shots, dev_data or [], subject
+                    tokenizer,
+                    raw_prompt,
+                    shots,
+                    dev_data or [],
+                    subject,
+                    enable_thinking=enable_thinking,
                 )
             ids = tokenizer.encode(context)
             if len(ids) < max_model_len:
@@ -401,6 +414,12 @@ def main():
     )
     parser.add_argument("--download", action="store_true", help="Download MMLU data")
     parser.add_argument("--prompt_format", choices=["raw", "chat"], default="raw")
+    parser.add_argument(
+        "--thinking",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help="Chat template thinking mode (auto uses template default; on/off passes enable_thinking)",
+    )
     parser.add_argument("--max_seq_len", type=int, default=2048)
     parser.add_argument(
         "--n_shot", type=int, default=5, help="Few-shot examples (0 for zero-shot)"
@@ -482,6 +501,9 @@ def main():
             details=details,
             prompt_format=args.prompt_format,
             max_seq_len=args.max_seq_len,
+            enable_thinking=(
+                None if args.thinking == "auto" else args.thinking == "on"
+            ),
         )
         total_correct += corr
         total_questions += tot

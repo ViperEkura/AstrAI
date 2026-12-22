@@ -1,6 +1,6 @@
-"""Optimizer state helpers for DTensor checkpoints and single-device FP32 masters."""
+"""Single-device FP32-master precision wrapper and DTensor optimizer state re-exports."""
 
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Tuple
 
 import torch
 from torch import nn
@@ -8,103 +8,19 @@ from torch.optim import Optimizer
 
 from astrai.optimization.optimizer.composite import CompositeOptimizer
 from astrai.parallel.runtime.gradients import parameter_gradient
-from astrai.parallel.tensor_ops import full_tensor, local_view, slice_into_local
+from astrai.parallel.tensor_ops import (
+    gather_optimizer_state_dict,
+    local_view,
+    slice_optimizer_state_dict,
+    transform_optimizer_state_dict,
+)
 
-
-def transform_optimizer_state_dict(
-    optimizer: Optimizer,
-    saved: Dict[str, Any],
-    tensor_fn: Callable[
-        [torch.Tensor, Optional[nn.Parameter], Optional[nn.Parameter]], torch.Tensor
-    ],
-    *,
-    templates: Optional[Dict[nn.Parameter, nn.Parameter]] = None,
-    scalar_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
-) -> Dict[str, Any]:
-    """Recursively transform state tensors in an optimizer or ``CompositeOptimizer``."""
-    if isinstance(optimizer, CompositeOptimizer):
-        return {
-            name: (
-                transform_optimizer_state_dict(
-                    sub,
-                    saved[name],
-                    tensor_fn,
-                    templates=templates,
-                    scalar_fn=scalar_fn,
-                )
-                if sub is not None and saved.get(name) is not None
-                else saved.get(name)
-            )
-            for name, sub in optimizer._sub_optimizers.items()
-        }
-
-    params_by_idx = {
-        idx: param
-        for saved_g, live_g in zip(saved["param_groups"], optimizer.param_groups)
-        for idx, param in zip(saved_g["params"], live_g["params"])
-    }
-    new_state: Dict[int, Dict[str, Any]] = {}
-    for idx, state in saved["state"].items():
-        param = params_by_idx.get(idx)
-        tmpl = (
-            templates.get(param)
-            if (templates is not None and param is not None)
-            else param
-        )
-        entry: Dict[str, Any] = {}
-        for name, value in state.items():
-            if not isinstance(value, torch.Tensor):
-                entry[name] = value
-            elif value.ndim > 0 and name != "step":
-                entry[name] = tensor_fn(value, param, tmpl)
-            elif scalar_fn is not None:
-                entry[name] = scalar_fn(value)
-            else:
-                entry[name] = value
-        new_state[idx] = entry
-    return {**saved, "state": new_state}
-
-
-def gather_optimizer_state_dict(
-    optimizer: Optimizer,
-    *,
-    templates: Optional[Dict[nn.Parameter, nn.Parameter]] = None,
-) -> Dict[str, Any]:
-    """Collectively stream-gather an optimizer's state_dict to logical full CPU tensors."""
-    return transform_optimizer_state_dict(
-        optimizer,
-        optimizer.state_dict(),
-        lambda v, _p, tmpl: full_tensor(v, device="cpu", copy=True, template=tmpl),
-        templates=templates,
-        scalar_fn=lambda v: v.detach().to(device="cpu", copy=True),
-    )
-
-
-def slice_optimizer_state_dict(
-    optimizer: Optimizer,
-    saved: Dict[str, Any],
-    *,
-    templates: Optional[Dict[nn.Parameter, nn.Parameter]] = None,
-    target_device: Optional[torch.device] = None,
-    pin_memory: bool = False,
-    wrap_dtensor: bool = True,
-) -> Dict[str, Any]:
-    """Slice logical full CPU tensors in *saved* to match *optimizer*'s local shards."""
-    return transform_optimizer_state_dict(
-        optimizer,
-        saved,
-        lambda v, p, tmpl: slice_into_local(
-            v,
-            tmpl,
-            device=target_device
-            if target_device is not None
-            else (local_view(p).device if p is not None else v.device),
-            dtype=v.dtype,
-            pin_memory=pin_memory or (p is not None and local_view(p).is_pinned()),
-            wrap=wrap_dtensor,
-        ),
-        templates=templates,
-    )
+__all__ = [
+    "PrecisionOptimizer",
+    "gather_optimizer_state_dict",
+    "slice_optimizer_state_dict",
+    "transform_optimizer_state_dict",
+]
 
 
 class PrecisionOptimizer(Optimizer):

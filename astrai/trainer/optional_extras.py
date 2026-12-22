@@ -36,6 +36,7 @@ from typing import (
 
 from astrai.config.train_config import CheckpointConfig, TrainConfig
 from astrai.extension.float8 import autocast
+from astrai.parallel.tensor_ops import local_view, slice_optimizer_state_dict
 from astrai.trainer.components import load_optimizer_state_dict
 
 logger = logging.getLogger(__name__)
@@ -72,8 +73,6 @@ def _fp8_restore(_context: Any, sd: Dict) -> None:
 def _optimizer_snapshot(context: Any) -> Optional[Dict]:
     if context.optimizer is None:
         return None
-    from astrai.parallel.tensor_ops import local_view
-
     # Unwrapped DTensor optimizers are gathered collectively inside
     # executor.checkpoint_context() and delivered via weight_extras["optimizer"].
     params = [
@@ -87,9 +86,6 @@ def _optimizer_snapshot(context: Any) -> Optional[Dict]:
 
 
 def _optimizer_restore(context: Any, state: Dict) -> None:
-    from astrai.optimization.optimizer.precision import slice_optimizer_state_dict
-    from astrai.parallel.tensor_ops import local_view
-
     # A full resume keeps the saved parameter-group options (betas, weight
     # decay); a partial one keeps the configured ones and only reuses the
     # moments, which is what load_optimizer_state_dict exists for.

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import torch
 from torch import Tensor
+from torch.distributed.fsdp import FSDPModule
 
 from astrai import envs
 from astrai.config.inference_config import DEFAULT_INFERENCE_CONFIG
@@ -119,8 +120,6 @@ class GPUModelRunner:
         self._config = config
         max_q_heads = config.backbone.attention.num_heads
         head_dim = layout.head_dim
-        from torch.distributed.fsdp import FSDPModule
-
         self._is_fsdp2 = any(isinstance(m, FSDPModule) for m in model.modules())
         graph_device = torch.device(self.device).type == "cuda"
         self._graph_supported = (

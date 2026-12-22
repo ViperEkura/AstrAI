@@ -34,7 +34,7 @@ from astrai.parallel.runtime.gradients import (
 )
 from astrai.parallel.runtime.pipe.engine import PipelineUpdate
 from astrai.parallel.runtime.pipe.stage import gather_pp_checkpoint
-from astrai.parallel.tensor_ops import local_view
+from astrai.parallel.tensor_ops import gather_optimizer_state_dict, local_view
 from astrai.torch_utils import resolve_dtype, unwrap_model
 
 logger = logging.getLogger(__name__)
@@ -343,8 +343,6 @@ class BaseExecutor:
     def _local_checkpoint_context(
         self, model: nn.Module, *, optimizer, export_dtype, extra_optimizers=()
     ):
-        from astrai.optimization.optimizer.precision import gather_optimizer_state_dict
-
         if self.use_distributed:
             dist.barrier(group=self.checkpoint_group)
         with contextlib.ExitStack() as stack:

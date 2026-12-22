@@ -16,6 +16,7 @@ from astrai.config import (
     PrecisionConfig,
     TrainConfig,
 )
+from astrai.model.components.linear import Linear
 from astrai.optimization.optimizer import MuonAdamW, OptimizerFactory
 from astrai.optimization.optimizer.precision import PrecisionOptimizer
 from astrai.parallel.runtime.parallelizer import validate_parallel_plan
@@ -265,8 +266,6 @@ def test_dp_cpu_offload_requires_ddp_or_fsdp():
 
 @pytest.mark.parametrize("name", ["mano_adamw", "nora_nadamw", "muon_adamw"])
 def test_precision_optimizer_supports_composite_optimizers(name):
-    from astrai.model.components.linear import Linear
-
     model = nn.Sequential(Linear(16, 16), Linear(16, 8)).bfloat16()
     base = OptimizerFactory.create(name, model, lr=1e-3)
     opt = PrecisionOptimizer(base)

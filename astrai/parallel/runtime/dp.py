@@ -6,6 +6,7 @@ from typing import Any, Callable, Optional
 
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import (
     CPUOffloadPolicy,
     FSDPModule,
@@ -148,8 +149,6 @@ class _FSDP2Executor(BaseExecutor):
 
         mesh = self._mesh
         if mesh is None and dist.is_initialized() and dist.get_backend() == "gloo":
-            from torch.distributed.device_mesh import DeviceMesh
-
             mesh = DeviceMesh("cpu", list(range(get_world_size())))
         offload_policy = (
             CPUOffloadPolicy(pin_memory=True) if self._cpu_offload else None

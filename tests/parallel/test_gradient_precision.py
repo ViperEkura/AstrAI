@@ -24,6 +24,7 @@ from astrai.parallel import (
     ParallelTopology,
     setup_parallel,
 )
+from astrai.parallel.comm import find_free_port
 from astrai.parallel.runtime.dp import build_fsdp_mp_policy
 from astrai.parallel.runtime.gradients import parameter_gradient
 from astrai.parallel.tensor_ops import full_tensor, local_view, slice_into_local
@@ -478,8 +479,6 @@ def _weighted_diagnostic_check(
 def test_weighted_gradient_diagnostics_preserve_ddp_updates(
     tmp_path, backend, compute_str
 ):
-    from astrai.parallel.comm import find_free_port
-
     mp.spawn(
         _weighted_diagnostic_check,
         args=(2, find_free_port(), backend, str(tmp_path), compute_str),

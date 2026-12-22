@@ -30,6 +30,7 @@ from astrai.parallel import (
     strip_compile_prefix,
     validate_parallel_plan,
 )
+from astrai.parallel.runtime.dp import build_fsdp_mp_policy
 from astrai.parallel.runtime.engine import build_step_schedule, supports_main_grad
 from astrai.parallel.runtime.gradients import MainGradientAccumulator
 from astrai.tokenize import AutoTokenizer
@@ -167,8 +168,6 @@ class TrainContextBuilder:
             raise
 
     def _create_executor(self) -> BaseExecutor:
-        from astrai.parallel.runtime.dp import build_fsdp_mp_policy
-
         cfg = self.config
         kwargs = dict(cfg.executor_kwargs)
         if self._uses_fsdp2_mp():

@@ -1,24 +1,18 @@
 """Tests for universal tensor_ops primitives, DTensor metrics, and standalone CP reduction."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
-import torch.distributed as dist
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 
 from astrai.parallel import (
-    NoneExecutor,
-    ParallelTopology,
     full_tensor,
     global_grad_norm,
     local_view,
     slice_into_local,
     wrap_like,
 )
-from astrai.parallel.runtime.engine import GradAccumSchedule
 from astrai.trainer.callbacks.metric_util import GradSNRTracker, grad_norm
 from tests.support.capabilities import run_distributed
 
@@ -126,58 +120,26 @@ def test_dtensor_ops_and_metrics_distributed(tmp_path):
     )
 
 
-def _worker_standalone_cp_none_executor(rank):
-    topology = ParallelTopology(world_size=2, cp_size=2, device_type="cpu")
-    assert topology.dp_size == 1 and topology.cp_size == 2 and topology.dp_cp_size == 2
+@pytest.mark.parametrize(
+    "parallel_kwargs",
+    [
+        {"dp": {"mode": "none", "size": 2}},
+        {"dp": {"mode": "none", "size": 1}, "cp": {"size": 2}},
+        {"dp": {"mode": "none", "size": 1}, "tp": {"size": 2}},
+        {"dp": {"mode": "none", "size": 1}, "pp": {"size": 2}},
+    ],
+)
+def test_dp_mode_none_requires_all_parallel_dims_one(parallel_kwargs):
+    from astrai.config import ParallelConfig
+    from astrai.parallel import validate_parallel_plan
+    from tests.support.trainer import create_train_config
 
-    torch.manual_seed(7)
-    model = nn.Linear(4, 2, bias=False)
-    ref_model = nn.Linear(4, 2, bias=False)
-    ref_model.load_state_dict(model.state_dict())
+    dataset = type("_D", (), {"__len__": lambda self: 8, "length": 8})()
+    single = create_train_config(dataset, "unused", device="cpu")
+    validate_parallel_plan(single)
 
-    x_full = torch.randn(2, 4)
-    # Split along batch/sequence across the 2 CP ranks.
-    x_local = x_full[rank : rank + 1]
-
-    class _FakeCP:
-        size = 2
-
-        def evaluate_token_mean(self, strategy, batch):
-            out = model(x_local).pow(2)
-            local_sum = out.sum()
-            token_count = torch.tensor(float(out.numel()))
-            stats = torch.stack([local_sum.detach().float(), token_count])
-            dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=topology.cp_group)
-            mean = (stats[0] / stats[1]).detach()
-            scaled = local_sum * (self.size / stats[1])
-            return {
-                "loss": scaled,
-                "metrics": {"task_loss": float(mean.item())},
-                "normalizer": float(stats[1].item()),
-            }
-
-    schedule = GradAccumSchedule(
-        NoneExecutor(grad_accum_steps=1),
-        topology=topology,
-        cp=_FakeCP(),
+    multi = create_train_config(
+        dataset, "unused", device="cpu", parallel=ParallelConfig(**parallel_kwargs)
     )
-    loss, _ = schedule.step(model, strategy=SimpleNamespace(), chunks=[({}, 1)])
-
-    ref_loss = ref_model(x_full).pow(2).mean()
-    ref_loss.backward()
-
-    assert loss == pytest.approx(float(ref_loss.item()), rel=1e-5)
-    torch.testing.assert_close(
-        model.weight.grad, ref_model.weight.grad, atol=1e-5, rtol=1e-5
-    )
-
-
-def test_standalone_cp_with_none_executor_reduces_cp_grads(tmp_path):
-    run_distributed(
-        _worker_standalone_cp_none_executor,
-        tmp_path,
-        nprocs=2,
-        backend="gloo",
-        name="rdzv_cp_none",
-        single_thread=True,
-    )
+    with pytest.raises(ValueError, match="all parallel dimensions to be 1"):
+        validate_parallel_plan(multi)

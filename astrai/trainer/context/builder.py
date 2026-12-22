@@ -181,8 +181,6 @@ class TrainContextBuilder:
                 kwargs.setdefault("process_group", self._topology.dp_cp_group)
             elif cfg.parallel.dp.mode == "fsdp":
                 kwargs.setdefault("mesh", self._topology.dp_cp_mesh)
-            elif cfg.parallel.dp.mode == "none":
-                kwargs.setdefault("checkpoint_group", self._topology.dp_cp_group)
         executor = ExecutorFactory.create(
             cfg.parallel.dp.mode,
             grad_accum_steps=cfg.grad_accum_steps,

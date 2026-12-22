@@ -474,19 +474,39 @@ class PrecisionOptimizer(Optimizer):
             )
 
         self._checkpoint_state = None
-        # Native loaders cast moments to parameter dtype. Present FP32 update
-        # parameters while loading to avoid rounding FP32 state via BF16 masters.
-        stored = [master.data for master in self._master_params]
+        # Native loaders cast moments to parameter dtype. Present fresh FP32
+        # parameters (preserving DTensor specs when resident) while loading so
+        # BF16 masters never round FP32 moments and DTensor _spec stays valid.
+        master_to_work: Dict[nn.Parameter, nn.Parameter] = {}
+        work_to_master: Dict[nn.Parameter, nn.Parameter] = {}
+        for master in self._master_params:
+            template = self._master_templates[master]
+            local_fp32 = to_local_view(master.data).float()
+            fp32_val = (
+                wrap_like_dtensor(local_fp32, template)
+                if (not self.cpu_offload and template is not None)
+                else local_fp32
+            )
+            work = nn.Parameter(fp32_val, requires_grad=False)
+            master_to_work[master] = work
+            work_to_master[work] = master
+
+        for child in self._optimizers:
+            for group in child.param_groups:
+                group["params"] = [master_to_work.get(p, p) for p in group["params"]]
         try:
-            for master, value in zip(self._master_params, stored):
-                if isinstance(value, DTensor):
-                    master.data = wrap_like_dtensor(value.to_local().float(), value)
-                else:
-                    master.data = value.float()
             self.optimizer.load_state_dict(optimizer_state)
         finally:
-            for master, value in zip(self._master_params, stored):
-                master.data = value
+            for child in self._optimizers:
+                for group in child.param_groups:
+                    group["params"] = [
+                        work_to_master.get(p, p) for p in group["params"]
+                    ]
+                for work, master in work_to_master.items():
+                    if work in child.state:
+                        child.state[master] = child.state.pop(work)
+            if isinstance(self.optimizer, CompositeOptimizer):
+                self.optimizer._refresh_param_groups()
 
         restore_state_precision(self._optimizers, self.state_dtype)
         if self._staging is not None:

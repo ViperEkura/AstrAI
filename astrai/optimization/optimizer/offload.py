@@ -1,7 +1,7 @@
 """Deterministic bucketed FP32 staging and pinned-CPU offload for GPU updates."""
 
 from collections import deque
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 from torch import nn
@@ -293,24 +293,29 @@ class BucketedStagingEngine:
                     optimizer, group, active, self.bucket_cap_bytes
                 )
                 for bucket in buckets:
-                    stored_masters: List[Tuple[nn.Parameter, torch.Tensor]] = []
-                    stored_states: Dict[nn.Parameter, Dict[str, Any]] = {}
+                    work_params: List[nn.Parameter] = []
+                    work_to_master: Dict[nn.Parameter, nn.Parameter] = {}
                     try:
                         for master in bucket:
                             model = self.models[master]
                             template = self.dtensor_templates[master]
-                            persistent_master = master.data
-                            stored_masters.append((master, persistent_master))
                             target_dev = to_local_view(model).device
-                            fp32_local = to_local_view(persistent_master).to(
+                            fp32_local = to_local_view(master.data).to(
                                 device=target_dev, dtype=torch.float32
                             )
-                            master.data = wrap_like_dtensor(fp32_local, template)
-                            master.grad = self._prepare_grad_fp32(model, template)
+                            # Build a fresh FP32 Parameter (never mutate
+                            # master.data on a DTensor, which leaves _spec
+                            # pointing at the old dtype).
+                            work_param = nn.Parameter(
+                                wrap_like_dtensor(fp32_local, template),
+                                requires_grad=False,
+                            )
+                            work_param.grad = self._prepare_grad_fp32(model, template)
+                            work_params.append(work_param)
+                            work_to_master[work_param] = master
 
                             state = optimizer.state.get(master)
                             if state:
-                                stored_states[master] = state
                                 fp32_state: Dict[str, Any] = {}
                                 for name, value in state.items():
                                     if not isinstance(value, torch.Tensor):
@@ -330,14 +335,17 @@ class BucketedStagingEngine:
                                         )
                                     else:
                                         fp32_state[name] = val_local
-                                optimizer.state[master] = fp32_state
+                                optimizer.state[work_param] = fp32_state
 
-                        _step_optimizer_on_bucket(optimizer, group, bucket, saved_steps)
+                        _step_optimizer_on_bucket(
+                            optimizer, group, work_params, saved_steps
+                        )
 
-                        for master, persistent_master in stored_masters:
+                        for work_param in work_params:
+                            master = work_to_master[work_param]
                             model = self.models[master]
-                            updated_local = to_local_view(master.data)
-                            dst_master_local = to_local_view(persistent_master)
+                            updated_local = to_local_view(work_param.data)
+                            dst_master_local = to_local_view(master.data)
                             if dst_master_local.data_ptr() != updated_local.data_ptr():
                                 dst_master_local.copy_(updated_local)
                             # Publish updated master (including its persistent
@@ -350,7 +358,7 @@ class BucketedStagingEngine:
                                 ):
                                     model_local.copy_(dst_master_local)
 
-                            new_state = optimizer.state.get(master, {})
+                            new_state = optimizer.state.pop(work_param, None)
                             if new_state:
                                 persistent_dev = dst_master_local.device
                                 template = self.dtensor_templates[master]
@@ -378,9 +386,9 @@ class BucketedStagingEngine:
                                         persisted_state[name] = local_val
                                 optimizer.state[master] = persisted_state
                     finally:
-                        for master, persistent_master in stored_masters:
-                            master.grad = None
-                            master.data = persistent_master
+                        for work_param in work_params:
+                            work_param.grad = None
+                            optimizer.state.pop(work_param, None)
 
                 if saved_steps is not None:
                     group["steps"] = saved_steps + 1
@@ -417,6 +425,8 @@ class BucketedStagingEngine:
                         host_states: Dict[nn.Parameter, Dict[str, Any]] = {}
                         gpu_refs: List[torch.Tensor] = []
                         download_refs: List[torch.Tensor] = []
+                        work_params: List[nn.Parameter] = []
+                        master_to_work: Dict[nn.Parameter, nn.Parameter] = {}
 
                         try:
                             with torch.cuda.stream(self.upload_stream):
@@ -455,9 +465,18 @@ class BucketedStagingEngine:
                             for master in bucket:
                                 model = self.models[master]
                                 template = self.dtensor_templates[master]
-                                master.data = wrap_like_dtensor(
-                                    uploaded_masters[master], template
+                                work_param = nn.Parameter(
+                                    wrap_like_dtensor(
+                                        uploaded_masters[master], template
+                                    ),
+                                    requires_grad=False,
                                 )
+                                work_param.grad = self._prepare_grad_fp32(
+                                    model, template
+                                )
+                                work_params.append(work_param)
+                                master_to_work[master] = work_param
+
                                 staged_state: Dict[str, Any] = {}
                                 for name, value in uploaded_states[master].items():
                                     if (
@@ -471,11 +490,11 @@ class BucketedStagingEngine:
                                         )
                                     else:
                                         staged_state[name] = value
-                                optimizer.state[master] = staged_state
-                                master.grad = self._prepare_grad_fp32(model, template)
+                                if staged_state:
+                                    optimizer.state[work_param] = staged_state
 
                             _step_optimizer_on_bucket(
-                                optimizer, group, bucket, saved_steps
+                                optimizer, group, work_params, saved_steps
                             )
 
                             # Publish updated weights to GPU model parameters
@@ -483,7 +502,8 @@ class BucketedStagingEngine:
                             for master in bucket:
                                 model = self.models[master]
                                 host = host_masters[master]
-                                updated_local = to_local_view(master.data)
+                                work_param = master_to_work[master]
+                                updated_local = to_local_view(work_param.data)
                                 to_local_view(model.data).copy_(
                                     updated_local.to(dtype=host.dtype)
                                 )
@@ -498,11 +518,16 @@ class BucketedStagingEngine:
                                 for master in bucket:
                                     host = host_masters[master]
                                     state = host_states[master]
-                                    updated_local = to_local_view(master.data).detach()
+                                    work_param = master_to_work[master]
+                                    updated_local = to_local_view(
+                                        work_param.data
+                                    ).detach()
                                     download_refs.append(updated_local)
                                     _store_pinned(updated_local, host)
                                     updated_state: Dict[str, Any] = {}
-                                    for name, value in optimizer.state[master].items():
+                                    for name, value in optimizer.state.get(
+                                        work_param, {}
+                                    ).items():
                                         if isinstance(value, torch.Tensor):
                                             local_v = to_local_view(value).detach()
                                             download_refs.append(local_v)
@@ -519,13 +544,13 @@ class BucketedStagingEngine:
                                 complete = torch.cuda.Event()
                                 complete.record()
 
-                            host_states.update(new_host_states)
+                            for master, updated_state in new_host_states.items():
+                                optimizer.state[master] = updated_state
                             pending.append((complete, download_refs))
                         finally:
-                            for master, host in host_masters.items():
-                                master.grad = None
-                                master.data = host
-                                optimizer.state[master] = host_states[master]
+                            for work_param in work_params:
+                                work_param.grad = None
+                                optimizer.state.pop(work_param, None)
                         del gpu_refs, download_refs
 
                     if saved_steps is not None:

@@ -20,7 +20,7 @@ from astrai.model.components.linear import Linear
 from astrai.optimization.optimizer import OptimizerFactory
 from astrai.optimization.optimizer import muon as module
 from astrai.optimization.optimizer.muon import Muon
-from astrai.parallel import (
+from astrai.parallel.sharding import (
     full_tensor,
     gather_optimizer_state_dict,
     local_view,

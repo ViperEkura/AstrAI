@@ -14,14 +14,14 @@ from torch.distributed.tensor import (
 )
 
 from astrai.config import ParallelConfig
-from astrai.parallel import (
+from astrai.parallel import validate_parallel_plan
+from astrai.parallel.sharding import (
     full_tensor,
     global_grad_norm,
     is_sharded,
     local_view,
     map_full_2d,
     slice_into_local,
-    validate_parallel_plan,
     validate_sharded_2d,
     wrap_like,
 )

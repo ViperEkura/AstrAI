@@ -193,8 +193,13 @@ class DDPExecutor(BaseExecutor):
                 "delayed/ignored parameters or device_mesh"
             )
         self._prepare_gradients(model, self._ddp_kwargs["bucket_cap_mb"])
-        if not self.use_distributed:
-            logger.warning("DDP backend selected but world_size=1, model not wrapped")
+        pg = self._ddp_kwargs["process_group"]
+        dp_world = (
+            dist.get_world_size(pg)
+            if (pg is not None and dist.is_initialized())
+            else get_world_size()
+        )
+        if dp_world <= 1:
             return model
         if self._grad_accumulator is not None:
             model = GradientDataParallel(

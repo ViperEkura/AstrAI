@@ -12,6 +12,12 @@ import torch.distributed as dist
 from torch import nn
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+from torch.distributed.tensor.placement_types import Placement, _StridedShard
+
+
+def is_shard_placement(placement: Placement) -> bool:
+    """Return True for both ``Shard`` and FSDP2+TP's ``_StridedShard``."""
+    return placement.is_shard() or isinstance(placement, _StridedShard)
 
 
 def local_view(tensor: torch.Tensor) -> torch.Tensor:
@@ -58,7 +64,7 @@ def full_tensor(
         tensor = wrap_like(local_on_dev, template)
     if isinstance(tensor, DTensor):
         if tensor.device.type != tensor.device_mesh.device_type and any(
-            pl.is_shard() or pl.is_partial() for pl in tensor.placements
+            is_shard_placement(pl) or pl.is_partial() for pl in tensor.placements
         ):
             mesh_dev = _mesh_device(tensor.device_mesh)
             tensor = wrap_like(tensor.to_local().detach().to(mesh_dev), tensor)
@@ -117,7 +123,9 @@ def _offloaded_dtensor_norm(grads: Sequence[DTensor]) -> torch.Tensor:
     """Global L2 norm for CPU-offloaded DTensors without staging gradients on GPU."""
     buckets: dict[tuple[int, tuple[int, ...]], tuple[object, list[torch.Tensor]]] = {}
     for g in grads:
-        shard_dims = tuple(dim for dim, pl in enumerate(g.placements) if pl.is_shard())
+        shard_dims = tuple(
+            dim for dim, pl in enumerate(g.placements) if is_shard_placement(pl)
+        )
         key = (id(g.device_mesh), shard_dims)
         entry = buckets.setdefault(key, (g.device_mesh, []))
         local = local_view(g)
@@ -308,9 +316,9 @@ def slice_optimizer_state_dict(
 
 
 def is_sharded(tensor: torch.Tensor) -> bool:
-    """Return True if *tensor* is a ``DTensor`` with at least one ``Shard`` placement."""
+    """Return True if *tensor* is a ``DTensor`` with any shard placement."""
     return isinstance(tensor, DTensor) and any(
-        pl.is_shard() for pl in tensor.placements
+        is_shard_placement(pl) for pl in tensor.placements
     )
 
 
@@ -323,12 +331,12 @@ def validate_sharded_2d(param: torch.Tensor, owner: str = "Matrix optimizer") ->
     if not isinstance(param, DTensor):
         return
     for placement in param.placements:
-        if not (placement.is_shard() or placement.is_replicate()):
+        if not (is_shard_placement(placement) or placement.is_replicate()):
             raise ValueError(
                 f"{owner} supports only Shard(0), Shard(1), or Replicate placements, "
                 f"got {placement!r}"
             )
-        if placement.is_shard() and placement.dim not in (0, 1):
+        if is_shard_placement(placement) and placement.dim not in (0, 1):
             raise ValueError(
                 f"{owner} supports only Shard(0) or Shard(1) for 2D matrices, "
                 f"got {placement!r}"
@@ -424,6 +432,7 @@ __all__ = [
     "full_tensor",
     "gather_optimizer_state_dict",
     "global_grad_norm",
+    "is_shard_placement",
     "is_sharded",
     "local_view",
     "map_full_2d",

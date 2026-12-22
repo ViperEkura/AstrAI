@@ -257,14 +257,17 @@ class FSDPExecutor(BaseExecutor):
         if not self.use_distributed:
             return strip_compile_prefix(model.state_dict())
 
-        # Stream-gather one tensor at a time onto CPU so every rank participates
-        # in each collective without ever materializing the full model on GPU.
+        # Stream-gather one tensor at a time so every rank participates in each
+        # collective without ever materializing the full model on GPU, and only
+        # copy onto CPU on checkpoint-writing ranks.
+        writes = self.writes_checkpoints
         result = {}
         for k, v in model.state_dict().items():
-            clean = k.removeprefix(_COMPILE_PREFIX)
-            gathered = full_tensor(v, device="cpu", copy=True)
-            if self.writes_checkpoints:
-                result[clean] = gathered
+            if writes:
+                result[k.removeprefix(_COMPILE_PREFIX)] = full_tensor(
+                    v, device="cpu", copy=True
+                )
             else:
+                gathered = full_tensor(v)
                 del gathered
-        return result if self.writes_checkpoints else None
+        return result if writes else None

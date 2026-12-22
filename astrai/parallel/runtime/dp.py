@@ -13,8 +13,10 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 try:
     from torch.distributed.fsdp import replicate as _fsdp_replicate
-except ImportError:  # pragma: no cover - fallback for older torch builds
-    from torch.distributed._composable.replicate import replicate as _fsdp_replicate
+except ImportError:  # pragma: no cover - PyTorch 2.13 exposes FSDP2 replicate here
+    from torch.distributed._composable.replicate_with_fsdp import (
+        replicate as _fsdp_replicate,
+    )
 
 from astrai.parallel.comm.dist import get_rank, get_world_size
 from astrai.parallel.runtime.engine import (

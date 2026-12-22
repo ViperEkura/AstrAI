@@ -1,4 +1,4 @@
-"""Tests for universal tensor_ops primitives, DTensor metrics, and standalone CP reduction."""
+"""Tests for universal sharding primitives, DTensor metrics, and standalone CP reduction."""
 
 import pytest
 import torch
@@ -17,7 +17,7 @@ from astrai.trainer.callbacks.metric_util import GradSNRTracker, grad_norm
 from tests.support.capabilities import run_distributed
 
 
-def test_tensor_ops_plain_tensors():
+def test_sharding_plain_tensors():
     t = torch.arange(12, dtype=torch.float32).reshape(3, 4)
     assert local_view(t) is t
     assert wrap_like(t, None) is t
@@ -38,7 +38,7 @@ def test_tensor_ops_plain_tensors():
     assert float(global_grad_norm([g1, g2]).item()) == pytest.approx(6.5, rel=1e-2)
 
 
-def _worker_dtensor_ops_and_metrics(rank):
+def _worker_dsharding_and_metrics(rank):
     import torch.distributed as dist
 
     mesh = init_device_mesh("cpu", (2,))
@@ -137,13 +137,13 @@ def _worker_dtensor_ops_and_metrics(rank):
     assert restored.snr == pytest.approx(ref_tracker.snr, rel=1e-5)
 
 
-def test_dtensor_ops_and_metrics_distributed(tmp_path):
+def test_dsharding_and_metrics_distributed(tmp_path):
     run_distributed(
-        _worker_dtensor_ops_and_metrics,
+        _worker_dsharding_and_metrics,
         tmp_path,
         nprocs=2,
         backend="gloo",
-        name="rdzv_tensor_ops",
+        name="rdzv_sharding",
         single_thread=True,
     )
 

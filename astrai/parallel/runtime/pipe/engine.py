@@ -19,7 +19,7 @@ from astrai.parallel.runtime.gradients import (
     parameter_gradient,
 )
 from astrai.parallel.runtime.pipe.stage import DecoderStage
-from astrai.parallel.tensor_ops import local_view
+from astrai.parallel.sharding import local_view
 from astrai.torch_utils import unwrap_model
 
 if TYPE_CHECKING:

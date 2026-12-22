@@ -9,7 +9,7 @@ import torch.distributed as dist
 from torch import nn
 
 from astrai.parallel import strip_compile_prefix
-from astrai.parallel.tensor_ops import local_view
+from astrai.parallel.sharding import local_view
 
 
 class NCCLWeightChannel:

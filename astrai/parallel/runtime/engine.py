@@ -34,7 +34,7 @@ from astrai.parallel.runtime.gradients import (
 )
 from astrai.parallel.runtime.pipe.engine import PipelineUpdate
 from astrai.parallel.runtime.pipe.stage import gather_pp_checkpoint
-from astrai.parallel.tensor_ops import gather_optimizer_state_dict, local_view
+from astrai.parallel.sharding import gather_optimizer_state_dict, local_view
 from astrai.torch_utils import resolve_dtype, unwrap_model
 
 logger = logging.getLogger(__name__)

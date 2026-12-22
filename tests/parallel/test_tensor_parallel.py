@@ -16,7 +16,7 @@ import torch.distributed as dist
 
 from astrai.parallel import ParallelTopology, spawn_parallel_fn
 from astrai.parallel.runtime.tp import apply_tensor_parallel
-from astrai.parallel.tensor_ops import local_view
+from astrai.parallel.sharding import local_view
 from tests.support.capabilities import skip_no_multi_device
 from tests.support.models import make_seeded_gqa_model
 

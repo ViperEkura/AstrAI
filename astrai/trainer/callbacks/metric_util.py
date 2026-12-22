@@ -10,7 +10,7 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
 
 from astrai.model.components.mlp import RouterStats
 from astrai.parallel.runtime.gradients import parameter_gradient
-from astrai.parallel.tensor_ops import global_grad_norm, local_view
+from astrai.parallel.sharding import global_grad_norm, local_view
 
 
 def grad_norm(

@@ -29,7 +29,7 @@ from astrai.parallel.runtime.engine import (
     RolloutCapabilities,
     strip_compile_prefix,
 )
-from astrai.parallel.tensor_ops import full_tensor
+from astrai.parallel.sharding import full_tensor
 from astrai.torch_utils import resolve_dtype
 
 logger = logging.getLogger(__name__)

@@ -95,7 +95,7 @@ Parameters become `DTensor`s distributed across ranks. No `FlatParameter`, origi
 
 Key differences from DDP:
 - **Lower memory**: parameters are sharded, not replicated, and both DDP and FSDP support `parallel.dp.cpu_offload: true` (`CPUOffloadPolicy`).
-- **Unified grad norm**: `astrai.parallel.tensor_ops.global_grad_norm` handles plain tensors, 1D/2D+ DTensors, and CPU-offloaded DTensors transparently.
+- **Unified grad norm**: `astrai.parallel.sharding.global_grad_norm` handles plain tensors, 1D/2D+ DTensors, and CPU-offloaded DTensors transparently.
 - **Collective checkpoint ops**: weights and optimizer states are stream-gathered per tensor onto CPU in `checkpoint_context` without materializing the full model on GPU.
 
 ## Context Parallelism

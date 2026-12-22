@@ -24,7 +24,7 @@ from astrai.parallel import (
 from astrai.parallel.comm import find_free_port
 from astrai.parallel.runtime.dp import build_fsdp_mp_policy
 from astrai.parallel.runtime.gradients import parameter_gradient
-from astrai.parallel.tensor_ops import (
+from astrai.parallel.sharding import (
     full_tensor,
     local_view,
     slice_into_local,

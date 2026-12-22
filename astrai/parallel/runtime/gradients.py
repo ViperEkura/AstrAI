@@ -7,7 +7,7 @@ import torch
 from torch import nn
 from torch.distributed.tensor import DTensor
 
-from astrai.parallel.tensor_ops import global_grad_norm
+from astrai.parallel.sharding import global_grad_norm
 
 
 def parameter_gradient(parameter: nn.Parameter) -> Optional[torch.Tensor]:

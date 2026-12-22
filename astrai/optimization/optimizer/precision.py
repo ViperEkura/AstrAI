@@ -8,7 +8,7 @@ from torch.optim import Optimizer
 
 from astrai.optimization.optimizer.composite import CompositeOptimizer
 from astrai.parallel.runtime.gradients import parameter_gradient
-from astrai.parallel.tensor_ops import local_view
+from astrai.parallel.sharding import local_view
 
 __all__ = ["PrecisionOptimizer"]
 

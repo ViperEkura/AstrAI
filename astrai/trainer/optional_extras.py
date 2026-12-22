@@ -36,7 +36,7 @@ from typing import (
 
 from astrai.config.train_config import CheckpointConfig, TrainConfig
 from astrai.extension.float8 import autocast
-from astrai.parallel.tensor_ops import local_view, slice_optimizer_state_dict
+from astrai.parallel.sharding import local_view, slice_optimizer_state_dict
 from astrai.trainer.components import load_optimizer_state_dict
 
 logger = logging.getLogger(__name__)

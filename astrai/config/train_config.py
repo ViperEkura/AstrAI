@@ -492,17 +492,13 @@ class TrainConfig(BaseConfig):
 
     @model_validator(mode="after")
     def _validate_grad_snr(self):
-        p = self.parallel
         if "grad_snr" in self.metrics and (
-            p.cp.size != 1
-            or p.tp.size != 1
-            or p.dp.mode not in ("none", "ddp")
-            or self.compile_mode is not None
+            self.compile_mode is not None
             or self.strategy not in ("seq", "sft", "dpo")
             or self.rollout.mode != "sync"
         ):
             raise ValueError(
-                "grad_snr supports eager offline SEQ/SFT/DPO with none/DDP only; CP/TP/FSDP/online/compiled paths are unsupported"
+                "grad_snr supports eager offline SEQ/SFT/DPO only; online/compiled paths are unsupported"
             )
         return self
 

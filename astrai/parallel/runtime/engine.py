@@ -34,6 +34,7 @@ from astrai.parallel.runtime.gradients import (
 )
 from astrai.parallel.runtime.pipe.engine import PipelineUpdate
 from astrai.parallel.runtime.pipe.stage import gather_pp_checkpoint
+from astrai.parallel.tensor_ops import local_view
 from astrai.torch_utils import resolve_dtype, unwrap_model
 
 logger = logging.getLogger(__name__)
@@ -178,6 +179,7 @@ class BaseExecutor:
         self._grad_accumulator = None
         self.topology: Optional[Any] = None
         self.boundaries: Optional[list[int]] = None
+        self.compute_dtype: Optional[torch.dtype] = None
         self._schedule: Optional[Any] = None
 
     def prepare(
@@ -260,7 +262,11 @@ class BaseExecutor:
         works = []
         for param in model.parameters():
             if param.grad is not None:
-                works.append(dist.all_reduce(param.grad, group=dp_group, async_op=True))
+                works.append(
+                    dist.all_reduce(
+                        local_view(param.grad), group=dp_group, async_op=True
+                    )
+                )
         for work in works:
             work.wait()
         return 1.0
@@ -325,7 +331,15 @@ class BaseExecutor:
     @property
     def writes_checkpoints(self) -> bool:
         """Whether this rank owns the published checkpoint payload."""
-        return not self.use_distributed or dist.get_rank(self.checkpoint_group) == 0
+        if not self.use_distributed:
+            return True
+        if self.topology is not None:
+            return (
+                getattr(self.topology, "dp_rank", 0) == 0
+                and getattr(self.topology, "cp_rank", 0) == 0
+                and getattr(self.topology, "tp_rank", 0) == 0
+            )
+        return dist.get_rank(self.checkpoint_group) == 0
 
     @contextmanager
     def _local_checkpoint_context(
@@ -573,7 +587,15 @@ class GradAccumSchedule:
         denominator = float(totals[0].item())
         if denominator <= 0:
             raise RuntimeError("global update contains no valid training targets")
-        self.executor.scale_gradients(model, dp_size / denominator)
+        if isinstance(self.executor, NoneExecutor) and cp_size > 1:
+            self.executor.sync_gradients_now(
+                model,
+                dp_group=self.topology.cp_group if self.topology is not None else None,
+            )
+            grad_scale = 1.0 / (cp_size * denominator)
+        else:
+            grad_scale = dp_size / denominator
+        self.executor.scale_gradients(model, grad_scale)
         critic = getattr(strategy, "critic", None)
         if critic is not None:
             for parameter in critic.parameters():

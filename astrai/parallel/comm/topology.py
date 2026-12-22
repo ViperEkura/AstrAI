@@ -1,8 +1,10 @@
 """Trainer rank layout and per-dimension communication groups.
 
-The mesh is (dp, pp, cp, tp), ordered from slowest/outermost to
+The mesh is (pp, dp, cp, tp), ordered from slowest/outermost to
 fastest/innermost so bandwidth-intensive TP stays on contiguous intra-node
-NVLink ranks, followed by CP, PP, and DP.
+NVLink ranks, followed by CP, DP, and PP. Keeping DP and CP adjacent allows
+flattening ``("dp", "cp")`` into a contiguous ``dp_cp`` sub-mesh for data and
+context parallel gradient reduction.
 """
 
 import logging
@@ -14,24 +16,24 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
 logger = logging.getLogger(__name__)
 
-# Meshes cached per (world, dp, cp, tp, pp, device) so repeated topology builds
+# Meshes cached per (world, pp, dp, cp, tp, device) so repeated topology builds
 # in one process never duplicate process-group creation.
 _MESH_CACHE: Dict[Tuple[int, int, int, int, int, str], DeviceMesh] = {}
 
 
 class ParallelTopology:
-    """Rank layout for ``world_size = dp_size * cp_size * tp_size * pp_size``.
+    """Rank layout for ``world_size = pp_size * dp_size * cp_size * tp_size``.
 
     Attributes:
-        dp_size / cp_size / tp_size: decomposition of the world.
+        pp_size / dp_size / cp_size / tp_size: decomposition of the world.
+        dp_cp_size: combined data + context parallel size (``dp_size * cp_size``).
         global_rank: rank in the WORLD group.
-        dp_rank / cp_rank / tp_rank: positions inside each group.
-        dp_group / cp_group / tp_group: one subgroup per dimension.  All
-            three are real groups whenever a mesh exists — a singleton
-            where the dimension is inactive — and all three are ``None``
-            on a trivial layout (no mesh, the world group plays every
-            role, no new communicators: byte-identical to the legacy
-            single-dimension path).
+        pp_rank / dp_rank / cp_rank / tp_rank: positions inside each group.
+        dp_group / pp_group / cp_group / tp_group / dp_cp_group: one subgroup
+            per dimension. All are real groups whenever a mesh exists — a
+            singleton where the dimension is inactive — and all are ``None``
+            on a trivial layout (no mesh, the world group plays every role).
+        dp_cp_mesh: 1-D flattened ``DeviceMesh`` over ``("dp", "cp")``.
         cp_mesh: 1-D ``DeviceMesh`` over the cp dimension, consumed by the
             experimental ``context_parallel`` API.
     """
@@ -58,19 +60,22 @@ class ParallelTopology:
         self.tp_size = tp_size
         self.pp_size = pp_size
         self.dp_size = world_size // (cp_size * tp_size * pp_size)
+        self.dp_cp_size = self.dp_size * cp_size
         self.device_type = device_type
 
         self.global_rank = dist.get_rank() if dist.is_initialized() else 0
         self.tp_rank = self.global_rank % tp_size
         self.cp_rank = (self.global_rank // tp_size) % cp_size
-        self.pp_rank = (self.global_rank // (cp_size * tp_size)) % pp_size
-        self.dp_rank = self.global_rank // (pp_size * cp_size * tp_size)
+        self.dp_rank = (self.global_rank // (cp_size * tp_size)) % self.dp_size
+        self.pp_rank = self.global_rank // (self.dp_size * cp_size * tp_size)
 
         self.mesh: Optional[DeviceMesh] = None
+        self._dp_cp_mesh: Optional[DeviceMesh] = None
         self.dp_group = None
         self.pp_group = None
         self.cp_group = None
         self.tp_group = None
+        self.dp_cp_group = None
 
         # Only materialize a mesh when a parallel dimension is active — the
         # trivial path creates no groups and stays byte-identical to legacy.
@@ -79,16 +84,17 @@ class ParallelTopology:
             and dist.is_initialized()
             and (cp_size > 1 or tp_size > 1 or pp_size > 1)
         ):
-            key = (world_size, self.dp_size, pp_size, cp_size, tp_size, device_type)
+            key = (world_size, pp_size, self.dp_size, cp_size, tp_size, device_type)
             mesh = _MESH_CACHE.get(key)
             if mesh is None:
                 mesh = init_device_mesh(
                     device_type,
-                    (self.dp_size, pp_size, cp_size, tp_size),
-                    mesh_dim_names=("dp", "pp", "cp", "tp"),
+                    (pp_size, self.dp_size, cp_size, tp_size),
+                    mesh_dim_names=("pp", "dp", "cp", "tp"),
                 )
                 _MESH_CACHE[key] = mesh
             self.mesh = mesh
+            self._dp_cp_mesh = mesh[("dp", "cp")]._flatten("dp_cp")
             # Every dimension carries a group once a mesh exists — a
             # singleton where the dimension is inactive.  Consumers can
             # reduce on their own dimension unconditionally, with no
@@ -98,21 +104,27 @@ class ParallelTopology:
             self.pp_group = mesh.get_group("pp")
             self.cp_group = mesh.get_group("cp")
             self.tp_group = mesh.get_group("tp")
+            self.dp_cp_group = self._dp_cp_mesh.get_group()
 
             logger.info(
-                "parallel topology: world=%d dp=%d pp=%d cp=%d tp=%d "
-                "(rank %d -> dp=%d pp=%d cp=%d tp=%d)",
+                "parallel topology: world=%d pp=%d dp=%d cp=%d tp=%d "
+                "(rank %d -> pp=%d dp=%d cp=%d tp=%d)",
                 world_size,
-                self.dp_size,
                 pp_size,
+                self.dp_size,
                 cp_size,
                 tp_size,
                 self.global_rank,
-                self.dp_rank,
                 self.pp_rank,
+                self.dp_rank,
                 self.cp_rank,
                 self.tp_rank,
             )
+
+    @property
+    def dp_cp_mesh(self) -> Optional[DeviceMesh]:
+        """1-D flattened ``DeviceMesh`` over ``("dp", "cp")``, or ``None`` if trivial."""
+        return self._dp_cp_mesh
 
     @property
     def cp_mesh(self) -> Optional[DeviceMesh]:

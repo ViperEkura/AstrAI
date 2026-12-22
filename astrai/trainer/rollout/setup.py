@@ -11,6 +11,7 @@ from astrai.config.rollout import resolve_rollout_devices
 from astrai.config.train_config import TrainConfig
 from astrai.inference.types import EngineConfig
 from astrai.parallel import BaseExecutor
+from astrai.torch_utils import resolve_dtype
 from astrai.trainer.backend import ColocatedBackend
 from astrai.trainer.components import build_model_component
 from astrai.trainer.rollout import (
@@ -102,7 +103,11 @@ def _configure_async_round(
         param_path=param_path,
         reward_model=reward_model_fn(),
         policy_version=policy_version,
-        model_dtype=next(context.model.parameters()).dtype,
+        model_dtype=(
+            resolve_dtype(cfg.precision.compute_dtype)
+            if cfg.precision.compute_dtype is not None
+            else next(context.model.parameters()).dtype
+        ),
     )
     context.rollout = RolloutRunner(coordinator=coordinator)
 

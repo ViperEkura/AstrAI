@@ -7,6 +7,7 @@ from torch import Tensor
 
 from astrai.model.components.mlp import RouterStats
 from astrai.parallel.runtime.gradients import parameter_gradient
+from astrai.parallel.tensor_ops import global_grad_norm, local_view
 
 
 def grad_norm(
@@ -20,18 +21,19 @@ def grad_norm(
     if not grads:
         return 0.0
 
-    total_sq = torch.stack([g.float().square().sum() for g in grads]).sum()
+    total = float(global_grad_norm(grads).item())
     if per_param:
         norms = {}
         for name, param in model.named_parameters():
             gradient = parameter_gradient(param)
-            if gradient is not None:
-                norms[name] = gradient.float().norm(2).item()
-            else:
-                norms[name] = 0.0
-        norms["total"] = total_sq.sqrt().item()
+            norms[name] = (
+                float(global_grad_norm([gradient.detach()]).item())
+                if gradient is not None
+                else 0.0
+            )
+        norms["total"] = total
         return norms
-    return total_sq.sqrt().item()
+    return total
 
 
 def ctx_get_loss(ctx):
@@ -157,16 +159,16 @@ class GradSNRTracker:
         parameters = [
             (name, p) for name, p in model.named_parameters() if p.requires_grad
         ]
-        layout = [(name, tuple(p.shape)) for name, p in parameters]
+        layout = [(name, tuple(local_view(p).shape)) for name, p in parameters]
         if self._layout is not None and layout != self._layout:
             raise ValueError("gradient SNR parameter layout changed")
         if not parameters:
             return torch.empty(0)
-        device = parameters[0][1].device
-        if any(p.device != device for _, p in parameters):
+        device = local_view(parameters[0][1]).device
+        if any(local_view(p).device != device for _, p in parameters):
             raise ValueError("gradient SNR requires parameters on one device per rank")
         if self._plan is None:
-            total = sum(p.numel() for _, p in parameters)
+            total = sum(local_view(p).numel() for _, p in parameters)
             count = min(total, self.max_samples)
             if not count:
                 return torch.empty(0, device=device)
@@ -185,7 +187,7 @@ class GradSNRTracker:
             self._plan = []
             offset = 0
             for _, parameter in parameters:
-                end = offset + parameter.numel()
+                end = offset + local_view(parameter).numel()
                 left, right = torch.searchsorted(
                     indices, torch.tensor([offset, end])
                 ).tolist()
@@ -198,7 +200,7 @@ class GradSNRTracker:
             gradient = parameter_gradient(parameter)
             if left != right and gradient is not None:
                 indices = self._indices[left:right] - offset
-                gradient = gradient.detach()
+                gradient = local_view(gradient.detach())
                 values = (
                     gradient.view(-1).index_select(0, indices)
                     if gradient.is_contiguous()

@@ -171,7 +171,7 @@ def test_train_cli_resumes_pipeline_window(tmp_path, device_type):
             "pp": {"size": 2},
             "dp": {
                 "size": 2 if device_type == "cuda" else 1,
-                "mode": "ddp" if device_type == "cuda" else "none",
+                "mode": "ddp",
             },
         },
         "activation_checkpointing": {"mode": "full", "per_stage_layers": [1, 0]},

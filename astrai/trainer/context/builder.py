@@ -174,22 +174,24 @@ class TrainContextBuilder:
             kwargs.setdefault(
                 "reshard_after_forward", cfg.parallel.dp.reshard_after_forward
             )
-        if self._topology is not None and (
-            self._topology.tp_size > 1 or self._topology.pp_size > 1
-        ):
-            # Restrict DP gradient sync & checkpoint domain to the dp dimension
-            # so TP weight shards and distinct PP stages never mix.
+        if self._topology is not None and self._topology.mesh is not None:
+            # Restrict DP+CP gradient sync & checkpoint domain to the contiguous
+            # dp_cp sub-mesh so TP weight shards and distinct PP stages never mix.
             if cfg.parallel.dp.mode == "ddp":
-                kwargs.setdefault("process_group", self._topology.dp_group)
-            elif cfg.parallel.dp.mode == "fsdp" and self._topology.mesh is not None:
-                kwargs.setdefault("mesh", self._topology.mesh["dp"])
-            elif cfg.parallel.dp.mode == "none":
-                kwargs.setdefault("checkpoint_group", self._topology.dp_group)
-        return ExecutorFactory.create(
+                kwargs.setdefault("process_group", self._topology.dp_cp_group)
+            elif cfg.parallel.dp.mode == "fsdp":
+                kwargs.setdefault("mesh", self._topology.dp_cp_mesh)
+        executor = ExecutorFactory.create(
             cfg.parallel.dp.mode,
             grad_accum_steps=cfg.grad_accum_steps,
             **kwargs,
         )
+        executor.compute_dtype = (
+            resolve_dtype(cfg.precision.compute_dtype)
+            if cfg.precision.compute_dtype is not None
+            else None
+        )
+        return executor
 
     def _load_preloaded_state(self) -> PreloadedState:
         """Read what the checkpoint contributes; a stub point for tests."""
@@ -544,12 +546,10 @@ class TrainContextBuilder:
         if context.dp_size > 1 and dist.is_initialized():
             # The value head is freshly initialized on each rank. Start every
             # replica from rank zero's head before reducing its gradients.
-            source = (
-                context.topology.cp_rank * context.topology.tp_size
-                + context.topology.tp_rank
-            )
+            dp_group = context.topology.dp_group
+            source = dist.get_global_rank(dp_group, 0) if dp_group is not None else 0
             for tensor in critic.state_dict().values():
-                dist.broadcast(tensor, src=source, group=context.topology.dp_group)
+                dist.broadcast(tensor, src=source, group=dp_group)
         critic.train()
 
         optimizer_factory = (

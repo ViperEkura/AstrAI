@@ -20,7 +20,6 @@ from typing import Dict, Optional
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import (
-    DTensor,
     Placement,
     Replicate,
     Shard,
@@ -35,6 +34,7 @@ from torch.distributed.tensor.parallel import (
 
 from astrai.config.train_config import TPConfig
 from astrai.model.components.linear import Linear
+from astrai.parallel.tensor_ops import local_view as to_local_tensor
 
 logger = logging.getLogger(__name__)
 
@@ -216,11 +216,6 @@ def apply_tensor_parallel(
         cfg.loss_parallel,
     )
     return model
-
-
-def to_local_tensor(tensor):
-    """Return the local shard of a DTensor, or the tensor itself if plain."""
-    return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
 __all__ = [

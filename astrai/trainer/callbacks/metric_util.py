@@ -1,12 +1,16 @@
 import math
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch import Tensor
+from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
+from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 from astrai.model.components.mlp import RouterStats
 from astrai.parallel.runtime.gradients import parameter_gradient
+from astrai.parallel.tensor_ops import global_grad_norm, local_view
 
 
 def grad_norm(
@@ -20,18 +24,19 @@ def grad_norm(
     if not grads:
         return 0.0
 
-    total_sq = torch.stack([g.float().square().sum() for g in grads]).sum()
+    total = float(global_grad_norm(grads).item())
     if per_param:
         norms = {}
         for name, param in model.named_parameters():
             gradient = parameter_gradient(param)
-            if gradient is not None:
-                norms[name] = gradient.float().norm(2).item()
-            else:
-                norms[name] = 0.0
-        norms["total"] = total_sq.sqrt().item()
+            norms[name] = (
+                float(global_grad_norm([gradient.detach()]).item())
+                if gradient is not None
+                else 0.0
+            )
+        norms["total"] = total
         return norms
-    return total_sq.sqrt().item()
+    return total
 
 
 def ctx_get_loss(ctx):
@@ -162,8 +167,8 @@ class GradSNRTracker:
             raise ValueError("gradient SNR parameter layout changed")
         if not parameters:
             return torch.empty(0)
-        device = parameters[0][1].device
-        if any(p.device != device for _, p in parameters):
+        device = local_view(parameters[0][1]).device
+        if any(local_view(p).device != device for _, p in parameters):
             raise ValueError("gradient SNR requires parameters on one device per rank")
         if self._plan is None:
             total = sum(p.numel() for _, p in parameters)
@@ -194,17 +199,63 @@ class GradSNRTracker:
             self._indices = indices.to(device)
             self._layout = layout
         samples = torch.zeros(self._indices.numel(), dtype=torch.float32, device=device)
+        sharded_partials: Dict[Tuple, Tensor] = {}
         for (_, parameter), (offset, left, right) in zip(parameters, self._plan):
             gradient = parameter_gradient(parameter)
-            if left != right and gradient is not None:
-                indices = self._indices[left:right] - offset
-                gradient = gradient.detach()
-                values = (
-                    gradient.view(-1).index_select(0, indices)
-                    if gradient.is_contiguous()
-                    else gradient[torch.unravel_index(indices, gradient.shape)]
+            if left == right or gradient is None:
+                continue
+            indices = self._indices[left:right] - offset
+            if isinstance(gradient, DTensor):
+                if any(isinstance(pl, Partial) for pl in gradient.placements):
+                    gradient = gradient.redistribute(
+                        gradient.device_mesh,
+                        [
+                            Replicate() if isinstance(pl, Partial) else pl
+                            for pl in gradient.placements
+                        ],
+                    )
+                shard_dims = tuple(
+                    dim
+                    for dim, pl in enumerate(gradient.placements)
+                    if isinstance(pl, Shard)
                 )
-                samples[left:right] = values.float()
+                local_grad = local_view(gradient.detach())
+                if shard_dims:
+                    key = (id(gradient.device_mesh), gradient.device_mesh, shard_dims)
+                    target = sharded_partials.setdefault(key, torch.zeros_like(samples))
+                    if local_grad.numel() > 0:
+                        local_shape, global_offset = (
+                            compute_local_shape_and_global_offset(
+                                gradient.shape,
+                                gradient.device_mesh,
+                                gradient.placements,
+                            )
+                        )
+                        coords = torch.unravel_index(indices, gradient.shape)
+                        in_local = torch.ones_like(indices, dtype=torch.bool)
+                        for c, off, size in zip(coords, global_offset, local_shape):
+                            in_local &= (c >= off) & (c < off + size)
+                        if in_local.any():
+                            local_coords = tuple(
+                                c[in_local] - off
+                                for c, off in zip(coords, global_offset)
+                            )
+                            slot = torch.arange(left, right, device=device)[in_local]
+                            target[slot] = local_grad[local_coords].float()
+                    continue
+                gradient = local_grad
+            else:
+                gradient = gradient.detach()
+            values = (
+                gradient.view(-1).index_select(0, indices)
+                if gradient.is_contiguous()
+                else gradient[torch.unravel_index(indices, gradient.shape)]
+            )
+            samples[left:right] = values.float()
+        for (_, mesh, shard_dims), buf in sharded_partials.items():
+            for dim in shard_dims:
+                dist.all_reduce(buf, op=dist.ReduceOp.SUM, group=mesh.get_group(dim))
+            samples.add_(buf)
         return samples
 
     def _snr(self, first, second, observations) -> Optional[float]:

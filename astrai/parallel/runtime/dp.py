@@ -6,11 +6,9 @@ import os
 from contextlib import contextmanager
 from typing import Any, Optional
 
-import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.fsdp import FSDPModule, fully_shard
-from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from astrai.parallel.comm.dist import get_rank, get_world_size
@@ -22,6 +20,7 @@ from astrai.parallel.runtime.engine import (
     strip_compile_prefix,
 )
 from astrai.parallel.runtime.gradients import GradientDataParallel
+from astrai.parallel.tensor_ops import full_tensor
 
 logger = logging.getLogger(__name__)
 
@@ -85,8 +84,13 @@ class DDPExecutor(BaseExecutor):
                 "delayed/ignored parameters or device_mesh"
             )
         self._prepare_gradients(model, self._ddp_kwargs["bucket_cap_mb"])
-        if not self.use_distributed:
-            logger.warning("DDP backend selected but world_size=1, model not wrapped")
+        pg = self._ddp_kwargs["process_group"]
+        dp_world = (
+            dist.get_world_size(pg)
+            if (pg is not None and dist.is_initialized())
+            else get_world_size()
+        )
+        if dp_world <= 1:
             return model
         if self._grad_accumulator is not None:
             model = GradientDataParallel(
@@ -183,14 +187,15 @@ class FSDPExecutor(BaseExecutor):
         kwargs = {k: v for k, v in kwargs.items() if v is not None}
 
         layer_count = 0
+        containers = (nn.ModuleList, nn.Sequential)
         for child in model.children():
             if self._layerwise:
                 layers = getattr(child, "layers", None)
-                if isinstance(layers, nn.ModuleList):
+                if isinstance(layers, containers):
                     for layer in layers:
                         fully_shard(layer, **kwargs)
                         layer_count += 1
-            if isinstance(child, nn.ModuleList):
+            if isinstance(child, containers):
                 for sub in child:
                     fully_shard(sub, **kwargs)
             else:
@@ -248,55 +253,21 @@ class FSDPExecutor(BaseExecutor):
                 if self._keep_unsharded_during_accumulation:
                     module.set_reshard_after_backward(True, recurse=False)
 
-    def clip_local_grad_norm(self, model: nn.Module, max_norm: float) -> float:
-        if not self.use_distributed:
-            return super().clip_grad_norm(model, max_norm)
-
-        # FSDP params are DTensors (sharded across ranks), and
-        # get_total_norm reduces them to a globally-reduced replicated
-        # DTensor — no extra all-reduce is needed. Manually summing the
-        # local slice again would inflate the norm by sqrt(world_size)
-        # and over-clip every step.
-        total_norm = torch.nn.utils.get_total_norm(
-            [p.grad for p in model.parameters() if p.grad is not None],
-        )
-        if isinstance(total_norm, DTensor):
-            total_norm = total_norm.full_tensor()
-
-        clip_coef = max_norm / (total_norm + 1e-6)
-        clip_coef_clamped = torch.clamp(clip_coef, max=1.0)
-        for p in model.parameters():
-            if p.grad is not None:
-                p.grad.mul_(clip_coef_clamped)
-
-        return total_norm.item()
-
     def model_state_dict(self, model: nn.Module):
         if not self.use_distributed:
-            return model.state_dict()
+            return strip_compile_prefix(model.state_dict())
 
-        # unshard() and full_tensor() are collective ops — all ranks must
-        # participate. Non-rank-0 ranks still call them but discard results.
-        for module in model.modules():
-            if isinstance(module, FSDPModule):
-                module.unshard()
-
-        state_dict = model.state_dict()
+        # Stream-gather one tensor at a time so every rank participates in each
+        # collective without ever materializing the full model on GPU, and only
+        # copy onto CPU on checkpoint-writing ranks.
+        writes = self.writes_checkpoints
         result = {}
-        for k, v in state_dict.items():
-            k = k.removeprefix(_COMPILE_PREFIX)
-            if isinstance(v, DTensor):
-                full = v.full_tensor()
-                if self.writes_checkpoints:
-                    result[k] = full
-            elif self.writes_checkpoints:
-                result[k] = v
-
-        for module in model.modules():
-            if isinstance(module, FSDPModule):
-                module.reshard()
-
-        if not self.writes_checkpoints:
-            return None
-
-        return result
+        for k, v in model.state_dict().items():
+            if writes:
+                result[k.removeprefix(_COMPILE_PREFIX)] = full_tensor(
+                    v, device="cpu", copy=True
+                )
+            else:
+                gathered = full_tensor(v)
+                del gathered
+        return result if writes else None

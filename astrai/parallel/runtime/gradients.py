@@ -14,6 +14,8 @@ from torch.distributed.utils import (
     _verify_param_shape_across_processes,
 )
 
+from astrai.parallel.tensor_ops import global_grad_norm
+
 
 def parameter_gradient(parameter: nn.Parameter) -> Optional[torch.Tensor]:
     """Return the accumulated main gradient, or the native autograd gradient."""
@@ -22,22 +24,10 @@ def parameter_gradient(parameter: nn.Parameter) -> Optional[torch.Tensor]:
 
 
 def clip_model_gradients(model, max_norm):
-    parameters = list(model.parameters())
-    if not any(getattr(p, "main_grad", None) is not None for p in parameters):
-        return torch.nn.utils.clip_grad_norm_(parameters, max_norm)
-    gradients = [g for p in parameters if (g := parameter_gradient(p)) is not None]
-    if not gradients:
-        return torch.tensor(0.0)
-    if all(g.dtype == torch.float32 for g in gradients):
-        total = torch.nn.utils.get_total_norm(gradients)
-    else:
-        total = torch.linalg.vector_norm(
-            torch.stack(
-                [torch.linalg.vector_norm(g, dtype=torch.float32) for g in gradients]
-            )
-        )
-    torch._foreach_mul_(gradients, (max_norm / (total + 1e-6)).clamp(max=1.0))
-    return total
+    gradients = [
+        g for p in model.parameters() if (g := parameter_gradient(p)) is not None
+    ]
+    return global_grad_norm(gradients, max_norm=max_norm)
 
 
 def _accumulate_gradient(accumulator, parameter: nn.Parameter) -> None:

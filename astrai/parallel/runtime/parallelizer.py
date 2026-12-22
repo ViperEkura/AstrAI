@@ -164,8 +164,11 @@ def validate_parallel_plan(
     """Validate that the requested parallelism combination is currently supported."""
     p = config.parallel
 
-    if p.dp.size > 1 and p.dp.mode == "none":
-        raise ValueError("dp.size > 1 requires dp.mode to be 'ddp' or 'fsdp'")
+    if p.nprocs > 1 and p.dp.mode == "none":
+        raise ValueError(
+            "dp.mode='none' requires all parallel dimensions to be 1; "
+            "set dp.mode to 'ddp' or 'fsdp' for distributed parallelism"
+        )
 
     if config.optimizer.params.get("shard_state", False) and (
         p.cp.size > 1 or p.tp.size > 1 or p.dp.mode == "fsdp"

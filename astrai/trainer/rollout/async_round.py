@@ -98,7 +98,9 @@ class AsyncRoundCoordinator:
         self.learner_wait_seconds = 0.0
         self.peak_gpu_memory: Dict[str, int] = {}
         self.worker_cuda_graph_enabled: Dict[str, bool] = {}
-        self.weights = weight_channel or NCCLWeightChannel(source, policy_version)
+        self.weights = weight_channel or NCCLWeightChannel(
+            source, policy_version, wire_dtype=model_dtype
+        )
         self._ctx = mp.get_context("spawn")
         self._processes: List = []
         self._pipes: List = []

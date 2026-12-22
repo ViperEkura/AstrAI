@@ -32,6 +32,14 @@ def wrap_like(local: torch.Tensor, template: Optional[torch.Tensor]) -> torch.Te
     )
 
 
+def _mesh_device(mesh) -> torch.device:
+    if mesh.device_type == "cuda":
+        return torch.device("cuda", torch.cuda.current_device())
+    if mesh.device_type == "xpu":
+        return torch.device("xpu", torch.xpu.current_device())
+    return torch.device(mesh.device_type)
+
+
 def full_tensor(
     tensor: torch.Tensor,
     *,
@@ -48,6 +56,11 @@ def full_tensor(
         local_on_dev = tensor.detach().to(device=template.to_local().device, copy=False)
         tensor = wrap_like(local_on_dev, template)
     if isinstance(tensor, DTensor):
+        if tensor.device.type != tensor.device_mesh.device_type and any(
+            pl.is_shard() or pl.is_partial() for pl in tensor.placements
+        ):
+            mesh_dev = _mesh_device(tensor.device_mesh)
+            tensor = wrap_like(tensor.to_local().detach().to(mesh_dev), tensor)
         gathered = tensor.full_tensor()
         if device is not None or copy:
             out = gathered.detach().to(
@@ -99,6 +112,32 @@ def slice_into_local(
     return local
 
 
+def _offloaded_dtensor_norm(grads: Sequence[DTensor]) -> torch.Tensor:
+    """Global L2 norm for CPU-offloaded DTensors without staging gradients on GPU."""
+    buckets: dict[tuple[int, tuple[int, ...]], tuple[object, list[torch.Tensor]]] = {}
+    for g in grads:
+        shard_dims = tuple(dim for dim, pl in enumerate(g.placements) if pl.is_shard())
+        key = (id(g.device_mesh), shard_dims)
+        entry = buckets.setdefault(key, (g.device_mesh, []))
+        local = local_view(g)
+        if local.numel() > 0:
+            entry[1].append(local)
+    total_sq = torch.zeros((), dtype=torch.float32)
+    for (_, shard_dims), (mesh, locals_list) in buckets.items():
+        sq = (
+            sum(t.detach().float().square().sum() for t in locals_list)
+            if locals_list
+            else torch.zeros((), dtype=torch.float32)
+        )
+        if shard_dims:
+            sq = sq.to(_mesh_device(mesh))
+            for dim in shard_dims:
+                dist.all_reduce(sq, op=dist.ReduceOp.SUM, group=mesh.get_group(dim))
+            sq = sq.cpu()
+        total_sq = total_sq + sq
+    return total_sq.sqrt()
+
+
 def global_grad_norm(
     grads: Sequence[torch.Tensor],
     *,
@@ -120,33 +159,39 @@ def global_grad_norm(
                 )
             )
     else:
-        # Group by (is_dtensor, mesh_id) so heterogeneous plain + DTensor or
-        # multi-mesh models never mix Tensor/DTensor inside get_total_norm.
-        groups: dict[tuple[bool, int], list[torch.Tensor]] = {}
+        # Group by (is_dtensor, is_offloaded, mesh_id) so heterogeneous plain +
+        # DTensor, multi-mesh, or CPU-offloaded models reduce cleanly.
+        groups: dict[tuple[bool, bool, int], list[torch.Tensor]] = {}
         for g in grads:
-            key = (
-                isinstance(g, DTensor),
-                id(g.device_mesh) if isinstance(g, DTensor) else 0,
-            )
+            is_dt = isinstance(g, DTensor)
+            is_off = is_dt and g.device.type != g.device_mesh.device_type
+            key = (is_dt, is_off, id(g.device_mesh) if is_dt else 0)
             groups.setdefault(key, []).append(g)
-        norms = [
-            full_tensor(torch.nn.utils.get_total_norm(group)).float()
-            for group in groups.values()
-        ]
-        total = (
-            norms[0]
-            if len(norms) == 1
-            else torch.linalg.vector_norm(torch.stack(norms))
-        )
+        norms = []
+        for (_is_dt, is_off, _mesh_id), group in groups.items():
+            if is_off:
+                norms.append(_offloaded_dtensor_norm(group))
+            else:
+                norms.append(full_tensor(torch.nn.utils.get_total_norm(group)).float())
+        if len(norms) == 1:
+            total = norms[0]
+        else:
+            target_dev = norms[0].device
+            total = torch.linalg.vector_norm(
+                torch.stack([n.to(target_dev) for n in norms])
+            )
 
     if (
         pp_group is not None
         and dist.is_initialized()
         and dist.get_world_size(pp_group) > 1
     ):
+        orig_dev = total.device
         sq = total.float().square()
+        if dist.get_backend(pp_group) == "nccl" and sq.device.type != "cuda":
+            sq = sq.to(torch.device("cuda", torch.cuda.current_device()))
         dist.all_reduce(sq, op=dist.ReduceOp.SUM, group=pp_group)
-        total = sq.sqrt()
+        total = sq.sqrt().to(orig_dev)
 
     if max_norm is not None:
         clip_coef = (max_norm / (total + 1e-6)).clamp(max=1.0)

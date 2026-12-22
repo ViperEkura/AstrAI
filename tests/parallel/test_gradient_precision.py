@@ -1,4 +1,4 @@
-"""Accumulation precision, DDP parity and main-gradient consumers."""
+"""Single-device main gradients and unified FSDP2 DDP/FSDP precision & CPU offload tests."""
 
 import copy
 import json
@@ -13,9 +13,20 @@ import torch.multiprocessing as mp
 from torch import nn
 
 from astrai.config import ComponentSpec, DPConfig, ParallelConfig, PrecisionConfig
-from astrai.optimization.optimizer.precision import PrecisionOptimizer
-from astrai.parallel import DDPExecutor, NoneExecutor, ParallelTopology, setup_parallel
+from astrai.optimization.optimizer.precision import (
+    PrecisionOptimizer,
+    slice_optimizer_state_dict,
+)
+from astrai.parallel import (
+    DDPExecutor,
+    FSDPExecutor,
+    NoneExecutor,
+    ParallelTopology,
+    setup_parallel,
+)
+from astrai.parallel.runtime.dp import build_fsdp_mp_policy
 from astrai.parallel.runtime.gradients import parameter_gradient
+from astrai.parallel.tensor_ops import full_tensor, local_view, slice_into_local
 from astrai.trainer.callbacks import GradientClippingCallback, MetricCallback
 from astrai.trainer.callbacks.metric_util import GradSNRTracker, grad_norm
 from astrai.trainer.components import build_optimizer_component
@@ -26,108 +37,8 @@ from tests.support.rollout import RandomTokenDataset
 from tests.support.trainer import create_train_config
 
 
-def _distributed_check(
-    rank,
-    world_size,
-    bucket_view,
-    static_graph,
-    compute_dtype=torch.bfloat16,
-    gradient_dtype="float32",
-):
-    device = torch.device("cuda", rank)
-    executor = DDPExecutor(
-        grad_accum_steps=3,
-        bucket_cap_mb=0.001,
-        gradient_as_bucket_view=bucket_view,
-        static_graph=static_graph,
-        grad_accum_dtype=gradient_dtype,
-    )
-    model, optimizer, _ = executor.prepare(
-        lambda: (
-            nn.Sequential(nn.Linear(16, 16), nn.Linear(16, 16), nn.Linear(16, 1))
-            .to(device)
-            .to(compute_dtype)
-        ),
-        lambda model: PrecisionOptimizer(torch.optim.SGD(model.parameters(), lr=1e-3)),
-    )
-    for window in range(4):
-        expected = [
-            torch.zeros_like(p, dtype=getattr(torch, gradient_dtype))
-            for p in model.parameters()
-        ]
-        micros = 3
-        for micro in range(micros):
-            torch.manual_seed(100 + window * 10 + rank * 3 + micro)
-            x = torch.randn(2, 16, device=device).to(compute_dtype)
-            reference = copy.deepcopy(model.module)
-            reference(x).float().sum().backward()
-            for total, p in zip(expected, reference.parameters()):
-                total.add_(p.grad.float())
-            with executor.accumulate_explicit(model, sync=micro == micros - 1):
-                executor.backward(model(x).float().sum())
-        for total, p in zip(expected, model.parameters()):
-            dist.all_reduce(total)
-            total.div_(world_size)
-            torch.testing.assert_close(parameter_gradient(p), total, atol=0, rtol=0)
-            assert p.grad is None
-        optimizer.step()
-        optimizer.zero_grad(set_to_none=window % 2 == 0)
-        for p in model.parameters():
-            gradient = parameter_gradient(p)
-            assert gradient is None or torch.count_nonzero(gradient) == 0
-        # All ranks must publish exactly the same compute weights.
-        for p in model.parameters():
-            peer = p.detach().clone()
-            dist.broadcast(peer, src=0)
-            torch.testing.assert_close(p, peer, atol=0, rtol=0)
-    for compiled in (False, True):
-        snapshot_model = torch.compile(model, backend="eager") if compiled else model
-        with executor.checkpoint_context(
-            snapshot_model, optimizer=optimizer, export_dtype="float32"
-        ) as (
-            exported,
-            extra,
-        ):
-            if rank == 0:
-                masters = optimizer.master_state_dict(model.module.named_parameters())
-                assert set(exported) == set(masters)
-                for name, master in masters.items():
-                    torch.testing.assert_close(
-                        exported[name], master.cpu(), atol=0, rtol=0
-                    )
-                native = executor.model_state_dict(model)
-                for name, value in native.items():
-                    torch.testing.assert_close(
-                        extra["training_model"][name], value.cpu(), atol=0, rtol=0
-                    )
-            else:
-                assert exported is None and extra == {}
-    native_executor = DDPExecutor(grad_accum_dtype="model")
-    native_model, native_optimizer, _ = native_executor.prepare(
-        lambda: nn.Linear(2, 2).to(device),
-        lambda module: torch.optim.SGD(module.parameters(), lr=0.01),
-    )
-    with native_executor.checkpoint_context(
-        torch.compile(native_model, backend="eager"),
-        optimizer=native_optimizer,
-        export_dtype="bfloat16",
-    ) as (exported, extra):
-        if rank == 0:
-            assert set(exported) == {"weight", "bias"}
-            for name, value in native_executor.model_state_dict(native_model).items():
-                torch.testing.assert_close(
-                    exported[name], value.cpu().bfloat16(), atol=0, rtol=0
-                )
-                torch.testing.assert_close(
-                    extra["training_model"][name], value.cpu(), atol=0, rtol=0
-                )
-        else:
-            assert exported is None and extra == {}
-
-
-@pytest.mark.parametrize("executor_type", [NoneExecutor, DDPExecutor])
-def test_fp32_accumulation_preserves_cancellation_and_drives_update(executor_type):
-    executor = executor_type(grad_accum_steps=3)
+def test_fp32_accumulation_preserves_cancellation_and_drives_update():
+    executor = NoneExecutor(grad_accum_steps=3)
     model, optimizer, _ = executor.prepare(
         lambda: nn.Linear(1, 1, bias=False).bfloat16(),
         lambda model: PrecisionOptimizer(torch.optim.SGD(model.parameters(), lr=0.1)),
@@ -184,80 +95,6 @@ def test_model_precision_opt_out_and_fp32_model_remain_native():
         assert not hasattr(model.weight, "main_grad")
 
 
-@pytest.mark.distributed
-@pytest.mark.parametrize(
-    "bucket_view,static_graph", [(False, False), (True, False), (True, True)]
-)
-@pytest.mark.cuda
-@requires_nccl(2)
-def test_two_rank_accumulation_and_rebuilt_buckets(tmp_path, bucket_view, static_graph):
-    run_distributed(
-        _distributed_check,
-        tmp_path,
-        nprocs=2,
-        backend="nccl",
-        name="nccl",
-        args=(2, bucket_view, static_graph),
-        single_thread=True,
-    )
-
-
-def _conditional_check(rank):
-    device = torch.device("cuda", rank)
-    executor = DDPExecutor(find_unused_parameters=True, bucket_cap_mb=0.00001)
-
-    def build():
-        model = nn.Linear(2, 1, device=device).bfloat16()
-        model.register_parameter(
-            "unused", nn.Parameter(torch.ones(1, device=device).bfloat16())
-        )
-        return model
-
-    model, optimizer, _ = executor.prepare(
-        build,
-        lambda model: PrecisionOptimizer(
-            torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.1)
-        ),
-    )
-    raw = executor.model_for_inference(model)
-    for window in range(3):
-        # All ranks have the same graph output, but only rank zero uses bias.
-        output = torch.nn.functional.linear(
-            torch.ones(1, 2, device=device).bfloat16(),
-            raw.weight,
-            raw.bias if rank == 0 else None,
-        )
-        executor.backward(output.float().sum())
-        torch.testing.assert_close(
-            parameter_gradient(raw.weight), torch.ones_like(raw.weight).float()
-        )
-        torch.testing.assert_close(
-            parameter_gradient(raw.bias), torch.full_like(raw.bias, 0.5).float()
-        )
-        assert parameter_gradient(raw.unused) is None
-        optimizer.step()
-        optimizer.zero_grad()
-        assert raw.unused.item() == 1.0
-        for parameter in model.parameters():
-            peer = parameter.detach().clone()
-            dist.broadcast(peer, src=0)
-            torch.testing.assert_close(parameter, peer, atol=0, rtol=0)
-
-
-@pytest.mark.distributed
-@pytest.mark.cuda
-@requires_nccl(2)
-def test_unused_parameter_rank_agreement_and_no_spurious_decay(tmp_path):
-    run_distributed(
-        _conditional_check,
-        tmp_path,
-        nprocs=2,
-        backend="nccl",
-        name="conditional",
-        single_thread=True,
-    )
-
-
 def test_unaware_optimizer_is_rejected_without_leaving_stale_hooks():
     model = nn.Linear(1, 1).bfloat16()
     executor = NoneExecutor()
@@ -309,196 +146,206 @@ def test_checkpoint_continuity_includes_accumulated_fp32_updates():
             resumed[1].load_state_dict(saved)
 
 
-def _buffer_sync_check(rank):
-    device = torch.device("cuda", rank)
-    for init_sync in (True, False):
-        for forward_sync_buffers in (True, False):
-            raw = nn.Linear(2, 2, bias=False, device=device).bfloat16()
-            raw.weight.data.fill_(1 + rank)
-            raw.register_buffer("counter", torch.tensor(float(rank), device=device))
-            executor = DDPExecutor(
-                init_sync=init_sync, forward_sync_buffers=forward_sync_buffers
-            )
-            model, _, _ = executor.prepare(lambda: raw)
-            assert raw.counter.item() == (0 if init_sync else rank)
-            assert torch.all(raw.weight == (1 if init_sync else 1 + rank))
-            raw.counter.fill_(10 + rank)
-            model(torch.ones(1, 2, device=device).bfloat16())
-            assert raw.counter.item() == (10 if forward_sync_buffers else 10 + rank)
-            executor._grad_accumulator.close()
+def test_fsdp_mp_policy_and_unwrapped_optimizer_paths():
+    mp_mixed = build_fsdp_mp_policy("bfloat16", "float32")
+    assert mp_mixed is not None
+    assert mp_mixed.param_dtype == torch.bfloat16
+    assert mp_mixed.reduce_dtype == torch.float32
+    assert mp_mixed.cast_forward_inputs is False
 
+    assert build_fsdp_mp_policy("bfloat16", "bfloat16") is None
+    assert build_fsdp_mp_policy("float32", "float32") is None
+    assert build_fsdp_mp_policy(None, "float32") is None
 
-@pytest.mark.distributed
-@pytest.mark.cuda
-@requires_nccl(2)
-def test_bf16_initial_buffer_sync_is_separate_from_forward_sync(tmp_path):
-    run_distributed(
-        _buffer_sync_check,
-        tmp_path,
-        nprocs=2,
-        backend="nccl",
-        name="buffers",
-        single_thread=True,
-    )
-
-
-@pytest.mark.distributed
-@pytest.mark.cuda
-@requires_nccl(2)
-def test_fp32_compute_bf16_main_gradients_reduce_across_ranks(tmp_path):
-    run_distributed(
-        _distributed_check,
-        tmp_path,
-        nprocs=2,
-        backend="nccl",
-        name="bf16_gradients",
-        args=(2, True, False, torch.float32, "bfloat16"),
-        single_thread=True,
-    )
-
-
-def test_fsdp_mp_policy_and_unwrapped_fp32_fast_path():
-    from astrai.parallel.runtime.dp import build_fsdp_mp_policy
-
-    mp = build_fsdp_mp_policy("bfloat16", "float32")
-    assert mp.param_dtype == torch.bfloat16
-    assert mp.reduce_dtype == torch.float32
-
-    mp_model = build_fsdp_mp_policy("bfloat16", "model")
-    assert mp_model.param_dtype == torch.bfloat16
-    assert mp_model.reduce_dtype == torch.bfloat16
-
-    model = nn.Linear(4, 4, bias=False)
-    opt = build_optimizer_component(
-        ComponentSpec(type="torch.optim:AdamW", params={"lr": 1e-3}),
-        model,
-        PrecisionConfig(
-            compute_dtype="bfloat16",
-            gradient_dtype="float32",
-            master_dtype="float32",
-            optimizer_state_dtype="float32",
+    for dtype, policy in (
+        (
+            torch.float32,
+            PrecisionConfig(compute_dtype="bfloat16", master_dtype="float32"),
         ),
-    )
-    assert isinstance(opt, torch.optim.AdamW) and not isinstance(
-        opt, PrecisionOptimizer
-    )
+        (
+            torch.bfloat16,
+            PrecisionConfig(compute_dtype="bfloat16", master_dtype="bfloat16"),
+        ),
+    ):
+        model = nn.Linear(4, 4, bias=False).to(dtype)
+        opt = build_optimizer_component(
+            ComponentSpec(type="torch.optim:AdamW", params={"lr": 1e-3}),
+            model,
+            policy,
+        )
+        assert isinstance(opt, torch.optim.AdamW) and not isinstance(
+            opt, PrecisionOptimizer
+        )
 
 
-def _dtensor_precision_check(rank, directory, backend, cpu_offload):
-    from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.tensor import DTensor, Shard, distribute_tensor
-
-    from astrai.optimization.optimizer.precision import (
-        gather_optimizer_state_dict,
-        slice_optimizer_state_dict,
-    )
-
+def _fsdp2_precision_offload_check(rank, directory, backend, dp_mode, cpu_offload):
     device = torch.device("cuda", rank) if backend == "nccl" else torch.device("cpu")
-    mesh = init_device_mesh(device.type, (2,))
-    cases = [
-        (kind, state_dtype, master_dtype)
-        for kind in ("sgd", "adamw")
-        for state_dtype in (torch.float32, torch.bfloat16)
-        for master_dtype in (torch.float32, torch.bfloat16)
+    exec_cls = FSDPExecutor if dp_mode == "fsdp" else DDPExecutor
+    combos = [
+        ("bfloat16", "float32"),
+        ("bfloat16", "bfloat16"),
+        ("float32", "float32"),
     ]
-    for case, (kind, state_dtype, master_dtype) in enumerate(cases):
-        torch.manual_seed(73 + case)
-        ref_param = nn.Parameter(torch.randn(16, 16, device=device, dtype=master_dtype))
-        sharded_param = nn.Parameter(
-            distribute_tensor(ref_param.detach().clone(), mesh, [Shard(0)])
-        )
-        make_opt = (
-            (lambda p: torch.optim.AdamW([p], lr=2e-4))
-            if kind == "adamw"
-            else (lambda p: torch.optim.SGD([p], lr=2e-4, momentum=0.9))
-        )
-        # Test unwrapped native FP32 DTensor fast path when resident FP32, and
-        # PrecisionOptimizer bucketed staging otherwise.
-        unwrapped_fast = (
-            not cpu_offload
-            and master_dtype == torch.float32
-            and state_dtype == torch.float32
-        )
-        actual = (
-            make_opt(sharded_param)
-            if unwrapped_fast
-            else PrecisionOptimizer(
-                make_opt(sharded_param),
+    for case_idx, (compute_str, master_str) in enumerate(combos):
+        compute_dtype = getattr(torch, compute_str)
+        master_dtype = getattr(torch, master_str)
+        mp_policy = build_fsdp_mp_policy(compute_str, master_str)
+
+        torch.manual_seed(42 + case_idx)
+        base_state = {
+            k: v.clone()
+            for k, v in nn.Sequential(nn.Linear(16, 16), nn.Linear(16, 16))
+            .state_dict()
+            .items()
+        }
+
+        def make_dist_pair():
+            executor = exec_cls(
+                grad_accum_steps=2,
+                mp_policy=mp_policy,
                 cpu_offload=cpu_offload,
-                master_dtype=master_dtype,
-                state_dtype=state_dtype,
             )
-        )
-        expected = (
-            make_opt(ref_param)
-            if unwrapped_fast
-            else PrecisionOptimizer(
-                make_opt(ref_param),
-                cpu_offload=False,
-                master_dtype=master_dtype,
-                state_dtype=state_dtype,
+
+            def build_model():
+                m = nn.Sequential(nn.Linear(16, 16), nn.Linear(16, 16))
+                m.load_state_dict(base_state)
+                return m.to(device=device, dtype=master_dtype)
+
+            model, opt, _ = executor.prepare(
+                build_model,
+                lambda m: torch.optim.AdamW(
+                    m.parameters(), lr=1e-3, fused=(backend == "nccl")
+                ),
             )
-        )
+            return executor, model, opt
+
+        executor, model, opt = make_dist_pair()
+        assert not isinstance(opt, PrecisionOptimizer)
+        # Verify PrecisionOptimizer rejects distributed DTensor parameters.
+        if case_idx == 0:
+            with pytest.raises(ValueError, match="single-device only"):
+                PrecisionOptimizer(torch.optim.SGD(model.parameters(), lr=1e-3))
+
+        ref_model = nn.Sequential(nn.Linear(16, 16), nn.Linear(16, 16))
+        ref_model.load_state_dict(base_state)
+        ref_model = ref_model.to(device=device, dtype=master_dtype)
+        ref_opt = torch.optim.AdamW(ref_model.parameters(), lr=1e-3)
+
+        if cpu_offload:
+            assert all(local_view(p).device.type == "cpu" for p in model.parameters())
+            assert not executor.rollout_capabilities().supports_in_process
+
         for step in range(4):
-            torch.manual_seed(200 + step)
-            grad = (torch.randn(16, 16, device=device, dtype=torch.float32) * 0.1).to(
-                master_dtype
+            for micro in range(2):
+                torch.manual_seed(100 + case_idx * 10 + step * 4 + micro)
+                x0 = torch.randn(2, 16, device=device, dtype=compute_dtype)
+                x1 = torch.randn(2, 16, device=device, dtype=compute_dtype)
+                x_local = x0 if rank == 0 else x1
+
+                with executor.accumulate_explicit(model, sync=micro == 1):
+                    executor.backward(model(x_local).float().sum())
+
+                # Reference computes exact mean across rank 0 and rank 1 inputs.
+                for x_peer in (x0, x1):
+                    if compute_dtype != master_dtype:
+                        with torch.amp.autocast(
+                            device_type=device.type, dtype=compute_dtype
+                        ):
+                            (ref_model(x_peer).float().sum() * 0.5).backward()
+                    else:
+                        (ref_model(x_peer).float().sum() * 0.5).backward()
+
+            norm = executor.clip_grad_norm(model, 1.0)
+            ref_norm = float(
+                torch.nn.utils.clip_grad_norm_(ref_model.parameters(), 1.0).item()
             )
-            ref_param.grad = grad.clone()
-            sharded_param.grad = distribute_tensor(grad.clone(), mesh, [Shard(0)])
-            actual.step()
-            expected.step()
-            assert isinstance(sharded_param, DTensor)
-            torch.testing.assert_close(
-                sharded_param.full_tensor(),
-                ref_param,
-                rtol=2e-3,
-                atol=2e-3 if master_dtype == torch.bfloat16 else 1e-4,
-            )
-            actual.zero_grad()
-            expected.zero_grad()
+            assert norm == pytest.approx(ref_norm, rel=2e-2, abs=2e-2)
+
+            opt.step()
+            ref_opt.step()
+            opt.zero_grad()
+            ref_opt.zero_grad()
+
+            if cpu_offload:
+                for state in opt.state.values():
+                    for key, value in state.items():
+                        if isinstance(value, torch.Tensor) and key != "step":
+                            assert local_view(value).device.type == "cpu"
+                            assert local_view(value).is_pinned()
+
+            for p, q in zip(model.parameters(), ref_model.parameters()):
+                torch.testing.assert_close(
+                    full_tensor(p, device="cpu"),
+                    q.detach().cpu(),
+                    rtol=3e-2 if master_dtype == torch.bfloat16 else 2e-3,
+                    atol=3e-2 if master_dtype == torch.bfloat16 else 2e-3,
+                )
+
             if step == 1:
-                filename = Path(directory) / f"dtensor-precision-{case}.pt"
-                if unwrapped_fast:
-                    full_state = gather_optimizer_state_dict(actual)
+                ckpt_path = Path(directory) / f"{dp_mode}-{cpu_offload}-{case_idx}.pt"
+                with executor.checkpoint_context(
+                    model, optimizer=opt, export_dtype="bfloat16"
+                ) as (exported, extras):
                     if rank == 0:
-                        torch.save(full_state, filename)
-                else:
-                    with actual.checkpoint_context():
-                        if rank == 0:
-                            torch.save(actual.state_dict(), filename)
+                        assert set(exported) == set(base_state)
+                        assert all(v.dtype == torch.bfloat16 for v in exported.values())
+                        assert "training_model" in extras
+                        assert "optimizer" in extras
+                        torch.save(
+                            {
+                                "training_model": extras["training_model"],
+                                "optimizer": extras["optimizer"],
+                            },
+                            ckpt_path,
+                        )
+                    else:
+                        assert exported is None and extras == {}
                 dist.barrier()
-                saved = torch.load(filename, map_location="cpu", weights_only=True)
-                if unwrapped_fast:
-                    actual.load_state_dict(slice_optimizer_state_dict(actual, saved))
-                else:
-                    actual.load_state_dict(saved)
+                saved = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+                executor, model, opt = make_dist_pair()
+                with torch.no_grad():
+                    for name, param in model.named_parameters():
+                        local = local_view(param)
+                        local.copy_(
+                            slice_into_local(
+                                saved["training_model"][name],
+                                param,
+                                device=local.device,
+                                dtype=local.dtype,
+                            )
+                        )
+                opt.load_state_dict(slice_optimizer_state_dict(opt, saved["optimizer"]))
 
 
 @pytest.mark.distributed
 @pytest.mark.parametrize(
-    "backend,cpu_offload",
+    "backend,dp_mode,cpu_offload",
     [
-        ("gloo", False),
-        pytest.param("nccl", False, marks=[pytest.mark.cuda, requires_nccl(2)]),
-        pytest.param("nccl", True, marks=[pytest.mark.cuda, requires_nccl(2)]),
+        ("gloo", "ddp", False),
+        ("gloo", "fsdp", False),
+        pytest.param("nccl", "ddp", False, marks=[pytest.mark.cuda, requires_nccl(2)]),
+        pytest.param("nccl", "ddp", True, marks=[pytest.mark.cuda, requires_nccl(2)]),
+        pytest.param("nccl", "fsdp", False, marks=[pytest.mark.cuda, requires_nccl(2)]),
+        pytest.param("nccl", "fsdp", True, marks=[pytest.mark.cuda, requires_nccl(2)]),
     ],
 )
-def test_dtensor_precision_and_resume(tmp_path, backend, cpu_offload):
+def test_fsdp2_and_ddp_precision_offload_and_resume(
+    tmp_path, backend, dp_mode, cpu_offload
+):
     run_distributed(
-        _dtensor_precision_check,
+        _fsdp2_precision_offload_check,
         tmp_path,
         nprocs=2,
         backend=backend,
-        name="dtensor_precision",
-        args=(str(tmp_path), backend, cpu_offload),
-        timeout=timedelta(seconds=60),
+        name=f"{dp_mode}_{cpu_offload}",
+        args=(str(tmp_path), backend, dp_mode, cpu_offload),
+        timeout=timedelta(seconds=90),
         single_thread=True,
     )
 
 
 def _weighted_diagnostic_check(
-    rank, world_size, rendezvous, backend, output, gradient_dtype
+    rank, world_size, rendezvous, backend, output, compute_str
 ):
     torch.set_num_threads(1)
     device = torch.device("cuda", rank) if backend == "nccl" else torch.device("cpu")
@@ -511,6 +358,8 @@ def _weighted_diagnostic_check(
         master_port=rendezvous,
     ):
         baseline = None
+        mp_policy = build_fsdp_mp_policy(compute_str, "float32")
+        input_dtype = getattr(torch, compute_str)
         for enabled in (False, True):
             config = create_train_config(
                 RandomTokenDataset(),
@@ -519,20 +368,13 @@ def _weighted_diagnostic_check(
                 parallel=ParallelConfig(dp=DPConfig(mode="ddp", size=world_size)),
                 metrics=["grad_norm", "grad_snr"] if enabled else ["grad_norm"],
             )
-            executor = DDPExecutor(grad_accum_dtype=gradient_dtype)
-            dtype = torch.float32 if gradient_dtype == "model" else torch.bfloat16
+            executor = DDPExecutor(mp_policy=mp_policy)
             model, optimizer, _ = executor.prepare(
-                lambda: nn.Linear(2, 1, bias=False, device=device, dtype=dtype),
-                lambda module: PrecisionOptimizer(
-                    torch.optim.SGD(module.parameters(), lr=0.1)
-                ),
+                lambda: nn.Linear(2, 1, bias=False, device=device, dtype=torch.float32),
+                lambda module: torch.optim.SGD(module.parameters(), lr=0.1),
             )
             with torch.no_grad():
-                model.module.weight.zero_()
-                for master in optimizer.master_state_dict(
-                    model.module.named_parameters()
-                ).values():
-                    master.zero_()
+                local_view(model.weight).zero_()
 
             def loss_outputs(batch):
                 yield {
@@ -546,7 +388,7 @@ def _weighted_diagnostic_check(
                 optimizer=optimizer,
                 executor=executor,
                 config=config,
-                topology=ParallelTopology(world_size),
+                topology=ParallelTopology(world_size, device_type=device.type),
                 rank=rank,
                 world_size=world_size,
                 strategy=SimpleNamespace(
@@ -570,9 +412,7 @@ def _weighted_diagnostic_check(
                     torch.arange(count * 2, device=device).reshape(count, 2)
                     + rank * 4
                     + step
-                )
-                inputs = inputs.to(dtype)
-                # Analytic global mean, with the ranks contributing 1 and 3 rows.
+                ).to(input_dtype)
                 all_inputs = torch.cat(
                     [
                         torch.arange(rows * 2, device=device).reshape(rows, 2)
@@ -588,10 +428,8 @@ def _weighted_diagnostic_check(
                     context, [(inputs, count)], 4, step * 4, True
                 )
                 expected.add_(clipped, alpha=-0.1)
-                master = optimizer.master_state_dict(model.module.named_parameters())[
-                    "weight"
-                ]
-                torch.testing.assert_close(master, expected, rtol=0, atol=2e-7)
+                weight = full_tensor(model.weight, device=device)
+                torch.testing.assert_close(weight, expected, rtol=0, atol=2e-7)
                 assert context.grad_norm == pytest.approx(norm.item(), abs=1e-6)
                 if enabled:
                     mean = clipped if mean is None else 0.5 * mean + 0.5 * clipped
@@ -611,7 +449,7 @@ def _weighted_diagnostic_check(
                     context.grad_snr_tracker = restored
                     trainer._call_callbacks("on_train_begin", context)
             if enabled:
-                torch.testing.assert_close(master, baseline, rtol=0, atol=0)
+                torch.testing.assert_close(weight, baseline, rtol=0, atol=0)
                 assert context.grad_snr_tracker.last_step == 4
                 assert context.grad_snr_tracker.observations == 4
                 if rank == 0:
@@ -624,7 +462,7 @@ def _weighted_diagnostic_check(
                     )
                     assert "grad_snr" not in records[0]
             else:
-                baseline = master.detach().clone()
+                baseline = weight.detach().clone()
 
 
 @pytest.mark.distributed
@@ -633,16 +471,16 @@ def _weighted_diagnostic_check(
     ["gloo", pytest.param("nccl", marks=[pytest.mark.cuda, requires_nccl(2)])],
 )
 @pytest.mark.parametrize(
-    "gradient_dtype", ["model", "float32"], ids=["native-fp32", "bf16-fp32-main"]
+    "compute_str", ["float32", "bfloat16"], ids=["native-fp32", "bf16-fp32-mp"]
 )
 def test_weighted_gradient_diagnostics_preserve_ddp_updates(
-    tmp_path, backend, gradient_dtype
+    tmp_path, backend, compute_str
 ):
     from astrai.parallel.comm import find_free_port
 
     mp.spawn(
         _weighted_diagnostic_check,
-        args=(2, find_free_port(), backend, str(tmp_path), gradient_dtype),
+        args=(2, find_free_port(), backend, str(tmp_path), compute_str),
         nprocs=2,
         join=True,
     )

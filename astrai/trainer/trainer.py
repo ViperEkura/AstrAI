@@ -279,6 +279,12 @@ class Trainer:
         if context.config.rollout.mode == "async_round":
             return context.stop_requested
         device = next(context.model.parameters()).device
+        if (
+            torch.distributed.is_initialized()
+            and torch.distributed.get_backend() == "nccl"
+            and device.type != "cuda"
+        ):
+            device = torch.device("cuda", torch.cuda.current_device())
         if agree_stop(context.stop_requested, device):
             context.request_stop()
             context.stop_agreed = True

@@ -169,6 +169,8 @@ def validate_parallel_plan(
             "dp.mode='none' requires all parallel dimensions to be 1; "
             "set dp.mode to 'ddp' or 'fsdp' for distributed parallelism"
         )
+    if p.dp.cpu_offload and p.dp.mode == "none":
+        raise ValueError("dp.cpu_offload requires dp.mode='ddp' or 'fsdp'")
 
     if p.tp.size > 1:
         if p.cp.size > 1:

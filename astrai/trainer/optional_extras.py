@@ -72,27 +72,22 @@ def _fp8_restore(_context: Any, sd: Dict) -> None:
 def _optimizer_snapshot(context: Any) -> Optional[Dict]:
     if context.optimizer is None:
         return None
-    from astrai.optimization.optimizer.precision import PrecisionOptimizer
     from astrai.parallel.tensor_ops import local_view
 
-    # Unwrapped sharded optimizers are gathered collectively inside
+    # Unwrapped DTensor optimizers are gathered collectively inside
     # executor.checkpoint_context() and delivered via weight_extras["optimizer"].
-    if not isinstance(context.optimizer, PrecisionOptimizer):
-        params = [
-            p
-            for group in getattr(context.optimizer, "param_groups", ())
-            for p in group["params"]
-        ]
-        if any(local_view(p) is not p for p in params):
-            return None
+    params = [
+        p
+        for group in getattr(context.optimizer, "param_groups", ())
+        for p in group["params"]
+    ]
+    if any(local_view(p) is not p for p in params):
+        return None
     return context.optimizer.state_dict()
 
 
 def _optimizer_restore(context: Any, state: Dict) -> None:
-    from astrai.optimization.optimizer.precision import (
-        PrecisionOptimizer,
-        slice_optimizer_state_dict,
-    )
+    from astrai.optimization.optimizer.precision import slice_optimizer_state_dict
     from astrai.parallel.tensor_ops import local_view
 
     # A full resume keeps the saved parameter-group options (betas, weight
@@ -112,14 +107,13 @@ def _optimizer_restore(context: Any, state: Dict) -> None:
         raise ValueError(
             "Loading an unpartitioned optimizer into PP requires load_state_dict.optimizer=false"
         )
-    if not isinstance(context.optimizer, PrecisionOptimizer):
-        params = [
-            p
-            for group in getattr(context.optimizer, "param_groups", ())
-            for p in group["params"]
-        ]
-        if any(local_view(p) is not p for p in params):
-            state = slice_optimizer_state_dict(context.optimizer, state)
+    params = [
+        p
+        for group in getattr(context.optimizer, "param_groups", ())
+        for p in group["params"]
+    ]
+    if any(local_view(p) is not p for p in params):
+        state = slice_optimizer_state_dict(context.optimizer, state)
     if full_resume:
         context.optimizer.load_state_dict(state)
     else:

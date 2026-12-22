@@ -326,3 +326,39 @@ def test_cli_wires_dpo_nll_weight_and_save_reference_model(training_configs, tmp
     assert cfg.strategy_kwargs["nll_weight"] == 0.75
     assert cfg.checkpoint.save_reference_model is False
     assert cfg.checkpoint.allow_reference_reanchor is True
+
+
+def test_cli_wires_dp_cpu_offload_and_simplified_precision(training_configs, tmp_path):
+    yaml_path, _ = _write_seq_train_yaml(tmp_path)
+    result = CliRunner().invoke(
+        train_module.train_command,
+        [
+            "--config",
+            str(yaml_path),
+            "--dp_mode",
+            "ddp",
+            "--dp_size",
+            "2",
+            "--dp_cpu_offload",
+            "true",
+            "--compute_dtype",
+            "bfloat16",
+            "--master_dtype",
+            "float32",
+        ],
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    cfg = training_configs[-1]
+    assert cfg.parallel.dp.mode == "ddp"
+    assert cfg.parallel.dp.size == 2
+    assert cfg.parallel.dp.cpu_offload is True
+    assert cfg.precision.compute_dtype == "bfloat16"
+    assert cfg.precision.master_dtype == "float32"
+    assert cfg.executor_kwargs == {}
+
+    for removed in ("--gradient_dtype", "--optimizer_state_dtype"):
+        bad = CliRunner().invoke(
+            train_module.train_command,
+            ["--config", str(yaml_path), removed, "float32"],
+        )
+        assert bad.exit_code == 2

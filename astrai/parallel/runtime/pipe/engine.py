@@ -169,6 +169,8 @@ class PipelineUpdate:
         self.local_batch = batch_size * microbatches
         self.hidden_size = self.stage.model.config.hidden_size
         self.device = next(module.parameters()).device
+        if mesh.device_type == "cuda" and self.device.type != "cuda":
+            self.device = torch.device("cuda", torch.cuda.current_device())
         self.moe_aux_loss_coef = moe_aux_loss_coef
         self.p2p = P2PCommunicator(self.pp, self.index, self.num_stages, self.device)
         self._is_fsdp = _is_fsdp_wrapped(module)
@@ -178,9 +180,7 @@ class PipelineUpdate:
             self.gradients = executor._grad_accumulator
         else:
             # Standalone unit-test mode (no external executor supplied).
-            self.gradients = MainGradientAccumulator(
-                self.stage, synchronize=lambda: False
-            )
+            self.gradients = MainGradientAccumulator(self.stage)
 
     def _activation_dtype(self) -> torch.dtype:
         if self.executor is not None and self.executor.compute_dtype is not None:
@@ -295,8 +295,6 @@ class PipelineUpdate:
             is_last_bwd = bwd_completed == num_mb - 1
             if self._is_fsdp:
                 _set_fsdp_grad_sync(self.model, is_last_bwd)
-            if self.gradients is not None:
-                self.gradients.begin_backward()
             if self.last:
                 output = stage_outputs.pop(mb_idx)
                 count = mb_counts[mb_idx]
@@ -328,8 +326,6 @@ class PipelineUpdate:
                         [hidden, aux_term],
                         [grad_out, torch.ones_like(aux_term)],
                     )
-            if self.gradients is not None:
-                self.gradients.finish_backward()
             bwd_completed += 1
 
             inp = in_activations.pop(mb_idx, None)
@@ -367,10 +363,9 @@ class PipelineUpdate:
             OpKind.SEND_GRAD: _send_grad,
         }
 
-        # For DDP/GradientDataParallel, hold no_sync() across the interleaved
-        # 1F1B loop (because DDP captures sync flags at forward time) and do a
-        # single explicit DP reduction afterwards. For FSDP2, _backward flips
-        # requires_gradient_sync on the final backward op.
+        # For FSDP2 / replicate, _backward enables requires_gradient_sync on
+        # the final backward op. Non-FSDP executors hold no_sync() across 1F1B
+        # and synchronize explicitly afterwards.
         loop_ctx = (
             self.executor.accumulate_explicit(self.model, sync=False)
             if (self.executor is not None and not self._is_fsdp)
@@ -398,10 +393,9 @@ class PipelineUpdate:
         if self.executor is not None:
             dp_factor = self.executor.sync_gradients_now(self.model, dp_group=self.dp)
         elif self.gradients is not None and dp_size > 1:
-            buffers = [bucket.buffer for bucket in self.gradients.buckets]
             works = [
                 dist.all_reduce(buffer, group=self.dp, async_op=True)
-                for buffer in buffers
+                for buffer in self.gradients.buffers
             ]
             for work in works:
                 work.wait()

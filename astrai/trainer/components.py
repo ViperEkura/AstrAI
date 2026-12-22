@@ -80,7 +80,6 @@ def build_optimizer_component(
     precision: Optional[PrecisionConfig] = None,
 ):
     params = dict(spec.params)
-    cpu_offload = params.pop("cpu_offload", False)
     if OptimizerFactory.is_registered(spec.type):
         optimizer = OptimizerFactory.create(spec.type, model, **params)
     else:
@@ -94,20 +93,11 @@ def build_optimizer_component(
         optimizer = target(first_arg, **params)
     policy = precision or PrecisionConfig()
     master_dtype = resolve_dtype(policy.master_dtype)
-    state_dtype = resolve_dtype(policy.optimizer_state_dtype)
     parameters = [p for group in optimizer.param_groups for p in group["params"]]
-    if (
-        cpu_offload
-        or master_dtype != torch.float32
-        or state_dtype != torch.float32
-        or any(p.dtype != master_dtype or hasattr(p, "main_grad") for p in parameters)
+    if master_dtype == torch.float32 and any(
+        p.dtype != torch.float32 or hasattr(p, "main_grad") for p in parameters
     ):
-        optimizer = PrecisionOptimizer(
-            optimizer,
-            cpu_offload=cpu_offload,
-            master_dtype=master_dtype,
-            state_dtype=state_dtype,
-        )
+        optimizer = PrecisionOptimizer(optimizer)
     return optimizer
 
 

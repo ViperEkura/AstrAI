@@ -19,7 +19,11 @@ from astrai.trainer.components import (
     build_optimizer_component,
     load_optimizer_state_dict,
 )
-from tests.support.precision import check_precision_storage
+from tests.support.capabilities import skip_no_cuda
+from tests.support.precision import (
+    check_precision_storage,
+    make_precision_optimizer,
+)
 
 
 class PrecisionModel(nn.Module):
@@ -70,12 +74,7 @@ def test_sub_ulp_updates_and_decay_survive_restart():
         pytest.param(
             "cuda",
             True,
-            marks=[
-                pytest.mark.cuda,
-                pytest.mark.skipif(
-                    not torch.cuda.is_available(), reason="CUDA required"
-                ),
-            ],
+            marks=[pytest.mark.cuda, skip_no_cuda],
         ),
     ],
 )
@@ -196,16 +195,88 @@ def test_unversioned_or_mismatched_master_state_is_rejected():
         optimizer.load_state_dict(saved)
 
 
+@pytest.mark.parametrize(
+    "device,offload",
+    [
+        pytest.param("cpu", False, id="resident-cpu"),
+        pytest.param(
+            "cuda", True, marks=[pytest.mark.cuda, skip_no_cuda], id="offload-cuda"
+        ),
+    ],
+)
 @pytest.mark.parametrize("kind", ["sgd", "adamw", "muon_adamw"])
 @pytest.mark.parametrize("compute_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("master_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_resident_storage_precision_and_restart(
-    kind, compute_dtype, master_dtype, state_dtype
+def test_storage_precision_and_restart(
+    device, offload, kind, compute_dtype, master_dtype, state_dtype
 ):
     check_precision_storage(
-        kind, compute_dtype, master_dtype, state_dtype, "cpu", False
+        kind, compute_dtype, master_dtype, state_dtype, device, offload
     )
+
+
+@skip_no_cuda
+@pytest.mark.cuda
+@pytest.mark.parametrize("kind", ["adamw", "sgd", "muon_adamw"])
+def test_pipelined_offload_state_is_complete_on_return_and_restores(kind):
+    torch.manual_seed(42)
+    model = PrecisionModel(torch.bfloat16).to("cuda")
+    reference = copy.deepcopy(model).float()
+    reference_by_name = dict(reference.named_parameters())
+    optimizer = PrecisionOptimizer(
+        make_precision_optimizer(model, kind, lr=2e-5), cpu_offload=True
+    )
+    expected = make_precision_optimizer(reference, kind, lr=2e-5)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    for step in range(16):
+        with torch.cuda.stream(stream):
+            for (name, p), q in zip(model.named_parameters(), reference.parameters()):
+                if step % 7 == 0 and name == "norm":
+                    p.main_grad = None
+                    p.grad = None
+                    q.grad = None
+                else:
+                    gradient = torch.rand_like(p, dtype=torch.float32) * 0.25
+                    if step % 2:
+                        p.main_grad = None
+                        p.grad = gradient.bfloat16()
+                        q.grad = p.grad.float()
+                    else:
+                        p.main_grad = gradient
+                        q.grad = gradient
+            optimizer.step()
+        # No external synchronize: the CPU snapshot must already be readable.
+        payload = io.BytesIO()
+        torch.save(optimizer.state_dict(), payload)
+        payload.seek(0)
+        saved = torch.load(payload, weights_only=True)
+        expected.step()
+        for p, q in zip(model.parameters(), reference.parameters()):
+            torch.testing.assert_close(p, q.bfloat16(), atol=0, rtol=0)
+        names = {p: name for name, p in model.named_parameters()}
+        for value, master, compute in zip(
+            saved["master_params"], optimizer._master_params, optimizer._model_params
+        ):
+            assert master.device.type == "cpu" and master.is_pinned()
+            torch.testing.assert_close(value, master, atol=0, rtol=0)
+            torch.testing.assert_close(
+                value, reference_by_name[names[compute]].detach().cpu(), atol=0, rtol=0
+            )
+        optimizer.zero_grad()
+        expected.zero_grad()
+        if step == 7:
+            model = PrecisionModel(torch.bfloat16).to("cuda")
+            optimizer = PrecisionOptimizer(
+                make_precision_optimizer(model, kind, lr=2e-5), cpu_offload=True
+            )
+            optimizer.load_state_dict(saved)
+        for child in optimizer._optimizers:
+            for state in child.state.values():
+                for value in state.values():
+                    if isinstance(value, torch.Tensor):
+                        assert value.device.type == "cpu" and value.is_pinned()
 
 
 def test_master_state_dict_preserves_aliases_and_filters_unmanaged_parameters():

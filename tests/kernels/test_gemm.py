@@ -30,38 +30,26 @@ def _run(a, b, tma: bool):
 
 @skip_no_gemm
 @pytest.mark.cuda
-@pytest.mark.parametrize("shape", [(64, 64, 64), (128, 128, 256), (37, 53, 96)])
-def test_bf16_staging_paths_agree(staging, shape):
-    """1-/2-byte congruous operands: TMA and cp.async stage the same GEMM."""
-    torch.manual_seed(0)
+@pytest.mark.parametrize(
+    "dtype,shape,seed,min_cos",
+    [
+        (torch.bfloat16, (64, 64, 64), 0, 0.9999),
+        (torch.bfloat16, (128, 128, 256), 0, 0.9999),
+        (torch.bfloat16, (37, 53, 96), 0, 0.9999),
+        (torch.float8_e4m3fn, (64, 64, 64), 1, 0.999),
+        (torch.float8_e4m3fn, (128, 256, 128), 1, 0.999),
+    ],
+)
+def test_staging_paths_agree(staging, dtype, shape, seed, min_cos):
+    """TMA and cp.async stage the same GEMM for both BF16 (2B) and FP8 (1B)."""
+    torch.manual_seed(seed)
     m, n, k = shape
-    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
-    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16).to(dtype)
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16).to(dtype)
     ref = a.float() @ b.float().T
 
-    async_out = _run(a, b, tma=False)
-    tma_out = _run(a, b, tma=True)
-    for out in (async_out, tma_out):
-        cos = cosine_similarity(out, ref)
-        assert cos > 0.9999
-
-
-@skip_no_gemm
-@pytest.mark.cuda
-@pytest.mark.parametrize("shape", [(64, 64, 64), (128, 256, 128)])
-def test_fp8_staging_paths_agree(staging, shape):
-    """A 1-byte pair stages with SWIZZLE_64B, so its box spans change too."""
-    torch.manual_seed(1)
-    m, n, k = shape
-    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-    ref = a.float() @ b.float().T
-
-    async_out = _run(a, b, tma=False)
-    tma_out = _run(a, b, tma=True)
-    for out in (async_out, tma_out):
-        cos = cosine_similarity(out, ref)
-        assert cos > 0.999
+    for tma in (False, True):
+        assert cosine_similarity(_run(a, b, tma=tma), ref) > min_cos
 
 
 @skip_no_gemm

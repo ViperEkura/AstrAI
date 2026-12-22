@@ -48,34 +48,38 @@ def assert_allocator_cache_consistent(alloc, prefix):
         assert (page in alloc._lru) == (alloc._refs[page] == 0 and cached)
 
 
+_DEFAULT_POOL_KWARGS = dict(
+    max_batch_size=4,
+    max_seq_len=64,
+    device=torch.device("cpu"),
+    dtype=torch.float32,
+)
+
+
 def make_contiguous_pool(**kwargs):
-    defaults = dict(
-        n_layers=2,
-        n_kv_heads=4,
-        head_dim=8,
-        max_batch_size=4,
-        max_seq_len=64,
-        device=torch.device("cpu"),
-        dtype=torch.float32,
+    return BlockPool.for_kv(
+        **{
+            **_DEFAULT_POOL_KWARGS,
+            "n_layers": 2,
+            "n_kv_heads": 4,
+            "head_dim": 8,
+            **kwargs,
+        }
     )
-    defaults.update(kwargs)
-    return BlockPool.for_kv(**defaults)
 
 
 def make_paged_pool(**kwargs):
-    defaults = dict(
-        n_layers=1,
-        n_kv_heads=2,
-        head_dim=4,
-        max_batch_size=4,
-        max_seq_len=64,
-        device=torch.device("cpu"),
-        dtype=torch.float32,
-        page_size=1,
-        n_tokens=128,
+    return BlockPool.for_kv(
+        **{
+            **_DEFAULT_POOL_KWARGS,
+            "n_layers": 1,
+            "n_kv_heads": 2,
+            "head_dim": 4,
+            "page_size": 1,
+            "n_tokens": 128,
+            **kwargs,
+        }
     )
-    defaults.update(kwargs)
-    return BlockPool.for_kv(**defaults)
 
 
 def make_paged_pool_ps64(**kwargs):

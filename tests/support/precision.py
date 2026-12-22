@@ -17,14 +17,14 @@ def make_precision_model(dtype, device):
     return model
 
 
-def make_precision_optimizer(model, kind):
+def make_precision_optimizer(model, kind, *, lr: float = 1e-3):
     if kind == "sgd":
         return torch.optim.SGD(
-            model.parameters(), lr=1e-3, momentum=0.9, weight_decay=0.1
+            model.parameters(), lr=lr, momentum=0.9, weight_decay=0.1
         )
     if kind == "adamw":
-        return torch.optim.AdamW(model.parameters(), lr=1e-3, fused=True)
-    return MuonAdamW(model, lr=1e-3, ns_backend="torch", reuse_ns_buffers=True)
+        return torch.optim.AdamW(model.parameters(), lr=lr, fused=True)
+    return MuonAdamW(model, lr=lr, ns_backend="torch", reuse_ns_buffers=True)
 
 
 def check_precision_storage(

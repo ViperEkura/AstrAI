@@ -17,6 +17,16 @@ COEFFICIENTS = (3.4445, -4.775, 2.0315)
 PRODUCTION_SHAPES = [(256, 1536), (1536, 1536), (1536, 6912), (6912, 1536)]
 
 
+def _fp32_accum_newton_schulz(gradient, steps: int = 5):
+    """Run torch Newton-Schulz with FP32 GEMM accumulation as accuracy oracle."""
+    saved = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+    try:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+        return newton_schulz(gradient.clone(), COEFFICIENTS, steps, 1e-7)
+    finally:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = saved
+
+
 @pytest.mark.cuda
 @pytest.mark.parametrize("shape", [(64, 128), (256, 512), (1536, 6912)])
 def test_syrk_and_polynomial_match_normalized_torch(shape):
@@ -47,12 +57,7 @@ def test_syrk_and_polynomial_match_normalized_torch(shape):
 def test_newton_schulz_production_shapes_have_bounded_error(shape, dtype):
     torch.manual_seed(17)
     gradient = torch.randn(shape, device="cuda", dtype=dtype)
-    saved = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
-    try:
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
-        expected = newton_schulz(gradient.clone(), COEFFICIENTS, 5, 1e-7)
-    finally:
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = saved
+    expected = _fp32_accum_newton_schulz(gradient)
     actual = newton_schulz(gradient.clone(), COEFFICIENTS, 5, 1e-7, backend="auto")
     difference = (actual.float() - expected.float()).abs()
     assert torch.isfinite(actual).all()
@@ -151,7 +156,7 @@ def test_normalize_matches_torch_and_graph_replay(shape, dtype):
 def test_fused_small_m_graph_replay_and_accuracy(shape):
     torch.manual_seed(73)
     gradient = torch.randn(shape, device="cuda", dtype=torch.float32)
-    expected = newton_schulz(gradient.clone(), COEFFICIENTS, 5, 1e-7)
+    expected = _fp32_accum_newton_schulz(gradient)
     actual = newton_schulz(gradient.clone(), COEFFICIENTS, 5, 1e-7, backend="auto")
     assert relative_l2(actual, expected) <= 0.01
 

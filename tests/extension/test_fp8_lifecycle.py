@@ -15,13 +15,10 @@ from astrai.extension.float8.autocast import (
     fp8_state_dict,
 )
 from astrai.extension.float8.state import _TENSOR_STATES, state_for_weight
-from astrai.extension.runtime import is_available
 from astrai.model.components.linear import Linear
+from tests.support.capabilities import requires_kernel
 
-skip_no_fp8 = pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_available("gemm"),
-    reason="CUDA + gemm extension required",
-)
+skip_no_fp8 = requires_kernel("gemm")
 
 
 def _linear(seed: int) -> Linear:

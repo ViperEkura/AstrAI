@@ -87,7 +87,7 @@ def make_gdn_inputs(batch=2, seq=70, heads=2, key_dim=4, value_dim=3, *, seed=29
     return q, k, v, -torch.rand(batch, seq, heads), torch.rand(batch, seq, heads)
 
 
-def chunk_local_cumsum_ref(g, chunk_size):
+def chunk_local_cumsum_ref(g, chunk_size: int = 64):
     """Independent reference gate cumsum inside each chunk on ``[B, H, T]``."""
     total = g.shape[-1]
     padded = -(-total // chunk_size) * chunk_size

@@ -4,6 +4,7 @@ import torch
 from astrai.extension import attention, op_backend
 from astrai.extension.attention import native as torch_attention
 from astrai.extension.runtime import is_available
+from tests.support.capabilities import skip_no_cuda
 
 
 @pytest.mark.parametrize("regular", [False, True])
@@ -198,10 +199,29 @@ def test_torch_decode_preserves_query_aliasing_a_later_cache_write(external):
     torch.testing.assert_close(vc.flatten(), torch.tensor([2.0, 4.0, 6.0, 8.0]))
 
 
+@pytest.mark.parametrize(
+    ("device", "dtype", "page_size", "seqlens", "table"),
+    [
+        pytest.param("cpu", torch.float32, 1, [1, 1], [[0, 1], [2, 4]], id="cpu-ps1"),
+        pytest.param(
+            "cuda",
+            torch.bfloat16,
+            2,
+            [1, 2],
+            [[0, -1], [1, 4]],
+            marks=[pytest.mark.cuda, skip_no_cuda],
+            id="cuda-ps2",
+        ),
+    ],
+)
 @torch.inference_mode()
-def test_torch_decode_validates_last_active_page_before_any_write():
-    kc, vc = [torch.zeros(4, 1, 1, 4) for _ in range(2)]
-    q = torch.ones(2, 1, 4)
+def test_torch_decode_validates_last_active_page_before_any_write(
+    device, dtype, page_size, seqlens, table
+):
+    kc, vc = [
+        torch.zeros(4, page_size, 1, 4, device=device, dtype=dtype) for _ in range(2)
+    ]
+    q = torch.ones(2, 1, 4, device=device, dtype=dtype)
     with (
         op_backend(attention="torch"),
         pytest.raises(ValueError, match="page index outside cache"),
@@ -212,8 +232,8 @@ def test_torch_decode_validates_last_active_page_before_any_write():
             q,
             k_cache=kc,
             v_cache=vc,
-            cache_seqlens=torch.tensor([1, 1], dtype=torch.int32),
-            page_table=torch.tensor([[0, 1], [2, 4]], dtype=torch.int32),
+            cache_seqlens=torch.tensor(seqlens, device=device, dtype=torch.int32),
+            page_table=torch.tensor(table, device=device, dtype=torch.int32),
         )
     assert not kc.any() and not vc.any()
 

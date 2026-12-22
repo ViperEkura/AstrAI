@@ -14,6 +14,7 @@ from astrai.extension.gated_deltanet import gdn_chunk as chunk_gated_delta_rule
 from astrai.extension.gated_deltanet import gdn_step as recurrent_gated_delta_rule_step
 from astrai.extension.gated_deltanet import recurrent_gated_delta_rule
 from astrai.model.components.attention import GDN
+from tests.support.capabilities import skip_no_cuda
 
 BATCH, VALUE_HEADS, KEY_DIM, VALUE_DIM = 2, 4, 8, 8
 
@@ -250,7 +251,7 @@ def test_chunked_rejects_non_positive_chunk_size(cpu_device):
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@skip_no_cuda
 def test_chunked_path_does_not_materialize_quadratic():
     """Four times the tokens must cost far less than sixteen times the memory."""
     peaks = {}

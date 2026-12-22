@@ -1,7 +1,5 @@
 """CUDA Gated DeltaNet verification: chunked kernels and fused decode step."""
 
-from functools import partial
-
 import pytest
 import torch
 
@@ -18,7 +16,6 @@ from tests.support.models import chunk_local_cumsum_ref, make_gdn_step_inputs
 pytestmark = skip_no_cuda
 
 CHUNK = 64
-chunk_local_cumsum = partial(chunk_local_cumsum_ref, chunk_size=CHUNK)
 skip_no_gdn = requires_kernel("gated_deltanet")
 
 
@@ -53,7 +50,7 @@ def test_prep_kernel_matches_the_torch_preparation(cuda_device, chunk):
         q_ref = l2norm(_to_heads_fp32(q)).to(torch.bfloat16)
         k_ref = l2norm(_to_heads_fp32(k)).to(torch.bfloat16)
         v_ref = _to_heads_fp32(v).to(torch.bfloat16)
-        g_ref = chunk_local_cumsum(_to_heads_fp32(g), chunk)
+        g_ref = chunk_local_cumsum_ref(_to_heads_fp32(g), chunk)
         beta_ref = _to_heads_fp32(beta)
     assert v_hat.shape == v_ref.shape and torch.equal(v_hat, v_ref)
     assert torch.equal(beta_hat, beta_ref)
@@ -97,7 +94,7 @@ def test_gated_deltanet_bwd_matches_autograd(cuda_device):
     k = rnd(batch, seq_len, heads, dim).to(cuda_device, torch.bfloat16)
     g = (-0.5 * torch.rand(batch, seq_len, heads, generator=gen)).to(cuda_device)
     qh, kh = (_to_heads_fp32(t) for t in (q, k))
-    gh = chunk_local_cumsum(_to_heads_fp32(g), chunk)
+    gh = chunk_local_cumsum_ref(_to_heads_fp32(g), chunk)
     qh, kh = l2norm(qh), l2norm(kh)
     scale = dim**-0.5
     h = (rnd(batch, heads, chunks, dim, dim) * 0.1).to(cuda_device, torch.bfloat16)

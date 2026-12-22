@@ -325,33 +325,6 @@ def test_torch_paged_decode_cuda_fallbacks_preserve_results(monkeypatch, reason)
 
 
 @pytest.mark.cuda
-@torch.inference_mode()
-def test_torch_paged_decode_rejects_invalid_active_page_before_write():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA device required")
-    kc, vc = [
-        torch.zeros(4, 2, 1, 4, device="cuda", dtype=torch.bfloat16) for _ in range(2)
-    ]
-    q = torch.ones(2, 1, 4, device="cuda", dtype=torch.bfloat16)
-    with (
-        op_backend(attention="torch"),
-        pytest.raises(ValueError, match="page index outside cache"),
-    ):
-        attention(
-            q,
-            q,
-            q,
-            k_cache=kc,
-            v_cache=vc,
-            cache_seqlens=torch.tensor([1, 2], device="cuda", dtype=torch.int32),
-            page_table=torch.tensor(
-                [[0, -1], [1, 4]], device="cuda", dtype=torch.int32
-            ),
-        )
-    assert not kc.any() and not vc.any()
-
-
-@pytest.mark.cuda
 @skip_no_attn
 def test_native_entries_and_regular_cache_layout():
     native = torch.ops.astrai

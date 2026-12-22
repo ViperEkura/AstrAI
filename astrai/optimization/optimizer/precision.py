@@ -119,6 +119,7 @@ def slice_dtensor_optimizer_state_dict(
     templates: Optional[Dict[nn.Parameter, Optional[DTensor]]] = None,
     target_device: Optional[torch.device] = None,
     pin_memory: bool = False,
+    wrap_dtensor: bool = True,
 ) -> Dict[str, Any]:
     """Slice logical full CPU tensors in *saved* into local shards matching *optimizer*."""
     if isinstance(optimizer, CompositeOptimizer):
@@ -130,6 +131,7 @@ def slice_dtensor_optimizer_state_dict(
                     templates=templates,
                     target_device=target_device,
                     pin_memory=pin_memory,
+                    wrap_dtensor=wrap_dtensor,
                 )
                 if sub is not None and saved.get(name) is not None
                 else saved.get(name)
@@ -167,9 +169,9 @@ def slice_dtensor_optimizer_state_dict(
                         pin_memory=pin_memory,
                     )
                     entry[name] = (
-                        local_slice
-                        if dev.type == "cpu"
-                        else wrap_like_dtensor(local_slice, template)
+                        wrap_like_dtensor(local_slice, template)
+                        if wrap_dtensor
+                        else local_slice
                     )
                 else:
                     entry[name] = value
@@ -468,6 +470,7 @@ class PrecisionOptimizer(Optimizer):
                 target_device=torch.device("cpu") if self.cpu_offload else None,
                 pin_memory=self.cpu_offload
                 and any(to_local_view(p).is_cuda for p in self._model_params),
+                wrap_dtensor=not self.cpu_offload,
             )
 
         self._checkpoint_state = None

@@ -345,20 +345,41 @@ class BaseExecutor:
     def _local_checkpoint_context(
         self, model: nn.Module, *, optimizer, export_dtype, extra_optimizers=()
     ):
+        from astrai.optimization.optimizer.precision import gather_optimizer_state_dict
+
         if self.use_distributed:
             dist.barrier(group=self.checkpoint_group)
         with contextlib.ExitStack() as stack:
             for component in dict.fromkeys((optimizer, *extra_optimizers)):
                 if isinstance(component, CheckpointContextOptimizer):
                     stack.enter_context(component.checkpoint_context())
+
+            gathered_opt = None
+            if optimizer is not None and not isinstance(
+                optimizer, CheckpointContextOptimizer
+            ):
+                opt_params = [
+                    p
+                    for group in getattr(optimizer, "param_groups", ())
+                    for p in group["params"]
+                ]
+                if any(local_view(p) is not p for p in opt_params):
+                    full_opt = gather_optimizer_state_dict(optimizer)
+                    if self.writes_checkpoints:
+                        gathered_opt = full_opt
+                    else:
+                        del full_opt
+
             # Compile wraps the parallel module; gather its original public keys.
             model = unwrap_model(model)
             state_dict = self._gather_state_dict(model)
-            weight_extras = {}
+            weight_extras: Dict[str, Any] = {}
+            if gathered_opt is not None:
+                weight_extras["optimizer"] = gathered_opt
             if state_dict is not None and export_dtype is not None:
                 masters = {}
                 if isinstance(optimizer, MasterWeightOptimizer):
-                    module = self.model_for_inference(model)
+                    module = getattr(model, "module", model)
                     named_parameters = strip_compile_prefix(
                         dict(module.named_parameters(remove_duplicate=False))
                     )

@@ -170,13 +170,6 @@ def validate_parallel_plan(
             "set dp.mode to 'ddp' or 'fsdp' for distributed parallelism"
         )
 
-    if config.optimizer.params.get("shard_state", False) and (
-        p.cp.size > 1 or p.tp.size > 1 or p.dp.mode == "fsdp"
-    ):
-        raise NotImplementedError(
-            "Optimizer state ownership requires replicated none/DDP parameters"
-        )
-
     if p.tp.size > 1:
         if p.cp.size > 1:
             raise NotImplementedError(

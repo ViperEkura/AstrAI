@@ -84,20 +84,28 @@ class TrainContextBuilder:
         self._resume: bool = False
         self._topology: Optional[ParallelTopology] = None
 
-    def _instantiate_model(self, model_config: Dict) -> nn.Module:
-        return build_model_component(
-            self.config.model, self.config.precision.compute_dtype, model_config
+    def _uses_fsdp2_mp(self) -> bool:
+        """Whether FSDP2 / DTensor replicate owns compute/reduce mixed precision."""
+        cfg = self.config
+        if get_world_size() <= 1:
+            return False
+        return cfg.parallel.dp.mode == "fsdp" or (
+            cfg.parallel.dp.mode == "ddp" and cfg.parallel.tp.size > 1
         )
+
+    def _instantiate_model(self, model_config: Dict) -> nn.Module:
+        dtype = (
+            self.config.precision.master_dtype
+            if self._uses_fsdp2_mp()
+            else self.config.precision.compute_dtype
+        )
+        return build_model_component(self.config.model, dtype, model_config)
 
     def _instantiate_optimizer(self, model: nn.Module):
         return build_optimizer_component(
             self.config.optimizer,
             model,
             self.config.precision,
-            process_group=self.config.executor_kwargs.get(
-                "process_group",
-                self._topology.dp_group if self._topology is not None else None,
-            ),
         )
 
     def _instantiate_scheduler(self, optimizer, dataset_len: int):
@@ -119,7 +127,7 @@ class TrainContextBuilder:
             and get_world_size() != self.config.parallel.nprocs
         ):
             raise ValueError("async_round world_size must match configured nprocs")
-        # Resolve the (dp, cp, tp) rank layout before anything consumes it.
+        # Resolve the (pp, dp, cp, tp) rank layout before anything consumes it.
         self._topology = build_topology(
             cp_size=self.config.parallel.cp.size,
             tp_size=self.config.parallel.tp.size,
@@ -164,12 +172,18 @@ class TrainContextBuilder:
             raise
 
     def _create_executor(self) -> BaseExecutor:
+        from astrai.parallel.runtime.dp import build_fsdp_mp_policy
+
         cfg = self.config
         kwargs = dict(cfg.executor_kwargs)
-        if cfg.parallel.dp.mode in ("none", "ddp"):
+        if self._uses_fsdp2_mp():
+            mp_policy = build_fsdp_mp_policy(
+                cfg.precision.compute_dtype, cfg.precision.gradient_dtype
+            )
+            if mp_policy is not None:
+                kwargs.setdefault("mp_policy", mp_policy)
+        elif cfg.parallel.dp.mode in ("none", "ddp"):
             kwargs["grad_accum_dtype"] = cfg.precision.gradient_dtype
-        elif cfg.precision.gradient_dtype not in ("float32", "model"):
-            raise NotImplementedError("Configurable gradient storage requires none/DDP")
         if cfg.parallel.dp.mode == "fsdp":
             kwargs.setdefault(
                 "reshard_after_forward", cfg.parallel.dp.reshard_after_forward
@@ -178,7 +192,10 @@ class TrainContextBuilder:
             # Restrict DP+CP gradient sync & checkpoint domain to the contiguous
             # dp_cp sub-mesh so TP weight shards and distinct PP stages never mix.
             if cfg.parallel.dp.mode == "ddp":
-                kwargs.setdefault("process_group", self._topology.dp_cp_group)
+                if self._topology.tp_size > 1:
+                    kwargs.setdefault("device_mesh", self._topology.dp_cp_mesh)
+                else:
+                    kwargs.setdefault("process_group", self._topology.dp_cp_group)
             elif cfg.parallel.dp.mode == "fsdp":
                 kwargs.setdefault("mesh", self._topology.dp_cp_mesh)
         executor = ExecutorFactory.create(

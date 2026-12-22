@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 import torch
 import torch.distributed as dist
 from torch import nn
-from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 
@@ -323,12 +323,12 @@ def validate_sharded_2d(param: torch.Tensor, owner: str = "Matrix optimizer") ->
     if not isinstance(param, DTensor):
         return
     for placement in param.placements:
-        if not isinstance(placement, (Shard, Replicate)):
+        if not (placement.is_shard() or placement.is_replicate()):
             raise ValueError(
                 f"{owner} supports only Shard(0), Shard(1), or Replicate placements, "
                 f"got {placement!r}"
             )
-        if isinstance(placement, Shard) and placement.dim not in (0, 1):
+        if placement.is_shard() and placement.dim not in (0, 1):
             raise ValueError(
                 f"{owner} supports only Shard(0) or Shard(1) for 2D matrices, "
                 f"got {placement!r}"

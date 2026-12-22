@@ -10,16 +10,12 @@ from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard
 from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
-from torch.distributed.tensor.parallel import (
-    ColwiseParallel,
-    RowwiseParallel,
-    parallelize_module,
-)
 
 from astrai.model.components.linear import Linear
 from astrai.optimization.optimizer import OptimizerFactory
 from astrai.optimization.optimizer import muon as module
 from astrai.optimization.optimizer.muon import Muon
+from astrai.parallel.runtime.tp import apply_tensor_parallel
 from astrai.parallel.sharding import (
     full_tensor,
     gather_optimizer_state_dict,
@@ -178,8 +174,7 @@ def _worker(rank, world, output, batched=False):
 
 def _make_2d_model(base: _TwoLayerMLP, mesh, *, offload: bool = False) -> _TwoLayerMLP:
     model = copy.deepcopy(base)
-    tp_plan = {"fc1": ColwiseParallel(), "fc2": RowwiseParallel()}
-    parallelize_module(model, mesh["tp"], tp_plan)
+    apply_tensor_parallel(model, mesh["tp"], plan={"fc1": "colwise", "fc2": "rowwise"})
     kwargs = {"mesh": mesh["dp"]}
     if offload:
         kwargs["offload_policy"] = CPUOffloadPolicy(pin_memory=True)
@@ -187,9 +182,11 @@ def _make_2d_model(base: _TwoLayerMLP, mesh, *, offload: bool = False) -> _TwoLa
     return model
 
 
-def _worker_2d_fsdp_tp(rank):
-    device = torch.device("cuda", rank)
-    mesh = init_device_mesh("cuda", (2, 2), mesh_dim_names=("dp", "tp"))
+def _worker_2d_fsdp_tp(rank, device_type="cuda"):
+    device = (
+        torch.device("cuda", rank) if device_type == "cuda" else torch.device("cpu")
+    )
+    mesh = init_device_mesh(device_type, (2, 2), mesh_dim_names=("dp", "tp"))
 
     # inter=12 (divisible by dp*tp=4) and inter=10 (tp=2 -> 5 rows -> uneven dp=2)
     for inter in (12, 10):
@@ -202,7 +199,7 @@ def _worker_2d_fsdp_tp(rank):
                 ref = copy.deepcopy(base)
                 sharded = _make_2d_model(base, mesh)
 
-                # Confirm ColwiseParallel + fully_shard genuinely yields _StridedShard.
+                # Confirm colwise TP + fully_shard genuinely yields _StridedShard.
                 fc1_w = sharded.fc1.weight
                 assert isinstance(fc1_w, DTensor)
                 assert any(
@@ -382,6 +379,20 @@ def test_batched_sharded_muon_preserves_momentum_and_resume(tmp_path):
 
 
 @pytest.mark.distributed
+def test_matrix_optimizers_2d_fsdp_tp_parity_and_resume_cpu(tmp_path):
+    run_distributed(
+        _worker_2d_fsdp_tp,
+        tmp_path,
+        nprocs=4,
+        backend="gloo",
+        name="rdzv_2d_opt_cpu",
+        args=("cpu",),
+        timeout=timedelta(seconds=180),
+        single_thread=True,
+    )
+
+
+@pytest.mark.distributed
 @pytest.mark.cuda
 @requires_nccl(4)
 def test_matrix_optimizers_2d_fsdp_tp_parity_and_resume(tmp_path):
@@ -391,6 +402,7 @@ def test_matrix_optimizers_2d_fsdp_tp_parity_and_resume(tmp_path):
         nprocs=4,
         backend="nccl",
         name="rdzv_2d_opt",
+        args=("cuda",),
         timeout=timedelta(seconds=180),
         single_thread=True,
     )

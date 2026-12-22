@@ -51,13 +51,14 @@ def _resolve_base_type(
         return None
 
 
-def _validate_component(component_cls: Type, base: Optional[Type]) -> None:
-    """Validate that *component_cls* inherits from *base*.
-
-    No-op when *base* is ``None`` (e.g. forward-ref resolution failed).
-    """
-    if base is not None and not issubclass(component_cls, base):
-        raise TypeError(f"{component_cls.__name__} must inherit from {base.__name__}")
+def _validate_component(component: object, base: Optional[Type]) -> None:
+    """Validate that *component* is a subclass of *base* or a callable factory."""
+    if isinstance(component, type):
+        if base is not None and not issubclass(component, base):
+            raise TypeError(f"{component.__name__} must inherit from {base.__name__}")
+        return
+    if not callable(component):
+        raise TypeError(f"{component!r} must be a class or callable factory")
 
 
 class BaseFactory(ABC, Generic[T]):
@@ -68,7 +69,7 @@ class BaseFactory(ABC, Generic[T]):
         class MyFactory(BaseFactory[MyBase]):
             pass
 
-    Register components with the ``register`` decorator::
+    Register component classes or factory functions with ``register``::
 
         @MyFactory.register("custom")
         class CustomComponent(MyBase):
@@ -76,12 +77,12 @@ class BaseFactory(ABC, Generic[T]):
 
         obj = MyFactory.create("custom", *args, **kwargs)
 
-    ``create()`` validates the constructor signature without dropping
+    ``create()`` validates the constructor/factory signature without dropping
     arguments. ``create_from_config()`` explicitly selects parameters from a
     broad model configuration.
     """
 
-    _entries: Dict[str, Type[T]]
+    _entries: Dict[str, Callable[..., T]]
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
@@ -93,28 +94,32 @@ class BaseFactory(ABC, Generic[T]):
                 return
 
     @classmethod
-    def register(cls, name: str) -> Callable[[Type[T]], Type[T]]:
-        """Decorator to register a component class.
+    def register(cls, name: str) -> Callable[[Callable[..., T]], Callable[..., T]]:
+        """Decorator to register a component class or factory function."""
 
-        Validates that the decorated class inherits from the generic
-        type parameter ``T`` declared on the factory.
-        """
-
-        def decorator(component_cls: Type[T]) -> Type[T]:
-            _validate_component(component_cls, cls._component_base)
+        def decorator(component: Callable[..., T]) -> Callable[..., T]:
+            _validate_component(component, cls._component_base)
             if name in cls._entries:
                 raise ValueError(f"Component '{name}' is already registered")
-            cls._entries[name] = component_cls
-            return component_cls
+            cls._entries[name] = component
+            return component
 
         return decorator
 
     @classmethod
     def create(cls, name: str, *args, **kwargs) -> T:
         """Instantiate with Python's normal signature validation."""
-        component_cls = cls.get_component_class(name)
-        inspect.signature(component_cls).bind(*args, **kwargs)
-        return component_cls(*args, **kwargs)
+        component = cls.get_component_class(name)
+        inspect.signature(component).bind(*args, **kwargs)
+        instance = component(*args, **kwargs)
+        if cls._component_base is not None and not isinstance(
+            instance, cls._component_base
+        ):
+            raise TypeError(
+                f"Factory '{name}' must return {cls._component_base.__name__}, "
+                f"got {type(instance).__name__}"
+            )
+        return instance
 
     @classmethod
     def create_from_config(cls, name: str, config: Dict, **explicit) -> T:

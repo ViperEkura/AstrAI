@@ -8,10 +8,9 @@ from astrai.model import AutoRegressiveLM
 from astrai.model.components.linear import Linear
 from astrai.model.components.lora import LoRALinear, inject_lora
 from astrai.optimization.optimizer import (
-    ManoAdamW,
     NAdamW,
     Nora,
-    NoraNAdamW,
+    OptimizerFactory,
     nora_lr_scale,
     partition_parameters,
 )
@@ -145,7 +144,7 @@ def test_parameter_partition_covers_all_model_structures(model_overrides):
 
 def test_scheduler_preserves_nora_to_nadamw_lr_ratio():
     model = AutoRegressiveLM(make_tiny_config())
-    optimizer = NoraNAdamW(model, lr=3e-4, nora_lr=5e-3)
+    optimizer = OptimizerFactory.create("nora_nadamw", model, lr=3e-4, nora_lr=5e-3)
     scheduler = SchedulerFactory.create(
         "cosine", optimizer, warmup_steps=2, lr_decay_steps=2, min_rate=0.1
     )
@@ -161,16 +160,16 @@ def test_scheduler_preserves_nora_to_nadamw_lr_ratio():
 
 
 @pytest.mark.parametrize(
-    "optimizer_class,options",
-    [(NoraNAdamW, {"nora_lr": 5e-3}), (ManoAdamW, {})],
+    "optimizer_name,options",
+    [("nora_nadamw", {"nora_lr": 5e-3}), ("mano_adamw", {})],
     ids=["nora", "mano"],
 )
 def test_optimizer_and_scheduler_resume_matches_uninterrupted_step(
-    optimizer_class, options
+    optimizer_name, options
 ):
     torch.manual_seed(7)
     model_a = AutoRegressiveLM(make_tiny_config())
-    optimizer_a = optimizer_class(model_a, lr=3e-4, **options)
+    optimizer_a = OptimizerFactory.create(optimizer_name, model_a, lr=3e-4, **options)
     scheduler_a = SchedulerFactory.create(
         "cosine", optimizer_a, warmup_steps=2, lr_decay_steps=4, min_rate=0.1
     )
@@ -184,7 +183,7 @@ def test_optimizer_and_scheduler_resume_matches_uninterrupted_step(
 
     model_b = AutoRegressiveLM(make_tiny_config())
     model_b.load_state_dict(model_state)
-    optimizer_b = optimizer_class(model_b, lr=3e-4, **options)
+    optimizer_b = OptimizerFactory.create(optimizer_name, model_b, lr=3e-4, **options)
     scheduler_b = SchedulerFactory.create(
         "cosine", optimizer_b, warmup_steps=2, lr_decay_steps=4, min_rate=0.1
     )
@@ -205,18 +204,18 @@ def test_optimizer_and_scheduler_resume_matches_uninterrupted_step(
 
 def test_nora_nadamw_rejects_legacy_muon_state():
     model = AutoRegressiveLM(make_tiny_config())
-    optimizer = NoraNAdamW(model)
+    optimizer = OptimizerFactory.create("nora_nadamw", model)
 
     with pytest.raises(ValueError, match="muon_adamw"):
         optimizer.load_state_dict({"muon": {}, "adamw": {}})
 
 
 @pytest.mark.parametrize(
-    "optimizer_class", [NoraNAdamW, ManoAdamW], ids=["nora", "mano"]
+    "optimizer_name", ["nora_nadamw", "mano_adamw"], ids=["nora", "mano"]
 )
-def test_combined_optimizer_runs_closure_once(optimizer_class):
+def test_combined_optimizer_runs_closure_once(optimizer_name):
     model = AutoRegressiveLM(make_tiny_config())
-    optimizer = optimizer_class(model)
+    optimizer = OptimizerFactory.create(optimizer_name, model)
     calls = 0
 
     def closure():

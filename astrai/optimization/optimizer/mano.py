@@ -7,9 +7,20 @@ Reference: https://arxiv.org/abs/2601.23000
 """
 
 import math
+from typing import List, Tuple
 
 import torch
+from torch import Tensor
 from torch.optim import Optimizer
+
+from astrai.parallel.sharding import local_view, map_full_2d, validate_sharded_2d
+
+__all__ = ["Mano"]
+
+
+def _mano_direction(update: Tensor, param: Tensor, dim: int, eps: float) -> Tensor:
+    tangent = update - (torch.sum(update * param, dim=dim, keepdim=True) * param)
+    return tangent / (torch.norm(tangent, p=2, dim=dim, keepdim=True) + eps)
 
 
 class Mano(Optimizer):
@@ -44,10 +55,7 @@ class Mano(Optimizer):
         super().__init__(params, defaults)
         for group in self.param_groups:
             for param in group["params"]:
-                if param.ndim != 2:
-                    raise ValueError(
-                        f"Mano only supports 2D matrices, got shape {tuple(param.shape)}"
-                    )
+                validate_sharded_2d(param, "Mano")
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -64,6 +72,7 @@ class Mano(Optimizer):
             eps = group["eps"]
             dim = group["steps"] % 2
 
+            items: List[Tuple[Tensor, Tensor]] = []
             for param in group["params"]:
                 if param.grad is None:
                     continue
@@ -75,25 +84,26 @@ class Mano(Optimizer):
                 momentum_buffer = state.get("momentum_buffer")
                 if momentum_buffer is None:
                     momentum_buffer = torch.zeros_like(grad)
-                momentum_buffer.mul_(momentum).add_(grad)
-                update = (
-                    grad.add(momentum_buffer, alpha=momentum)
-                    if nesterov
-                    else momentum_buffer
+                    state["momentum_buffer"] = momentum_buffer
+                local_buf = local_view(momentum_buffer)
+                local_grad = local_view(grad)
+                local_buf.mul_(momentum).add_(local_grad)
+                local_upd = (
+                    local_grad.add(local_buf, alpha=momentum) if nesterov else local_buf
                 )
+                items.append((param, local_upd))
 
-                tangent = update - (
-                    torch.sum(update * param.data, dim=dim, keepdim=True) * param.data
-                )
-                direction = tangent / (
-                    torch.norm(tangent, p=2, dim=dim, keepdim=True) + eps
-                )
-
+            directions = map_full_2d(
+                items,
+                lambda upd, full_p: _mano_direction(upd, full_p, dim, eps),
+                include_param=True,
+            )
+            for (param, _), local_dir in zip(items, directions):
+                local_p = local_view(param)
                 if weight_decay != 0:
-                    param.mul_(1 - lr * weight_decay)
-                adjusted_lr = lr * 0.2 * math.sqrt(direction.shape[dim])
-                param.add_(direction, alpha=-adjusted_lr)
-                state["momentum_buffer"] = momentum_buffer
+                    local_p.mul_(1 - lr * weight_decay)
+                adjusted_lr = lr * 0.2 * math.sqrt(param.shape[dim])
+                local_p.add_(local_dir, alpha=-adjusted_lr)
 
             group["steps"] += 1
 

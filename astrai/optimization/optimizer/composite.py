@@ -1,4 +1,4 @@
-"""Composable matrix + scalar optimizer and built-in presets."""
+"""Composable matrix + scalar optimizer and factory preset registrations."""
 
 from typing import Any, Dict, List, Optional, Tuple, Type
 
@@ -8,13 +8,13 @@ from torch.optim import Optimizer
 
 from astrai.optimization.optimizer.factory import OptimizerFactory
 from astrai.optimization.optimizer.mano import Mano
-from astrai.optimization.optimizer.muon.sharded_update import ShardedMuon
+from astrai.optimization.optimizer.muon import Muon
 from astrai.optimization.optimizer.nadamw import NAdamW
 from astrai.optimization.optimizer.nora import Nora
 from astrai.optimization.optimizer.partition import partition_parameters
 
 MATRIX_OPTIMIZERS: Dict[str, Type[Optimizer]] = {
-    "muon": ShardedMuon,
+    "muon": Muon,
     "mano": Mano,
     "nora": Nora,
 }
@@ -206,120 +206,105 @@ class CompositeOptimizer(Optimizer):
         self._refresh_param_groups()
 
 
-@OptimizerFactory.register("muon_adamw")
-class MuonAdamW(CompositeOptimizer):
-    """Preset pairing ShardedMuon (2D matrices) with AdamW (other parameters)."""
+@OptimizerFactory.register("composite")
+def build_composite(
+    model: nn.Module,
+    *,
+    matrix: str = "muon",
+    scalar: str = "adamw",
+    lr: float = 3e-4,
+    weight_decay: float = 0.1,
+    matrix_kwargs: Optional[Dict[str, Any]] = None,
+    scalar_kwargs: Optional[Dict[str, Any]] = None,
+) -> CompositeOptimizer:
+    """Create a composite optimizer pairing any matrix and scalar optimizer."""
+    return CompositeOptimizer.from_model(
+        model,
+        matrix=matrix,
+        scalar=scalar,
+        lr=lr,
+        weight_decay=weight_decay,
+        matrix_kwargs=matrix_kwargs,
+        scalar_kwargs=scalar_kwargs,
+    )
 
-    def __init__(
-        self,
-        model: nn.Module,
-        lr: float = 3e-4,
-        weight_decay: float = 0.1,
-        momentum: float = 0.95,
-        nesterov: bool = True,
-        ns_steps: int = 5,
-        adjust_lr_fn: str = "match_rms_adamw",
-        reuse_ns_buffers: bool = False,
-        use_ns_kernels: bool = False,
-        ns_batch_size: int = 4,
-        ns_backend: Optional[str] = None,
-        batch_ns_updates: Optional[bool] = None,
-    ):
-        groups = partition_parameters(model, include_other_2d_in_matrix=True)
-        other_params = [*groups.decay, *groups.no_decay]
-        muon = ShardedMuon(
-            groups.matrix,
-            lr=lr,
-            weight_decay=weight_decay,
-            momentum=momentum,
-            nesterov=nesterov,
-            ns_steps=ns_steps,
-            adjust_lr_fn=adjust_lr_fn,
-            reuse_ns_buffers=reuse_ns_buffers,
-            use_ns_kernels=use_ns_kernels,
-            ns_batch_size=ns_batch_size,
-            ns_backend=ns_backend,
-            batch_ns_updates=batch_ns_updates,
-        )
-        adamw = optim.AdamW(
-            [{"params": other_params, "weight_decay": 0.0}],
-            lr=lr,
-            betas=(0.9, 0.95),
-            fused=True,
-        )
-        super().__init__(
-            {"muon": muon, "adamw": adamw},
-            name="muon_adamw",
-            defaults={
-                "lr": lr,
-                "weight_decay": weight_decay,
-                "momentum": momentum,
-                "nesterov": nesterov,
-                "ns_steps": ns_steps,
-                "adjust_lr_fn": adjust_lr_fn,
-            },
-        )
+
+@OptimizerFactory.register("muon_adamw")
+def build_muon_adamw(
+    model: nn.Module,
+    lr: float = 3e-4,
+    weight_decay: float = 0.1,
+    momentum: float = 0.95,
+    nesterov: bool = True,
+    ns_steps: int = 5,
+    adjust_lr_fn: str = "match_rms_adamw",
+    reuse_ns_buffers: bool = False,
+    use_ns_kernels: bool = False,
+    ns_batch_size: int = 4,
+    ns_backend: Optional[str] = None,
+    batch_ns_updates: Optional[bool] = None,
+) -> CompositeOptimizer:
+    """Preset pairing Muon (2D matrices) with AdamW (other parameters)."""
+    return CompositeOptimizer.from_model(
+        model,
+        matrix="muon",
+        scalar="adamw",
+        lr=lr,
+        weight_decay=weight_decay,
+        matrix_kwargs={
+            "momentum": momentum,
+            "nesterov": nesterov,
+            "ns_steps": ns_steps,
+            "adjust_lr_fn": adjust_lr_fn,
+            "reuse_ns_buffers": reuse_ns_buffers,
+            "use_ns_kernels": use_ns_kernels,
+            "ns_batch_size": ns_batch_size,
+            "ns_backend": ns_backend,
+            "batch_ns_updates": batch_ns_updates,
+        },
+    )
 
 
 @OptimizerFactory.register("mano_adamw")
-class ManoAdamW(CompositeOptimizer):
+def build_mano_adamw(
+    model: nn.Module,
+    lr: float = 3e-4,
+    weight_decay: float = 0.1,
+    momentum: float = 0.95,
+    nesterov: bool = True,
+) -> CompositeOptimizer:
     """Preset pairing Mano (internal linear weights) with AdamW (other parameters)."""
-
-    def __init__(
-        self,
-        model: nn.Module,
-        lr: float = 3e-4,
-        weight_decay: float = 0.1,
-        momentum: float = 0.95,
-        nesterov: bool = True,
-    ):
-        groups = partition_parameters(model)
-        mano = (
-            Mano(
-                groups.matrix,
-                lr=lr,
-                weight_decay=weight_decay,
-                momentum=momentum,
-                nesterov=nesterov,
-            )
-            if groups.matrix
-            else None
-        )
-        adamw_groups = groups.scalar_groups(weight_decay)
-        adamw = (
-            optim.AdamW(adamw_groups, lr=lr, betas=(0.9, 0.95), fused=True)
-            if adamw_groups
-            else None
-        )
-        super().__init__({"mano": mano, "adamw": adamw}, name="mano_adamw")
+    return CompositeOptimizer.from_model(
+        model,
+        matrix="mano",
+        scalar="adamw",
+        lr=lr,
+        weight_decay=weight_decay,
+        matrix_kwargs={"momentum": momentum, "nesterov": nesterov},
+    )
 
 
 @OptimizerFactory.register("nora_nadamw")
-class NoraNAdamW(CompositeOptimizer):
+def build_nora_nadamw(
+    model: nn.Module,
+    lr: float = 3e-4,
+    weight_decay: float = 0.1,
+    nora_lr: float = 5e-3,
+    nora_weight_decay: float = 0.0,
+    nora_beta: float = 0.95,
+    nora_momentum: float = 0.95,
+) -> CompositeOptimizer:
     """Preset pairing Nora (internal linear weights) with NAdamW (other parameters)."""
-
-    def __init__(
-        self,
-        model: nn.Module,
-        lr: float = 3e-4,
-        weight_decay: float = 0.1,
-        nora_lr: float = 5e-3,
-        nora_weight_decay: float = 0.0,
-        nora_beta: float = 0.95,
-        nora_momentum: float = 0.95,
-    ):
-        groups = partition_parameters(model)
-        nora = (
-            Nora(
-                groups.matrix,
-                lr=nora_lr,
-                weight_decay=nora_weight_decay,
-                momentum=nora_momentum,
-                beta=nora_beta,
-            )
-            if groups.matrix
-            else None
-        )
-        nadamw_groups = groups.scalar_groups(weight_decay)
-        nadamw = NAdamW(nadamw_groups, lr=lr) if nadamw_groups else None
-        super().__init__({"nora": nora, "nadamw": nadamw}, name="nora_nadamw")
+    return CompositeOptimizer.from_model(
+        model,
+        matrix="nora",
+        scalar="nadamw",
+        lr=lr,
+        weight_decay=weight_decay,
+        matrix_kwargs={
+            "lr": nora_lr,
+            "weight_decay": nora_weight_decay,
+            "beta": nora_beta,
+            "momentum": nora_momentum,
+        },
+    )

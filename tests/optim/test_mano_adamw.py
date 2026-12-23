@@ -1,9 +1,14 @@
 import math
+from copy import deepcopy
 
 import pytest
 import torch
+from torch import nn
 
-from astrai.optimization.optimizer import Mano
+from astrai.model import AutoRegressiveLM
+from astrai.model.components.linear import Linear
+from astrai.optimization.optimizer import CompositeOptimizer, Mano, OptimizerFactory
+from tests.support.models import make_tiny_config
 
 
 def test_mano_one_step_projects_to_tangent_space():
@@ -64,16 +69,16 @@ def test_mano_rejects_non_2d_parameters():
     "matrix,scalar", [("mano", "nadamw"), ("nora", "adamw"), ("muon", "nadamw")]
 )
 def test_composite_optimizer_from_model_pairs_any_matrix_and_scalar(matrix, scalar):
-    from copy import deepcopy
-
-    from astrai.model import AutoRegressiveLM
-    from astrai.optimization.optimizer import CompositeOptimizer
-    from tests.support.models import make_tiny_config
-
     model = AutoRegressiveLM(make_tiny_config())
-    opt = CompositeOptimizer.from_model(
-        model, matrix=matrix, scalar=scalar, lr=1e-3, weight_decay=0.05
+    opt = OptimizerFactory.create(
+        "composite",
+        model,
+        matrix=matrix,
+        scalar=scalar,
+        lr=1e-3,
+        weight_decay=0.05,
     )
+    assert isinstance(opt, CompositeOptimizer)
     assert opt.optimizer_name == f"{matrix}_{scalar}"
     assert set(opt.state_dict()) == {matrix, scalar}
 
@@ -91,3 +96,29 @@ def test_composite_optimizer_from_model_pairs_any_matrix_and_scalar(matrix, scal
     )
     opt2.load_state_dict(saved)
     assert set(opt2.state_dict()) == {matrix, scalar}
+
+
+@pytest.mark.parametrize(
+    ("preset", "matrix_name", "scalar_name"),
+    [
+        ("muon_adamw", "muon", "adamw"),
+        ("mano_adamw", "mano", "adamw"),
+        ("nora_nadamw", "nora", "nadamw"),
+    ],
+)
+def test_composite_presets_handle_single_slot_modules(preset, matrix_name, scalar_name):
+    """Modules with only matrix or only scalar weights (e.g. PP stages) work cleanly."""
+    matrix_only = Linear(4, 4, bias=False)
+    opt_matrix = OptimizerFactory.create(preset, matrix_only, lr=1e-3)
+    assert isinstance(opt_matrix, CompositeOptimizer)
+    assert opt_matrix.active_sub_optimizer_names == (matrix_name,)
+    matrix_only.weight.grad = torch.ones_like(matrix_only.weight)
+    opt_matrix.step()
+
+    scalar_only = nn.LayerNorm(4)
+    opt_scalar = OptimizerFactory.create(preset, scalar_only, lr=1e-3)
+    assert isinstance(opt_scalar, CompositeOptimizer)
+    assert opt_scalar.active_sub_optimizer_names == (scalar_name,)
+    for param in scalar_only.parameters():
+        param.grad = torch.ones_like(param)
+    opt_scalar.step()

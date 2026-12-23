@@ -5,12 +5,12 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch import Tensor
-from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
+from torch.distributed.tensor import DTensor, Partial, Replicate
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 from astrai.model.components.mlp import RouterStats
 from astrai.parallel.runtime.gradients import parameter_gradient
-from astrai.parallel.sharding import global_grad_norm, local_view
+from astrai.parallel.sharding import global_grad_norm, is_shard_placement, local_view
 
 
 def grad_norm(
@@ -217,7 +217,7 @@ class GradSNRTracker:
                 shard_dims = tuple(
                     dim
                     for dim, pl in enumerate(gradient.placements)
-                    if isinstance(pl, Shard)
+                    if is_shard_placement(pl)
                 )
                 local_grad = local_view(gradient.detach())
                 if shard_dims:

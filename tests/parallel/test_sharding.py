@@ -2,19 +2,32 @@
 
 import pytest
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Shard, distribute_tensor
+from torch.distributed.tensor import (
+    DTensor,
+    Partial,
+    Replicate,
+    Shard,
+    distribute_tensor,
+)
 
-from astrai.parallel import (
+from astrai.config import ParallelConfig
+from astrai.parallel import validate_parallel_plan
+from astrai.parallel.sharding import (
     full_tensor,
     global_grad_norm,
+    is_sharded,
     local_view,
+    map_full_2d,
     slice_into_local,
+    validate_sharded_2d,
     wrap_like,
 )
 from astrai.trainer.callbacks.metric_util import GradSNRTracker, grad_norm
 from tests.support.capabilities import run_distributed
+from tests.support.trainer import create_train_config
 
 
 def test_sharding_plain_tensors():
@@ -23,8 +36,22 @@ def test_sharding_plain_tensors():
     assert wrap_like(t, None) is t
     assert wrap_like(t, t) is t
     assert full_tensor(t) is t
+    assert not is_sharded(t)
+    validate_sharded_2d(t, "Test")
+    with pytest.raises(ValueError, match="2D"):
+        validate_sharded_2d(torch.ones(2, 3, 4), "Test")
     copied = full_tensor(t, copy=True)
     assert copied is not t and torch.equal(copied, t)
+
+    t2 = torch.arange(12, 24, dtype=torch.float32).reshape(3, 4)
+    mapped = map_full_2d(
+        [(t, t * 2.0), (t2, t2 * 2.0)],
+        lambda u, p: u + p,
+        batch_size=2,
+        include_param=True,
+    )
+    torch.testing.assert_close(mapped[0], t * 3.0)
+    torch.testing.assert_close(mapped[1], t2 * 3.0)
 
     sliced = slice_into_local(t, t, dtype=torch.bfloat16)
     assert sliced.dtype == torch.bfloat16
@@ -39,8 +66,6 @@ def test_sharding_plain_tensors():
 
 
 def _worker_dsharding_and_metrics(rank):
-    import torch.distributed as dist
-
     mesh = init_device_mesh("cpu", (2,))
     torch.manual_seed(19)
 
@@ -50,6 +75,31 @@ def _worker_dsharding_and_metrics(rank):
     expected_rows = 5 if rank == 0 else 4
     w_dt = distribute_tensor(w_full.clone(), mesh, [Shard(0)])
     assert local_view(w_dt).shape == (expected_rows, 6)
+    assert is_sharded(w_dt)
+    validate_sharded_2d(w_dt, "Test")
+
+    w_rep = distribute_tensor(w_full.clone(), mesh, [Replicate()])
+    assert not is_sharded(w_rep)
+    validate_sharded_2d(w_rep, "Test")
+
+    w_partial = DTensor.from_local(w_full.clone(), mesh, [Partial()], run_check=False)
+    with pytest.raises(ValueError, match="Shard\\(0\\), Shard\\(1\\), or Replicate"):
+        validate_sharded_2d(w_partial, "Test")
+
+    # map_full_2d handles uneven sharded + batched + include_param roundtrips
+    w_dt_2 = distribute_tensor((w_full * 0.5).clone(), mesh, [Shard(0)])
+    mapped = map_full_2d(
+        [(w_dt, local_view(w_dt) * 2.0), (w_dt_2, local_view(w_dt_2) * 2.0)],
+        lambda u, p: (u + p).sum(dim=-1, keepdim=True).expand_as(u),
+        batch_size=2,
+        include_param=True,
+    )
+    expected_full_0 = (w_full * 3.0).sum(dim=-1, keepdim=True).expand_as(w_full)
+    expected_full_1 = (w_full * 1.5).sum(dim=-1, keepdim=True).expand_as(w_full)
+    torch.testing.assert_close(full_tensor(wrap_like(mapped[0], w_dt)), expected_full_0)
+    torch.testing.assert_close(
+        full_tensor(wrap_like(mapped[1], w_dt_2)), expected_full_1
+    )
 
     # wrap_like + full_tensor roundtrip
     doubled = wrap_like(local_view(w_dt) * 2.0, w_dt)
@@ -158,10 +208,6 @@ def test_dsharding_and_metrics_distributed(tmp_path):
     ],
 )
 def test_dp_mode_none_requires_all_parallel_dims_one(parallel_kwargs):
-    from astrai.config import ParallelConfig
-    from astrai.parallel import validate_parallel_plan
-    from tests.support.trainer import create_train_config
-
     dataset = type("_D", (), {"__len__": lambda self: 8, "length": 8})()
     single = create_train_config(dataset, "unused", device="cpu")
     validate_parallel_plan(single)

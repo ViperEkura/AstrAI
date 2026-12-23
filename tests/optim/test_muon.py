@@ -1,10 +1,10 @@
 """Muon updates must preserve raw EMA momentum across all dtypes and paths.
 
-``ShardedMuon`` wraps ``torch.optim.Muon`` with DTensor gathers, optional
+``Muon`` wraps ``torch.optim.Muon`` with universal N-D DTensor gathers, optional
 buffered/batched Newton-Schulz, and a BF16 non-Nesterov copy guard. In
 PyTorch 2.13, ``torch.optim._muon._zeropower_via_newtonschulz`` normalizes a
 BF16 input in place, which aliases and overwrites ``momentum_buffer`` when
-``nesterov=False``. ``ShardedMuon`` always clones before orthogonalization in
+``nesterov=False``. ``Muon`` always clones before orthogonalization in
 that case so the raw EMA momentum is preserved across standard, buffered, and
 sharded paths alike.
 """
@@ -13,7 +13,7 @@ import pytest
 import torch
 from torch import nn
 
-from astrai.optimization.optimizer.muon.sharded_update import ShardedMuon
+from astrai.optimization.optimizer.muon import Muon
 from tests.support.precision import reference_muon_step
 
 SHAPES = [(3, 7), (9, 4), (4, 9)]
@@ -30,11 +30,11 @@ OPTIONS = dict(
 
 def test_muon_base_is_torchs_own_class():
     """No in-tree stand-in: the pin guarantees ``torch.optim.Muon`` exists."""
-    assert issubclass(ShardedMuon, torch.optim.Muon)
+    assert issubclass(Muon, torch.optim.Muon)
 
 
 def _pair(buffered: bool, dtype: torch.dtype, **overrides):
-    """Reference parameters and a ShardedMuon over identical starting matrices."""
+    """Reference parameters and a Muon over identical starting matrices."""
     torch.manual_seed(3407)
     options = {**OPTIONS, **overrides}
     reference = [nn.Parameter(torch.randn(shape, dtype=dtype)) for shape in SHAPES]
@@ -46,7 +46,7 @@ def _pair(buffered: bool, dtype: torch.dtype, **overrides):
     )
     return (
         torch_opt,
-        ShardedMuon(subject, reuse_ns_buffers=buffered, **options),
+        Muon(subject, reuse_ns_buffers=buffered, **options),
         reference,
         subject,
         options,
@@ -90,7 +90,7 @@ def test_bf16_non_nesterov_keeps_gradient_scale_in_momentum():
     """Momentum must not be unit-normalized in place when dtype=bf16, nesterov=False."""
     for buffered in (False, True):
         param = nn.Parameter(torch.randn(4, 6, dtype=torch.bfloat16))
-        opt = ShardedMuon(
+        opt = Muon(
             [param],
             lr=0.02,
             weight_decay=0.0,

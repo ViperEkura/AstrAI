@@ -17,7 +17,7 @@ from astrai.config import (
     TrainConfig,
 )
 from astrai.model.components.linear import Linear
-from astrai.optimization.optimizer import MuonAdamW, OptimizerFactory
+from astrai.optimization.optimizer import OptimizerFactory
 from astrai.optimization.optimizer.precision import PrecisionOptimizer
 from astrai.parallel.runtime.parallelizer import validate_parallel_plan
 from astrai.trainer.components import (
@@ -81,8 +81,10 @@ def test_muon_and_adam_keep_fp32_state_and_resume(reuse_buffers, device):
     model.norm = nn.Parameter(model.norm.float())
     reference = copy.deepcopy(model).float()
     kwargs = dict(lr=2e-5, weight_decay=0.1, reuse_ns_buffers=reuse_buffers)
-    optimizer = PrecisionOptimizer(MuonAdamW(model, **kwargs))
-    expected = MuonAdamW(reference, **kwargs)
+    optimizer = PrecisionOptimizer(
+        OptimizerFactory.create("muon_adamw", model, **kwargs)
+    )
+    expected = OptimizerFactory.create("muon_adamw", reference, **kwargs)
     for step in range(120):
         for p, q in zip(model.parameters(), reference.parameters()):
             p.grad = torch.rand_like(p) * 0.25
@@ -94,7 +96,9 @@ def test_muon_and_adam_keep_fp32_state_and_resume(reuse_buffers, device):
         if step == 59:
             saved = copy.deepcopy(optimizer.state_dict())
             model = copy.deepcopy(model)
-            optimizer = PrecisionOptimizer(MuonAdamW(model, **kwargs))
+            optimizer = PrecisionOptimizer(
+                OptimizerFactory.create("muon_adamw", model, **kwargs)
+            )
             optimizer.load_state_dict(saved)
     for p, q in zip(model.parameters(), reference.parameters()):
         torch.testing.assert_close(p, q.to(p.dtype), atol=0, rtol=0)

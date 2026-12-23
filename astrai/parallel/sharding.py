@@ -5,13 +5,19 @@ operands transparently so upper layers (callbacks, metrics, optimizers,
 checkpointing) never need to import or inspect ``DTensor`` directly.
 """
 
-from typing import Any, Callable, Dict, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.distributed as dist
 from torch import nn
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+from torch.distributed.tensor.placement_types import Placement, _StridedShard
+
+
+def is_shard_placement(placement: Placement) -> bool:
+    """Return True for both ``Shard`` and FSDP2+TP's ``_StridedShard``."""
+    return placement.is_shard() or isinstance(placement, _StridedShard)
 
 
 def local_view(tensor: torch.Tensor) -> torch.Tensor:
@@ -58,7 +64,7 @@ def full_tensor(
         tensor = wrap_like(local_on_dev, template)
     if isinstance(tensor, DTensor):
         if tensor.device.type != tensor.device_mesh.device_type and any(
-            pl.is_shard() or pl.is_partial() for pl in tensor.placements
+            is_shard_placement(pl) or pl.is_partial() for pl in tensor.placements
         ):
             mesh_dev = _mesh_device(tensor.device_mesh)
             tensor = wrap_like(tensor.to_local().detach().to(mesh_dev), tensor)
@@ -117,7 +123,9 @@ def _offloaded_dtensor_norm(grads: Sequence[DTensor]) -> torch.Tensor:
     """Global L2 norm for CPU-offloaded DTensors without staging gradients on GPU."""
     buckets: dict[tuple[int, tuple[int, ...]], tuple[object, list[torch.Tensor]]] = {}
     for g in grads:
-        shard_dims = tuple(dim for dim, pl in enumerate(g.placements) if pl.is_shard())
+        shard_dims = tuple(
+            dim for dim, pl in enumerate(g.placements) if is_shard_placement(pl)
+        )
         key = (id(g.device_mesh), shard_dims)
         entry = buckets.setdefault(key, (g.device_mesh, []))
         local = local_view(g)
@@ -307,13 +315,130 @@ def slice_optimizer_state_dict(
     )
 
 
+def is_sharded(tensor: torch.Tensor) -> bool:
+    """Return True if *tensor* is a ``DTensor`` with any shard placement."""
+    return isinstance(tensor, DTensor) and any(
+        is_shard_placement(pl) for pl in tensor.placements
+    )
+
+
+def validate_sharded_2d(param: torch.Tensor, owner: str = "Matrix optimizer") -> None:
+    """Verify *param* is a 2D logical matrix with valid N-D ``DTensor`` placements."""
+    if param.ndim != 2:
+        raise ValueError(
+            f"{owner} only supports 2D matrices, got shape {tuple(param.shape)}"
+        )
+    if not isinstance(param, DTensor):
+        return
+    for placement in param.placements:
+        if not (is_shard_placement(placement) or placement.is_replicate()):
+            raise ValueError(
+                f"{owner} supports only Shard(0), Shard(1), or Replicate placements, "
+                f"got {placement!r}"
+            )
+        if is_shard_placement(placement) and placement.dim not in (0, 1):
+            raise ValueError(
+                f"{owner} supports only Shard(0) or Shard(1) for 2D matrices, "
+                f"got {placement!r}"
+            )
+
+
+def _gather_chunk(
+    chunk: List[Tuple[int, torch.Tensor, torch.Tensor]],
+    *,
+    extract: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
+    sample_param = chunk[0][1]
+    sharded = is_sharded(sample_param)
+    mesh = sample_param.device_mesh if isinstance(sample_param, DTensor) else None
+    mesh_dev = _mesh_device(mesh) if mesh is not None else None
+
+    locals_list = []
+    for _, param, upd in chunk:
+        tensor = extract(param, upd)
+        if mesh_dev is not None and tensor.device.type != mesh_dev.type:
+            tensor = tensor.detach().to(mesh_dev)
+        locals_list.append(tensor)
+
+    if sharded:
+        wrapped = [wrap_like(t, p) for t, (_, p, _) in zip(locals_list, chunk)]
+        packed = torch.stack(wrapped) if len(wrapped) > 1 else wrapped[0]
+        return packed.full_tensor()
+    return torch.stack(locals_list) if len(locals_list) > 1 else locals_list[0]
+
+
+def map_full_2d(
+    items: Sequence[Tuple[torch.Tensor, torch.Tensor]],
+    fn: Callable[..., torch.Tensor],
+    *,
+    batch_size: int = 1,
+    include_param: bool = False,
+) -> List[torch.Tensor]:
+    """Run *fn* on logical full 2D matrices and slice results back to local shards.
+
+    Each entry in *items* is ``(param, local_update)``. Matrices with identical
+    logical shape, dtype, device, mesh, and placements are bucketed into chunks
+    of up to *batch_size* so sharded gathers and batched kernels share a single
+    collective/launch. Non-sharded tensors incur zero communication; CPU-offloaded
+    CUDA-mesh DTensors run *fn* on the mesh accelerator and slice results back
+    to each parameter's local device.
+    """
+    if not items:
+        return []
+    if batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+
+    buckets: Dict[Tuple[Any, ...], List[Tuple[int, torch.Tensor, torch.Tensor]]] = {}
+    for idx, (param, local_upd) in enumerate(items):
+        local_p = local_view(param)
+        is_dt = isinstance(param, DTensor)
+        key = (
+            tuple(param.shape),
+            local_p.device,
+            local_upd.dtype,
+            param.dtype,
+            id(param.device_mesh) if is_dt else 0,
+            tuple(param.placements) if is_dt else (),
+        )
+        buckets.setdefault(key, []).append((idx, param, local_upd))
+
+    outputs: List[Optional[torch.Tensor]] = [None] * len(items)
+    for bucket in buckets.values():
+        for start in range(0, len(bucket), batch_size):
+            chunk = bucket[start : start + batch_size]
+            full_upd = _gather_chunk(chunk, extract=lambda _p, u: u)
+            if include_param:
+                full_param = _gather_chunk(chunk, extract=lambda p, _u: local_view(p))
+                full_out = fn(full_upd, full_param)
+            else:
+                full_out = fn(full_upd)
+
+            parts: Iterable[torch.Tensor] = (
+                full_out.unbind(0) if len(chunk) > 1 else (full_out,)
+            )
+            for (orig_idx, param, _), full_dir in zip(chunk, parts):
+                local_p = local_view(param)
+                if is_sharded(param):
+                    outputs[orig_idx] = slice_into_local(
+                        full_dir, param, device=local_p.device
+                    )
+                else:
+                    outputs[orig_idx] = full_dir.to(device=local_p.device)
+
+    return outputs  # type: ignore[return-value]
+
+
 __all__ = [
     "full_tensor",
     "gather_optimizer_state_dict",
     "global_grad_norm",
+    "is_shard_placement",
+    "is_sharded",
     "local_view",
+    "map_full_2d",
     "slice_into_local",
     "slice_optimizer_state_dict",
     "transform_optimizer_state_dict",
+    "validate_sharded_2d",
     "wrap_like",
 ]

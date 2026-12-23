@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.optim._muon import _adjust_lr, _zeropower_via_newtonschulz
 
-from astrai.optimization.optimizer import MuonAdamW
+from astrai.optimization.optimizer import OptimizerFactory
 
 
 def make_precision_model(dtype, device):
@@ -21,7 +21,9 @@ def make_precision_optimizer(model, kind, *, lr: float = 1e-3):
         )
     if kind == "adamw":
         return torch.optim.AdamW(model.parameters(), lr=lr, fused=True)
-    return MuonAdamW(model, lr=lr, ns_backend="torch", reuse_ns_buffers=True)
+    return OptimizerFactory.create(
+        "muon_adamw", model, lr=lr, ns_backend="torch", reuse_ns_buffers=True
+    )
 
 
 def assert_precision_state(actual, expected, *, rtol=0, atol=0):

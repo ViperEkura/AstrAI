@@ -6,7 +6,6 @@ Distributed comparisons use --compare and --gpus with ABBA timing.
 
 import argparse
 import gc
-import importlib
 import json
 import math
 import os
@@ -24,13 +23,14 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.fsdp import FSDPModule
+from torch.distributed.tensor import DTensor, distribute_tensor
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from astrai.config.model_config import ModelConfig
 from astrai.extension.cross_entropy import linear_cross_entropy
 from astrai.model import AutoRegressiveLM
-from astrai.optimization.optimizer.muon import MuonAdamW
-from astrai.parallel import FSDPExecutor
+from astrai.optimization.optimizer import OptimizerFactory
+from astrai.parallel import FSDPExecutor, sharding
 from astrai.trainer.callbacks.metric_util import (
     GradSNRTracker,
     collect_moe_diagnostics,
@@ -579,7 +579,7 @@ def _run_muon(args, torch):
 
     result = {
         "model_path": str(args.model_path),
-        "optimizer": "MuonAdamW",
+        "optimizer": "muon_adamw",
         "ns_steps": 5,
         "dtype": "bfloat16",
         "gradient_seed": 17,
@@ -596,7 +596,9 @@ def _run_muon(args, torch):
             device="cuda", dtype=torch.bfloat16
         )
         kwargs = {"reuse_ns_buffers": True} if reuse else {}
-        optimizer = MuonAdamW(model, lr=1e-5, ns_steps=5, **kwargs)
+        optimizer = OptimizerFactory.create(
+            "muon_adamw", model, lr=1e-5, ns_steps=5, **kwargs
+        )
         torch.manual_seed(17)
         for param in model.parameters():
             param.grad = torch.randn_like(param)
@@ -715,7 +717,8 @@ def _build(args, local_rank, candidate):
         executor = FSDPExecutor(grad_accum_steps=args.accum, layerwise=layerwise)
         model = executor._prepare_model(model)
     parameters = sum(param.numel() for param in model.parameters())
-    optimizer = MuonAdamW(
+    optimizer = OptimizerFactory.create(
+        "muon_adamw",
         model,
         lr=1e-5,
         ns_steps=5,
@@ -767,24 +770,45 @@ def _no_sync(state, args, candidate):
 
 @contextmanager
 def _muon_reshard(args, candidate):
-    if args.compare not in _RESHARD_COMPARISONS:
+    if args.compare not in _RESHARD_COMPARISONS or candidate:
         yield
         return
-    module = importlib.import_module(
-        "astrai.optimization.optimizer.muon.sharded_update"
-    )
-    distribute = module.distribute_tensor
+    original_slice = sharding.slice_into_local
 
-    def variant(tensor, mesh, placements, **kwargs):
-        return distribute(
-            tensor, mesh, placements, src_data_rank=None if candidate else 0
+    def scatter_variant(
+        full,
+        template,
+        *,
+        device=None,
+        dtype=None,
+        pin_memory=False,
+        wrap=False,
+    ):
+        if isinstance(template, DTensor):
+            dt = distribute_tensor(
+                full, template.device_mesh, template.placements, src_data_rank=0
+            )
+            local = dt.to_local().to(
+                device=device or template.to_local().device,
+                dtype=dtype or full.dtype,
+            )
+            if pin_memory and local.device.type == "cpu" and not local.is_pinned():
+                local = local.pin_memory()
+            return sharding.wrap_like(local, template) if wrap else local
+        return original_slice(
+            full,
+            template,
+            device=device,
+            dtype=dtype,
+            pin_memory=pin_memory,
+            wrap=wrap,
         )
 
-    module.distribute_tensor = variant
+    sharding.slice_into_local = scatter_variant
     try:
         yield
     finally:
-        module.distribute_tensor = distribute
+        sharding.slice_into_local = original_slice
 
 
 def _inputs(args, rank):
@@ -801,7 +825,8 @@ def _step(state, args, candidate, inputs, targets):
     optimizer = state["optimizer"]
     with _muon_reshard(args, candidate):
         if args.compare in _KERNEL_COMPARISONS:
-            optimizer.muon.use_ns_kernels = candidate
+            optimizer.muon.ns_backend = "auto" if candidate else "torch"
+            optimizer.muon.batch_ns_updates = candidate
         if args.compare in _OPTIMIZER_ONLY:
             optimizer.step()
             return None

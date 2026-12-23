@@ -664,10 +664,15 @@ def train_command(ctx, config_path, dry_run, metrics, **kwargs):
             "scheduler",
             "dataset",
         }
-        unknown_sections = sorted(set(raw_config) - allowed_sections)
+        # A YAML key is not necessarily a string: `123: ...` loads as an int, and comparing
+        # that with the section names raises TypeError instead of naming the offending key.
+        # Sort and join by str so a non-string key lands on UsageError too.
+        unknown_sections = sorted(
+            (key for key in raw_config if key not in allowed_sections), key=str
+        )
         if unknown_sections:
             raise click.UsageError(
-                f"Unknown top-level config sections: {', '.join(unknown_sections)} "
+                f"Unknown top-level config sections: {', '.join(str(k) for k in unknown_sections)} "
                 f"(valid sections: {', '.join(sorted(allowed_sections))})"
             )
         for sec in ("launcher", "parallel", "activation_checkpointing"):

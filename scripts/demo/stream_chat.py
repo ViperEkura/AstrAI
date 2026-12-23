@@ -366,9 +366,16 @@ def parse_args():
 
 def run_chat(args) -> None:
     logging.getLogger("astrai").setLevel(logging.WARNING)
+    page_size = 16
+    kv_tokens = ((args.max_seq_len + page_size - 1) // page_size) * page_size
     engine = InferenceEngine.from_path(
         args.model_path,
-        config=EngineConfig(max_batch_size=1, max_seq_len=args.max_seq_len),
+        config=EngineConfig(
+            max_batch_size=1,
+            max_seq_len=args.max_seq_len,
+            page_size=page_size,
+            kv_tokens=kv_tokens,
+        ),
     )
     tok = engine.tokenizer
     smap = {}

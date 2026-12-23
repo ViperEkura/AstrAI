@@ -340,7 +340,7 @@ def run_turn(
 def parse_args():
     p = ArgumentParser(description="Minimal streaming chat CLI")
     p.add_argument("--prompt", help="Generate once; omit for interactive input")
-    p.add_argument("--model_path", type=Path, default=PROJECT_ROOT / "params")
+    p.add_argument("--model_path", type=Path, default=PROJECT_ROOT / "model")
     p.add_argument("--temperature", type=float, default=0.7)
     p.add_argument("--top_p", type=float, default=0.95)
     p.add_argument("--top_k", type=int, default=50)
@@ -367,7 +367,8 @@ def parse_args():
 def run_chat(args) -> None:
     logging.getLogger("astrai").setLevel(logging.WARNING)
     engine = InferenceEngine.from_path(
-        args.model_path, config=EngineConfig(max_seq_len=args.max_seq_len)
+        args.model_path,
+        config=EngineConfig(max_batch_size=1, max_seq_len=args.max_seq_len),
     )
     tok = engine.tokenizer
     smap = {}

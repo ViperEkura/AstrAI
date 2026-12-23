@@ -31,7 +31,7 @@ Optional kernel build and backend selection are documented in
 
 ## 2. Download Model Weights
 
-Run the download script; files are saved to `params/`:
+Run the download script; files are saved to `model/`:
 
 ```bash
 python scripts/demo/download.py

@@ -78,7 +78,7 @@ python scripts/demo/download.py
 python scripts/demo/stream_chat.py
 ```
 
-The download is saved to `params/`. Interactive mode keeps multi-turn history
+The download is saved to `model/`. Interactive mode keeps multi-turn history
 with `/think`, `/tools`, `/clear`, and `/quit` commands (or press Ctrl+C /
 Ctrl+D to exit). Pass `--model_path /path/to/checkpoint` for another checkpoint.
 

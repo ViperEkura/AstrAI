@@ -72,7 +72,7 @@ python scripts/demo/download.py
 python scripts/demo/stream_chat.py
 ```
 
-下载文件保存在 `params/`。交互模式保留多轮对话历史，支持 `/think`、`/tools`、`/clear`、`/quit` 命令（或按 Ctrl+C / Ctrl+D 退出）。使用其他本地检查点时，传入 `--model_path /path/to/checkpoint`。
+下载文件保存在 `model/`。交互模式保留多轮对话历史，支持 `/think`、`/tools`、`/clear`、`/quit` 命令（或按 Ctrl+C / Ctrl+D 退出）。使用其他本地检查点时，传入 `--model_path /path/to/checkpoint`。
 
 ```bash
 # 开启思考模式与内置演示工具

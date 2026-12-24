@@ -116,10 +116,10 @@ class Muon(optim.Muon):
                     (local_buf.device, local_buf.dtype, local_grad.dtype), []
                 ).append((local_buf, local_grad))
             nesterov_upd: dict[int, Tensor] = {}
-            for (_dev, buf_dt, grad_dt), pairs in by_dev_dtype.items():
+            for (dev, buf_dt, grad_dt), pairs in by_dev_dtype.items():
                 buf_list = [b for b, _ in pairs]
                 grad_list = [g for _, g in pairs]
-                if buf_dt == grad_dt:
+                if dev.type == "cuda" and buf_dt == grad_dt:
                     torch._foreach_lerp_(buf_list, grad_list, 1 - momentum)
                     if nesterov:
                         upds = torch._foreach_lerp(grad_list, buf_list, momentum)
@@ -164,13 +164,15 @@ class Muon(optim.Muon):
                 p_list.append(local_p)
                 d_list.append(local_dir)
             decay_factor = 1 - lr * weight_decay
-            for (_dev, p_dt, d_dt, adjusted_lr), (p_list, d_list) in upd_groups.items():
-                if weight_decay != 0.0:
-                    torch._foreach_mul_(p_list, decay_factor)
-                if p_dt == d_dt:
+            for (dev, p_dt, d_dt, adjusted_lr), (p_list, d_list) in upd_groups.items():
+                if dev.type == "cuda" and p_dt == d_dt:
+                    if weight_decay != 0.0:
+                        torch._foreach_mul_(p_list, decay_factor)
                     torch._foreach_add_(p_list, d_list, alpha=-adjusted_lr)
                 else:
                     for p_t, d_t in zip(p_list, d_list):
+                        if weight_decay != 0.0:
+                            p_t.mul_(decay_factor)
                         p_t.add_(d_t, alpha=-adjusted_lr)
 
         return loss

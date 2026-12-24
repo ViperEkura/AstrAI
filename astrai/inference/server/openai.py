@@ -231,7 +231,16 @@ class OpenAIResponseBuilder(ResponseBuilder[ChatCompletionRequest]):
             finish_reason = "tool_calls"
         return events + [
             self._chunk({}, created=ctx.created, finish_reason=finish_reason),
-            sse_event(self._usage(ctx)),
+            sse_event(
+                {
+                    "id": self._resp_id,
+                    "object": "chat.completion.chunk",
+                    "created": ctx.created,
+                    "model": self._model,
+                    "choices": [],
+                    "usage": self._usage(ctx),
+                }
+            ),
         ]
 
     def format_response(

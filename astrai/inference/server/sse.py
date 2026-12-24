@@ -59,7 +59,9 @@ class StopInfo:
 
     @property
     def is_error(self) -> bool:
-        return self.finish_reason in ("aborted", "rejected")
+        # Aborted, rejected, cancelled, or explicit error terminals must
+        # surface as errors instead of masquerading as a normal stop/end_turn.
+        return self.finish_reason in ("aborted", "rejected", "cancelled", "error")
 
 
 ReqT = TypeVar("ReqT", bound=BaseModel)

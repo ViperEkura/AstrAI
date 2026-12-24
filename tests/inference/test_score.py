@@ -92,10 +92,12 @@ def test_ids_and_strings_agree(engine):
 
 def test_rejects_bad_arguments(engine):
     assert engine.score([]) == []
-    with pytest.raises(ValueError):
-        engine.score([([], [1])])
-    with pytest.raises(ValueError):
-        engine.score([([1, 2], [])])
+    # An empty side is an unscorable single pair, not a batch shape clash.
+    assert engine.score([([], [1])]) == [None]
+    assert engine.score([([1, 2], [])]) == [None]
+    assert engine.score_tokens([([1, 2], [])]) == [None]
+    assert engine.score([([1, 2], [3]), ([1, 2], [])])[0] is not None
+    assert engine.score([([1, 2], [3]), ([1, 2], [])])[1] is None
 
 
 def test_unscorable_pair_returns_none(engine):

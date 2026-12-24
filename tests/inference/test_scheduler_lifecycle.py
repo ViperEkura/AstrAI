@@ -665,6 +665,21 @@ def test_truncated_prompt_reserves_headroom_for_positive_max_tokens():
     assert limit == 4
 
 
+def test_exact_window_prompt_reserves_headroom_when_truncating():
+    from astrai.inference.core.request import validate_prompt_ids
+
+    ids, limit, err = validate_prompt_ids(
+        list(range(16)), max_seq_len=16, truncate=True
+    )
+    assert err is None and limit is None
+    assert ids == list(range(1, 16))
+    ids, limit, err = validate_prompt_ids(
+        list(range(16)), max_seq_len=16, truncate=True, max_tokens=4
+    )
+    assert err is None and limit == 4
+    assert ids == list(range(4, 16))
+
+
 @pytest.mark.cuda
 def test_engine_loop_runs_cleanly_on_non_zero_cuda_device():
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:

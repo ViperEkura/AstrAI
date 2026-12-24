@@ -14,6 +14,8 @@ from typing import List, Optional, Tuple
 
 from astrai.inference.core.request import validate_prompt_ids
 from astrai.inference.types import (
+    FINISH_ABORTED,
+    FINISH_REJECTED,
     FINISH_STOP_TOKEN,
     RequestError,
     RequestFinished,
@@ -57,8 +59,9 @@ class InputProcessor:
         """Tokenize one prompt into a :class:`ProcessedInput`.
 
         Empty encodes are refused (a zero-token prompt never completes prefill),
-        and over-length prompts are left-truncated while reserving headroom for
-        ``max_tokens`` when explicitly positive.
+        and prompts that fill or exceed the window are left-truncated while
+        reserving headroom for ``max_tokens`` (or for the configured default
+        generation budget when ``max_tokens`` is omitted).
         """
         ids = encode_one(self._tokenizer, prompt, add_special_tokens=add_special_tokens)
         return self._make_processed_input(prompt, ids, max_tokens=max_tokens)
@@ -221,9 +224,17 @@ class OutputProcessor:
             if isinstance(event, RequestFinished):
                 self.state.prompt_tokens = event.prompt_tokens
                 self.state.token_ids = list(event.token_ids) or self.state.token_ids
+                reason = event.finish_reason
             else:
                 self.state.error_message = event.message
-            self._finish(event.finish_reason)
+                # A RequestError is always an abnormal terminal, regardless of
+                # which finish reason string a producer attached to it.
+                reason = (
+                    event.finish_reason
+                    if event.finish_reason in (FINISH_ABORTED, FINISH_REJECTED)
+                    else FINISH_ABORTED
+                )
+            self._finish(reason)
             # A sampled EOS is not a matched text stop: its ambiguous tail
             # still belongs to the response, just as on length/cancellation.
             tail = self._stop.flush()

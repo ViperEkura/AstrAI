@@ -10,6 +10,7 @@ Only the model forward is captured — sampling runs outside the graph
 (via ``torch.multinomial`` which consumes a mutable RNG state).
 """
 
+from contextlib import nullcontext
 from typing import Dict, Optional, Set, Tuple
 
 import torch
@@ -84,6 +85,22 @@ class CUDAGraphRunner:
             The dict produced by ``model(**kwargs)``, e.g.
             ``{"logits": ..., "h0": ...}``.
         """
+        # Capture/replay must target the tensors' device even when the caller
+        # has not entered ``torch.cuda.device`` itself (graph capture calls
+        # device-implicit synchronize/empty_cache on the current device).
+        device = next(
+            (
+                value.device
+                for value in kwargs.values()
+                if isinstance(value, Tensor) and value.device.type == "cuda"
+            ),
+            None,
+        )
+        ctx = torch.cuda.device(device) if device is not None else nullcontext()
+        with ctx:
+            return self._forward(model, key, kwargs)
+
+    def _forward(self, model, key, kwargs) -> Dict[str, Tensor]:
         if not self._enabled:
             self._outputs[key] = model(**kwargs)
             return self._outputs[key]

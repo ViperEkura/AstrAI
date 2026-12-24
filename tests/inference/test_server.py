@@ -59,7 +59,7 @@ def test_http_protocol_preserves_text_usage_and_terminal_sequence(
         ]
         if protocol == "openai":
             choices = [
-                payload["choices"][0] for payload in payloads if "choices" in payload
+                payload["choices"][0] for payload in payloads if payload["choices"]
             ]
             assert choices[0]["delta"]["role"] == "assistant"
             assert (
@@ -67,7 +67,12 @@ def test_http_protocol_preserves_text_usage_and_terminal_sequence(
                 == "Hello world"
             )
             assert choices[-1]["finish_reason"] == "length"
-            usage = payloads[-1]
+            for payload in payloads:
+                assert payload["object"] == "chat.completion.chunk"
+                assert payload["created"] > 0
+                assert isinstance(payload["choices"], list)
+            usage = payloads[-1]["usage"]
+            assert payloads[-1]["choices"] == []
         else:
             assert [payload["type"] for payload in payloads] == [
                 "message_start",
@@ -436,7 +441,7 @@ def test_openai_tool_stream_emits_single_role_and_real_created(mock_engine):
         for line in response.text.splitlines()
         if line.startswith("data: ") and line != "data: [DONE]"
     ]
-    choice_chunks = [c for c in chunks if "choices" in c]
+    choice_chunks = [c for c in chunks if c["choices"]]
     role_chunks = [c for c in choice_chunks if "role" in c["choices"][0]["delta"]]
     assert len(role_chunks) == 1
     assert all(c["created"] > 0 for c in choice_chunks)

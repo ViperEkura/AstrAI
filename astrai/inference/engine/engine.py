@@ -188,6 +188,12 @@ class InferenceEngine:
             self._generation_config, {}, prompt_len, self._max_seq_len
         )["max_tokens"]
 
+    def _truncation_budget(self, max_tokens: Optional[int]) -> int:
+        """Generation budget to reserve when left-truncating overlong prompts."""
+        if max_tokens is not None:
+            return max_tokens
+        return self._resolve_max_tokens(0, None)
+
     def _build_specs(
         self,
         processed: List[ProcessedInput],
@@ -322,7 +328,9 @@ class InferenceEngine:
         if max_tokens is not None and max_tokens <= 0:
             return [""] * len(batch)
 
-        processed = self._input_processor.process_batch(batch, max_tokens=max_tokens)
+        processed = self._input_processor.process_batch(
+            batch, max_tokens=self._truncation_budget(max_tokens)
+        )
         request_ids = self._admit_sync(
             processed,
             sampling=sampling,
@@ -372,7 +380,8 @@ class InferenceEngine:
                 return
             end = min(next_idx + free, total)
             processed = self._input_processor.process_batch(
-                list(prompts[next_idx:end]), max_tokens=max_tokens
+                list(prompts[next_idx:end]),
+                max_tokens=self._truncation_budget(max_tokens),
             )
             self._admit_sync(
                 processed,
@@ -430,7 +439,9 @@ class InferenceEngine:
         """Async generation yielding structured :class:`StreamChunk` updates."""
 
         async def _agen():
-            processed = self._input_processor.process(prompt, max_tokens=max_tokens)
+            processed = self._input_processor.process(
+                prompt, max_tokens=self._truncation_budget(max_tokens)
+            )
             admission = self._submit_processed(
                 [processed],
                 sampling=sampling,
@@ -512,8 +523,6 @@ class InferenceEngine:
                 if isinstance(cont, str)
                 else list(cont)
             )
-            if not p_ids or not c_ids:
-                raise ValueError("prompt and continuation must both be non-empty")
             encoded.append((p_ids, c_ids))
         chunk = max(1, self._core.max_batch_size)
         results: List[Any] = []

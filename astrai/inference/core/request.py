@@ -30,12 +30,15 @@ def validate_prompt_ids(
     if not ids:
         return None, None, "prompt_empty"
     if truncate:
-        if len(ids) > max_seq_len:
-            reserve = (
-                min(max_tokens, max(0, max_seq_len - 1))
-                if max_tokens is not None and max_tokens > 0
-                else 0
-            )
+        if len(ids) >= max_seq_len:
+            # Left-truncate the prompt while reserving room to generate.  An
+            # explicit positive budget reserves up to that many tokens; when
+            # the caller left the budget to generation defaults, keep at least
+            # one token of headroom instead of filling the whole window.
+            if max_tokens is not None:
+                reserve = min(max_tokens, max(0, max_seq_len - 1))
+            else:
+                reserve = min(1, max(0, max_seq_len - 1))
             keep = max(1, max_seq_len - reserve)
             ids = ids[-keep:]
         return ids, max_tokens, None

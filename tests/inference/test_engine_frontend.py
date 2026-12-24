@@ -104,7 +104,9 @@ def test_stream_text_stop_aborts_before_yielding_final(event_engine, text, stop)
     assert chunks[-1].stopped is True
     assert chunks[-1].stop_sequence == stop
     assert chunks[-1].finish_reason == "stop"
-    assert chunks[-1].prompt_tokens == 32
+    # Left-truncation reserves the default generation budget as headroom.
+    budget = engine._truncation_budget(None)
+    assert chunks[-1].prompt_tokens == max(1, 32 - min(budget, 31))
     assert chunks[-1].completion_tokens == 2 + len(stop)
 
 
@@ -241,9 +243,30 @@ def test_zero_token_terminal_does_not_wait_for_token_delta(
         assert len(chunks) == 1
         assert chunks[0].text == ""
         assert chunks[0].finish_reason == "length"
-        assert chunks[0].prompt_tokens == len(prompt)
+        expected_prompt_tokens = (
+            max(1, 32 - min(event_engine._truncation_budget(None), 31))
+            if max_tokens is None
+            else len(prompt)
+        )
+        assert chunks[0].prompt_tokens == expected_prompt_tokens
         assert chunks[0].completion_tokens == 0
     event_engine._core.cancel.assert_not_called()
+
+
+def test_truncated_prompt_reserves_headroom(event_engine):
+    overlong = "p" * 40
+    budget = event_engine._truncation_budget(None)
+    processed = event_engine._input_processor.process(overlong, max_tokens=budget)
+    specs = event_engine._build_specs([processed], max_tokens=None)
+    assert len(specs[0].prompt_ids) == max(1, 32 - min(budget, 31))
+    assert specs[0].max_tokens is not None and specs[0].max_tokens > 0
+    assert len(specs[0].prompt_ids) + specs[0].max_tokens <= 32
+
+    # Exact-window prompts also truncate when a positive budget is requested.
+    exact = event_engine._input_processor.process("p" * 32, max_tokens=4)
+    exact_specs = event_engine._build_specs([exact], max_tokens=4)
+    assert len(exact_specs[0].prompt_ids) == 28
+    assert exact_specs[0].max_tokens == 4
 
 
 def test_non_streaming_still_bulk_decodes_once_without_helper_threads(
@@ -376,14 +399,24 @@ def test_real_cpu_engine_zero_output_boundaries(monkeypatch, method, full_prompt
         engine._core.cancel = MagicMock(wraps=engine._core.cancel)
         prompt, max_tokens = ("p" * 32, None) if full_prompt else ("hi", 0)
         if method == "generate":
-            assert engine.generate([prompt], max_tokens=max_tokens) == [""]
+            result = engine.generate([prompt], max_tokens=max_tokens)[0]
+            if full_prompt:
+                assert result != ""
+            else:
+                assert result == ""
         else:
             chunks = _collect_async(engine.stream(prompt, max_tokens=max_tokens))
-            assert len(chunks) == 1
-            assert chunks[0].text == ""
-            assert chunks[0].finish_reason == "length"
-            assert chunks[0].prompt_tokens == (16 if full_prompt else 2)
-            assert chunks[0].completion_tokens == 0
+            if full_prompt:
+                # 1 prompt token + 15 reserved generation tokens.
+                assert chunks[-1].prompt_tokens == 1
+                assert chunks[-1].completion_tokens == 15
+                assert chunks[-1].finish_reason == "length"
+            else:
+                assert len(chunks) == 1
+                assert chunks[0].text == ""
+                assert chunks[0].finish_reason == "length"
+                assert chunks[0].prompt_tokens == 2
+                assert chunks[0].completion_tokens == 0
         engine._core.cancel.assert_not_called()
         assert not engine._tracker._requests
 

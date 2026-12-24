@@ -150,6 +150,11 @@ def _clone_batch_tensors(batch: Dict[str, Any]) -> Dict[str, Any]:
 class PipelineUpdate:
     """Execute an instruction-driven 1F1B step using an explicit Strategy and Executor."""
 
+    topology: Optional[ParallelTopology] = None
+    dp_cp: Any = None
+    cp: Optional[CPState] = None
+    cp_size: int = 1
+
     def __init__(
         self,
         module: nn.Module,

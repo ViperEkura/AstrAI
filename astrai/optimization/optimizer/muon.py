@@ -105,14 +105,37 @@ class Muon(optim.Muon):
             adjust_lr_fn = group["adjust_lr_fn"]
 
             items = []
+            by_dev_dtype: dict[
+                tuple[torch.device, torch.dtype, torch.dtype],
+                list[tuple[Tensor, Tensor]],
+            ] = {}
             for param, grad, buf in zip(params, grads, bufs):
                 local_grad = local_view(grad)
                 local_buf = local_view(buf)
-                local_buf.lerp_(local_grad, 1 - momentum)
-                local_upd = (
-                    local_grad.lerp(local_buf, momentum) if nesterov else local_buf
-                )
-                items.append((param, local_upd))
+                by_dev_dtype.setdefault(
+                    (local_buf.device, local_buf.dtype, local_grad.dtype), []
+                ).append((local_buf, local_grad))
+            nesterov_upd: dict[int, Tensor] = {}
+            for (_dev, buf_dt, grad_dt), pairs in by_dev_dtype.items():
+                buf_list = [b for b, _ in pairs]
+                grad_list = [g for _, g in pairs]
+                if buf_dt == grad_dt:
+                    torch._foreach_lerp_(buf_list, grad_list, 1 - momentum)
+                    if nesterov:
+                        upds = torch._foreach_lerp(grad_list, buf_list, momentum)
+                        for b, u in zip(buf_list, upds):
+                            nesterov_upd[id(b)] = u
+                else:
+                    for b, g in pairs:
+                        b.lerp_(g, 1 - momentum)
+                        if nesterov:
+                            nesterov_upd[id(b)] = g.lerp(b, momentum)
+            if nesterov:
+                for param, buf in zip(params, bufs):
+                    items.append((param, nesterov_upd[id(local_view(buf))]))
+            else:
+                for param, buf in zip(params, bufs):
+                    items.append((param, local_view(buf)))
 
             directions = map_full_2d(
                 items,
@@ -127,10 +150,27 @@ class Muon(optim.Muon):
                 ),
                 batch_size=batch_size,
             )
+            upd_groups: dict[
+                tuple[torch.device, torch.dtype, torch.dtype, float],
+                tuple[list[Tensor], list[Tensor]],
+            ] = {}
             for param, local_dir in zip(params, directions):
                 local_p = local_view(param)
-                adjusted_lr = _adjust_lr(lr, adjust_lr_fn, param.shape)
-                local_p.mul_(1 - lr * weight_decay)
-                local_p.add_(local_dir, alpha=-adjusted_lr)
+                adjusted_lr = float(_adjust_lr(lr, adjust_lr_fn, param.shape))
+                p_list, d_list = upd_groups.setdefault(
+                    (local_p.device, local_p.dtype, local_dir.dtype, adjusted_lr),
+                    ([], []),
+                )
+                p_list.append(local_p)
+                d_list.append(local_dir)
+            decay_factor = 1 - lr * weight_decay
+            for (_dev, p_dt, d_dt, adjusted_lr), (p_list, d_list) in upd_groups.items():
+                if weight_decay != 0.0:
+                    torch._foreach_mul_(p_list, decay_factor)
+                if p_dt == d_dt:
+                    torch._foreach_add_(p_list, d_list, alpha=-adjusted_lr)
+                else:
+                    for p_t, d_t in zip(p_list, d_list):
+                        p_t.add_(d_t, alpha=-adjusted_lr)
 
         return loss

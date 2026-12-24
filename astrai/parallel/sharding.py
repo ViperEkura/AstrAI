@@ -12,7 +12,7 @@ import torch.distributed as dist
 from torch import nn
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
-from torch.distributed.tensor.placement_types import Placement, _StridedShard
+from torch.distributed.tensor.placement_types import Placement, Shard, _StridedShard
 
 
 def is_shard_placement(placement: Placement) -> bool:
@@ -119,32 +119,69 @@ def slice_into_local(
     return local
 
 
-def _offloaded_dtensor_norm(grads: Sequence[DTensor]) -> torch.Tensor:
-    """Global L2 norm for CPU-offloaded DTensors without staging gradients on GPU."""
-    buckets: dict[tuple[int, tuple[int, ...]], tuple[object, list[torch.Tensor]]] = {}
+def _local_sq_norm(
+    tensors: Sequence[torch.Tensor], device: torch.device
+) -> torch.Tensor:
+    """Fused FP32 sum of squared L2 norms for local tensors on *device*."""
+    by_dtype: Dict[torch.dtype, List[torch.Tensor]] = {}
+    for t in tensors:
+        if t.numel() > 0:
+            by_dtype.setdefault(t.dtype, []).append(t.detach())
+    if not by_dtype:
+        return torch.zeros((), dtype=torch.float32, device=device)
+    parts: List[torch.Tensor] = []
+    for group in by_dtype.values():
+        norms = torch._foreach_norm(group, 2.0)
+        parts.append(torch.stack([n.float() for n in norms]).square().sum())
+    total = parts[0]
+    for part in parts[1:]:
+        total = total + part
+    return total
+
+
+def _dtensor_bucket_norm_sq(
+    grads: Sequence[torch.Tensor], target_device: torch.device
+) -> torch.Tensor:
+    """Global squared L2 norm across plain and N-D sharded/offloaded DTensors."""
+    buckets: Dict[
+        Tuple[int, Tuple[int, ...], torch.device],
+        Tuple[Optional[Any], List[torch.Tensor]],
+    ] = {}
+    partial_grads: List[DTensor] = []
     for g in grads:
-        shard_dims = tuple(
-            dim for dim, pl in enumerate(g.placements) if is_shard_placement(pl)
-        )
-        key = (id(g.device_mesh), shard_dims)
-        entry = buckets.setdefault(key, (g.device_mesh, []))
-        local = local_view(g)
-        if local.numel() > 0:
+        if isinstance(g, DTensor):
+            if any(pl.is_partial() for pl in g.placements):
+                partial_grads.append(g)
+                continue
+            shard_dims = tuple(
+                dim for dim, pl in enumerate(g.placements) if is_shard_placement(pl)
+            )
+            local = local_view(g)
+            key = (id(g.device_mesh), shard_dims, local.device)
+            entry = buckets.setdefault(key, (g.device_mesh, []))
             entry[1].append(local)
-    total_sq = torch.zeros((), dtype=torch.float32)
-    for (_, shard_dims), (mesh, locals_list) in buckets.items():
-        sq = (
-            sum(t.detach().float().square().sum() for t in locals_list)
-            if locals_list
-            else torch.zeros((), dtype=torch.float32)
-        )
-        if shard_dims:
-            sq = sq.to(_mesh_device(mesh))
+        else:
+            key = (0, (), g.device)
+            entry = buckets.setdefault(key, (None, []))
+            entry[1].append(g)
+
+    total_sq = torch.zeros((), dtype=torch.float32, device=target_device)
+    for (_mesh_id, shard_dims, local_dev), (mesh, locals_list) in buckets.items():
+        sq = _local_sq_norm(locals_list, local_dev)
+        if shard_dims and mesh is not None:
+            mesh_dev = _mesh_device(mesh)
+            if sq.device != mesh_dev:
+                sq = sq.to(mesh_dev)
             for dim in shard_dims:
                 dist.all_reduce(sq, op=dist.ReduceOp.SUM, group=mesh.get_group(dim))
-            sq = sq.cpu()
-        total_sq = total_sq + sq
-    return total_sq.sqrt()
+        total_sq = total_sq + sq.to(target_device)
+
+    if partial_grads:
+        for g in partial_grads:
+            sq = full_tensor(torch.nn.utils.get_total_norm([g])).float().square()
+            total_sq = total_sq + sq.to(target_device)
+
+    return total_sq
 
 
 def global_grad_norm(
@@ -168,27 +205,8 @@ def global_grad_norm(
                 )
             )
     else:
-        # Group by (is_dtensor, is_offloaded, mesh_id) so heterogeneous plain +
-        # DTensor, multi-mesh, or CPU-offloaded models reduce cleanly.
-        groups: dict[tuple[bool, bool, int], list[torch.Tensor]] = {}
-        for g in grads:
-            is_dt = isinstance(g, DTensor)
-            is_off = is_dt and g.device.type != g.device_mesh.device_type
-            key = (is_dt, is_off, id(g.device_mesh) if is_dt else 0)
-            groups.setdefault(key, []).append(g)
-        norms = []
-        for (_is_dt, is_off, _mesh_id), group in groups.items():
-            if is_off:
-                norms.append(_offloaded_dtensor_norm(group))
-            else:
-                norms.append(full_tensor(torch.nn.utils.get_total_norm(group)).float())
-        if len(norms) == 1:
-            total = norms[0]
-        else:
-            target_dev = norms[0].device
-            total = torch.linalg.vector_norm(
-                torch.stack([n.to(target_dev) for n in norms])
-            )
+        target_dev = local_view(grads[0]).device
+        total = _dtensor_bucket_norm_sq(grads, target_dev).sqrt()
 
     if (
         pp_group is not None
@@ -367,6 +385,97 @@ def _gather_chunk(
     return torch.stack(locals_list) if len(locals_list) > 1 else locals_list[0]
 
 
+def _all_to_all_to_owner(
+    wave: List[Tuple[int, torch.Tensor, torch.Tensor]],
+    *,
+    extract: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    world: int,
+    shard_dim: int,
+    full_shape: Tuple[int, int],
+    mesh_dev: torch.device,
+    group: dist.ProcessGroup,
+) -> torch.Tensor:
+    """Gather local shards of ``k * world`` matrices so each rank owns ``k`` full matrices."""
+    k = len(wave) // world
+    full_m, full_n = full_shape
+    locals_list = []
+    for _, param, upd in wave:
+        tensor = extract(param, upd)
+        if tensor.device.type != mesh_dev.type:
+            tensor = tensor.detach().to(mesh_dev)
+        locals_list.append(tensor)
+
+    if shard_dim == 0:
+        local_m = full_m // world
+        send_buf = (
+            torch.stack(locals_list, dim=0).view(world, k, local_m, full_n).contiguous()
+        )
+        recv_buf = torch.empty_like(send_buf)
+        dist.all_to_all_single(recv_buf, send_buf, group=group)
+        return recv_buf.transpose(0, 1).contiguous().view(k, full_m, full_n)
+
+    local_n = full_n // world
+    send_buf = (
+        torch.stack(locals_list, dim=0).view(world, k, full_m, local_n).contiguous()
+    )
+    recv_buf = torch.empty_like(send_buf)
+    dist.all_to_all_single(recv_buf, send_buf, group=group)
+    return recv_buf.permute(1, 2, 0, 3).contiguous().view(k, full_m, full_n)
+
+
+def _all_to_all_from_owner(
+    owned_out: torch.Tensor,
+    *,
+    world: int,
+    shard_dim: int,
+    full_shape: Tuple[int, int],
+    target_device: torch.device,
+    group: dist.ProcessGroup,
+) -> Tuple[torch.Tensor, ...]:
+    """Scatter each rank's ``k`` computed full matrices back to every rank's local shards."""
+    k = owned_out.shape[0]
+    full_m, full_n = full_shape
+    if shard_dim == 0:
+        local_m = full_m // world
+        send_buf = (
+            owned_out.view(k, world, local_m, full_n).transpose(0, 1).contiguous()
+        )
+        recv_buf = torch.empty_like(send_buf)
+        dist.all_to_all_single(recv_buf, send_buf, group=group)
+        result = recv_buf.view(world * k, local_m, full_n)
+    else:
+        local_n = full_n // world
+        send_buf = (
+            owned_out.view(k, full_m, world, local_n).permute(2, 0, 1, 3).contiguous()
+        )
+        recv_buf = torch.empty_like(send_buf)
+        dist.all_to_all_single(recv_buf, send_buf, group=group)
+        result = recv_buf.view(world * k, full_m, local_n)
+
+    if result.device != target_device:
+        result = result.to(device=target_device)
+    return result.unbind(0)
+
+
+def _can_use_owner_wave(sample_param: torch.Tensor, bucket_len: int) -> bool:
+    if (
+        not isinstance(sample_param, DTensor)
+        or not dist.is_initialized()
+        or len(sample_param.placements) != 1
+    ):
+        return False
+    placement = sample_param.placements[0]
+    if not isinstance(placement, Shard) or placement.dim not in (0, 1):
+        return False
+    mesh = sample_param.device_mesh
+    world = mesh.size(0)
+    if world <= 1 or bucket_len < world:
+        return False
+    if sample_param.shape[placement.dim] % world != 0:
+        return False
+    return dist.get_backend(mesh.get_group(0)) == "nccl"
+
+
 def map_full_2d(
     items: Sequence[Tuple[torch.Tensor, torch.Tensor]],
     fn: Callable[..., torch.Tensor],
@@ -379,9 +488,12 @@ def map_full_2d(
     Each entry in *items* is ``(param, local_update)``. Matrices with identical
     logical shape, dtype, device, mesh, and placements are bucketed into chunks
     of up to *batch_size* so sharded gathers and batched kernels share a single
-    collective/launch. Non-sharded tensors incur zero communication; CPU-offloaded
-    CUDA-mesh DTensors run *fn* on the mesh accelerator and slice results back
-    to each parameter's local device.
+    collective/launch. For 1D NCCL-sharded matrices (e.g. FSDP2), full waves of
+    ``k * world`` matrices use owner-rank ``all_to_all_single`` dispatch so each
+    rank computes only ``1 / world`` of the matrices in parallel. Non-sharded
+    tensors incur zero communication; CPU-offloaded CUDA-mesh DTensors run *fn*
+    on the mesh accelerator and slice results back to each parameter's local
+    device.
     """
     if not items:
         return []
@@ -404,8 +516,60 @@ def map_full_2d(
 
     outputs: List[Optional[torch.Tensor]] = [None] * len(items)
     for bucket in buckets.values():
-        for start in range(0, len(bucket), batch_size):
-            chunk = bucket[start : start + batch_size]
+        start = 0
+        sample_param = bucket[0][1]
+        if _can_use_owner_wave(sample_param, len(bucket)):
+            assert isinstance(sample_param, DTensor)
+            mesh = sample_param.device_mesh
+            world = mesh.size(0)
+            group = mesh.get_group(0)
+            shard_dim = sample_param.placements[0].dim  # type: ignore[union-attr]
+            mesh_dev = _mesh_device(mesh)
+            full_shape = (int(sample_param.shape[0]), int(sample_param.shape[1]))
+            target_dev = local_view(sample_param).device
+
+            while len(bucket) - start >= world:
+                k = min(batch_size, (len(bucket) - start) // world)
+                wave = bucket[start : start + k * world]
+                owned_upd = _all_to_all_to_owner(
+                    wave,
+                    extract=lambda _p, u: u,
+                    world=world,
+                    shard_dim=shard_dim,
+                    full_shape=full_shape,
+                    mesh_dev=mesh_dev,
+                    group=group,
+                )
+                upd_arg = owned_upd if k > 1 else owned_upd[0]
+                if include_param:
+                    owned_param = _all_to_all_to_owner(
+                        wave,
+                        extract=lambda p, _u: local_view(p),
+                        world=world,
+                        shard_dim=shard_dim,
+                        full_shape=full_shape,
+                        mesh_dev=mesh_dev,
+                        group=group,
+                    )
+                    param_arg = owned_param if k > 1 else owned_param[0]
+                    owned_out = fn(upd_arg, param_arg)
+                else:
+                    owned_out = fn(upd_arg)
+                owned_out_3d = owned_out if k > 1 else owned_out.unsqueeze(0)
+                local_parts = _all_to_all_from_owner(
+                    owned_out_3d,
+                    world=world,
+                    shard_dim=shard_dim,
+                    full_shape=full_shape,
+                    target_device=target_dev,
+                    group=group,
+                )
+                for (orig_idx, _, _), local_dir in zip(wave, local_parts):
+                    outputs[orig_idx] = local_dir
+                start += k * world
+
+        for pos in range(start, len(bucket), batch_size):
+            chunk = bucket[pos : pos + batch_size]
             full_upd = _gather_chunk(chunk, extract=lambda _p, u: u)
             if include_param:
                 full_param = _gather_chunk(chunk, extract=lambda p, _u: local_view(p))

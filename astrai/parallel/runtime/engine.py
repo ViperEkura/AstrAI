@@ -649,12 +649,14 @@ class Pipeline1F1BSchedule:
         batch_per_device: int = 1,
         grad_accum_steps: int = 1,
         *,
+        cp: Optional[CPState] = None,
         moe_aux_loss_coef: float = 0.01,
     ):
         self.executor = executor
         self.topology = topology
         self.batch_per_device = batch_per_device
         self.grad_accum_steps = grad_accum_steps
+        self.cp = cp
         self.moe_aux_loss_coef = moe_aux_loss_coef
         self._pipeline: Optional[Any] = None
 
@@ -666,6 +668,8 @@ class Pipeline1F1BSchedule:
                 batch_size=self.batch_per_device,
                 microbatches=self.grad_accum_steps,
                 executor=self.executor,
+                topology=self.topology,
+                cp=self.cp,
                 moe_aux_loss_coef=self.moe_aux_loss_coef,
             )
         return self._pipeline
@@ -711,6 +715,7 @@ def build_step_schedule(
             topology,
             batch_per_device=batch_per_device,
             grad_accum_steps=grad_accum_steps,
+            cp=cp,
             moe_aux_loss_coef=moe_aux_loss_coef,
         )
     return GradAccumSchedule(executor, topology=topology, cp=cp)

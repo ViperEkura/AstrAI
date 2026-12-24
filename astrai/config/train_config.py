@@ -481,8 +481,8 @@ class TrainConfig(BaseConfig):
             if stage_ckpt:
                 raise ValueError("pipeline layer settings require pp_size > 1")
             return self
-        if self.strategy not in ("seq", "sft") or p.cp.size != 1 or p.tp.size != 1:
-            raise ValueError("pipeline training supports SEQ/SFT with CP=TP=1")
+        if self.strategy not in ("seq", "sft"):
+            raise ValueError("pipeline training supports SEQ/SFT strategies only")
         if stage_ckpt and len(stage_ckpt) != p.pp.size:
             raise ValueError("per_stage_layers needs one count per pipeline stage")
         if self.compile_mode or "grad_snr" in self.metrics:

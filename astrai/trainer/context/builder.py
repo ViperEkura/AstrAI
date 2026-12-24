@@ -14,7 +14,6 @@ from astrai.config.train_config import TrainConfig
 from astrai.inference.core.loop import EngineLoop
 from astrai.model.automodel import validate_model_state_dict
 from astrai.model.components.lora import LoRALinear, inject_lora
-from astrai.model.transformer import init_module_weights
 from astrai.parallel import (
     BaseExecutor,
     CPState,
@@ -33,6 +32,10 @@ from astrai.parallel import (
 from astrai.parallel.runtime.dp import build_fsdp_mp_policy
 from astrai.parallel.runtime.engine import build_step_schedule, supports_main_grad
 from astrai.parallel.runtime.gradients import MainGradientAccumulator
+from astrai.parallel.runtime.parallelizer import (
+    init_sharded_weights,
+    load_sharded_state_dict,
+)
 from astrai.tokenize import AutoTokenizer
 from astrai.torch_utils import resolve_dtype
 from astrai.trainer.callbacks.metric_util import GradSNRTracker
@@ -246,28 +249,37 @@ class TrainContextBuilder:
     ) -> None:
         cfg = self.config
         device = get_current_device()
-        use_meta_pp = cfg.parallel.pp.size > 1 and cfg.lora is None
+        use_meta = (
+            get_world_size() > 1
+            and cfg.parallel.dp.mode in ("ddp", "fsdp")
+            and cfg.lora is None
+        )
 
-        def _load_or_init_stage(stage: nn.Module) -> None:
+        def _load_or_init_model(model: nn.Module) -> None:
             if state.state_dict is None:
-                stage.apply(init_module_weights)
+                init_sharded_weights(model, self._topology, compute_device=device)
                 return
-            stage_keys = set(stage.state_dict())
-            local_sd = {k: v for k, v in state.state_dict.items() if k in stage_keys}
-            if (
-                getattr(stage, "tie_word_embeddings", False)
-                and getattr(stage, "is_last", False)
-                and "lm_head.weight" in stage_keys
-                and "lm_head.weight" not in local_sd
-                and "model.embed_tokens.weight" in state.state_dict
-            ):
-                local_sd["lm_head.weight"] = state.state_dict[
-                    "model.embed_tokens.weight"
-                ]
-            stage.load_state_dict(local_sd, strict=True)
+            if cfg.parallel.pp.size > 1:
+                stage_keys = set(model.state_dict().keys())
+                local_sd = {
+                    k: v for k, v in state.state_dict.items() if k in stage_keys
+                }
+                if (
+                    getattr(model, "tie_word_embeddings", False)
+                    and getattr(model, "is_last", False)
+                    and "lm_head.weight" in stage_keys
+                    and "lm_head.weight" not in local_sd
+                    and "model.embed_tokens.weight" in state.state_dict
+                ):
+                    local_sd["lm_head.weight"] = state.state_dict[
+                        "model.embed_tokens.weight"
+                    ]
+                load_sharded_state_dict(model, local_sd, strict=True)
+            else:
+                load_sharded_state_dict(model, state.state_dict, strict=True)
 
         def _before_shard(model: nn.Module) -> nn.Module:
-            if not use_meta_pp and cfg.parallel.pp.size == 1:
+            if not use_meta and cfg.parallel.pp.size == 1:
                 model = model.to(device=device)
             if cfg.lora is not None:
                 inject_lora(
@@ -286,7 +298,7 @@ class TrainContextBuilder:
                 validate_model_state_dict(
                     model, state.state_dict, allowed_missing_keys=allowed_missing
                 )
-                if not use_meta_pp:
+                if not use_meta:
                     result = model.load_state_dict(
                         state.state_dict, strict=not allowed_missing
                     )
@@ -308,9 +320,9 @@ class TrainContextBuilder:
             self._topology,
             executor,
             device,
-            use_meta=use_meta_pp,
+            use_meta=use_meta,
             before_shard=_before_shard,
-            load_state_fn=_load_or_init_stage,
+            load_state_fn=_load_or_init_model,
         )
         executor.configure_execution(topology=self._topology, boundaries=pp_boundaries)
         if cfg.compile_mode is not None:

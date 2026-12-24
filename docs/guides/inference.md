@@ -23,7 +23,12 @@ request finishes through a sliding window. `stream(prompt)` yields structured
 `StreamChunk` updates asynchronously with incremental `delta_token_ids`, text
 and terminal usage; consumers needing token history accumulate those deltas.
 `score(pairs)` and `score_tokens(pairs)` compute teacher-forced summed and
-per-token log-probabilities respectively.
+per-token log-probabilities respectively; a pair with an empty prompt or target
+side returns `None` at its position in the batch.
+
+Prompt and output tokens share the sequence limit. When a prompt reaches that
+limit it is truncated while reserving headroom for the effective `max_tokens`
+budget (at least one token when no explicit budget is supplied).
 
 When `sampling` is omitted, the engine uses defaults resolved via
 `SamplingParams.from_hf(model.generation_config)` (greedy when
@@ -171,7 +176,7 @@ The HTTP protocols and direct engine API have distinct request models and defaul
 | `model` | str | `"astrai"` | Model name returned in responses |
 | `messages` | List[dict] | required | Chat messages (role, content) |
 | `temperature` | Optional[float] | 1.0 | Sampling temperature (0.0-2.0) |
-| `top_p` | Optional[float] | 1.0 | Nucleus threshold (0.0-1.0) |
+| `top_p` | Optional[float] | 1.0 | Nucleus threshold (0.0 exclusive to 1.0) |
 | `top_k` | Optional[int] | 50 | Top-k count |
 | `max_tokens` | Optional[int] | 2048 | Max generation length |
 | `stream` | Optional[bool] | False | Stream output |
@@ -197,7 +202,7 @@ The HTTP protocols and direct engine API have distinct request models and defaul
 | `system` | Optional[str] | None | System prompt |
 | `max_tokens` | int | 1024 | Max generation length |
 | `temperature` | Optional[float] | 1.0 | Sampling temperature (0.0-2.0) |
-| `top_p` | Optional[float] | 1.0 | Nucleus threshold (0.0-1.0) |
+| `top_p` | Optional[float] | 1.0 | Nucleus threshold (0.0 exclusive to 1.0) |
 | `top_k` | Optional[int] | 50 | Top-k count |
 | `stream` | Optional[bool] | False | Stream output |
 | `stop_sequences` | Optional[List[str]] | None | Stop sequences |
@@ -210,16 +215,23 @@ The HTTP protocols and direct engine API have distinct request models and defaul
 data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":...,"model":"astrai",
        "choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
 
-data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":0,"model":"astrai",
+data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":1717000000,"model":"astrai",
        "choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}
 
-data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":...,"model":"astrai",
+data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":1717000000,"model":"astrai",
        "choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
 
-data: {"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}
+data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":1717000000,"model":"astrai",
+       "choices":[],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}
 
 data: [DONE]
 ```
+
+The final usage event uses the same `chat.completion.chunk` envelope with an
+empty `choices` array. Mid-stream engine aborts or rejections emit a
+`{"error": {"message": ..., "type": "server_error", "code": ...}}` event
+instead of a normal finish chunk. Anthropic streams emit an `error` event with
+`api_error` or `overloaded_error` instead of `message_delta`/`message_stop`.
 
 **Anthropic** (`/v1/messages`, `stream=true`):
 
@@ -257,7 +269,8 @@ these statuses are not an exhaustive error taxonomy:
 |--------|---------|
 | 200 | Success |
 | 422 | Unprocessable entity (Pydantic validation) |
-| 503 | Service unavailable (model not loaded, engine not ready) |
+| 500 | Generation aborted, cancelled, or failed with an engine error |
+| 503 | Service unavailable (model not loaded, engine not ready, or generation rejected) |
 
 Error response body (503):
 

@@ -57,9 +57,10 @@ def _apply_fsdp2_wrapping(
     *,
     layerwise: bool,
     kwargs: dict[str, Any],
+    configure_prefetch: bool = False,
 ) -> tuple[nn.Module, int]:
     """Apply ``fully_shard`` or ``replicate`` bottom-up across blocks and children."""
-    layer_count = 0
+    wrapped_layers: list[nn.Module] = []
     containers = (nn.ModuleList, nn.Sequential)
     for child in model.children():
         if layerwise:
@@ -67,14 +68,24 @@ def _apply_fsdp2_wrapping(
             if isinstance(layers, containers):
                 for layer in layers:
                     wrap_fn(layer, **kwargs)
-                    layer_count += 1
+                    wrapped_layers.append(layer)
         if isinstance(child, containers):
             for sub in child:
                 wrap_fn(sub, **kwargs)
         else:
             wrap_fn(child, **kwargs)
     wrap_fn(model, **kwargs)
-    return model, layer_count
+    if configure_prefetch and len(wrapped_layers) > 1:
+        num_prefetch = 2
+        for idx, layer in enumerate(wrapped_layers):
+            nxt = wrapped_layers[idx + 1 : idx + 1 + num_prefetch]
+            if nxt and hasattr(layer, "set_modules_to_forward_prefetch"):
+                layer.set_modules_to_forward_prefetch(nxt)
+        for idx in range(len(wrapped_layers) - 1, -1, -1):
+            prv = wrapped_layers[max(0, idx - num_prefetch) : idx][::-1]
+            if prv and hasattr(wrapped_layers[idx], "set_modules_to_backward_prefetch"):
+                wrapped_layers[idx].set_modules_to_backward_prefetch(prv)
+    return model, len(wrapped_layers)
 
 
 def _stream_state_dict(
@@ -94,13 +105,19 @@ def _stream_state_dict(
 
 
 @contextmanager
-def _fsdp_no_sync(model: nn.Module, *, keep_unsharded: bool = False):
+def _fsdp_no_sync(
+    model: nn.Module,
+    *,
+    keep_unsharded: bool = False,
+    restore_reshard_after_forward: bool = False,
+):
     modules = [m for m in model.modules() if isinstance(m, FSDPModule)]
     if not modules:
         yield
         return
     for module in modules:
         if keep_unsharded:
+            module.set_reshard_after_forward(False, recurse=False)
             module.set_reshard_after_backward(False, recurse=False)
         module.set_requires_gradient_sync(False, recurse=False)
     try:
@@ -109,6 +126,9 @@ def _fsdp_no_sync(model: nn.Module, *, keep_unsharded: bool = False):
         for module in modules:
             module.set_requires_gradient_sync(True, recurse=False)
             if keep_unsharded:
+                module.set_reshard_after_forward(
+                    restore_reshard_after_forward, recurse=False
+                )
                 module.set_reshard_after_backward(True, recurse=False)
 
 
@@ -117,6 +137,7 @@ class _FSDP2Executor(BaseExecutor):
 
     _wrap_fn: Callable[..., Any]
     _backend_name: str
+    _configure_prefetch: bool = False
 
     def __init__(
         self,
@@ -135,6 +156,11 @@ class _FSDP2Executor(BaseExecutor):
         self._mp_policy = mp_policy
         self._cpu_offload = cpu_offload
         self._layerwise = layerwise
+        if (
+            mp_policy is not None
+            and getattr(mp_policy, "param_dtype", None) is not None
+        ):
+            self.compute_dtype = mp_policy.param_dtype
 
     def _extra_wrap_kwargs(self) -> dict[str, Any]:
         return {}
@@ -161,7 +187,11 @@ class _FSDP2Executor(BaseExecutor):
         )
         kwargs = {k: v for k, v in raw.items() if v is not None}
         model, layer_count = _apply_fsdp2_wrapping(
-            model, self._wrap_fn, layerwise=self._layerwise, kwargs=kwargs
+            model,
+            self._wrap_fn,
+            layerwise=self._layerwise,
+            kwargs=kwargs,
+            configure_prefetch=self._configure_prefetch,
         )
         logger.info(
             "%s wrapping applied to %d layers and %d direct children (world_size=%d, cpu_offload=%s)",
@@ -222,6 +252,7 @@ class FSDPExecutor(_FSDP2Executor):
 
     _wrap_fn = staticmethod(fully_shard)
     _backend_name = "FSDP"
+    _configure_prefetch = True
 
     def __init__(
         self,
@@ -262,6 +293,8 @@ class FSDPExecutor(_FSDP2Executor):
     @contextmanager
     def _no_sync(self, model: nn.Module):
         with _fsdp_no_sync(
-            model, keep_unsharded=self._keep_unsharded_during_accumulation
+            model,
+            keep_unsharded=self._keep_unsharded_during_accumulation,
+            restore_reshard_after_forward=self._reshard_after_forward,
         ):
             yield

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Optional
 
+import torch
 from torch import nn
 
 from astrai.config.model_config import ModelConfig
@@ -83,7 +84,8 @@ class ResumeLoader:
         if self.param_path:
             self._load_from_param_path(state)
         if not state.model_config:
-            model = self.model_factory(state.model_config)
+            with torch.device("meta"):
+                model = self.model_factory(state.model_config)
             if hasattr(model, "config"):
                 state.model_config = model.config.to_dict()
         state.optimizer_steps_completed = self._step_count(state)

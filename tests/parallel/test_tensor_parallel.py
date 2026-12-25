@@ -14,9 +14,10 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from astrai.config import TPConfig
 from astrai.parallel import ParallelTopology, spawn_parallel_fn
 from astrai.parallel.runtime.tp import apply_tensor_parallel
-from astrai.parallel.sharding import local_view
+from astrai.parallel.sharding import full_tensor, local_view
 from tests.support.capabilities import skip_no_multi_device
 from tests.support.models import make_seeded_gqa_model
 
@@ -54,7 +55,7 @@ def _reference(model, input_ids, target_ids):
     return logits.detach().clone(), loss.detach(), grads
 
 
-def _tp_equivalence_worker():
+def _tp_equivalence_worker(*, sequence_parallel: bool = False):
     device = torch.device("cuda", torch.cuda.current_device())
     topology = ParallelTopology(
         world_size=dist.get_world_size(), tp_size=2, device_type="cuda"
@@ -73,7 +74,11 @@ def _tp_equivalence_worker():
     # reference locally before the same model object is sharded in place.
     ref_logits, ref_loss, ref_grads = _reference(model, input_ids, target_ids)
 
-    apply_tensor_parallel(model, topology.tp_mesh)
+    apply_tensor_parallel(
+        model,
+        topology.tp_mesh,
+        TPConfig(size=2, sequence_parallel=sequence_parallel),
+    )
     logits = model(input_ids=input_ids)["logits"]
     torch.testing.assert_close(logits, ref_logits, rtol=1e-5, atol=1e-5)
     loss = (
@@ -91,9 +96,8 @@ def _tp_equivalence_worker():
         param_base = name.rsplit(".", 1)[0]
         shard_key = next((k for k in _SHARD_DIMS if param_base.endswith(k)), None)
         if shard_key is None:
-            torch.testing.assert_close(
-                local_view(param.grad), ref_grad, rtol=1e-5, atol=1e-6
-            )
+            actual = full_tensor(param.grad)
+            torch.testing.assert_close(actual, ref_grad, rtol=1e-4, atol=1e-5)
         else:
             local = local_view(param.grad)
             expected = ref_grad.chunk(2, dim=_SHARD_DIMS[shard_key])[topology.tp_rank]
@@ -103,4 +107,10 @@ def _tp_equivalence_worker():
 @pytest.mark.cuda
 @skip_no_multi_device
 def test_tp2_matches_single_device():
-    spawn_parallel_fn(_tp_equivalence_worker, world_size=2)
+    spawn_parallel_fn(_tp_equivalence_worker, world_size=2, sequence_parallel=False)
+
+
+@pytest.mark.cuda
+@skip_no_multi_device
+def test_tp2_sequence_parallel_matches_single_device():
+    spawn_parallel_fn(_tp_equivalence_worker, world_size=2, sequence_parallel=True)

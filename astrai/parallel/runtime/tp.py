@@ -27,6 +27,8 @@ from torch.distributed.tensor import (
 )
 from torch.distributed.tensor.parallel import (
     ColwiseParallel,
+    PrepareModuleInput,
+    PrepareModuleOutput,
     RowwiseParallel,
     SequenceParallel,
     parallelize_module,
@@ -175,7 +177,10 @@ def apply_tensor_parallel(
             if style == "colwise":
                 parallel_plan[name] = _LinearColwise(input_layouts=col_in)
             else:
-                parallel_plan[name] = _LinearRowwise(output_layouts=row_out)
+                parallel_plan[name] = _LinearRowwise(
+                    output_layouts=row_out,
+                    use_local_output=not sp,
+                )
 
     unmatched = [key for key, count in hits.items() if count == 0]
     if unmatched:
@@ -191,7 +196,13 @@ def apply_tensor_parallel(
 
     if sp:
         for name, module in model.named_modules():
-            if type(module).__name__ == "RMSNorm":
+            if name.rsplit(".", 1)[-1] == "embed_tokens":
+                parallel_plan[name] = PrepareModuleOutput(
+                    output_layouts=Replicate(),
+                    desired_output_layouts=Shard(1),
+                    use_local_output=False,
+                )
+            elif type(module).__name__ == "RMSNorm":
                 parallel_plan[name] = SequenceParallel()
 
     if cfg.loss_parallel and hasattr(model, "lm_head"):
@@ -199,6 +210,12 @@ def apply_tensor_parallel(
             input_layouts=col_in,
             output_layouts=Shard(-1),
             use_local_output=False,
+        )
+    elif sp and hasattr(model, "lm_head"):
+        parallel_plan["lm_head"] = PrepareModuleInput(
+            input_layouts=(Shard(1),),
+            desired_input_layouts=(Replicate(),),
+            use_local_output=True,
         )
 
     # parallelize_module applies each style's distribute_module hook (broadcasting

@@ -11,5 +11,8 @@ class RMSNorm(nn.Module):
         self.normalized_shape = (dim,)
         self.norm_eps = norm_eps
 
+    def reset_parameters(self) -> None:
+        nn.init.ones_(self.weight)
+
     def forward(self, x: Tensor) -> Tensor:
         return F.rms_norm(x, self.normalized_shape, self.weight, self.norm_eps)

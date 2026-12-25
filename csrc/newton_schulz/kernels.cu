@@ -266,12 +266,15 @@ std::string pick_best_syrk_tile(const PlanQuery& q, bool has_addend) {
     double best_score = std::numeric_limits<double>::infinity();
     int best_resident = -1;
     double best_k_steps = std::numeric_limits<double>::infinity();
+    const size_t max_smem = at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin;
 
     auto eval_tile = [&]<typename Tile>(Tile) {
         if constexpr (kSyrkTileEligible<Tile, ColumnInput> &&
                       std::is_same_v<Tile, warp_widened_t<__nv_bfloat16, __nv_bfloat16, Tile>>) {
             using P = SyrkPolicy<Tile, ColumnInput>;
+            if (P::kSmemBytes > max_smem) return;
             const auto res = kernel_resources<syrk_kernel<Tile, ColumnInput>, P>(q);
+            if (res.resident <= 0) return;
             const GemmRecipe r{(int)tile_class<Tile>(), Tile::kStages,      Tile::kTile,
                                Tile::CtaShape::kM,      Tile::CtaShape::kN, Tile::WarpShape::kM,
                                Tile::WarpShape::kN,     P::kCtaThreads,     P::kSmemBytes};

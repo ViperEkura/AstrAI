@@ -110,13 +110,21 @@ def only_on_rank(rank, sync=False):
     return decorator
 
 
+_STOP_FLAG_BUFFERS: dict[torch.device, torch.Tensor] = {}
+
+
 def agree_stop(requested: bool, device) -> bool:
     """Agree on a stop with every rank, so they all leave on the same step."""
     if not (dist.is_available() and dist.is_initialized()):
         return requested
     if dist.get_world_size() == 1:
         return requested
-    flag = torch.tensor([1.0 if requested else 0.0], device=device)
+    dev = torch.device(device)
+    flag = _STOP_FLAG_BUFFERS.get(dev)
+    if flag is None:
+        flag = torch.empty((1,), dtype=torch.int32, device=dev)
+        _STOP_FLAG_BUFFERS[dev] = flag
+    flag.fill_(1 if requested else 0)
     dist.all_reduce(flag, op=dist.ReduceOp.MAX)
     return bool(flag.item())
 

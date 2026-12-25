@@ -38,15 +38,17 @@ logger = logging.getLogger(__name__)
 def build_fsdp_mp_policy(
     compute_dtype: Optional[str],
     master_dtype: str = "float32",
+    reduce_dtype: Optional[str] = None,
 ) -> Optional[MixedPrecisionPolicy]:
-    """Map ``(compute_dtype, master_dtype)`` to PyTorch's ``MixedPrecisionPolicy``."""
-    param_dtype = resolve_dtype(compute_dtype) if compute_dtype is not None else None
-    reduce_dtype = resolve_dtype(master_dtype)
-    if param_dtype is None or param_dtype == reduce_dtype:
+    """Map ``(compute_dtype, master_dtype, reduce_dtype)`` to ``MixedPrecisionPolicy``."""
+    param_dt = resolve_dtype(compute_dtype) if compute_dtype is not None else None
+    master_dt = resolve_dtype(master_dtype)
+    reduce_dt = resolve_dtype(reduce_dtype) if reduce_dtype is not None else master_dt
+    if param_dt is None or (param_dt == master_dt and reduce_dt == master_dt):
         return None
     return MixedPrecisionPolicy(
-        param_dtype=param_dtype,
-        reduce_dtype=reduce_dtype,
+        param_dtype=param_dt,
+        reduce_dtype=reduce_dt,
         cast_forward_inputs=False,
     )
 

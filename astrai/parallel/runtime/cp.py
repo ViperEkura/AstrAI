@@ -122,28 +122,27 @@ class CPState:
     runtime later); knows only the topology, never an executor.
     """
 
-    def __init__(self, topology: ParallelTopology):
+    def __init__(self, topology: ParallelTopology, *, load_balance: bool = False):
         if topology.cp_size <= 1 or topology.cp_mesh is None:
             raise ValueError(
                 f"CPState requires an active cp dimension, got cp_size="
                 f"{topology.cp_size}"
             )
         self.topology = topology
-        self._disable_load_balance()
+        self.load_balance = bool(load_balance)
+        self._configure_load_balance(self.load_balance)
 
     @staticmethod
-    def _disable_load_balance() -> None:
-        """Fall back to contiguous (unbalanced) sequence sharding.
+    def _configure_load_balance(enabled: bool) -> None:
+        """Configure PyTorch's head-tail sequence load balancer for ring attention.
 
-        torch 2.11's head-tail load balancer is broken in our setup: the
-        partial-attention merge mixes with the mem-efficient kernel's
-        max(q,kv)-shaped LSE, and even on flash kernels the balanced path
-        produced a halved loss in the cp=2 equivalence check.  Contiguous
-        chunks plus the ring's causal SKIP logic are exact — later ranks
-        just do more cross-chunk attention work.
+        Defaults to ``False`` (contiguous chunks) for compatibility with torch
+        2.11 where the balanced path mis-merged partial LSEs. On torch 2.13+,
+        setting ``cp.load_balance=True`` balances causal attention FLOPs across
+        CP ranks.
         """
         if _cp_options is not None:
-            _cp_options.enable_load_balance = False
+            _cp_options.enable_load_balance = enabled
 
     @property
     def size(self) -> int:
@@ -230,7 +229,11 @@ class CPState:
             tokens = strategy.reduce_loss(forward, batch)
         mean, scaled, count = self.mean_loss(tokens.loss_sum, tokens.token_count)
         output = strategy.token_loss_output(scaled, mean, forward)
-        output["normalizer"] = float(count.item())
+        output["normalizer"] = (
+            count.detach()
+            if getattr(strategy, "_defer_metric_sync", False)
+            else float(count.item())
+        )
         return output
 
 
@@ -241,13 +244,24 @@ def reduce_microbatch_output(
     outputs = list(strategy.loss_outputs(batch))
     if not outputs:
         raise RuntimeError("strategy update produced no loss")
+    if len(outputs) == 1:
+        output = outputs[0]
+        return {
+            "loss": output["loss"],
+            "metrics": dict(output["metrics"]),
+            "normalizer": output.get("normalizer", float(real_count)),
+        }
     count = float(outputs[0].get("normalizer", real_count))
     if any(float(output.get("normalizer", real_count)) != count for output in outputs):
         raise RuntimeError("losses in one microbatch must share a normalizer")
-    metrics: Dict[str, float] = {}
+    metrics: Dict[str, Any] = {}
     for output in outputs:
         for name, value in output["metrics"].items():
-            metrics[name] = metrics.get(name, 0.0) + float(value)
+            metrics[name] = (
+                metrics[name] + value
+                if name in metrics
+                else (value.detach() if isinstance(value, Tensor) else float(value))
+            )
     return {
         "loss": sum(output["loss"] for output in outputs),
         "metrics": metrics,

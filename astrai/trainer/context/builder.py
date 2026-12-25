@@ -175,7 +175,9 @@ class TrainContextBuilder:
         kwargs = dict(cfg.executor_kwargs)
         if self._uses_fsdp2_mp():
             mp_policy = build_fsdp_mp_policy(
-                cfg.precision.compute_dtype, cfg.precision.master_dtype
+                cfg.precision.compute_dtype,
+                cfg.precision.master_dtype,
+                reduce_dtype=cfg.parallel.dp.reduce_dtype,
             )
             if mp_policy is not None:
                 kwargs.setdefault("mp_policy", mp_policy)
@@ -396,7 +398,9 @@ class TrainContextBuilder:
         cp_state = None
         if self._topology is not None and self._topology.cp_size > 1:
             self._validate_cp(context)
-            cp_state = CPState(self._topology)
+            cp_state = CPState(
+                self._topology, load_balance=cfg.parallel.cp.load_balance
+            )
         kwargs = cfg._validate_strategy_kwargs(dict(cfg.strategy_kwargs))
         kwargs.setdefault("moe_aux_loss_coef", cfg.moe_aux_loss_coef)
         kwargs.setdefault(

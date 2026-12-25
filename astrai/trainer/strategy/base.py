@@ -1,6 +1,7 @@
 """Common training strategy lifecycle and minimal interface."""
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from typing import (
     Any,
     Callable,
@@ -9,9 +10,11 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Tuple,
     Union,
 )
 
+import torch
 import torch.nn as nn
 from torch import Tensor
 
@@ -20,6 +23,40 @@ from astrai.parallel import LossReduction
 from astrai.trainer.callbacks.metric_util import collect_moe_diagnostics
 from astrai.trainer.rollout import RolloutResult
 from astrai.trainer.strategy.ops import LossOutput
+
+
+def _materialize_scalars(
+    metrics: Dict[str, Any], normalizer: Optional[Union[float, Tensor]]
+) -> Tuple[Dict[str, float], Optional[float]]:
+    """Convert scalar metric tensors (and optional tensor normalizer) in one host sync."""
+    tensor_keys: List[str] = []
+    tensor_vals: List[Tensor] = []
+    out_metrics: Dict[str, float] = {}
+    for name, value in metrics.items():
+        if isinstance(value, Tensor):
+            tensor_keys.append(name)
+            tensor_vals.append(value.detach().float().reshape(()))
+        else:
+            out_metrics[name] = float(value)
+
+    norm_is_tensor = isinstance(normalizer, Tensor)
+    if norm_is_tensor:
+        tensor_vals.append(normalizer.detach().float().reshape(()))
+
+    out_norm: Optional[float] = (
+        None if normalizer is None or norm_is_tensor else float(normalizer)
+    )
+    if tensor_vals:
+        devices = {t.device for t in tensor_vals}
+        if len(devices) == 1:
+            host_vals = torch.stack(tensor_vals).tolist()
+        else:
+            host_vals = [float(t.item()) for t in tensor_vals]
+        for key, val in zip(tensor_keys, host_vals):
+            out_metrics[key] = float(val)
+        if norm_is_tensor:
+            out_norm = float(host_vals[-1])
+    return out_metrics, out_norm
 
 
 class BaseStrategy(ABC):
@@ -47,7 +84,18 @@ class BaseStrategy(ABC):
             kwargs.pop("gradient_chunked_logprobs", False)
         )
         self._moe_metrics: Dict[str, float] = {}
+        self._defer_metric_sync: bool = False
         self.strategy_kwargs = kwargs
+
+    @contextmanager
+    def defer_metric_sync(self) -> Iterator[None]:
+        """Keep per-microbatch metric scalars on device until step-end reduction."""
+        prev = self._defer_metric_sync
+        self._defer_metric_sync = True
+        try:
+            yield
+        finally:
+            self._defer_metric_sync = prev
 
     def compute_loss(self, batch: Dict[str, Tensor]) -> Tensor:
         """Scalar view of :meth:`compute_loss_output`, for callers that need one."""
@@ -63,7 +111,7 @@ class BaseStrategy(ABC):
         metrics: Dict[str, Tensor],
         aux_loss: Optional[Tensor] = None,
         router_stats: Optional[List[RouterStats]] = None,
-        normalizer: Optional[float] = None,
+        normalizer: Optional[Union[float, Tensor]] = None,
     ) -> LossOutput:
         total_loss = task_loss
         if aux_loss is not None:
@@ -73,12 +121,32 @@ class BaseStrategy(ABC):
             metrics["moe_aux_loss_weighted"] = weighted_aux_loss
             self._refresh_moe_diagnostics(aux_loss, router_stats)
         metrics["loss"] = total_loss
-        output: Dict = {
+        if self._defer_metric_sync:
+            output: Dict = {
+                "loss": total_loss,
+                "metrics": {
+                    name: (
+                        value.detach() if isinstance(value, Tensor) else float(value)
+                    )
+                    for name, value in metrics.items()
+                },
+            }
+            if normalizer is not None:
+                output["normalizer"] = (
+                    normalizer.detach()
+                    if isinstance(normalizer, Tensor)
+                    else float(normalizer)
+                )
+            return output
+        materialized_metrics, materialized_norm = _materialize_scalars(
+            metrics, normalizer
+        )
+        output = {
             "loss": total_loss,
-            "metrics": {name: value.detach().item() for name, value in metrics.items()},
+            "metrics": materialized_metrics,
         }
-        if normalizer is not None:
-            output["normalizer"] = normalizer
+        if materialized_norm is not None:
+            output["normalizer"] = materialized_norm
         return output
 
     def _refresh_moe_diagnostics(

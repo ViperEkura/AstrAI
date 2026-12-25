@@ -77,7 +77,7 @@ class _CEStrategy(BaseStrategy):
         loss: Tensor,
         reported_loss: Tensor,
         forward: ForwardResult,
-        normalizer: Optional[float] = None,
+        normalizer: Optional[Union[float, Tensor]] = None,
     ) -> LossOutput:
         """Assemble the LossOutput around an already-reduced token loss."""
         return self._loss_output(
@@ -97,7 +97,7 @@ class _CEStrategy(BaseStrategy):
             mean,
             mean,
             forward,
-            normalizer=float(tokens.token_count.item()),
+            normalizer=tokens.token_count.detach(),
         )
 
     def _forward_ce(self, targets: Tensor, **model_kwargs) -> ForwardResult:

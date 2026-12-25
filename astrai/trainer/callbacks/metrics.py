@@ -91,6 +91,8 @@ class MetricCallback(TrainCallback):
             "load_imbalance_max": partial(ctx_get_moe_metric, key="load_imbalance_max"),
         }
 
+    _PRE_REDUCED_METRICS = frozenset({"loss", "lr", "grad_norm", "grad_snr"})
+
     def _metrics(self, context: TrainContext, names):
         metrics = dict(context.metrics)
         for name in names:
@@ -104,16 +106,25 @@ class MetricCallback(TrainCallback):
         selected.discard("*")
         result = {name: metrics[name] for name in selected if name in metrics}
         if result and context.dp_size > 1 and dist.is_initialized():
-            metric_names = sorted(result)
-            values = torch.tensor(
-                [result[name] for name in metric_names],
-                dtype=torch.float32,
-                device=get_current_device(),
-            )
-            # dp-dimension average only: cp peers hold values derived from
-            # the same batch, so summing them in would double-count.
-            values = context.topology.reduce_mean(values)
-            result.update(zip(metric_names, values.tolist()))
+            # Sync schedules (GradAccum / 1F1B) already reduce context.metrics,
+            # loss, and grad_norm globally, and lr/grad_snr are identical across
+            # DP ranks. Only rank-local metrics (e.g. MoE stats or async_round
+            # rollout updates) need an extra dp-group average.
+            pre_reduced = set(self._PRE_REDUCED_METRICS)
+            rollout_cfg = getattr(context.config, "rollout", None)
+            if getattr(rollout_cfg, "mode", None) != "async_round":
+                pre_reduced.update(context.metrics)
+            to_reduce = sorted(name for name in result if name not in pre_reduced)
+            if to_reduce:
+                values = torch.tensor(
+                    [result[name] for name in to_reduce],
+                    dtype=torch.float32,
+                    device=get_current_device(),
+                )
+                # dp-dimension average only: cp peers hold values derived from
+                # the same batch, so summing them in would double-count.
+                values = context.topology.reduce_mean(values)
+                result.update(zip(to_reduce, values.tolist()))
         return result
 
     @only_on_rank(0)

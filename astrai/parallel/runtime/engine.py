@@ -442,10 +442,23 @@ class BaseExecutor:
         return self._sync_gradients
 
     def scale_gradients(self, model: nn.Module, factor: float) -> None:
+        if factor == 1.0:
+            return
         if self._grad_accumulator is None:
+            by_dev_dtype: Dict[Tuple[torch.device, torch.dtype], list[Tensor]] = {}
             for parameter in model.parameters():
                 if parameter.grad is not None:
-                    parameter.grad.mul_(factor)
+                    local_grad = local_view(parameter.grad)
+                    if local_grad.numel() > 0:
+                        by_dev_dtype.setdefault(
+                            (local_grad.device, local_grad.dtype), []
+                        ).append(local_grad)
+            for (dev, _dt), grads in by_dev_dtype.items():
+                if dev.type == "cuda":
+                    torch._foreach_mul_(grads, factor)
+                else:
+                    for grad in grads:
+                        grad.mul_(factor)
             return
         gradients = [
             gradient
@@ -567,30 +580,6 @@ class GradAccumSchedule:
         on_microbatch_end: Optional[Callable[[], None]] = None,
     ) -> Tuple[float, Dict[str, float]]:
         cp_size = self.cp.size if self.cp is not None else 1
-        local_count = 0.0
-        local_loss = 0.0
-        local_metrics: Dict[str, float] = {}
-        for index, (batch, real_count) in enumerate(chunks):
-            with self.executor.accumulate_explicit(
-                model, sync=index + 1 == len(chunks)
-            ):
-                if on_microbatch_begin is not None:
-                    on_microbatch_begin()
-                output = self._eval_microbatch(strategy, batch, real_count)
-                count = (
-                    float(output.get("normalizer", real_count)) if real_count else 0.0
-                )
-                self.executor.backward(output["loss"] * count)
-                local_count += count
-                reported_loss = float(output["loss"].detach().item())
-                if cp_size > 1:
-                    reported_loss = output["metrics"]["task_loss"]
-                local_loss += reported_loss * count
-                for name, value in output["metrics"].items():
-                    local_metrics[name] = local_metrics.get(name, 0.0) + value * count
-                if on_microbatch_end is not None:
-                    on_microbatch_end()
-
         device = next(model.parameters()).device
         if (
             self.topology is not None
@@ -599,16 +588,67 @@ class GradAccumSchedule:
             and device.type != "cuda"
         ):
             device = torch.device("cuda", torch.cuda.current_device())
-        totals = torch.tensor(
-            [local_count, local_loss, *local_metrics.values()],
-            dtype=torch.float64,
-            device=device,
+
+        def _as_f64(value: Any) -> Tensor:
+            if isinstance(value, Tensor):
+                return value.detach().to(device=device, dtype=torch.float64).reshape(())
+            return torch.tensor(float(value), dtype=torch.float64, device=device)
+
+        local_count = torch.zeros((), dtype=torch.float64, device=device)
+        local_loss = torch.zeros((), dtype=torch.float64, device=device)
+        local_metrics: Dict[str, Tensor] = {}
+        defer_ctx = (
+            strategy.defer_metric_sync()
+            if hasattr(strategy, "defer_metric_sync")
+            else contextlib.nullcontext()
+        )
+        with defer_ctx:
+            for index, (batch, real_count) in enumerate(chunks):
+                with self.executor.accumulate_explicit(
+                    model, sync=index + 1 == len(chunks)
+                ):
+                    if on_microbatch_begin is not None:
+                        on_microbatch_begin()
+                    output = self._eval_microbatch(strategy, batch, real_count)
+                    raw_count = (
+                        output.get("normalizer", real_count) if real_count else 0.0
+                    )
+                    count_t = _as_f64(raw_count)
+                    scale_for_bwd = (
+                        raw_count.to(
+                            device=output["loss"].device, dtype=output["loss"].dtype
+                        )
+                        if isinstance(raw_count, Tensor)
+                        else float(raw_count)
+                    )
+                    self.executor.backward(output["loss"] * scale_for_bwd)
+                    local_count = local_count + count_t
+                    reported = (
+                        output["metrics"]["task_loss"]
+                        if cp_size > 1
+                        else output["loss"].detach()
+                    )
+                    local_loss = local_loss + _as_f64(reported) * count_t
+                    for name, value in output["metrics"].items():
+                        weighted = _as_f64(value) * count_t
+                        local_metrics[name] = (
+                            local_metrics[name] + weighted
+                            if name in local_metrics
+                            else weighted
+                        )
+                    if on_microbatch_end is not None:
+                        on_microbatch_end()
+
+        metric_names = list(local_metrics)
+        totals = torch.stack(
+            [local_count, local_loss, *(local_metrics[name] for name in metric_names)]
         )
         dp_size = 1
         if self.topology is not None:
             self.topology.reduce_sum(totals)
             dp_size = self.topology.dp_size
-        denominator = float(totals[0].item())
+        reduced = totals.tolist()
+        denominator = float(reduced[0])
         if denominator <= 0:
             raise RuntimeError("global update contains no valid training targets")
         self.executor.scale_gradients(model, dp_size / denominator)
@@ -620,10 +660,10 @@ class GradAccumSchedule:
                     if self.topology is not None:
                         self.topology.reduce_sum(gradient)
                     gradient.mul_(1.0 / denominator)
-        loss = float(totals[1].item()) / denominator
+        loss = float(reduced[1]) / denominator
         metrics = {
-            name: float(totals[index + 2].item()) / denominator
-            for index, name in enumerate(local_metrics)
+            name: float(reduced[index + 2]) / denominator
+            for index, name in enumerate(metric_names)
         }
         metrics["loss"] = loss
         return loss, metrics

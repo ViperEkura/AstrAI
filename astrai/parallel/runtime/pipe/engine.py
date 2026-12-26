@@ -540,12 +540,13 @@ class PipelineUpdate:
             )
             if dp_size > 1:
                 dist.all_reduce(totals, group=self.dp)
-            denominator = float(totals[0].item())
+            reduced = totals.tolist()
+            denominator = float(reduced[0])
             if denominator <= 0.0:
                 raise RuntimeError("global update contains no valid training targets")
-            loss_val = float(totals[1].item()) / denominator
+            loss_val = float(reduced[1]) / denominator
             metrics: Dict[str, float] = {
-                name: float(totals[idx + 2].item()) / denominator
+                name: float(reduced[idx + 2]) / denominator
                 for idx, name in enumerate(metric_names)
             }
             summary = torch.tensor(
@@ -556,8 +557,9 @@ class PipelineUpdate:
             summary = torch.empty(2, dtype=torch.float64, device=self.device)
 
         dist.broadcast(summary, group=self.pp, group_src=self.num_stages - 1)
-        denominator = float(summary[0].item())
-        loss_val = float(summary[1].item())
+        summary_vals = summary.tolist()
+        denominator = float(summary_vals[0])
+        loss_val = float(summary_vals[1])
 
         scale = (dp_factor / self.cp_size) / denominator
         if self.executor is not None:

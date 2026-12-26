@@ -79,6 +79,7 @@ class DPConfig(BaseConfig):
     size: int = 1
     reshard_after_forward: bool = False
     cpu_offload: bool = False
+    reduce_dtype: Optional[str] = None
 
     @field_validator("size")
     def _validate_size(cls, v: int) -> int:
@@ -88,6 +89,14 @@ class DPConfig(BaseConfig):
     def _validate_mode(cls, v: str) -> str:
         if v not in DP_MODES:
             raise ValueError(f"dp.mode must be one of {sorted(DP_MODES)}, got {v!r}")
+        return v
+
+    @field_validator("reduce_dtype")
+    def _validate_reduce_dtype(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and v not in ("float32", "bfloat16", "float16"):
+            raise ValueError(
+                f"dp.reduce_dtype must be None, 'float32', 'bfloat16', or 'float16', got {v!r}"
+            )
         return v
 
 
@@ -120,6 +129,7 @@ class CPConfig(BaseConfig):
     """Context-parallel settings."""
 
     size: int = 1
+    load_balance: bool = False
 
     @field_validator("size")
     def _validate_size(cls, v: int) -> int:

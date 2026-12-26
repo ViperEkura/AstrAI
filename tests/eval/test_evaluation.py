@@ -860,3 +860,31 @@ def test_execute_one_survives_many_inherited_fds():
     finally:
         for fd in handles:
             os.close(fd)
+
+
+def test_mmlu_apply_chat_thinking_modes():
+    from scripts.eval import evaluate_mmlu
+
+    calls = []
+
+    class StubTokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            calls.append((messages, kwargs))
+            return f"thinking={kwargs.get('enable_thinking', 'default')}"
+
+    tok = StubTokenizer()
+    assert evaluate_mmlu.apply_chat(tok, "Q?", 0, None, "math") == "thinking=default"
+    assert "enable_thinking" not in calls[-1][1]
+
+    assert (
+        evaluate_mmlu.apply_chat(tok, "Q?", 0, None, "math", enable_thinking=False)
+        == "thinking=False"
+    )
+    assert calls[-1][1]["enable_thinking"] is False
+
+    assert (
+        evaluate_mmlu.apply_chat(tok, "Q?", 0, None, "math", enable_thinking=True)
+        == "thinking=True"
+    )
+    assert calls[-1][1]["enable_thinking"] is True
+

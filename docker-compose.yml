@@ -10,12 +10,12 @@ services:
         USER_GID: ${ASTRAI_GID:-1000}
     user: "${ASTRAI_UID:-1000}:${ASTRAI_GID:-1000}"
     ports:
-      - "${SERVE_PORT:-8000}:${SERVE_CONTAINER_PORT:-8000}"
+      - "${SERVE_HOST:-127.0.0.1}:${SERVE_PORT:-8000}:8000"
     volumes:
       - ${SERVE_PARAM_DIR:-./params}:/app/params:ro
     environment:
       - CUDA_VISIBLE_DEVICES
-    command: python -m scripts.tools.server --port 8000 --device cuda
+    command: python -m scripts.tools.server --host 0.0.0.0 --port 8000 --device cuda
     deploy:
       resources:
         reservations:
@@ -43,10 +43,10 @@ services:
         USER_GID: ${ASTRAI_GID:-1000}
     user: "${ASTRAI_UID:-1000}:${ASTRAI_GID:-1000}"
     ports:
-      - "${SERVE_PORT:-8000}:${SERVE_CONTAINER_PORT:-8000}"
+      - "${SERVE_HOST:-127.0.0.1}:${SERVE_PORT:-8000}:8000"
     volumes:
       - ${SERVE_PARAM_DIR:-./params}:/app/params:ro
-    command: python -m scripts.tools.server --port 8000 --device cpu
+    command: python -m scripts.tools.server --host 0.0.0.0 --port 8000 --device cpu
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 30s

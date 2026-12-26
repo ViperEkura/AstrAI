@@ -52,7 +52,7 @@ _SPECS = [
         param_decls=("--config", "-c", "config_path"),
         help="Serving YAML config. CLI flags override YAML values.",
     ),
-    OptSpec("host", "Server", type=str, default="0.0.0.0", help="Host address."),
+    OptSpec("host", "Server", type=str, default="127.0.0.1", help="Host address."),
     OptSpec("port", "Server", type=int, default=8000, help="Port number."),
     OptSpec(
         "reload",

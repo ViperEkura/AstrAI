@@ -14,12 +14,12 @@ serve.yaml
         │
 scripts/serve.sh             preflight, Compose wrapper, lifecycle
   └── docker-compose.yml     GPU passthrough, mounts, image, port mapping
-        └── server.py --config /run/astrai/serve.yaml
+        └── server.py --config /run/astrai/serve.yaml --host 0.0.0.0 --port 8000
 ```
 
-`scripts/docker/serve_runtime.py` reads `runtime:` plus the two container-side
-values Compose needs (`server.port` for the port mapping, `server.device` for
-the preflight GPU check). `scripts/tools/server.py --config` reads `server:`.
+`scripts/docker/serve_runtime.py` reads `runtime:` plus `server.device` (for
+the preflight GPU check). Inside the container, `scripts/serve.sh` always binds
+`0.0.0.0:8000`; `scripts/tools/server.py --config` reads the rest of `server:`.
 Explicit CLI arguments to `server.py` override `server:` YAML values.
 
 ## Runtime Schema
@@ -27,7 +27,8 @@ Explicit CLI arguments to `server.py` override `server:` YAML values.
 ```yaml
 runtime:
   job_name: serve
-  port: 8000
+  host: 127.0.0.1  # host publish address; set 0.0.0.0 to expose externally
+  port: 8000       # host publish port
   paths:
     param: ./params
   gpu:
@@ -39,18 +40,20 @@ runtime:
   #   TOKENIZERS_PARALLELISM: "false"
 
 server:
-  host: 0.0.0.0
-  port: 8000
   device: cuda      # cuda | cpu
   dtype: bfloat16   # bfloat16 | float16 | float32
   max_batch_size: 16
   max_seq_len: null # falls back to model config
+  # reasoning_parser: think
+  # tool_call_parser: hermes
 ```
 
 - Relative paths resolve from the YAML file's directory, not the current shell.
-- `runtime.port` is the host publish port; `server.port` is the port the
-  container listens on. The Compose mapping is
-  `${SERVE_PORT}:${SERVE_CONTAINER_PORT}`.
+- `runtime.host` (default `127.0.0.1`) and `runtime.port` (default `8000`) are
+  the only address settings needed in Docker. The Compose mapping is
+  `${SERVE_HOST}:${SERVE_PORT}:8000`; the in-container server always listens on
+  `0.0.0.0:8000` (so any `server.host` / `server.port` written for bare-metal
+  runs does not break Docker forwarding).
 - `runtime.gpu.enabled: true` (default) selects the `server` service with an
   NVIDIA device reservation; `false` selects `server-cpu` (no GPU passthrough).
   When disabled, `server.device` must be `cpu`.
@@ -95,7 +98,8 @@ keeps it in the foreground. Both reuse the existing image; run
 `bash scripts/serve.sh build [CONFIG]` after code changes. The wrapper manages a fixed container name
 (`astrai-server` or `astrai-server-<job_name>`); the plain
 `docker compose up -d` / `docker compose --profile cpu up -d` path keeps
-working with defaults (port 8000, `./params`).
+working with defaults (`127.0.0.1:8000`, `./params`; set `SERVE_HOST=0.0.0.0`
+to expose beyond localhost).
 
 ## Hard Rules
 
@@ -103,7 +107,8 @@ working with defaults (port 8000, `./params`).
 2. Filter GPUs once: Compose passes `count: all`; a `devices`
    list becomes `CUDA_VISIBLE_DEVICES`.
 3. `runtime.gpu.enabled: false` requires `server.device: cpu`.
-4. In Docker, `server.port` must match the published container port (default
-   `8000`); change `runtime.port` to publish on a different host port.
+4. In Docker, the container always listens on `0.0.0.0:8000`; change
+   `runtime.host` / `runtime.port` (or `SERVE_HOST` / `SERVE_PORT`) to control
+   the host publish address and port.
 5. The image user is built with the host UID/GID so the mounted model
    directory stays readable.

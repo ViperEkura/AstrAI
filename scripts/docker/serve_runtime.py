@@ -1,10 +1,10 @@
 """Parse the host-side runtime section of a serving configuration.
 
-The Compose wrapper needs a few container-side values on the host as well:
-``server.port`` (the port the container listens on) and ``server.device``
-(used by the preflight GPU consistency check). Everything else under
-``server:`` is owned by ``scripts/tools/server.py --config`` inside the
-container.
+The Compose wrapper reads ``runtime:`` for host-side settings (publish address
+``runtime.host`` / ``runtime.port``, paths, GPU, container image, env) plus
+``server.device`` for the preflight GPU consistency check. Inside the container,
+``scripts/serve.sh`` always binds ``0.0.0.0:8000``; everything else under
+``server:`` is owned by ``scripts/tools/server.py --config``.
 """
 
 import argparse
@@ -67,8 +67,12 @@ def load_runtime(config_path: str) -> Dict[str, str]:
             "runtime.job_name must use letters, numbers, dot, underscore, or dash"
         )
 
+    host = runtime.get("host", "127.0.0.1")
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError("runtime.host must be a string")
+    host = host.strip()
+
     port = _port(runtime.get("port", 8000), "runtime.port")
-    container_port = _port(server.get("port", 8000), "server.port")
 
     device = server.get("device", "cuda")
     if not isinstance(device, str) or not device.strip():
@@ -106,8 +110,8 @@ def load_runtime(config_path: str) -> Dict[str, str]:
 
     values = {
         "SERVE_JOB_NAME": job_name,
+        "SERVE_HOST": host,
         "SERVE_PORT": str(port),
-        "SERVE_CONTAINER_PORT": str(container_port),
         "SERVE_PARAM_DIR": _path(paths.get("param", "./params"), "param", path.parent),
         "SERVE_GPU_ENABLED": "true" if gpu_enabled else "false",
         "SERVE_DEVICE": device,

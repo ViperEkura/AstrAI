@@ -102,7 +102,7 @@ The YAML `server:` section mirrors the flags:
 
 ```yaml
 server:
-  host: 0.0.0.0
+  host: 127.0.0.1
   port: 8000
   device: cuda
   dtype: bfloat16

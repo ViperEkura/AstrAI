@@ -136,11 +136,13 @@ start_server() {
     if [[ "${foreground}" == "true" ]]; then
         compose "${PROFILE_ARGS[@]}" run --rm --service-ports \
             "${run_options[@]}" "$(service_name)" \
-            python -m scripts.tools.server --config /run/astrai/serve.yaml "$@"
+            python -m scripts.tools.server --config /run/astrai/serve.yaml \
+            --host 0.0.0.0 --port 8000 "$@"
     else
         compose "${PROFILE_ARGS[@]}" run -d --service-ports \
             --name "${container}" "${run_options[@]}" "$(service_name)" \
-            python -m scripts.tools.server --config /run/astrai/serve.yaml "$@"
+            python -m scripts.tools.server --config /run/astrai/serve.yaml \
+            --host 0.0.0.0 --port 8000 "$@"
         log_info "Server started; run scripts/serve.sh logs ${CONFIG_FILE} to follow it"
     fi
 }

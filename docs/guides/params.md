@@ -252,7 +252,7 @@ For launch examples, see [training](training.md) and [distributed training](dist
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `--config`, `-c` | path | `None` | Serving YAML config. CLI flags override YAML values |
-| `--host` | str | `0.0.0.0` | Host address |
+| `--host` | str | `127.0.0.1` | Host address |
 | `--port` | int | `8000` | Port number |
 | `--param_path` | path | `project_root/params` | Path to model parameters |
 | `--device` | str | `cuda` | Device to load model on |
@@ -272,7 +272,7 @@ python scripts/tools/server.py --config serve.yaml
 ```
 ```yaml
 server:
-  host: 0.0.0.0
+  host: 127.0.0.1
   port: 8000
   device: cuda
   dtype: bfloat16

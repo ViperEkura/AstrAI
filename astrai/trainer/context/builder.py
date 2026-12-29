@@ -486,7 +486,7 @@ class TrainContextBuilder:
                 "per-sequence reductions need cp-group all-reduces"
             )
             raise ValueError(
-                f"cp_size > 1 supports token-mean strategies (seq, sft) only; "
+                f"cp_size > 1 supports token-mean strategies (seq, sft, dft) only; "
                 f"'{cfg.strategy}' additionally needs: {reason}"
             )
         if cfg.parallel.dp.mode not in ("ddp", "fsdp"):

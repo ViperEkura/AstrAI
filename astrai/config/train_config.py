@@ -481,8 +481,8 @@ class TrainConfig(BaseConfig):
             if stage_ckpt:
                 raise ValueError("pipeline layer settings require pp_size > 1")
             return self
-        if self.strategy not in ("seq", "sft"):
-            raise ValueError("pipeline training supports SEQ/SFT strategies only")
+        if self.strategy not in ("seq", "sft", "dft"):
+            raise ValueError("pipeline training supports SEQ/SFT/DFT strategies only")
         if stage_ckpt and len(stage_ckpt) != p.pp.size:
             raise ValueError("per_stage_layers needs one count per pipeline stage")
         if self.compile_mode or "grad_snr" in self.metrics:
@@ -495,11 +495,11 @@ class TrainConfig(BaseConfig):
     def _validate_grad_snr(self):
         if "grad_snr" in self.metrics and (
             self.compile_mode is not None
-            or self.strategy not in ("seq", "sft", "dpo")
+            or self.strategy not in ("seq", "sft", "dft", "asft", "dpo")
             or self.rollout.mode != "sync"
         ):
             raise ValueError(
-                "grad_snr supports eager offline SEQ/SFT/DPO only; online/compiled paths are unsupported"
+                "grad_snr supports eager offline SEQ/SFT/DFT/ASFT/DPO only; online/compiled paths are unsupported"
             )
         return self
 

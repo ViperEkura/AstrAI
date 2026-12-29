@@ -80,6 +80,8 @@ STRATEGY_CAPABILITIES: Mapping[str, StrategyCapabilities] = MappingProxyType(
     {
         "seq": StrategyCapabilities(),
         "sft": StrategyCapabilities(),
+        "dft": StrategyCapabilities(),
+        "asft": StrategyCapabilities(reference_model=True),
         "dpo": StrategyCapabilities(reference_model=True),
         "online_dpo": StrategyCapabilities(online=True, reference_model=True),
         "grpo": StrategyCapabilities(

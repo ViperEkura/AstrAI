@@ -182,6 +182,8 @@ class SEQDataset(BaseDataset):
 
 
 @DatasetFactory.register("sft")
+@DatasetFactory.register("dft")
+@DatasetFactory.register("asft")
 class SFTDataset(BaseDataset):
     """Dataset for supervised fine-tuning with loss masking."""
 

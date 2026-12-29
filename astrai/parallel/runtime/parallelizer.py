@@ -370,8 +370,8 @@ def validate_parallel_plan(
             )
 
     if p.pp.size > 1:
-        if config.strategy not in ("seq", "sft"):
-            raise ValueError("pipeline training supports SEQ/SFT strategies only")
+        if config.strategy not in ("seq", "sft", "dft"):
+            raise ValueError("pipeline training supports SEQ/SFT/DFT strategies only")
         if config.compile_mode or "grad_snr" in config.metrics:
             raise ValueError(
                 "pipeline training currently requires eager execution without grad_snr"

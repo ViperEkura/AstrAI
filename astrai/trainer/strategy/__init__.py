@@ -4,6 +4,7 @@ Implementations are grouped by objective in :mod:`astrai.trainer.strategy`.
 """
 
 from astrai.trainer.strategy.base import BaseStrategy
+from astrai.trainer.strategy.dft import ASFTStrategy, DFTStrategy
 from astrai.trainer.strategy.dpo import DPOStrategy
 from astrai.trainer.strategy.factory import StrategyFactory
 from astrai.trainer.strategy.grpo import GRPOStrategy
@@ -28,7 +29,9 @@ from astrai.trainer.strategy.ppo import PPOStrategy
 from astrai.trainer.strategy.supervised import SEQStrategy, SFTStrategy, _CEStrategy
 
 __all__ = [
+    "ASFTStrategy",
     "BaseStrategy",
+    "DFTStrategy",
     "DPOStrategy",
     "GRPOStrategy",
     "PPOStrategy",

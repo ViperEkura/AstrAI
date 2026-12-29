@@ -244,14 +244,28 @@ _SPECS = [
         "Training",
         choices=["torch", "cuda_linear_ce"],
         default="torch",
-        help="Cross-entropy implementation for seq/SFT training.",
+        help="Loss head implementation for seq/SFT/DFT/ASFT training.",
     ),
     OptSpec(
         "loss_chunk_size",
         "Training",
         type=int,
         default=512,
-        help="Token chunk size for CUDA linear cross-entropy.",
+        help="Token chunk size for memory-bounded linear CE/DFT/ASFT loss.",
+    ),
+    OptSpec(
+        "asft_kl_coef",
+        "Algorithm",
+        type=float,
+        default=0.05,
+        help="KL anchoring coefficient (lambda) for ASFT.",
+    ),
+    OptSpec(
+        "asft_kl_type",
+        "Algorithm",
+        choices=["forward", "reverse"],
+        default="forward",
+        help="KL divergence direction for ASFT: forward KL(ref||policy) or reverse KL(policy||ref).",
     ),
     OptSpec("dpo_beta", "Algorithm", type=float, default=0.1, help="DPO beta."),
     OptSpec(
@@ -892,11 +906,10 @@ def build_train_config(
                 "yet: the ring-attention patch and head-sharded projections "
                 "interact on the SDPA inputs"
             )
-        if train_type not in ("seq", "sft"):
+        if train_type not in ("seq", "sft", "dft"):
             raise ValueError(
-                "--cp_size > 1 supports seq (pretrain) and sft only; RL "
-                "strategies need cross-shard logprob handling and a "
-                "context-parallel rollout path"
+                "--cp_size > 1 supports seq (pretrain), sft, and dft only; "
+                "reference-model and RL strategies need cross-shard handling"
             )
         if dp_mode not in ("ddp", "fsdp"):
             raise ValueError("--cp_size > 1 requires --dp_mode ddp or fsdp")
@@ -909,6 +922,9 @@ def build_train_config(
     if window_size is None:
         window_size = config.backbone.max_position_embeddings
 
+    asft_kl_coef = kwargs.pop("asft_kl_coef")
+    asft_kl_type = kwargs.pop("asft_kl_type")
+    grpo_kl_coef = kwargs.pop("grpo_kl_coef")
     strategy_kwargs = {
         "beta": kwargs.pop("dpo_beta"),
         "nll_weight": kwargs.pop("dpo_nll_weight"),
@@ -920,7 +936,8 @@ def build_train_config(
         "overlong_max_len": kwargs.pop("grpo_overlong_max_len"),
         "overlong_buffer_len": kwargs.pop("grpo_overlong_buffer_len"),
         "overlong_penalty_scale": kwargs.pop("grpo_overlong_penalty_scale"),
-        "kl_coef": kwargs.pop("grpo_kl_coef"),
+        "kl_coef": asft_kl_coef if train_type == "asft" else grpo_kl_coef,
+        "kl_type": asft_kl_type,
         "group_size": kwargs.pop("group_size"),
         "gamma": kwargs.pop("ppo_gamma"),
         "gae_lambda": kwargs.pop("ppo_gae_lambda"),
@@ -933,11 +950,13 @@ def build_train_config(
     }
     loss_backend = kwargs.pop("loss_backend")
     loss_chunk_size = kwargs.pop("loss_chunk_size")
-    if train_type in ("seq", "sft"):
+    if train_type in ("seq", "sft", "dft", "asft"):
         strategy_kwargs["loss_backend"] = loss_backend
         strategy_kwargs["loss_chunk_size"] = loss_chunk_size
     elif loss_backend != "torch" or loss_chunk_size != 512:
-        raise ValueError("loss_backend and loss_chunk_size require seq or sft training")
+        raise ValueError(
+            "loss_backend and loss_chunk_size require seq, sft, dft, or asft training"
+        )
 
     reward_reference = kwargs.pop("reward_model", None)
     reward_model_fn = (

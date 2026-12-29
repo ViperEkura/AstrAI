@@ -176,6 +176,7 @@ def test_sgdr_full_warmup_clamps_cycle_length():
 def test_strategy_hierarchy_keeps_cp_hooks_off_base_and_rl():
     from astrai.trainer.strategy import (
         BaseStrategy,
+        DFTStrategy,
         DPOStrategy,
         GRPOStrategy,
         PPOStrategy,
@@ -195,11 +196,21 @@ def test_strategy_hierarchy_keeps_cp_hooks_off_base_and_rl():
     for cls in (BaseStrategy, DPOStrategy, GRPOStrategy, PPOStrategy):
         for hook in cp_hooks:
             assert not hasattr(cls, hook), f"{cls.__name__} should not expose {hook}"
-    for cls in (SEQStrategy, SFTStrategy):
+    for cls in (SEQStrategy, SFTStrategy, DFTStrategy):
         for hook in cp_hooks:
             assert callable(getattr(cls, hook)), f"{cls.__name__} missing {hook}"
 
-    expected = {"seq", "sft", "dpo", "online_dpo", "grpo", "online_grpo", "online_ppo"}
+    expected = {
+        "seq",
+        "sft",
+        "dft",
+        "asft",
+        "dpo",
+        "online_dpo",
+        "grpo",
+        "online_grpo",
+        "online_ppo",
+    }
     for name in expected:
         assert StrategyFactory.get_component_class(name) is not None
 

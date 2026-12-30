@@ -98,11 +98,23 @@ def _run_case(device, dtype):
     assert bound.direct_prefill
     assert bound.direct_cu_seqlens.tolist() == [0, 7, 12]
     expected_slots = torch.tensor(
-        [page * 4 + pos % 4 for page, pos in
-         [(pages_a[0], 0), (pages_a[0], 1), (pages_a[0], 2), (pages_a[0], 3),
-          (pages_a[1], 4), (pages_a[1], 5), (pages_a[1], 6),
-          (pages_b[0], 0), (pages_b[0], 1), (pages_b[0], 2), (pages_b[0], 3),
-          (pages_b[1], 4)]],
+        [
+            page * 4 + pos % 4
+            for page, pos in [
+                (pages_a[0], 0),
+                (pages_a[0], 1),
+                (pages_a[0], 2),
+                (pages_a[0], 3),
+                (pages_a[1], 4),
+                (pages_a[1], 5),
+                (pages_a[1], 6),
+                (pages_b[0], 0),
+                (pages_b[0], 1),
+                (pages_b[0], 2),
+                (pages_b[0], 3),
+                (pages_b[1], 4),
+            ]
+        ],
         dtype=torch.long,
         device=device,
     )
@@ -140,12 +152,8 @@ def _run_case(device, dtype):
     for (dk, dv), (pk, pv) in zip(direct[1], paged[1]):
         torch.testing.assert_close(dk, pk, rtol=0, atol=0)
         torch.testing.assert_close(dv, pv, rtol=0, atol=0)
-    torch.testing.assert_close(
-        direct[2].float(), paged[2].float(), rtol=tol, atol=tol
-    )
-    torch.testing.assert_close(
-        direct[3].float(), paged[3].float(), rtol=tol, atol=tol
-    )
+    torch.testing.assert_close(direct[2].float(), paged[2].float(), rtol=tol, atol=tol)
+    torch.testing.assert_close(direct[3].float(), paged[3].float(), rtol=tol, atol=tol)
     manager.free([req_a, req_b])
 
 
@@ -255,7 +263,31 @@ def test_engine_generate_matches_between_direct_and_paged(monkeypatch):
     torch.manual_seed(23)
     model = AutoRegressiveLM(_config()).to(device="cuda", dtype=torch.bfloat16).eval()
     prompts = [
-        " ".join(str(x) for x in [5, 11, 19, 23, 7, 3, 14, 29, 41, 2, 8, 17, 31, 44, 9, 12, 21, 27, 33, 38]),
+        " ".join(
+            str(x)
+            for x in [
+                5,
+                11,
+                19,
+                23,
+                7,
+                3,
+                14,
+                29,
+                41,
+                2,
+                8,
+                17,
+                31,
+                44,
+                9,
+                12,
+                21,
+                27,
+                33,
+                38,
+            ]
+        ),
         " ".join(str(x) for x in [9, 2, 17, 31, 44, 5, 11, 19, 23, 7, 3, 14, 29]),
     ]
     sampling = SamplingParams(temperature=0.0)

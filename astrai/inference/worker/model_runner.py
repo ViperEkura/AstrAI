@@ -178,8 +178,7 @@ class GPUModelRunner:
         ):
             return False
         return all(
-            request.phase == "prefill" and request.position == 0
-            for request in requests
+            request.phase == "prefill" and request.position == 0 for request in requests
         )
 
     def _pack_and_forward(

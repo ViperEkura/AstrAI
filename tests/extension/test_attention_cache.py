@@ -281,9 +281,7 @@ def test_append_kvcache_matches_slot_copy(past_values):
     torch.manual_seed(41)
     device, dtype = "cuda", torch.bfloat16
     page_size = 4
-    table = torch.tensor(
-        [[3, 0, 2, 7], [4, 1, 5, 6]], dtype=torch.int32, device=device
-    )
+    table = torch.tensor([[3, 0, 2, 7], [4, 1, 5, 6]], dtype=torch.int32, device=device)
     kc = torch.randn(8, page_size, 2, 64, device=device, dtype=dtype)
     vc = torch.randn_like(kc)
     lengths = [5, 3]

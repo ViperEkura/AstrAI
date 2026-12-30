@@ -539,3 +539,75 @@ def test_cuda_linear_ce_backend_matches_torch_on_gpu(strategy_name):
         model_t.named_parameters(), model_c.named_parameters(), strict=True
     ):
         assert torch.allclose(pt.grad, pc.grad, rtol=1e-4, atol=1e-4), name
+
+
+@pytest.mark.parametrize("kl_type", ["forward", "reverse"])
+def test_asft_chunked_function_bias_and_no_grad_parity(kl_type):
+    """Fused analytical ASFT head matches eager autograd with bias and under no_grad."""
+    torch.manual_seed(77)
+    model_t = _TinyLM(vocab=29, hidden=10, bias=True)
+    model_c = copy.deepcopy(model_t)
+    ref = copy.deepcopy(model_t)
+    ref.requires_grad_(False)
+    with torch.no_grad():
+        model_t.lm_head.weight.add_(0.25 * torch.randn_like(model_t.lm_head.weight))
+        model_t.lm_head.bias.add_(0.1 * torch.randn_like(model_t.lm_head.bias))
+        model_c.load_state_dict(model_t.state_dict())
+
+    batch = _make_batch(vocab=29)
+    s_t = ASFTStrategy(
+        model_t,
+        "cpu",
+        ref_model=ref,
+        kl_coef=0.2,
+        kl_type=kl_type,
+        loss_backend="torch",
+    )
+    s_c = ASFTStrategy(
+        model_c,
+        "cpu",
+        ref_model=ref,
+        kl_coef=0.2,
+        kl_type=kl_type,
+        loss_backend="cuda_linear_ce",
+        loss_chunk_size=3,
+    )
+
+    with torch.no_grad():
+        eval_t = s_t.compute_loss_output(batch)
+        eval_c = s_c.compute_loss_output(batch)
+    assert math.isclose(
+        eval_t["loss"].item(), eval_c["loss"].item(), rel_tol=1e-5, abs_tol=1e-6
+    )
+
+    out_t = s_t.compute_loss_output(batch)
+    out_t["loss"].backward()
+    out_c = s_c.compute_loss_output(batch)
+    out_c["loss"].backward()
+    assert math.isclose(
+        out_t["loss"].item(), out_c["loss"].item(), rel_tol=1e-5, abs_tol=1e-6
+    )
+    for (name, pt), (_, pc) in zip(
+        model_t.named_parameters(), model_c.named_parameters(), strict=True
+    ):
+        assert torch.allclose(pt.grad, pc.grad, rtol=1e-5, atol=1e-5), name
+
+
+def test_linear_cross_entropy_head_loss_fn_runs_once():
+    """LinearCrossEntropyHead delegates loss_fn with unsharded weight in a single call."""
+    from astrai.model.components.linear import LinearCrossEntropyHead
+
+    head = LinearCrossEntropyHead(8, 17, bias=True)
+    x = torch.randn(5, 8, requires_grad=True)
+    calls = []
+
+    def _fn(inp, weight, bias):
+        calls.append(
+            (inp.shape, weight.shape, bias.shape if bias is not None else None)
+        )
+        return F.linear(inp, weight, bias).sum()
+
+    out = head(x, loss_fn=_fn)
+    out.backward()
+    assert calls == [((5, 8), (17, 8), (17,))]
+    assert x.grad is not None and head.weight.grad is not None

@@ -22,6 +22,7 @@ from torch.distributed.tensor import DTensor
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from astrai.extension.cross_entropy import linear_logprobs
+from astrai.model.components.linear import LinearCrossEntropyHead
 from astrai.parallel import LossReduction, TokenLoss
 from astrai.torch_utils import unwrap_model
 from astrai.trainer.strategy.factory import StrategyFactory
@@ -52,16 +53,156 @@ def _dft_stats_from_logprobs(target_logprobs: Tensor) -> Tuple[Tensor, Tensor, T
     return dft_sum, ce.detach().sum(), prob.sum()
 
 
-def _project_hidden_chunk(
-    model: Union[nn.Module, Callable[..., Dict[str, Tensor]]],
-    chunk_hidden: Tensor,
-    weight: Tensor,
-    bias: Optional[Tensor],
-) -> Tensor:
-    if isinstance(weight, DTensor):
-        head = unwrap_model(model, strip_ddp=True)
-        return head.lm_head(chunk_hidden)
-    return F.linear(chunk_hidden, weight, bias)
+class _ChunkedASFTFunction(torch.autograd.Function):
+    """Single-pass chunked ASFT head projection with analytical gradients.
+
+    Computes ``L_ASFT = sum_t [-sg(q_y) * log q_y + kl_coef * D_KL]`` over
+    ``[N, V]`` logits in ``chunk_size`` slices without materializing the full
+    logit tensor and without recomputing policy/ref projections in backward.
+    Designed to run inside a single ``LinearCrossEntropyHead`` forward so FSDP2
+    unshards ``lm_head.weight`` exactly once per microbatch regardless of
+    per-rank supervised token counts.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        valid_hidden: Tensor,
+        valid_ref_hidden: Tensor,
+        valid_targets: Tensor,
+        weight: Tensor,
+        bias: Optional[Tensor],
+        ref_weight: Tensor,
+        ref_bias: Optional[Tensor],
+        kl_coef: float,
+        kl_type: str,
+        chunk_size: int,
+        compute_grad: bool,
+        compute_dtype: torch.dtype,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        device = valid_hidden.device
+        n_valid = int(valid_targets.shape[0])
+
+        need_h = compute_grad and valid_hidden.requires_grad
+        need_w = compute_grad and weight.requires_grad
+        need_b = compute_grad and (bias is not None) and bias.requires_grad
+
+        grad_hidden = torch.empty_like(valid_hidden) if need_h else None
+        grad_weight = (
+            torch.zeros(weight.shape, dtype=compute_dtype, device=device)
+            if need_w
+            else None
+        )
+        grad_bias = (
+            torch.zeros(bias.shape, dtype=torch.float32, device=device)
+            if need_b
+            else None
+        )
+
+        dft_total = torch.zeros((), dtype=torch.float32, device=device)
+        kl_total = torch.zeros((), dtype=torch.float32, device=device)
+        ce_total = torch.zeros((), dtype=torch.float32, device=device)
+        weight_total = torch.zeros((), dtype=torch.float32, device=device)
+
+        if n_valid > 0:
+            w_c = weight.to(compute_dtype)
+            b_c = bias.to(compute_dtype) if bias is not None else None
+            ref_w_c = ref_weight.to(compute_dtype)
+            ref_b_c = ref_bias.to(compute_dtype) if ref_bias is not None else None
+
+            for start in range(0, n_valid, chunk_size):
+                end = min(start + chunk_size, n_valid)
+                h_c = valid_hidden[start:end].to(compute_dtype)
+                ref_h_c = valid_ref_hidden[start:end].to(compute_dtype)
+                t_c = valid_targets[start:end]
+                target_idx = t_c.unsqueeze(-1)
+
+                policy_logits = F.linear(h_c, w_c, b_c).float()
+                log_q = F.log_softmax(policy_logits, dim=-1)
+                del policy_logits
+                q = log_q.exp()
+
+                target_log_q = log_q.gather(-1, target_idx).squeeze(-1)
+                target_q = q.gather(-1, target_idx).squeeze(-1)
+                ce = -target_log_q
+                dft_total.add_((target_q * ce).sum())
+                ce_total.add_(ce.sum())
+                weight_total.add_(target_q.sum())
+
+                ref_logits = F.linear(ref_h_c, ref_w_c, ref_b_c).float()
+                log_p = F.log_softmax(ref_logits, dim=-1)
+                del ref_logits
+
+                if kl_type == "forward":
+                    p = log_p.exp()
+                    kl = (p * (log_p - log_q)).sum(dim=-1)
+                    kl_total.add_(kl.sum())
+                    if need_h or need_w or need_b:
+                        g_z = q
+                        g_z.mul_(target_q.unsqueeze(-1) + kl_coef)
+                        if kl_coef > 0.0:
+                            g_z.sub_(p, alpha=kl_coef)
+                        g_z.scatter_add_(-1, target_idx, -target_q.unsqueeze(-1))
+                else:
+                    delta = log_q - log_p
+                    kl = (q * delta).sum(dim=-1)
+                    kl_total.add_(kl.sum())
+                    if need_h or need_w or need_b:
+                        g_z = q
+                        if kl_coef > 0.0:
+                            delta.sub_(kl.unsqueeze(-1))
+                            delta.mul_(kl_coef)
+                            delta.add_(target_q.unsqueeze(-1))
+                            g_z.mul_(delta)
+                        else:
+                            g_z.mul_(target_q.unsqueeze(-1))
+                        g_z.scatter_add_(-1, target_idx, -target_q.unsqueeze(-1))
+
+                if need_h or need_w or need_b:
+                    if need_b:
+                        assert grad_bias is not None
+                        grad_bias.add_(g_z.sum(dim=0))
+                    g_z_c = g_z.to(compute_dtype)
+                    if need_h:
+                        assert grad_hidden is not None
+                        grad_hidden[start:end] = (g_z_c @ w_c).to(valid_hidden.dtype)
+                    if need_w:
+                        assert grad_weight is not None
+                        grad_weight.addmm_(g_z_c.t(), h_c)
+
+        task_sum = (
+            dft_total + kl_coef * kl_total if kl_coef > 0.0 else dft_total.clone()
+        )
+        grad_weight_out = (
+            grad_weight.to(weight.dtype) if grad_weight is not None else None
+        )
+        grad_bias_out = (
+            grad_bias.to(bias.dtype)
+            if (grad_bias is not None and bias is not None)
+            else None
+        )
+        ctx.save_for_backward(
+            grad_hidden if grad_hidden is not None else torch.empty(0, device=device),
+            grad_weight_out
+            if grad_weight_out is not None
+            else torch.empty(0, device=device),
+            grad_bias_out
+            if grad_bias_out is not None
+            else torch.empty(0, device=device),
+        )
+        ctx.need_h = need_h
+        ctx.need_w = need_w
+        ctx.need_b = need_b
+        ctx.mark_non_differentiable(dft_total, kl_total, ce_total, weight_total)
+        return task_sum, dft_total, kl_total, ce_total, weight_total
+
+    @staticmethod
+    def backward(ctx, grad_task_sum, _g_dft, _g_kl, _g_ce, _g_w):
+        grad_hidden, grad_weight, grad_bias = ctx.saved_tensors
+        gh = grad_hidden * grad_task_sum.to(grad_hidden.dtype) if ctx.need_h else None
+        gw = grad_weight * grad_task_sum.to(grad_weight.dtype) if ctx.need_w else None
+        gb = grad_bias * grad_task_sum.to(grad_bias.dtype) if ctx.need_b else None
+        return gh, None, None, gw, gb, None, None, None, None, None, None, None
 
 
 def _asft_chunk_sums(
@@ -129,13 +270,16 @@ class DFTStrategy(SFTStrategy):
             **kwargs,
         )
 
-    def _chunked_dft_from_hidden(
+    def _chunked_dft_from_plain_hidden(
         self,
         valid_hidden: Tensor,
         valid_targets: Tensor,
         weight: Tensor,
         bias: Optional[Tensor],
     ) -> Tuple[Tensor, Tensor, Tensor]:
+        if valid_targets.shape[0] == 0:
+            zero = valid_hidden.sum() * 0.0 + weight.sum() * 0.0
+            return zero, zero.detach(), zero.detach()
         if bias is None and _can_use_cuda_linear_logprobs(valid_hidden, weight):
             target_logprobs = linear_logprobs(
                 valid_hidden,
@@ -149,7 +293,7 @@ class DFTStrategy(SFTStrategy):
         def chunk_logprobs(
             chunk_h: Tensor, chunk_t: Tensor, w: Tensor, b: Optional[Tensor]
         ) -> Tensor:
-            logits = _project_hidden_chunk(self.model, chunk_h, w, b).float()
+            logits = F.linear(chunk_h, w, b).float()
             picked = logits.gather(-1, chunk_t.unsqueeze(-1)).squeeze(-1)
             return picked - torch.logsumexp(logits, dim=-1)
 
@@ -169,6 +313,32 @@ class DFTStrategy(SFTStrategy):
             )
         target_logprobs = torch.cat(pieces, dim=0)
         return _dft_stats_from_logprobs(target_logprobs)
+
+    def _chunked_dft_from_hidden(
+        self,
+        valid_hidden: Tensor,
+        valid_targets: Tensor,
+        weight: Tensor,
+        bias: Optional[Tensor],
+    ) -> Tuple[Tensor, Tensor, Tensor]:
+        if isinstance(weight, DTensor):
+            head = unwrap_model(self.model, strip_ddp=True)
+            if isinstance(head.lm_head, LinearCrossEntropyHead):
+                return head.lm_head(
+                    valid_hidden,
+                    loss_fn=lambda x, w, b: self._chunked_dft_from_plain_hidden(
+                        x, valid_targets, w, b
+                    ),
+                )
+            if valid_targets.shape[0] == 0:
+                zero = valid_hidden.sum() * 0.0
+                return zero, zero.detach(), zero.detach()
+            logits = head.lm_head(valid_hidden).float()
+            picked = logits.gather(-1, valid_targets.unsqueeze(-1)).squeeze(-1)
+            return _dft_stats_from_logprobs(picked - torch.logsumexp(logits, dim=-1))
+        return self._chunked_dft_from_plain_hidden(
+            valid_hidden, valid_targets, weight, bias
+        )
 
     def forward_tokens(self, batch: Dict[str, Tensor]) -> _DFTForwardResult:
         position_ids = batch["position_ids"]
@@ -197,7 +367,7 @@ class DFTStrategy(SFTStrategy):
 
         flat_targets = targets.flatten()
         valid = flat_targets != -100
-        if not bool(valid.any()):
+        if not bool(valid.any()) and not isinstance(weight, DTensor):
             zero = hidden.sum() * 0.0
             return _DFTForwardResult(
                 None,
@@ -381,6 +551,36 @@ class ASFTStrategy(DFTStrategy):
             torch.stack(weight_parts).sum(),
         )
 
+    def _compute_asft_from_plain_hidden(
+        self,
+        valid_hidden: Tensor,
+        valid_ref_hidden: Tensor,
+        valid_targets: Tensor,
+        weight: Tensor,
+        bias: Optional[Tensor],
+        ref_weight: Tensor,
+        ref_bias: Optional[Tensor],
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        compute_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if (valid_hidden.is_cuda and torch.is_autocast_enabled("cuda"))
+            else weight.dtype
+        )
+        return _ChunkedASFTFunction.apply(
+            valid_hidden,
+            valid_ref_hidden,
+            valid_targets,
+            weight,
+            bias,
+            ref_weight,
+            ref_bias,
+            self.kl_coef,
+            self.kl_type,
+            self.loss_chunk_size,
+            torch.is_grad_enabled(),
+            compute_dtype,
+        )
+
     def _compute_asft_from_hidden(
         self,
         valid_hidden: Tensor,
@@ -390,55 +590,49 @@ class ASFTStrategy(DFTStrategy):
         bias: Optional[Tensor],
         ref_weight: Tensor,
         ref_bias: Optional[Tensor],
-    ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-        n_valid = valid_targets.shape[0]
-        compute_kl_grad = self.kl_coef > 0.0
-        kl_type = self.kl_type
-
-        def chunk_fn(
-            chunk_h: Tensor,
-            chunk_ref_h: Tensor,
-            chunk_t: Tensor,
-            w: Tensor,
-            b: Optional[Tensor],
-        ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-            policy_logits = _project_hidden_chunk(self.model, chunk_h, w, b)
-            with torch.no_grad():
-                ref_logits = _project_hidden_chunk(
-                    self.ref_model, chunk_ref_h, ref_weight, ref_bias
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        if isinstance(weight, DTensor):
+            head = unwrap_model(self.model, strip_ddp=True)
+            if isinstance(head.lm_head, LinearCrossEntropyHead):
+                return head.lm_head(
+                    valid_hidden,
+                    loss_fn=lambda x, w, b: self._compute_asft_from_plain_hidden(
+                        x,
+                        valid_ref_hidden,
+                        valid_targets,
+                        w,
+                        b,
+                        ref_weight,
+                        ref_bias,
+                    ),
                 )
-            return _asft_chunk_sums(
-                policy_logits,
-                ref_logits,
-                chunk_t,
-                kl_type,
-                compute_kl_grad=compute_kl_grad,
+            policy_logits = head.lm_head(valid_hidden)
+            if valid_targets.shape[0] == 0:
+                zero = policy_logits.sum() * 0.0
+                return (
+                    zero,
+                    zero.detach(),
+                    zero.detach(),
+                    zero.detach(),
+                    zero.detach(),
+                )
+            with torch.no_grad():
+                ref_logits = F.linear(valid_ref_hidden, ref_weight, ref_bias)
+            dft_sum, kl_sum, ce_sum, weight_sum = self._compute_asft_from_logits(
+                policy_logits, ref_logits, valid_targets
             )
-
-        dft_parts = []
-        kl_parts = []
-        ce_parts = []
-        weight_parts = []
-        for start in range(0, n_valid, self.loss_chunk_size):
-            end = min(start + self.loss_chunk_size, n_valid)
-            d_sum, k_sum, c_sum, w_sum = torch_checkpoint(
-                chunk_fn,
-                valid_hidden[start:end],
-                valid_ref_hidden[start:end],
-                valid_targets[start:end],
-                weight,
-                bias,
-                use_reentrant=False,
+            task_sum = (
+                dft_sum + self.kl_coef * kl_sum if self.kl_coef > 0.0 else dft_sum
             )
-            dft_parts.append(d_sum)
-            kl_parts.append(k_sum)
-            ce_parts.append(c_sum)
-            weight_parts.append(w_sum)
-        return (
-            torch.stack(dft_parts).sum(),
-            torch.stack(kl_parts).sum(),
-            torch.stack(ce_parts).sum(),
-            torch.stack(weight_parts).sum(),
+            return task_sum, dft_sum, kl_sum, ce_sum, weight_sum
+        return self._compute_asft_from_plain_hidden(
+            valid_hidden,
+            valid_ref_hidden,
+            valid_targets,
+            weight,
+            bias,
+            ref_weight,
+            ref_bias,
         )
 
     def compute_loss_output(self, batch: Dict[str, Tensor]) -> LossOutput:
@@ -462,7 +656,9 @@ class ASFTStrategy(DFTStrategy):
             hidden = outputs["hidden_states"]
             if targets.shape != hidden.shape[:-1]:
                 raise ValueError("targets must match the training token shape")
-            if not bool(valid.any()):
+            weight = outputs["lm_head_weight"]
+            has_valid = bool(valid.any())
+            if not has_valid and not isinstance(weight, DTensor):
                 zero = hidden.sum() * 0.0
                 return self._loss_output(
                     zero,
@@ -477,18 +673,31 @@ class ASFTStrategy(DFTStrategy):
                     outputs.get("router_stats"),
                     normalizer=0.0,
                 )
-            with torch.no_grad():
-                ref_outputs = self.ref_model(
-                    **model_kwargs, skip_lm_head=True, return_lm_head_weight=True
+            if has_valid:
+                with torch.no_grad():
+                    ref_outputs = self.ref_model(
+                        **model_kwargs, skip_lm_head=True, return_lm_head_weight=True
+                    )
+                valid_ref_hidden = ref_outputs["hidden_states"].flatten(0, 1)[valid]
+                ref_weight = ref_outputs["lm_head_weight"]
+                ref_bias = ref_outputs.get("lm_head_bias")
+            else:
+                valid_ref_hidden = torch.empty(
+                    (0, hidden.shape[-1]), dtype=hidden.dtype, device=hidden.device
                 )
-            dft_sum, kl_sum, ce_sum, weight_sum = self._compute_asft_from_hidden(
-                hidden.flatten(0, 1)[valid],
-                ref_outputs["hidden_states"].flatten(0, 1)[valid],
-                flat_targets[valid],
-                outputs["lm_head_weight"],
-                outputs.get("lm_head_bias"),
-                ref_outputs["lm_head_weight"],
-                ref_outputs.get("lm_head_bias"),
+                ref_head = unwrap_model(self.ref_model, strip_ddp=True).lm_head
+                ref_weight = ref_head.weight
+                ref_bias = ref_head.bias
+            task_sum, dft_sum, kl_sum, ce_sum, weight_sum = (
+                self._compute_asft_from_hidden(
+                    hidden.flatten(0, 1)[valid],
+                    valid_ref_hidden,
+                    flat_targets[valid],
+                    weight,
+                    outputs.get("lm_head_bias"),
+                    ref_weight,
+                    ref_bias,
+                )
             )
         else:
             outputs = self.model(**model_kwargs)
@@ -515,13 +724,14 @@ class ASFTStrategy(DFTStrategy):
                 ref_outputs["logits"].flatten(0, 1)[valid],
                 flat_targets[valid],
             )
+            task_sum = (
+                dft_sum + self.kl_coef * kl_sum if self.kl_coef > 0.0 else dft_sum
+            )
 
         denom = token_count.clamp(min=1.0)
         dft_loss = dft_sum / denom
         kl_loss = kl_sum / denom
-        task_loss = (
-            dft_loss + self.kl_coef * kl_loss if self.kl_coef > 0.0 else dft_loss
-        )
+        task_loss = task_sum / denom
         metrics: Dict[str, Tensor] = {
             "task_loss": task_loss.detach(),
             "dft_loss": dft_loss.detach(),

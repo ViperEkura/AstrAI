@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Any, Callable, Optional
 
 import torch
 import torch.nn as nn
@@ -114,7 +114,10 @@ class LinearCrossEntropyHead(Linear):
         *,
         label_smoothing: float = 0.0,
         chunk_size: int = 512,
-    ) -> Tensor:
+        loss_fn: Optional[Callable[[Tensor, Tensor, Optional[Tensor]], Any]] = None,
+    ) -> Any:
+        if loss_fn is not None:
+            return loss_fn(x, self.weight, self.bias)
         if targets is None:
             return super().forward(x)
         if targets.shape != x.shape[:-1]:

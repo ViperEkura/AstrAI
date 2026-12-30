@@ -38,7 +38,7 @@ from astrai.inference.worker.sampler import (
     sample,
 )
 from astrai.model.automodel import AutoModel
-from astrai.model.kv_cache import cache_layout_from_config
+from astrai.model.kv_cache import PagedKVSpec, cache_layout_from_config
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +164,23 @@ class GPUModelRunner:
             position_ids=kv.cache_seqlens,
         )
 
+    def _can_direct_prefill(self, requests: List[ExecutionRequest]) -> bool:
+        """Whether this prefill batch can read input K/V directly via varlen."""
+        if not requests or torch.device(self.device).type != "cuda":
+            return False
+        if self.dtype not in (torch.bfloat16, torch.float16):
+            return False
+        if not is_available("attention"):
+            return False
+        paged = self._layout.specs_of(PagedKVSpec)
+        if not paged or any(
+            spec.head_dim not in attention_cuda.HEAD_DIMS for spec in paged
+        ):
+            return False
+        return all(
+            request.phase == "prefill" and request.position == 0 for request in requests
+        )
+
     def _pack_and_forward(
         self,
         requests: List[ExecutionRequest],
@@ -171,6 +188,7 @@ class GPUModelRunner:
         logits_positions: Tensor,
         *,
         timer_label: Optional[str] = None,
+        direct_prefill: bool = False,
     ) -> Tensor:
         """Pack ragged token windows, bind cache workspace, and run model forward."""
         batch_sz = len(requests)
@@ -199,7 +217,9 @@ class GPUModelRunner:
             outputs = self.model(
                 input_ids,
                 position_ids=position_ids,
-                kv_cache=self._workspace.bind(self.pool, requests),
+                kv_cache=self._workspace.bind(
+                    self.pool, requests, direct_prefill=direct_prefill
+                ),
                 logits_positions=logits_positions,
             )
             return outputs["logits"]
@@ -246,6 +266,7 @@ class GPUModelRunner:
                 f"execute_prefill b={batch_sz} tokens={sum(num_tokens)} "
                 f"q_len={min(num_tokens)}..{max(num_tokens)}"
             ),
+            direct_prefill=self._can_direct_prefill(requests),
         )
 
         sampling_requests = [t for t, m in zip(requests, sample_mask) if m]

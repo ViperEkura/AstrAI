@@ -167,4 +167,80 @@ torch::Tensor attention_with_kvcache(torch::Tensor q,
                                fp8_cache, stream.stream(), hook);
     return shape.size() == 4 ? out.view(shape) : out;
 }
+
+void append_kvcache(torch::Tensor kc,
+                    torch::Tensor vc,
+                    torch::Tensor k,
+                    torch::Tensor v,
+                    torch::Tensor past,
+                    torch::Tensor pages,
+                    torch::Tensor qs,
+                    double k_scale,
+                    double v_scale) {
+    const at::cuda::OptionalCUDAGuard guard(device_of(k));
+    TORCH_CHECK(!at::GradMode::is_enabled() ||
+                    !(k.requires_grad() || v.requires_grad() || kc.requires_grad() ||
+                      vc.requires_grad()),
+                "append_kvcache supports forward only");
+    check_qkv_dtype(k, v, v);
+    const bool fp8_cache =
+        kc.scalar_type() == at::kFloat8_e4m3fn && vc.scalar_type() == at::kFloat8_e4m3fn;
+    if (fp8_cache) {
+        TORCH_CHECK(kc.device() == k.device() && vc.device() == k.device(),
+                    "FP8 KV cache must be on K's device");
+        TORCH_CHECK(k_scale > 0.0 && v_scale > 0.0, "FP8 KV cache scales must be positive");
+    } else {
+        check_qkv_dtype(k, kc, vc);
+    }
+     TORCH_CHECK(k.dim() == 3 && k.sizes() == v.sizes() && k.size(1) > 0 && k.size(2) > 0 &&
+                    k.size(0) > 0 && k.stride(2) == 1 && v.stride(2) == 1,
+                "expected contiguous THD K/V to append");
+    TORCH_CHECK(kc.dim() == 4 && kc.is_contiguous() && vc.is_contiguous() &&
+                    kc.sizes() == vc.sizes(),
+                "expected contiguous 4D caches");
+    TORCH_CHECK(kc.size(1) > 0 && kc.size(2) == k.size(1) && kc.size(3) == k.size(2),
+                "invalid cache heads or strides");
+    for (const auto& t : {past, pages, qs})
+        TORCH_CHECK(t.device() == k.device() && t.scalar_type() == torch::kInt32 &&
+                        t.is_contiguous(),
+                    "invalid cache metadata dtype, device or stride");
+    TORCH_CHECK(past.dim() == 1 && past.numel() > 0 && pages.dim() == 2 &&
+                    pages.size(0) == past.numel(),
+                "cache batch mismatch");
+    TORCH_CHECK(qs.dim() == 1 && qs.numel() == past.numel() + 1, "invalid query offsets");
+    const int64_t limit = std::numeric_limits<int>::max();
+    TORCH_CHECK(past.numel() <= limit && kc.size(1) <= limit && kc.size(0) <= limit / kc.size(1) &&
+                    pages.size(1) <= limit / kc.size(1) && k.size(0) <= limit,
+                "cache batch, slots or capacity exceeds int32 range");
+    check_int32_offset(k, "K", 3);
+    check_int32_offset(v, "V", 3);
+    AttentionParams p{};
+    p.k_ptr = kc.data_ptr();
+    p.v_ptr = vc.data_ptr();
+    p.new_k_ptr = k.data_ptr();
+    p.new_v_ptr = v.data_ptr();
+    p.page_table = pages.data_ptr<int>();
+    p.cache_seqlens = past.data_ptr<int>();
+    p.cu_seqlens_q = qs.data_ptr<int>();
+    p.batch = static_cast<int>(past.numel());
+    p.num_pages = static_cast<int>(kc.size(0));
+    p.page_size = static_cast<int>(kc.size(1));
+    p.table_stride = static_cast<int>(pages.size(1));
+    p.kv_len = static_cast<int>(pages.size(1) * kc.size(1));
+    p.q_head = static_cast<int>(k.size(1));
+    p.kv_head = static_cast<int>(k.size(1));
+    p.head_dim = static_cast<int>(k.size(2));
+    p.q_len = static_cast<int>(k.size(0));
+    p.new_kv_token_stride = static_cast<int>(k.stride(0));
+    p.new_kv_h_stride = static_cast<int>(k.stride(1));
+    if (fp8_cache) {
+        p.k_scale = static_cast<float>(k_scale);
+        p.v_scale = static_cast<float>(v_scale);
+        p.k_inv_scale = static_cast<float>(1.0 / k_scale);
+        p.v_inv_scale = static_cast<float>(1.0 / v_scale);
+    }
+    auto stream = at::cuda::getCurrentCUDAStream();
+    launch_append_kv_op(p, to_native_dtype(k.scalar_type(), "append_kvcache"), fp8_cache,
+                        stream.stream());
+}
 } // namespace astrai::attention

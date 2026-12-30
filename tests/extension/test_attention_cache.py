@@ -268,3 +268,36 @@ def test_invalid_cache_shape_is_rejected_before_write(device, zero_heads):
             )
     torch.testing.assert_close(kc, before[0])
     torch.testing.assert_close(vc, before[1])
+
+
+@pytest.mark.cuda
+@skip_no_cuda
+@pytest.mark.parametrize("past_values", [[0, 0], [3, 5]])
+def test_append_kvcache_matches_slot_copy(past_values):
+    if not is_available("attention"):
+        pytest.skip("native CUDA required")
+    from astrai.extension.attention import cuda as attention_cuda
+
+    torch.manual_seed(41)
+    device, dtype = "cuda", torch.bfloat16
+    page_size = 4
+    table = torch.tensor([[3, 0, 2, 7], [4, 1, 5, 6]], dtype=torch.int32, device=device)
+    kc = torch.randn(8, page_size, 2, 64, device=device, dtype=dtype)
+    vc = torch.randn_like(kc)
+    lengths = [5, 3]
+    offsets = [0, 5, 8]
+    k = torch.randn(8, 2, 64, device=device, dtype=dtype)
+    v = torch.randn(8, 2, 64, device=device, dtype=dtype)
+    past = torch.tensor(past_values, dtype=torch.int32, device=device)
+    cu = torch.tensor(offsets, dtype=torch.int32, device=device)
+    expected_k, expected_v = kc.clone(), vc.clone()
+    for b, n in enumerate(lengths):
+        a = offsets[b]
+        pos = torch.arange(past_values[b], past_values[b] + n, device=device)
+        slot = table[b, pos // page_size].long() * page_size + pos % page_size
+        expected_k.view(-1, 2, 64)[slot] = k[a : a + n]
+        expected_v.view(-1, 2, 64)[slot] = v[a : a + n]
+    attention_cuda.append_kvcache(kc, vc, k, v, past, table, cu)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(kc, expected_k, rtol=0, atol=0)
+    torch.testing.assert_close(vc, expected_v, rtol=0, atol=0)

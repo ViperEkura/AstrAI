@@ -463,6 +463,12 @@ class BaseKVCache:
 class PrefillKVCache(BaseKVCache):
     cu_seqlens_q: Optional[Tensor]
     q_len: Optional[int] = field(default=None, kw_only=True)
+    # Direct-K/V prefill: the current batch starts at token 0 with no cached
+    # history, so GQA layers still write the paged cache but attend over the
+    # input K/V via varlen attention instead of reading the cache back.
+    direct_prefill: bool = field(default=False, kw_only=True)
+    direct_cu_seqlens: Optional[Tensor] = field(default=None, kw_only=True)
+    direct_slots: Optional[Tensor] = field(default=None, kw_only=True, repr=False)
 
 
 @dataclass

@@ -12,6 +12,7 @@ from astrai.extension.runtime import is_available, require_op
 _attention_op = require_op("attention", "attention")
 _attention_varlen_op = require_op("attention", "attention_varlen")
 _attention_with_kvcache_op = require_op("attention", "attention_with_kvcache")
+_append_kvcache_op = require_op("attention", "append_kvcache")
 
 HEAD_DIMS = (32, 64, 128, 256)
 ROLLOUT_KV_SPLIT_SIZE = 256
@@ -51,6 +52,31 @@ def attention_with_kvcache(
         is_causal,
         kv_split_size,
         *workspace,
+        k_scale,
+        v_scale,
+    )
+
+
+def append_kvcache(
+    k_cache: Tensor,
+    v_cache: Tensor,
+    k_new: Tensor,
+    v_new: Tensor,
+    cache_seqlens: Tensor,
+    page_table: Tensor,
+    cu_seqlens_q: Tensor,
+    *,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+) -> None:
+    _append_kvcache_op(
+        k_cache,
+        v_cache,
+        k_new,
+        v_new,
+        cache_seqlens,
+        page_table,
+        cu_seqlens_q,
         k_scale,
         v_scale,
     )

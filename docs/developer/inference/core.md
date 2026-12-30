@@ -156,6 +156,12 @@ the table version changes. Decode uses one tensor for RoPE positions and attenti
 past lengths. Prefill builds query offsets from the per-request token counts.
 The same cache view is reused across model layers.
 
+When every prefill entry starts at position 0, `bind` can additionally mark a
+direct-K/V prefill and derive packed query offsets and physical cache slots.
+The GQA path still writes the paged cache, but attends over the input K/V
+directly; continuation chunks, prefix-cache hits and mixed-history batches keep
+the paged attention path.
+
 ## Policy versioning
 
 `PolicyVersionGuard` remains the train/serve protocol: an RLock protects

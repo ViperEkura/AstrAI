@@ -59,6 +59,13 @@ current layer's K/V views, query offsets and workspace before calling attention.
 They are adjacent in the model module; GDN and its state follow them. Extension
 code does not import model cache classes.
 
+For a causal GQA prefill batch whose requests all start at token 0 with no cached
+history, the model path still writes the paged cache through the native
+`append_kvcache` operator, but attends directly over the input K/V with varlen
+attention instead of gathering the same K/V back through the page table.
+Continuation chunks, prefix-cache hits, decode, mixed-history batches, FP8 caches
+and non-CUDA execution retain the paged path.
+
 ## Query scheduling and KV addressing
 
 Dense queries use the rectangular grid. The packed schedule finds each tile's
@@ -118,6 +125,8 @@ each instantiating dense, varlen, and kvcache together) plus `kv_append.cu`.
 Host `.cpp` entries (`attention.cpp`, `varlen.cpp`, `cache.cpp`) validate
 tensors, pack `AttentionParams`, and dispatch through `entry.h` directly into
 the mode-specific `*_inst` entry points declared in `api/native/attention_launch.h`.
+`append_kvcache` exposes the vectorized paged append kernel directly, writing
+THD K/V into the paged cache without running attention.
 
 For non-SplitKV causal dense/varlen prefill (`q_blocks <= 65535`), the launcher
 flips the grid to `(grid_batch * kv_head, q_blocks, 1)` so longest query tiles

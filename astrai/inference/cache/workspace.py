@@ -224,7 +224,12 @@ class InferenceWorkspace:
             )
         direct_cu_seqlens = None
         direct_slots = None
-        if direct_prefill and pool.has_paged and pool.page_size > 0:
+        if (
+            direct_prefill
+            and pool.has_paged
+            and pool.page_size > 0
+            and all(position == 0 for position in positions)
+        ):
             if cu_seqlens_q is None:
                 bounds = [0, *accumulate(lengths)]
                 direct_cu_seqlens = self.cu_seqlens_q[: b + 1]

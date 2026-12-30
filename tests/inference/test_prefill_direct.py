@@ -155,8 +155,20 @@ def test_direct_prefill_matches_paged_cpu():
 
 @pytest.mark.cuda
 @skip_no_cuda
-def test_direct_prefill_matches_paged_cuda():
+def test_direct_prefill_matches_paged_cuda(monkeypatch):
+    from astrai.extension.attention import cuda as attention_cuda
+
+    calls = []
+    original = attention_cuda.append_kvcache
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(attention_cuda, "append_kvcache", counted)
     _run_case("cuda", torch.bfloat16)
+    # Both GQA layers in the direct run write through the native append op.
+    assert len(calls) == 2
 
 
 def test_can_direct_prefill_requires_all_requests_at_zero(monkeypatch):
@@ -181,3 +193,102 @@ def test_can_direct_prefill_requires_all_requests_at_zero(monkeypatch):
         runner, [entry(0), entry(0, "decode")]
     )
     assert not mr.GPUModelRunner._can_direct_prefill(runner, [])
+
+
+def test_bind_disables_direct_prefill_for_nonzero_positions():
+    torch.manual_seed(19)
+    cfg = _config()
+    layout = cache_layout_from_config(cfg)
+    pool = BlockPool(
+        layout,
+        max_batch_size=2,
+        max_seq_len=32,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        page_size=4,
+        n_tokens=64,
+    )
+    manager = CacheManager(pool)
+    req_a = Request("a", [5, 11, 19, 23, 7])
+    req_b = Request("b", [9, 2, 17, 31])
+    assert manager.alloc([req_a, req_b]) == [True, True]
+    ws = InferenceWorkspace(
+        max_batch_size=2,
+        max_q_heads=4,
+        head_dim=32,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    entries = [
+        req_a.execution("prefill", 0, 3),
+        req_b.execution("prefill", 2, 2),
+    ]
+    bound = ws.bind(pool, entries, direct_prefill=True)
+    assert not bound.direct_prefill
+    assert bound.direct_cu_seqlens is None
+    assert bound.direct_slots is None
+    manager.free([req_a, req_b])
+
+
+@pytest.mark.cuda
+@skip_no_cuda
+def test_engine_generate_matches_between_direct_and_paged(monkeypatch):
+    from astrai.inference.core.loop import EngineLoop
+    from astrai.inference.engine.engine import InferenceEngine
+    from astrai.inference.types import EngineConfig, SamplingParams
+    from astrai.inference.worker import model_runner as mr
+
+    class Tok:
+        eos_token_id = 1
+        pad_token_id = 0
+
+        def encode(self, text, add_special_tokens=True):
+            if isinstance(text, list):
+                return [[int(x) for x in item.split()] for item in text]
+            return [int(x) for x in text.split()]
+
+        def decode(self, ids, skip_special_tokens=True):
+            if ids and isinstance(ids[0], list):
+                return [" ".join(str(i) for i in row) for row in ids]
+            return " ".join(str(i) for i in ids)
+
+    torch.manual_seed(23)
+    model = AutoRegressiveLM(_config()).to(device="cuda", dtype=torch.bfloat16).eval()
+    prompts = [
+        " ".join(str(x) for x in [5, 11, 19, 23, 7, 3, 14, 29, 41, 2, 8, 17, 31, 44, 9, 12, 21, 27, 33, 38]),
+        " ".join(str(x) for x in [9, 2, 17, 31, 44, 5, 11, 19, 23, 7, 3, 14, 29]),
+    ]
+    sampling = SamplingParams(temperature=0.0)
+    orig = mr.GPUModelRunner._can_direct_prefill
+    seen = []
+
+    def tracked(self, requests):
+        result = orig(self, requests)
+        seen.append(result)
+        return result
+
+    def generate():
+        core = EngineLoop(
+            model=model,
+            config=EngineConfig(
+                max_batch_size=2,
+                max_seq_len=64,
+                device="cuda",
+                dtype=torch.bfloat16,
+                enable_cuda_graph=False,
+                enable_overlap=False,
+                token_budget=8,
+            ),
+        )
+        engine = InferenceEngine(model, Tok(), core=core)
+        try:
+            return engine.generate(prompts, sampling=sampling, max_tokens=4)
+        finally:
+            engine.shutdown()
+
+    monkeypatch.setattr(mr.GPUModelRunner, "_can_direct_prefill", lambda self, r: False)
+    paged = generate()
+    monkeypatch.setattr(mr.GPUModelRunner, "_can_direct_prefill", tracked)
+    direct = generate()
+    assert seen and any(seen) and not all(seen)
+    assert direct == paged

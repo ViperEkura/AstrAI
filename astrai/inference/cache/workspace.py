@@ -22,6 +22,24 @@ _CONFIG = DEFAULT_INFERENCE_CONFIG
 MAX_SPLITS = _CONFIG.max_splits
 
 
+def _direct_prefill_slots(
+    pages: Tensor,
+    lengths: Sequence[int],
+    page_size: int,
+    device: torch.device,
+) -> Tensor:
+    """Physical cache slots for a THD batch whose requests all start at zero."""
+    lengths_t = torch.as_tensor(lengths, dtype=torch.long, device=device)
+    offsets = torch.cat((lengths_t.new_zeros(1), lengths_t.cumsum(0)))
+    tokens = torch.arange(int(offsets[-1]), dtype=torch.long, device=device)
+    rows = torch.repeat_interleave(
+        torch.arange(len(lengths), dtype=torch.long, device=device), lengths_t
+    )
+    pos = tokens - offsets[rows]
+    page_ids = pages[rows, pos // page_size].long()
+    return page_ids * page_size + pos % page_size
+
+
 class InferenceWorkspace:
     """Reusable fixed-shape per-step buffers for decode.
 
@@ -128,7 +146,13 @@ class InferenceWorkspace:
                 device=device,
             )
 
-    def bind(self, pool: "BlockPool", entries: Sequence[ExecutionRequest]) -> KVCache:
+    def bind(
+        self,
+        pool: "BlockPool",
+        entries: Sequence[ExecutionRequest],
+        *,
+        direct_prefill: bool = False,
+    ) -> KVCache:
         """Bind a homogeneous execution batch to graph-stable tensor views."""
         b = len(entries)
         rows = tuple(entry.cache_slot for entry in entries)
@@ -198,6 +222,20 @@ class InferenceWorkspace:
             cu_seqlens_q.copy_(
                 torch.tensor(bounds, device=self.device, dtype=torch.int32)
             )
+        direct_cu_seqlens = None
+        direct_slots = None
+        if direct_prefill and pool.has_paged and pool.page_size > 0:
+            if cu_seqlens_q is None:
+                bounds = [0, *accumulate(lengths)]
+                direct_cu_seqlens = self.cu_seqlens_q[: b + 1]
+                direct_cu_seqlens.copy_(
+                    torch.tensor(bounds, device=self.device, dtype=torch.int32)
+                )
+            else:
+                direct_cu_seqlens = cu_seqlens_q
+            direct_slots = _direct_prefill_slots(
+                pages, lengths, pool.page_size, self.device
+            )
         return PrefillKVCache(
             pool.layer_handles,
             pages,
@@ -205,6 +243,9 @@ class InferenceWorkspace:
             cu_seqlens_q,
             q_len=q_len,
             req_indices=self.req_slots[:b],
+            direct_prefill=direct_cu_seqlens is not None,
+            direct_cu_seqlens=direct_cu_seqlens,
+            direct_slots=direct_slots,
         )
 
     def fill_input_ids(self, ids: List[int]) -> Tensor:

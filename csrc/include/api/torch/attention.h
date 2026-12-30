@@ -40,6 +40,16 @@ torch::Tensor attention_with_kvcache(torch::Tensor q,
                                      double k_scale = 1.0,
                                      double v_scale = 1.0);
 
+void append_kvcache(torch::Tensor k_cache,
+                    torch::Tensor v_cache,
+                    torch::Tensor k_new,
+                    torch::Tensor v_new,
+                    torch::Tensor cache_seqlens,
+                    torch::Tensor page_table,
+                    torch::Tensor cu_seqlens_q,
+                    double k_scale = 1.0,
+                    double v_scale = 1.0);
+
 std::tuple<torch::Tensor, torch::Tensor> mla_varlen_fwd(torch::Tensor q,
                                                         torch::Tensor k,
                                                         torch::Tensor v,

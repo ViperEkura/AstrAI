@@ -214,8 +214,13 @@ def create_ref_model(
     ref_model.load_state_dict(state_dict)
     ref_model.requires_grad_(False)
     ref_model.eval()
-    if device is not None:
-        ref_model = ref_model.to(device=device)
+    ref_dtype = (
+        getattr(executor, "compute_dtype", None) if executor is not None else None
+    )
+    if not isinstance(ref_dtype, torch.dtype):
+        ref_dtype = None
+    if device is not None or ref_dtype is not None:
+        ref_model = ref_model.to(device=device, dtype=ref_dtype)
     return ref_model
 
 

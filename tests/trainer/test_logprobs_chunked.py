@@ -386,3 +386,125 @@ def test_cuda_chunked_logprobs_matches_full_forward_and_backward():
         chunked_grads.float() - full_grads.float()
     ).norm() / full_grads.float().norm()
     assert rel < 0.01
+
+
+def test_linear_cross_entropy_head_loss_fn_callback(cpu_device):
+    from astrai.model.components.linear import LinearCrossEntropyHead
+
+    torch.manual_seed(17)
+    head = LinearCrossEntropyHead(16, 32, bias=False).to(cpu_device)
+    x = torch.randn(2, 5, 16, device=cpu_device, requires_grad=True)
+    seen = []
+
+    def custom_loss(h, w, b):
+        seen.append((h.shape, w.shape, b))
+        return (h @ w.t()).sum()
+
+    out = head(x, loss_fn=custom_loss)
+    assert seen == [(x.shape, head.weight.shape, None)]
+    out.backward()
+    assert x.grad is not None and head.weight.grad is not None
+
+
+@pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
+def test_get_logprobs_grad_chunked_routes_through_lm_head_forward(
+    cpu_device, reduction
+):
+    model, _ = make_model(cpu_device)
+    batch = _make_batch(cpu_device)
+    hook_outputs = []
+
+    def post_hook(_module, _args, output):
+        hook_outputs.append(output)
+
+    handle = model.lm_head.register_forward_hook(post_hook)
+    try:
+        full = get_logprobs(
+            model, *batch, reduction, grad_chunked=False, temperature=0.8
+        )
+        hook_outputs.clear()
+        chunked = get_logprobs(
+            model, *batch, reduction, grad_chunked=True, temperature=0.8
+        )
+    finally:
+        handle.remove()
+
+    assert len(hook_outputs) == 1
+    assert not hook_outputs[0]._is_view()
+    torch.testing.assert_close(
+        chunked["logprobs"], full["logprobs"], rtol=1e-4, atol=1e-4
+    )
+    full_grad = torch.autograd.grad(full["logprobs"].sum(), model.lm_head.weight)[0]
+    chunked_grad = torch.autograd.grad(chunked["logprobs"].sum(), model.lm_head.weight)[
+        0
+    ]
+    torch.testing.assert_close(chunked_grad, full_grad, rtol=1e-4, atol=1e-4)
+
+
+def test_chunked_logprobs_respects_fsdp_unshard_inside_lm_head_forward(cpu_device):
+    """Simulate FSDP2's contract: ``lm_head.weight`` is sharded outside
+    ``lm_head.forward`` and unsharded to a full tensor only while inside it.
+    Both ``get_logprobs`` (DPO/RPO) and ``rollout_token_logprobs`` (GRPO/PPO)
+    must execute chunked log-probs inside ``lm_head.forward``.
+    """
+    model, _ = make_model(cpu_device)
+    batch = _make_batch(cpu_device)
+
+    ref_full = get_logprobs(model, *batch, "sum", grad_chunked=False, temperature=0.9)
+    ref_grad = torch.autograd.grad(ref_full["logprobs"].sum(), model.lm_head.weight)[0]
+
+    prompts = torch.randint(3, 200, (1, 4), device=cpu_device)
+    prompt_mask = torch.ones(1, 4, dtype=torch.bool, device=cpu_device)
+    responses = torch.randint(3, 200, (1, 2, 5), device=cpu_device)
+    masks = torch.ones(1, 2, 5, dtype=torch.bool, device=cpu_device)
+    masks[0, 1, 2:] = False
+    responses[~masks] = 0
+    ref_rollout = rollout_token_logprobs(
+        model, prompts, prompt_mask, responses, masks, grad_chunked=False
+    )
+
+    real_weight = model.lm_head.weight
+    # Replace weight with a 1-row sharded stub outside forward; any direct
+    # matmul outside lm_head.forward fails with a shape mismatch.
+    sharded_stub = torch.nn.Parameter(real_weight[:1].detach().clone())
+    model.lm_head._parameters["weight"] = sharded_stub
+    unshard_calls = 0
+
+    def pre_hook(module, _args):
+        nonlocal unshard_calls
+        unshard_calls += 1
+        module._parameters["weight"] = real_weight
+
+    def post_hook(module, _args, _output):
+        module._parameters["weight"] = sharded_stub
+
+    h_pre = model.lm_head.register_forward_pre_hook(pre_hook)
+    h_post = model.lm_head.register_forward_hook(post_hook)
+    try:
+        # 1. get_logprobs with grad_chunked=True (DPO/RPO)
+        out = get_logprobs(model, *batch, "sum", grad_chunked=True, temperature=0.9)
+        torch.testing.assert_close(
+            out["logprobs"], ref_full["logprobs"], rtol=1e-4, atol=1e-4
+        )
+        grad = torch.autograd.grad(out["logprobs"].sum(), real_weight)[0]
+        torch.testing.assert_close(grad, ref_grad, rtol=1e-4, atol=1e-4)
+
+        # 2. get_logprobs under torch.no_grad() (reference model)
+        with torch.no_grad():
+            out_ng = get_logprobs(model, *batch, "sum", temperature=0.9)
+        torch.testing.assert_close(
+            out_ng["logprobs"], ref_full["logprobs"], rtol=1e-4, atol=1e-4
+        )
+
+        # 3. packed rollout_token_logprobs with grad_chunked=True (GRPO/PPO)
+        out_ro = rollout_token_logprobs(
+            model, prompts, prompt_mask, responses, masks, grad_chunked=True
+        )
+        torch.testing.assert_close(
+            out_ro["logprobs"], ref_rollout["logprobs"], rtol=1e-4, atol=1e-4
+        )
+        assert unshard_calls == 3
+    finally:
+        h_pre.remove()
+        h_post.remove()
+        model.lm_head._parameters["weight"] = real_weight

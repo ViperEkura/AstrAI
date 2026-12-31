@@ -21,7 +21,7 @@ from astrai.extension.attention.cuda import ROLLOUT_KV_SPLIT_SIZE
 from astrai.extension.cross_entropy import is_available as ce_available
 from astrai.extension.cross_entropy import linear_logprobs
 from astrai.extension.runtime import snapshot_op_selection
-from astrai.model.components.linear import consistent_linear
+from astrai.model.components.linear import LinearCrossEntropyHead, consistent_linear
 from astrai.model.components.mlp import RouterStats
 
 
@@ -182,6 +182,47 @@ def _chunked_token_logprobs_grad(
     return torch.cat(pieces).view(n, s)
 
 
+def _uses_head_loss_fn(model: nn.Module) -> bool:
+    """Return True when chunked log-probs should execute inside ``lm_head.forward``.
+
+    FSDP2 (both ``fully_shard`` and ``replicate``) wraps ``model.lm_head``
+    in-place with a ``DTensor`` weight that is unsharded to a plain tensor
+    only inside ``lm_head.forward``; reading ``model.lm_head.weight`` directly
+    outside forward fails with a mixed ``Tensor``/``DTensor`` matmul error and
+    also disables the CUDA fused ``linear_logprobs`` kernel.  Classic
+    ``DistributedDataParallel`` must instead keep using the weight returned
+    from ``model.forward`` so DDP's backward bucket hooks stay attached.
+    """
+    if isinstance(model, torch.nn.parallel.DistributedDataParallel):
+        return False
+    return isinstance(getattr(model, "lm_head", None), LinearCrossEntropyHead)
+
+
+def _run_chunked_logprobs(
+    model: nn.Module,
+    hidden_states: Tensor,
+    targets: Tensor,
+    temperature: float,
+    *,
+    fallback_weight: Optional[Tensor] = None,
+) -> Tensor:
+    chunk_fn = (
+        _chunked_token_logprobs_grad
+        if torch.is_grad_enabled()
+        else _chunked_token_logprobs
+    )
+    if _uses_head_loss_fn(model):
+        # ``.clone()`` materializes a non-view tensor because FSDP2's post-
+        # forward hook warns (and can drop pre-backward hooks under in-place
+        # ops) when a wrapped module returns a view such as ``.view(n, s)``.
+        return model.lm_head(
+            hidden_states,
+            loss_fn=lambda h, w, _b: chunk_fn(h, w, targets, temperature).clone(),
+        )
+    weight = fallback_weight if fallback_weight is not None else model.lm_head.weight
+    return chunk_fn(hidden_states, weight, targets, temperature)
+
+
 def _truncation_metric(finish_reasons: List[List[str]]) -> Dict[str, Tensor]:
     """Response-termination observability from rollout finish reasons.
 
@@ -298,14 +339,9 @@ def get_logprobs(
         outputs = model(input_ids[:, :-1], sliced_mask)
 
     if outputs["logits"] is None:
-        chunk_fn = (
-            _chunked_token_logprobs_grad
-            if torch.is_grad_enabled()
-            else _chunked_token_logprobs
-        )
-        token_logprobs = chunk_fn(
+        token_logprobs = _run_chunked_logprobs(
+            model,
             outputs["hidden_states"],
-            model.lm_head.weight,
             shifted_input_ids,
             temperature,
         )
@@ -469,13 +505,14 @@ def _packed_rollout_token_logprobs(
     # Same choice as get_logprobs: full log-softmax for gradients unless
     # grad_chunked, row-chunked otherwise.
     chunked = grad_chunked or not torch.is_grad_enabled()
+    need_weight = chunked and not _uses_head_loss_fn(model)
     outputs = model(
         tokens,
         attn_mask[:, None],
         position_ids=torch.from_numpy(position).to(device),
         logits_positions=(gather_row, gather_col),
         skip_lm_head=chunked,
-        return_lm_head_weight=chunked,
+        return_lm_head_weight=need_weight,
     )
     if not chunked:
         log_probs = torch.log_softmax(
@@ -483,16 +520,12 @@ def _packed_rollout_token_logprobs(
         )
         picked = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
     else:
-        chunk_fn = (
-            _chunked_token_logprobs_grad
-            if torch.is_grad_enabled()
-            else _chunked_token_logprobs
-        )
-        picked = chunk_fn(
+        picked = _run_chunked_logprobs(
+            model,
             outputs["hidden_states"].unsqueeze(0),
-            outputs["lm_head_weight"],
             targets.unsqueeze(0),
             temperature,
+            fallback_weight=outputs.get("lm_head_weight"),
         ).squeeze(0)
     scatter = torch.from_numpy(np.concatenate(scatter)).to(device)
     logprobs = picked.new_zeros(batch_size * group_size * response_len)
